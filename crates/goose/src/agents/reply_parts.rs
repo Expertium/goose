@@ -248,14 +248,34 @@ fn parse_code_mode_hidden_tools(value: &str) -> HashSet<String> {
 }
 
 #[cfg(feature = "code-mode")]
-fn code_mode_hidden_tools() -> HashSet<String> {
-    match Config::global().get_param::<String>(CODE_MODE_HIDDEN_TOOLS_CONFIG) {
-        Ok(value) => parse_code_mode_hidden_tools(&value),
-        Err(_) => CODE_MODE_DEFAULT_HIDDEN_TOOLS
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect(),
+fn default_code_mode_hidden_tools() -> HashSet<String> {
+    CODE_MODE_DEFAULT_HIDDEN_TOOLS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+#[cfg(feature = "code-mode")]
+fn parse_code_mode_hidden_tools_value(value: &Value) -> HashSet<String> {
+    match value {
+        Value::String(value) => parse_code_mode_hidden_tools(value),
+        Value::Bool(false) => HashSet::new(),
+        Value::Number(number) if number.as_f64() == Some(0.0) => HashSet::new(),
+        _ => default_code_mode_hidden_tools(),
     }
+}
+
+#[cfg(feature = "code-mode")]
+fn code_mode_hidden_tools_from_config(config: &Config) -> HashSet<String> {
+    match config.get_param::<Value>(CODE_MODE_HIDDEN_TOOLS_CONFIG) {
+        Ok(value) => parse_code_mode_hidden_tools_value(&value),
+        Err(_) => default_code_mode_hidden_tools(),
+    }
+}
+
+#[cfg(feature = "code-mode")]
+fn code_mode_hidden_tools() -> HashSet<String> {
+    code_mode_hidden_tools_from_config(Config::global())
 }
 
 #[cfg(feature = "code-mode")]
@@ -264,16 +284,28 @@ fn code_mode_keeps_tool_direct(tool: &Tool, hidden: &HashSet<String>) -> bool {
         || !hidden.contains(tool.name.as_ref())
 }
 
-pub(crate) fn prepare_inference_tools(tools: Vec<Tool>, code_execution_active: bool) -> Vec<Tool> {
+pub(crate) fn prepare_inference_tools(
+    tools: Vec<Tool>,
+    code_execution_active: bool,
+    goose_mode: crate::config::GooseMode,
+    tool_inspection_manager: &crate::tool_inspection::ToolInspectionManager,
+) -> Vec<Tool> {
     #[cfg(feature = "code-mode")]
     let hidden = if code_execution_active {
-        code_mode_hidden_tools()
+        let mut hidden = code_mode_hidden_tools();
+        hidden.retain(|name| {
+            !matches!(
+                tool_inspection_manager.permission_action_for_tool(name, goose_mode),
+                Some(crate::tool_inspection::InspectionAction::RequireApproval(_))
+            )
+        });
+        hidden
     } else {
         HashSet::new()
     };
     #[cfg(not(feature = "code-mode"))]
     let hidden = {
-        let _ = code_execution_active;
+        let _ = (code_execution_active, goose_mode, tool_inspection_manager);
         HashSet::new()
     };
     prepare_inference_tools_with_hidden(tools, code_execution_active, &hidden)
@@ -1564,6 +1596,7 @@ mod tests {
         let hidden = make_tool_with_meta(Some(
             serde_json::json!({"goose_extension": "developer", "ui": {"visibility": ["app"]}}),
         ));
+        let inspection_manager = crate::tool_inspection::ToolInspectionManager::new();
         let filtered = prepare_inference_tools(
             vec![
                 ordinary,
@@ -1574,6 +1607,8 @@ mod tests {
                 extension_final_output,
             ],
             true,
+            crate::config::GooseMode::Auto,
+            &inspection_manager,
         );
         let names = filtered
             .iter()
@@ -1686,6 +1721,46 @@ mod tests {
             "delegate",
         ] {
             assert!(CODE_MODE_ALWAYS_DIRECT_TOOLS.contains(&required));
+        }
+    }
+
+    #[cfg(feature = "code-mode")]
+    #[test]
+    fn code_mode_hidden_tools_scalar_config_values_are_normalized() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.yaml");
+        let _guard = env_lock::lock_env([("GOOSE_CODE_MODE_HIDDEN_TOOLS", None::<&str>)]);
+        let parse = |yaml: &str| {
+            std::fs::write(&config_path, yaml).unwrap();
+            let config = Config::new(&config_path, "test").unwrap();
+            code_mode_hidden_tools_from_config(&config)
+        };
+
+        assert!(parse("GOOSE_CODE_MODE_HIDDEN_TOOLS: false\n").is_empty());
+        assert!(parse("GOOSE_CODE_MODE_HIDDEN_TOOLS: 0\n").is_empty());
+        assert_eq!(
+            parse("GOOSE_CODE_MODE_HIDDEN_TOOLS: true\n"),
+            default_code_mode_hidden_tools()
+        );
+        let hidden = parse("GOOSE_CODE_MODE_HIDDEN_TOOLS: analyze, tree\n");
+        assert_eq!(hidden.len(), 2);
+        assert!(hidden.contains("analyze"));
+        assert!(hidden.contains("tree"));
+    }
+
+    #[cfg(feature = "code-mode")]
+    #[test]
+    fn code_mode_hidden_tools_env_scalars_disable_hiding() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.yaml");
+        std::fs::write(&config_path, "").unwrap();
+        for value in ["false", "0"] {
+            let _guard = env_lock::lock_env([("GOOSE_CODE_MODE_HIDDEN_TOOLS", Some(value))]);
+            let config = Config::new(&config_path, "test").unwrap();
+            assert!(
+                code_mode_hidden_tools_from_config(&config).is_empty(),
+                "{value}"
+            );
         }
     }
 }

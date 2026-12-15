@@ -67,6 +67,31 @@ impl PermissionInspector {
         self.readonly_tools.read().unwrap().contains(tool_name)
     }
 
+    pub fn action_for_tool(&self, tool_name: &str, goose_mode: GooseMode) -> InspectionAction {
+        match goose_mode {
+            GooseMode::Auto => InspectionAction::Allow,
+            GooseMode::Approve | GooseMode::SmartApprove => {
+                if let Some(level) = self.permission_manager.get_user_permission(tool_name) {
+                    match level {
+                        PermissionLevel::AlwaysAllow => InspectionAction::Allow,
+                        PermissionLevel::NeverAllow => InspectionAction::Deny,
+                        PermissionLevel::AskBefore => InspectionAction::RequireApproval(None),
+                    }
+                } else if goose_mode == GooseMode::SmartApprove
+                    && self.is_readonly_annotated_tool(tool_name)
+                {
+                    InspectionAction::Allow
+                } else if tool_name == MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE {
+                    InspectionAction::RequireApproval(Some(
+                        "Extension management requires approval for security".to_string(),
+                    ))
+                } else {
+                    InspectionAction::RequireApproval(None)
+                }
+            }
+        }
+    }
+
     /// Process inspection results into permission decisions
     /// This method takes all inspection results and converts them into a PermissionCheckResult
     /// that can be used by the agent to determine which tools to approve, deny, or ask for approval
@@ -369,6 +394,37 @@ mod tests {
 
         assert_eq!(action, InspectionAction::RequireApproval(None));
         assert_eq!(cache, Some(PermissionLevel::AskBefore));
+    }
+
+    #[test]
+    fn action_for_tool_respects_mode_and_user_permissions() {
+        let pm = Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep()));
+        let session_manager = Arc::new(crate::session::SessionManager::new(
+            tempfile::tempdir().unwrap().keep(),
+        ));
+        let inspector =
+            PermissionInspector::new(Arc::clone(&pm), Default::default(), session_manager);
+
+        assert_eq!(
+            inspector.action_for_tool("tree", GooseMode::Auto),
+            InspectionAction::Allow
+        );
+        assert_eq!(
+            inspector.action_for_tool("tree", GooseMode::Approve),
+            InspectionAction::RequireApproval(None)
+        );
+
+        pm.update_user_permission("tree", PermissionLevel::NeverAllow);
+        assert_eq!(
+            inspector.action_for_tool("tree", GooseMode::Approve),
+            InspectionAction::Deny
+        );
+
+        pm.update_user_permission("tree", PermissionLevel::AlwaysAllow);
+        assert_eq!(
+            inspector.action_for_tool("tree", GooseMode::Approve),
+            InspectionAction::Allow
+        );
     }
 
     #[test]

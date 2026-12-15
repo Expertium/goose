@@ -102,6 +102,9 @@ fn resolve_tool_name(catalog: &[McpTool], requested: &str) -> Option<String> {
         if tool_aliases(tool).iter().any(|alias| alias == requested) {
             return Some(tool.name.to_string());
         }
+        if tool.name.contains("__") || tool.name.contains('.') {
+            continue;
+        }
         let Some((prefix, suffix)) = split else {
             continue;
         };
@@ -109,11 +112,7 @@ fn resolve_tool_name(catalog: &[McpTool], requested: &str) -> Option<String> {
             continue;
         }
         let owner_matches = match get_tool_owner(tool) {
-            Some(owner) => {
-                owner.eq_ignore_ascii_case(prefix)
-                    || tool.name.starts_with(&format!("{}__", owner))
-                    || tool.name.starts_with(&format!("{}.", owner))
-            }
+            Some(owner) => owner.eq_ignore_ascii_case(prefix),
             None => true,
         };
         if owner_matches {
@@ -252,6 +251,7 @@ fn dispatch_tool(
         let tool_call = CallToolRequestParams::new(full_name).with_arguments(arguments);
         let handle = rt.spawn(async move {
             let execution = async {
+                ctx.authorize_nested_tool_call(&tool_call).await?;
                 let dispatch_result = ctx
                     .tools()
                     .call(
@@ -911,6 +911,10 @@ mod tests {
             Some("visibility__ordinary")
         );
         assert_eq!(resolve_tool_name(&catalog, "wrong__shell"), None);
+        assert_eq!(
+            resolve_tool_name(&catalog, "wrong__visibility__ordinary"),
+            None
+        );
 
         let details = function_details(
             &catalog,
