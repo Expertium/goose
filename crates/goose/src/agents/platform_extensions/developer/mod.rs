@@ -1,8 +1,11 @@
 mod edit;
 pub mod image;
+mod search;
 pub mod shell;
+mod shell_multiline;
 mod shell_output_streaming;
 mod shell_process;
+mod system;
 pub mod tree;
 
 use crate::agents::platform_extensions::PlatformExtension;
@@ -18,9 +21,11 @@ use rmcp::model::{
     ServerCapabilities, TextContent, Tool, ToolAnnotations,
 };
 use schemars::{schema_for, JsonSchema};
+use search::{GrepParams, ReadFileParams, SearchTools};
 use serde_json::Value;
 use shell::{shell_display_name, ShellOutput, ShellParams, ShellTool};
 use std::sync::Arc;
+use system::{SpawnJobParams, SystemStatusParams, SystemTools};
 use tokio_util::sync::CancellationToken;
 use tree::{TreeParams, TreeTool};
 
@@ -36,8 +41,10 @@ pub struct DeveloperClient {
     info: InitializeResult,
     shell_tool: Arc<ShellTool>,
     edit_tools: Arc<EditTools>,
+    search_tools: Arc<SearchTools>,
     tree_tool: Arc<TreeTool>,
     image_tool: Arc<ImageTool>,
+    system_tools: Arc<SystemTools>,
 }
 
 fn developer_instructions() -> &'static str {
@@ -51,9 +58,16 @@ fn developer_instructions() -> &'static str {
             cost the user money.
 
             For editing software, prefer the flow of using tree to understand the codebase structure
-            and file sizes. When you need to search, prefer findstr or Select-String (via shell).
-            Then use type or Get-Content to gather the context you need, always reading before
-            editing. Use write and edit to efficiently make changes. Test and verify as appropriate.
+            and file sizes, grep to find text, and read_file (with start_line and end_line) to read
+            the lines you need. Prefer these deterministic tools over shell commands such as type,
+            Get-Content, Select-String, findstr, or python -c for reading and searching files.
+            Always read before editing. Use write and edit to make changes; edit matches text
+            tolerantly and reports nearby line numbers when it finds no match. Use shell for tests,
+            builds, and other terminal commands. Test and verify as appropriate.
+
+            Use system_status for GPU utilization and VRAM, free RAM, processes, scheduled tasks,
+            and background jobs. Use spawn_job for background or long-running commands instead of
+            Start-Process, Invoke-CimMethod Win32_Process, wmic, or schtasks /Create.
         "}
     } else {
         indoc! {"
@@ -65,9 +79,16 @@ fn developer_instructions() -> &'static str {
             cost the user money.
 
             For editing software, prefer the flow of using tree to understand the codebase structure
-            and file sizes. When you need to search, prefer rg which correctly respects gitignored
-            content. Then use cat or sed to gather the context you need, always reading before editing.
-            Use write and edit to efficiently make changes. Test and verify as appropriate.
+            and file sizes, grep to find text, and read_file (with start_line and end_line) to read
+            the lines you need. Prefer these deterministic tools over shell commands such as rg,
+            cat, or sed for reading and searching files. Always read before editing. Use write and
+            edit to make changes; edit matches text tolerantly and reports nearby line numbers when
+            it finds no match. Use shell for tests, builds, and other terminal commands. Test and
+            verify as appropriate.
+
+            Use system_status for GPU utilization and VRAM, free RAM, processes, scheduled tasks,
+            and background jobs. Use spawn_job for background or long-running commands instead of
+            Start-Process, Invoke-CimMethod Win32_Process, wmic, or schtasks /Create.
 
             When running Python scripts or commands, always use `python3` instead of `python`.
         "}
@@ -84,8 +105,10 @@ impl DeveloperClient {
             info,
             shell_tool: Arc::new(ShellTool::new()?),
             edit_tools: Arc::new(EditTools::new()),
+            search_tools: Arc::new(SearchTools::new()),
             tree_tool: Arc::new(TreeTool::new()),
             image_tool: Arc::new(ImageTool::new()),
+            system_tools: Arc::new(SystemTools::new()),
         })
     }
 
@@ -97,13 +120,15 @@ impl DeveloperClient {
             .clone()
     }
 
-    fn parse_args<T: serde::de::DeserializeOwned>(
+    fn parse_args<T: JsonSchema + serde::de::DeserializeOwned>(
         arguments: Option<JsonObject>,
     ) -> Result<T, String> {
+        let schema = Value::Object(Self::schema::<T>()).to_string();
         let value = arguments
             .map(Value::Object)
-            .ok_or_else(|| "Missing arguments".to_string())?;
-        serde_json::from_value(value).map_err(|e| format!("Failed to parse arguments: {e}"))
+            .ok_or_else(|| format!("Missing arguments. Expected schema: {schema}"))?;
+        serde_json::from_value(value)
+            .map_err(|e| format!("Failed to parse arguments: {e}. Expected schema: {schema}"))
     }
 
     pub(crate) fn get_tools() -> Vec<Tool> {
@@ -122,7 +147,7 @@ impl DeveloperClient {
             )),
             Tool::new(
                 "edit".to_string(),
-                "Edit a file by finding and replacing text. The before text must match exactly and uniquely. Use empty after text to delete.".to_string(),
+                "Edit a file by finding and replacing text. Matching is exact first, then tolerant of CRLF/line-ending and per-line whitespace differences. Use empty after text to delete. If before matches more than once, pass occurrence (1-based), line_range ([first_line, last_line]), or replace_all. Identical before and after is a successful no-op.".to_string(),
                 Self::schema::<FileEditParams>(),
             )
             .annotate(ToolAnnotations::from_raw(
@@ -132,12 +157,37 @@ impl DeveloperClient {
                 Some(false),
                 Some(false),
             )),
+            Tool::new(
+                "read_file".to_string(),
+                "Read a UTF-8 text file with line numbers. Use start_line and end_line (1-based, inclusive) to read a range. Prefer this over shell commands such as type, Get-Content, cat, or python for reading files. Returns up to 2000 lines / 50 KB per call.".to_string(),
+                Self::schema::<ReadFileParams>(),
+            )
+            .annotate(ToolAnnotations::from_raw(
+                Some("Read File".to_string()),
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false),
+            )),
+            Tool::new(
+                "grep".to_string(),
+                "Search text files with a regular expression and return path:line: text matches. Walks a directory (respecting .gitignore and skipping binary files) or searches one file; use glob to filter files under a directory. Use read_file with start_line/end_line to inspect context.".to_string(),
+                Self::schema::<GrepParams>(),
+            )
+            .annotate(ToolAnnotations::from_raw(
+                Some("Grep".to_string()),
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false),
+            )),
             {
                 let shell = shell_display_name();
                 let newline_note = if shell == "cmd" {
-                    " Commands must be on a single line — cmd.exe silently truncates at the \
-                     first newline. Use `&` to chain (e.g. `echo a & echo b`) or set \
-                     GOOSE_SHELL=powershell for multi-line support."
+                    " cmd.exe silently truncates commands at the first newline. Multi-line `python -c` \
+                     and `powershell -Command` commands are rewritten to run safely; for other \
+                     multi-line content use `&` to chain on one line, write a script file, or set \
+                     GOOSE_SHELL=powershell."
                 } else {
                     ""
                 };
@@ -175,7 +225,7 @@ impl DeveloperClient {
             )),
             Tool::new(
                 "read_image".to_string(),
-                "Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. To read text files, use the shell tool (for example, cat or type).".to_string(),
+                "Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. Reports the image width and height and clamps out-of-bounds crops to the image bounds. To read text files, use read_file.".to_string(),
                 Self::schema::<ImageReadParams>(),
             )
             .annotate(ToolAnnotations::from_raw(
@@ -183,6 +233,30 @@ impl DeveloperClient {
                 Some(false),
                 Some(false),
                 Some(true),
+                Some(true),
+            )),
+            Tool::new(
+                "system_status".to_string(),
+                "Report host status: free RAM, GPU utilization and VRAM (nvidia-smi), matching or top processes by memory, scheduled tasks (when task_filter is set), and background jobs started by spawn_job. Use this instead of PowerShell Get-CimInstance Win32_Process, Get-Process, Get-ScheduledTask, or nvidia-smi one-liners.".to_string(),
+                Self::schema::<SystemStatusParams>(),
+            )
+            .annotate(ToolAnnotations::from_raw(
+                Some("System Status".to_string()),
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false),
+            )),
+            Tool::new(
+                "spawn_job".to_string(),
+                "Start a detached background job (cmd .cmd, PowerShell .ps1, or sh .sh script) and return its job id, PID, log path, and status. Use this instead of Start-Process, Invoke-CimMethod Win32_Process Create, wmic process call create, background shell tricks, or schtasks for one-off background runs. Commands can span multiple lines. Optionally wait up to wait_secs (0-60) for completion and recent output; check later with system_status(job_id) and read the log with read_file.".to_string(),
+                Self::schema::<SpawnJobParams>(),
+            )
+            .annotate(ToolAnnotations::from_raw(
+                Some("Spawn Job".to_string()),
+                Some(false),
+                Some(true),
+                Some(false),
                 Some(true),
             )),
         ]
@@ -229,6 +303,18 @@ impl PlatformExtension for DeveloperClient {
                     "Error: {error}"
                 ))])),
             },
+            "read_file" => match Self::parse_args::<ReadFileParams>(arguments) {
+                Ok(params) => Ok(self.search_tools.read_file_with_cwd(params, working_dir)),
+                Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
+                    "Error: {error}"
+                ))])),
+            },
+            "grep" => match Self::parse_args::<GrepParams>(arguments) {
+                Ok(params) => Ok(self.search_tools.grep_with_cwd(params, working_dir)),
+                Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
+                    "Error: {error}"
+                ))])),
+            },
             "tree" => match Self::parse_args::<TreeParams>(arguments) {
                 Ok(params) => Ok(self.tree_tool.tree_with_cwd(params, working_dir)),
                 Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
@@ -239,6 +325,21 @@ impl PlatformExtension for DeveloperClient {
                 Ok(params) => Ok(self
                     .image_tool
                     .image_read_with_cwd(params, working_dir)
+                    .await),
+                Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
+                    "Error: {error}"
+                ))])),
+            },
+            "system_status" => match Self::parse_args::<SystemStatusParams>(arguments) {
+                Ok(params) => Ok(self.system_tools.system_status(params).await),
+                Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
+                    "Error: {error}"
+                ))])),
+            },
+            "spawn_job" => match Self::parse_args::<SpawnJobParams>(arguments) {
+                Ok(params) => Ok(self
+                    .system_tools
+                    .spawn_job_with_cwd(params, working_dir, Some(&ctx.session_id))
                     .await),
                 Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
                     "Error: {error}"
@@ -269,7 +370,20 @@ mod tests {
             .map(|t| t.name.to_string())
             .collect();
 
-        assert_eq!(names, vec!["write", "edit", "shell", "tree", "read_image"]);
+        assert_eq!(
+            names,
+            vec![
+                "write",
+                "edit",
+                "read_file",
+                "grep",
+                "shell",
+                "tree",
+                "read_image",
+                "system_status",
+                "spawn_job"
+            ]
+        );
     }
 
     #[test]
@@ -293,7 +407,7 @@ mod tests {
 
         assert_eq!(
             read_image.description.as_deref(),
-            Some("Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. To read text files, use the shell tool (for example, cat or type).")
+            Some("Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. Reports the image width and height and clamps out-of-bounds crops to the image bounds. To read text files, use read_file.")
         );
     }
 
@@ -418,5 +532,84 @@ mod tests {
         let observed = std::fs::canonicalize(first_text(&result)).unwrap();
         let expected = std::fs::canonicalize(&cwd).unwrap();
         assert_eq!(observed, expected);
+    }
+
+    #[tokio::test]
+    async fn developer_client_reads_and_searches_in_working_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("lib.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
+        let client = DeveloperClient::new().unwrap();
+        let ctx = ToolCallContext::new("session".to_owned(), Some(temp.path().to_path_buf()), None);
+
+        let read = client
+            .call_tool(
+                &ctx,
+                "read_file",
+                Some(object!({"path": "lib.rs", "start_line": 2, "end_line": 2})),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.is_error, Some(false));
+        assert!(first_text(&read).contains("   2: fn beta() {}"));
+
+        let found = client
+            .call_tool(
+                &ctx,
+                "grep",
+                Some(object!({"pattern": "alpha", "path": ".", "glob": "*.rs"})),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.is_error, Some(false));
+        assert!(first_text(&found).contains("lib.rs:1: fn alpha() {}"));
+    }
+
+    #[tokio::test]
+    async fn edit_parse_error_reports_schema_and_accepts_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("a.txt"), "old text\n").unwrap();
+        let client = DeveloperClient::new().unwrap();
+        let ctx = ToolCallContext::new("session".to_owned(), Some(temp.path().to_path_buf()), None);
+
+        let bad = client
+            .call_tool(
+                &ctx,
+                "edit",
+                Some(object!({
+                    "path": "a.txt",
+                    "before": "old",
+                    "after": "new",
+                    "mystery": true
+                })),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.is_error, Some(true));
+        let message = first_text(&bad);
+        assert!(message.contains("mystery"), "{message}");
+        assert!(message.contains("Expected schema"), "{message}");
+        assert!(message.contains("line_range"), "{message}");
+
+        let aliased = client
+            .call_tool(
+                &ctx,
+                "edit",
+                Some(object!({
+                    "path": "a.txt",
+                    "old_string": "old",
+                    "new_string": "new"
+                })),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(aliased.is_error, Some(false), "{}", first_text(&aliased));
+        assert_eq!(
+            fs::read_to_string(temp.path().join("a.txt")).unwrap(),
+            "new text\n"
+        );
     }
 }
