@@ -2,6 +2,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use oi_kit_providers::errors::ProviderError;
 use regex::Regex;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_stream::try_stream;
@@ -203,26 +204,107 @@ fn is_mergeable_assistant_chunk(message: &Message) -> bool {
         })
 }
 
-pub(crate) fn prepare_inference_tools(
+/// Unprefixed platform tools hidden from the direct tool list in code mode.
+/// They stay in the tool snapshot, are listed by `list_functions`, and remain
+/// callable through `tools.call` in `execute_javascript`.
+#[cfg(feature = "code-mode")]
+pub(crate) const CODE_MODE_DEFAULT_HIDDEN_TOOLS: &[&str] =
+    &["analyze", "load", "tree", "system_status", "spawn_job"];
+
+/// Tools that must stay directly advertised in code mode even if a hidden-tools
+/// setting names them: the code-mode entry points, skills, image reading (image
+/// content cannot pass through `tools.call`), and delegation (excluded from the
+/// code-mode catalog).
+#[cfg(feature = "code-mode")]
+const CODE_MODE_ALWAYS_DIRECT_TOOLS: &[&str] = &[
+    "execute_javascript",
+    "list_functions",
+    "get_function_details",
+    "load_skill",
+    "read_image",
+    "delegate",
+];
+
+#[cfg(feature = "code-mode")]
+const CODE_MODE_HIDDEN_TOOLS_CONFIG: &str = "GOOSE_CODE_MODE_HIDDEN_TOOLS";
+
+#[cfg(feature = "code-mode")]
+fn parse_code_mode_hidden_tools(value: &str) -> HashSet<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "none" | "off" | "false" | "0" | "disable" | "disabled"
+        )
+    {
+        return HashSet::new();
+    }
+    trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(feature = "code-mode")]
+fn code_mode_hidden_tools() -> HashSet<String> {
+    match Config::global().get_param::<String>(CODE_MODE_HIDDEN_TOOLS_CONFIG) {
+        Ok(value) => parse_code_mode_hidden_tools(&value),
+        Err(_) => CODE_MODE_DEFAULT_HIDDEN_TOOLS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect(),
+    }
+}
+
+#[cfg(feature = "code-mode")]
+fn code_mode_keeps_tool_direct(tool: &Tool, hidden: &HashSet<String>) -> bool {
+    CODE_MODE_ALWAYS_DIRECT_TOOLS.contains(&tool.name.as_ref())
+        || !hidden.contains(tool.name.as_ref())
+}
+
+pub(crate) fn prepare_inference_tools(tools: Vec<Tool>, code_execution_active: bool) -> Vec<Tool> {
+    #[cfg(feature = "code-mode")]
+    let hidden = if code_execution_active {
+        code_mode_hidden_tools()
+    } else {
+        HashSet::new()
+    };
+    #[cfg(not(feature = "code-mode"))]
+    let hidden = {
+        let _ = code_execution_active;
+        HashSet::new()
+    };
+    prepare_inference_tools_with_hidden(tools, code_execution_active, &hidden)
+}
+
+fn prepare_inference_tools_with_hidden(
     mut tools: Vec<Tool>,
     code_execution_active: bool,
+    hidden: &HashSet<String>,
 ) -> Vec<Tool> {
     #[cfg(feature = "code-mode")]
     if code_execution_active {
         tools.retain(|tool| {
             let owner = crate::agents::extension_manager::get_tool_owner(tool);
-            (owner.is_none()
+            let owner_name = owner.as_deref();
+            let unprefixed_platform = owner_name.is_some_and(|owner| {
+                crate::agents::platform_extensions::is_unprefixed_extension(owner)
+            });
+            if unprefixed_platform && !code_mode_keeps_tool_direct(tool, hidden) {
+                return false;
+            }
+            (owner_name.is_none()
                 && (tool.name == oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME
                     || tool.name == oi_kit_agent::skills::LOAD_SKILL_TOOL_NAME))
-                || owner.is_some_and(|owner| {
-                    crate::agents::platform_extensions::is_unprefixed_extension(&owner)
-                })
+                || unprefixed_platform
                 || crate::agents::extension_manager::get_tool_resource_uri(tool).is_some()
         });
     }
 
     #[cfg(not(feature = "code-mode"))]
-    let _ = code_execution_active;
+    let _ = (code_execution_active, hidden);
 
     // Filter out tools not visible to the model per MCP Apps visibility spec.
     // Tools with `_meta.ui.visibility` that doesn't include "model" are app-only.
@@ -1498,6 +1580,113 @@ mod tests {
             .map(|tool| tool.name.as_ref())
             .collect::<Vec<_>>();
         assert_eq!(names, [FINAL_OUTPUT_TOOL_NAME, "resource__view", "shell"]);
+    }
+
+    #[cfg(feature = "code-mode")]
+    #[test]
+    fn code_mode_hides_configured_unprefixed_tools_but_keeps_essential_ones() {
+        fn owned(name: &str, owner: &str) -> Tool {
+            let mut tool = make_tool_with_meta(Some(serde_json::json!({"goose_extension": owner})));
+            tool.name = name.to_string().into();
+            tool
+        }
+        fn unowned(name: &str) -> Tool {
+            let mut tool = make_tool_with_meta(None);
+            tool.name = name.to_string().into();
+            tool
+        }
+        let mut resource = make_tool_with_meta(Some(
+            serde_json::json!({"ui": {"resourceUri": "ui://example"}}),
+        ));
+        resource.name = "resource__view".into();
+
+        let hidden: HashSet<String> = [
+            "analyze",
+            "load",
+            "tree",
+            "system_status",
+            "spawn_job",
+            "read_image",
+            "delegate",
+            "execute_javascript",
+            "list_functions",
+            "get_function_details",
+            "load_skill",
+            "final_output",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let filtered = prepare_inference_tools_with_hidden(
+            vec![
+                owned("read_file", "developer"),
+                owned("shell", "developer"),
+                owned("system_status", "developer"),
+                owned("spawn_job", "developer"),
+                owned("tree", "developer"),
+                owned("read_image", "developer"),
+                owned("analyze", "analyze"),
+                owned("load", "summon"),
+                owned("delegate", "summon"),
+                owned("execute_javascript", "code_execution"),
+                owned("list_functions", "code_execution"),
+                owned("get_function_details", "code_execution"),
+                unowned("load_skill"),
+                unowned(oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME),
+                resource,
+                make_tool_with_meta(None),
+            ],
+            true,
+            &hidden,
+        );
+        let names = filtered
+            .iter()
+            .map(|tool| tool.name.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "delegate",
+                "execute_javascript",
+                "final_output",
+                "get_function_details",
+                "list_functions",
+                "load_skill",
+                "read_file",
+                "read_image",
+                "resource__view",
+                "shell",
+            ]
+        );
+    }
+
+    #[cfg(feature = "code-mode")]
+    #[test]
+    fn code_mode_hidden_tools_setting_parses_and_defaults_are_safe() {
+        let parsed = parse_code_mode_hidden_tools(" analyze, tree ,, system_status ");
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed.contains("analyze"));
+        assert!(parsed.contains("tree"));
+        assert!(parsed.contains("system_status"));
+        for value in ["", "none", "off", "false", "0", "disable", "disabled"] {
+            assert!(parse_code_mode_hidden_tools(value).is_empty(), "{value}");
+        }
+        for name in CODE_MODE_DEFAULT_HIDDEN_TOOLS {
+            assert!(
+                !CODE_MODE_ALWAYS_DIRECT_TOOLS.contains(name),
+                "default hidden tool {name} must not be direct-only"
+            );
+        }
+        for required in [
+            "execute_javascript",
+            "list_functions",
+            "get_function_details",
+            "load_skill",
+            "read_image",
+            "delegate",
+        ] {
+            assert!(CODE_MODE_ALWAYS_DIRECT_TOOLS.contains(&required));
+        }
     }
 }
 
