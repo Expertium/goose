@@ -1105,10 +1105,13 @@ fn enrich_model_ids_with_canonical(
     // Re-scan: if a later model_id with "goose-" prefix maps to the same display name,
     // swap it in.
     if matches!(provider_family, "databricks" | "databricks_v2") {
-        let mut name_to_idx: HashMap<String, usize> = HashMap::new();
+        let mut name_to_idx: HashMap<(String, String), usize> = HashMap::new();
         for (idx, model) in models.iter().enumerate() {
             if !is_databricks_v2_model_service(provider_family, &model.id) {
-                name_to_idx.insert(model.name.clone(), idx);
+                name_to_idx.insert(
+                    (model.name.clone(), snapshot_suffix(&model.id).to_string()),
+                    idx,
+                );
             }
         }
         for id in model_ids {
@@ -1116,7 +1119,11 @@ fn enrich_model_ids_with_canonical(
                 continue;
             }
             let candidate = enriched_model(provider_family, id, None);
-            if let Some(&idx) = name_to_idx.get(&candidate.name) {
+            let key = (
+                candidate.name.clone(),
+                snapshot_suffix(&candidate.id).to_string(),
+            );
+            if let Some(&idx) = name_to_idx.get(&key) {
                 if !models[idx].id.starts_with("goose-") {
                     models[idx].id = candidate.id;
                 }
@@ -1448,6 +1455,24 @@ mod tests {
         assert!(
             !models.iter().any(|model| model.id == "databricks-gpt-5-5"),
             "expected databricks-gpt-5-5 to be replaced by goose-gpt-5-5, got {models:?}"
+        );
+    }
+
+    #[test]
+    fn databricks_v2_goose_swap_preserves_dated_snapshot() {
+        let model_ids = [
+            "goose-gpt-5-5".to_string(),
+            "databricks-gpt-5-5-20250101".to_string(),
+        ];
+        let models = enrich_model_ids_with_canonical("databricks_v2", &model_ids);
+        let ids = models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>();
+        assert!(ids.contains(&"goose-gpt-5-5"), "got {ids:?}");
+        assert!(
+            ids.contains(&"databricks-gpt-5-5-20250101"),
+            "dated snapshot must not be dropped, got {ids:?}"
         );
     }
 
