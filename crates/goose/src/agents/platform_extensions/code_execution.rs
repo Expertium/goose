@@ -1,7 +1,7 @@
 use super::javascript::{self, ToolCallback, ToolFuture};
 use crate::agents::extension::PlatformExtensionContext;
 use crate::agents::extension_manager::{
-    get_tool_resource_uri, is_tool_owned_by_extension, CallRequest,
+    get_tool_owner, get_tool_resource_uri, is_tool_owned_by_extension, CallRequest,
 };
 use crate::agents::platform_extensions::PlatformExtension;
 use crate::agents::reply_parts::is_tool_visible_to_model;
@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 pub static EXTENSION_NAME: &str = "code_execution";
 
-const INSTRUCTIONS: &str = "Discover exact Goose tool names with list_functions and inspect unfamiliar parameters with get_function_details. Write JavaScript defining async function run() and execute it with execute_javascript. Call tools using await tools.call(\"extension__tool_name\", { ... }); no imports or generated namespaces are needed. Await every tool call and batch independent operations with Promise.all. Return or log only information needed for the next step. JavaScript contexts are isolated, with no filesystem, shell, network, packages, or environment access; use discovered tools for authorized external operations.";
+const INSTRUCTIONS: &str = "Discover exact Goose tool names with list_functions and inspect unfamiliar parameters with get_function_details. Write JavaScript defining async function run() and execute it with execute_javascript. Core working tools are advertised directly; other available tools are listed by list_functions and callable through tools.call. Call tools using await tools.call(\"extension__tool_name\", { ... }); unprefixed tools also accept extension-prefixed names such as developer__shell, and both __ and . separators are accepted. No imports or generated namespaces are needed. Await every tool call and batch independent operations with Promise.all. Return or log only information needed for the next step. JavaScript contexts are isolated, with no filesystem, shell, network, packages, or environment access; use discovered tools for authorized external operations.";
 
 pub struct CodeExecutionClient {
     info: InitializeResult,
@@ -66,27 +66,113 @@ fn callable_catalog(tools: Vec<McpTool>) -> Vec<McpTool> {
         .collect()
 }
 
+fn tool_aliases(tool: &McpTool) -> Vec<String> {
+    let mut aliases = Vec::new();
+    if let Some(owner) = get_tool_owner(tool) {
+        let has_owner_prefix = tool.name.starts_with(&format!("{}__", owner))
+            || tool.name.starts_with(&format!("{}.", owner));
+        if !has_owner_prefix {
+            aliases.push(format!("{}__{}", owner, tool.name));
+            aliases.push(format!("{}.{}", owner, tool.name));
+        }
+    }
+    if tool.name.contains("__") {
+        aliases.push(tool.name.replace("__", "."));
+    }
+    aliases.retain(|alias| alias != &tool.name);
+    aliases.sort();
+    aliases.dedup();
+    aliases
+}
+
+fn resolve_tool_name(catalog: &[McpTool], requested: &str) -> Option<String> {
+    let requested = requested.trim();
+    if let Some(tool) = catalog.iter().find(|tool| tool.name == requested) {
+        return Some(tool.name.to_string());
+    }
+    let dotted_to_prefixed = requested.replace('.', "__");
+    if let Some(tool) = catalog.iter().find(|tool| tool.name == dotted_to_prefixed) {
+        return Some(tool.name.to_string());
+    }
+
+    let split = requested
+        .split_once("__")
+        .or_else(|| requested.split_once('.'));
+    for tool in catalog {
+        if tool_aliases(tool).iter().any(|alias| alias == requested) {
+            return Some(tool.name.to_string());
+        }
+        let Some((prefix, suffix)) = split else {
+            continue;
+        };
+        if suffix != tool.name {
+            continue;
+        }
+        let owner_matches = match get_tool_owner(tool) {
+            Some(owner) => {
+                owner.eq_ignore_ascii_case(prefix)
+                    || tool.name.starts_with(&format!("{}__", owner))
+                    || tool.name.starts_with(&format!("{}.", owner))
+            }
+            None => true,
+        };
+        if owner_matches {
+            return Some(tool.name.to_string());
+        }
+    }
+    None
+}
+
 fn function_details(catalog: &[McpTool], names: &[String]) -> Result<Value, String> {
     names
         .iter()
         .map(|name| {
+            let resolved =
+                resolve_tool_name(catalog, name).ok_or_else(|| unknown_tool(catalog, name))?;
             let tool = catalog
                 .iter()
-                .find(|tool| tool.name == *name)
-                .ok_or_else(|| unknown_tool(name))?;
-            Ok(json!({
+                .find(|tool| tool.name == resolved)
+                .expect("resolved tool exists");
+            let mut details = json!({
                 "name": tool.name,
                 "description": tool.description,
                 "input_schema": tool.input_schema,
                 "output_schema": tool.output_schema,
-            }))
+                "aliases": tool_aliases(tool),
+            });
+            if resolved != *name {
+                details["requested_name"] = json!(name);
+            }
+            Ok(details)
         })
         .collect::<Result<Vec<_>, String>>()
         .map(Value::Array)
 }
 
-fn unknown_tool(name: &str) -> String {
-    format!("Unknown tool {name:?}; use list_functions and get_function_details to discover callable tools in the current snapshot")
+fn unknown_tool(catalog: &[McpTool], name: &str) -> String {
+    let lowercase = name.to_lowercase();
+    let mut suggestions: Vec<String> = Vec::new();
+    for tool in catalog {
+        for candidate in std::iter::once(tool.name.to_string()).chain(tool_aliases(tool)) {
+            let candidate_lower = candidate.to_lowercase();
+            if candidate_lower.contains(&lowercase) || lowercase.contains(&candidate_lower) {
+                if !suggestions.contains(&candidate) {
+                    suggestions.push(candidate);
+                }
+                if suggestions.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        if suggestions.len() >= 3 {
+            break;
+        }
+    }
+    if suggestions.is_empty() {
+        format!("Unknown tool {name:?}; use list_functions and get_function_details to discover callable tools in the current snapshot")
+    } else {
+        format!("Unknown tool {name:?}; did you mean {}? Use list_functions and get_function_details to discover callable tools in the current snapshot", suggestions.join(", "))
+    }
 }
 
 impl CodeExecutionClient {
@@ -111,13 +197,14 @@ impl CodeExecutionClient {
             let dispatch = dispatch.clone();
             let rt = tokio::runtime::Handle::current();
             move |name, args| {
-                if !catalog.iter().any(|tool| tool.name == name) {
-                    return Box::pin(async move { Err(unknown_tool(&name)) });
-                }
+                let Some(resolved) = resolve_tool_name(&catalog, &name) else {
+                    let message = unknown_tool(&catalog, &name);
+                    return Box::pin(async move { Err(message) });
+                };
                 if dispatch.is_cancelled() {
                     return Box::pin(async { Err("Execution cancelled".into()) });
                 }
-                dispatch_tool(ctx.clone(), name, dispatch.clone(), rt.clone(), args)
+                dispatch_tool(ctx.clone(), resolved, dispatch.clone(), rt.clone(), args)
             }
         });
         let output = javascript::execute(
@@ -245,8 +332,8 @@ impl PlatformExtension for CodeExecutionClient {
         let read_only =
             ToolAnnotations::from_raw(None, Some(true), Some(false), Some(true), Some(false));
         Ok(vec![
-                McpTool::new("list_functions", "List callable tools with their exact Goose names and short descriptions. Inspect unfamiliar parameters with get_function_details before calling tools.", json!({"type":"object","properties":{}}).as_object().unwrap().clone()).annotate(read_only.clone()),
-                McpTool::new("get_function_details", "Get descriptions and original JSON input/output schemas for exact tool names returned by list_functions. Schemas are data, including recursive references.", schema::<GetFunctionDetailsInput>()).annotate(read_only),
+                McpTool::new("list_functions", "List callable tools with their exact Goose names, accepted aliases, and short descriptions. Inspect unfamiliar parameters with get_function_details before calling tools.", json!({"type":"object","properties":{}}).as_object().unwrap().clone()).annotate(read_only.clone()),
+                McpTool::new("get_function_details", "Get descriptions and original JSON input/output schemas for tool names returned by list_functions. Accepts extension__tool, extension.tool, and extension-prefixed unprefixed tool names. Schemas are data, including recursive references.", schema::<GetFunctionDetailsInput>()).annotate(read_only),
                 McpTool::new("execute_javascript", format!("Execute JavaScript and return captured console output, the JSON result, or an error. {INSTRUCTIONS}"), schema::<ExecuteWithToolGraph>()).annotate(ToolAnnotations::from_raw(Some("Execute JavaScript".into()), Some(false), Some(true), Some(false), Some(true))),
             ])
     }
@@ -263,6 +350,7 @@ impl PlatformExtension for CodeExecutionClient {
                 let catalog = callable_catalog(ctx.tools().tools().await);
                 let functions: Vec<_> = catalog.iter().map(|tool| json!({
                     "name": tool.name,
+                    "aliases": tool_aliases(tool),
                     "description": tool.description.as_deref().unwrap_or("").lines().next().unwrap_or("").chars().take(240).collect::<String>()
                 })).collect();
                 Ok(vec![ContentBlock::text(json!(functions).to_string())])
@@ -780,6 +868,71 @@ mod tests {
         )
         .iter()
         .all(|tool| !tool.name.starts_with("visibility__")));
+    }
+
+    #[test]
+    fn resolve_tool_name_accepts_extension_prefixes_and_dot_separator() {
+        let make = |name: &'static str, owner: Option<&str>| {
+            let mut tool = McpTool::new(name, "description", JsonObject::new());
+            if let Some(owner) = owner {
+                tool.meta = Some(MetaObject(
+                    json!({"goose_extension": owner})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ));
+            }
+            tool
+        };
+        let catalog = vec![
+            make("shell", Some("developer")),
+            make("final_output", None),
+            make("visibility__ordinary", Some("visibility")),
+        ];
+
+        assert_eq!(
+            resolve_tool_name(&catalog, "shell").as_deref(),
+            Some("shell")
+        );
+        assert_eq!(
+            resolve_tool_name(&catalog, "developer__shell").as_deref(),
+            Some("shell")
+        );
+        assert_eq!(
+            resolve_tool_name(&catalog, "developer.shell").as_deref(),
+            Some("shell")
+        );
+        assert_eq!(
+            resolve_tool_name(&catalog, "recipe__final_output").as_deref(),
+            Some("final_output")
+        );
+        assert_eq!(
+            resolve_tool_name(&catalog, "visibility.ordinary").as_deref(),
+            Some("visibility__ordinary")
+        );
+        assert_eq!(resolve_tool_name(&catalog, "wrong__shell"), None);
+
+        let details = function_details(
+            &catalog,
+            &[
+                "developer.shell".to_string(),
+                "recipe__final_output".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(details[0]["name"], "shell");
+        assert_eq!(details[0]["requested_name"], "developer.shell");
+        assert!(details[0]["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|alias| alias == "developer__shell"));
+        assert_eq!(details[1]["name"], "final_output");
+        assert_eq!(details[1]["requested_name"], "recipe__final_output");
+
+        let unknown = unknown_tool(&catalog, "developer__shel");
+        assert!(unknown.contains("did you mean"), "{unknown}");
+        assert!(unknown.contains("developer__shell"), "{unknown}");
     }
 
     #[test]
