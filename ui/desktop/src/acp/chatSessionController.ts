@@ -39,6 +39,8 @@ export interface AcpLoadSessionOptions {
   onSessionLoaded?: () => void;
   /** Replay the transcript from the server even when a snapshot is cached. */
   force?: boolean;
+  /** Keep a failed refresh from replacing an already visible chat. */
+  background?: boolean;
 }
 
 export interface AcpSnapshotOptions {
@@ -154,7 +156,7 @@ async function loadSession(sessionId: string, options: AcpLoadSessionOptions = {
 }
 
 async function restoreSession(sessionId: string): Promise<void> {
-  await loadSessionFromServer(sessionId);
+  await loadSessionFromServer(sessionId, { background: true });
 }
 
 async function loadSessionFromServer(
@@ -176,12 +178,19 @@ async function loadSessionFromServer(
     options.onSessionLoaded?.();
   } catch (error) {
     console.error('Failed to load ACP session:', error);
-    acpChatSessionActions.failSessionLoad(sessionId, formatAcpError(error));
+    const message = formatAcpError(error);
+    const hasVisibleSession = Boolean(acpChatSessionStore.getSnapshot(sessionId)?.session);
+    if (options.background && hasVisibleSession) {
+      acpChatSessionActions.failSessionRefresh(sessionId, message);
+    } else {
+      acpChatSessionActions.failSessionLoad(sessionId, message);
+    }
   }
 }
 
-const ACTIVE_RUN_IN_ERROR = /active run `(run_[A-Za-z0-9_-]+)`/;
-const ACTIVE_RUN_ID_FIELD = /"actualRunId"\s*:\s*"(run_[A-Za-z0-9_-]+)"/;
+const RUN_ID_PATTERN = '(?:run|resume)_[A-Za-z0-9_-]+';
+const ACTIVE_RUN_IN_ERROR = new RegExp(`active run \`(${RUN_ID_PATTERN})\``);
+const ACTIVE_RUN_ID_FIELD = new RegExp(`"actualRunId"\\s*:\\s*"(${RUN_ID_PATTERN})"`);
 const NO_ACTIVE_RUN = /no active run/i;
 
 /**
@@ -222,29 +231,52 @@ export function activeRunIdFromError(error: unknown): string | null {
   return null;
 }
 
+type PromptOrSteerOutcome =
+  { kind: 'completed' } | { kind: 'steered'; runId: string; messageId: string };
+
 /**
  * The phone bridge (or another window) can hold the session. The server then
  * refuses the prompt but names the run to steer, so the message goes into that
  * run instead of failing: one conversation, two devices.
  */
-async function promptOrSteer(sessionId: string, userMessage: Message): Promise<void> {
+async function promptOrSteer(
+  sessionId: string,
+  userMessage: Message
+): Promise<PromptOrSteerOutcome> {
   try {
     await acpPromptSession(sessionId, userMessage);
-    return;
+    return { kind: 'completed' };
   } catch (error) {
     const runId = activeRunIdFromError(error);
     if (!runId) {
       throw error;
     }
     try {
-      await acpSteerSession(sessionId, userMessage, runId);
+      const response = await acpSteerSession(sessionId, userMessage, runId);
+      return { kind: 'steered', runId: response.runId || runId, messageId: response.messageId };
     } catch (steerError) {
       if (!errorTexts(steerError).some((text) => NO_ACTIVE_RUN.test(text))) {
         throw steerError;
       }
       await acpPromptSession(sessionId, userMessage);
+      return { kind: 'completed' };
     }
   }
+}
+
+function waitForActiveRunEnd(sessionId: string, runId: string): Promise<void> {
+  const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+  if (!snapshot || snapshot.activeRunId !== runId) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const unsubscribe = acpChatSessionStore.subscribe(sessionId, (next) => {
+      if (next.activeRunId !== runId) {
+        unsubscribe();
+        resolve();
+      }
+    });
+  });
 }
 
 async function submitMessage(
@@ -263,8 +295,29 @@ async function submitMessage(
   acpChatSessionActions.startPromptAttempt(sessionId, promptAttemptId);
 
   try {
-    await promptOrSteer(sessionId, userMessage);
+    const outcome = await promptOrSteer(sessionId, userMessage);
     if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
+      return;
+    }
+    if (outcome.kind === 'steered') {
+      const steeredMessage: Message = {
+        ...userMessage,
+        id: outcome.messageId,
+        metadata: { ...userMessage.metadata, steer: true },
+      };
+      const accepted = acpChatSessionActions.acceptSteeredPromptAttempt(
+        sessionId,
+        promptAttemptId,
+        outcome.runId,
+        userMessage.id,
+        steeredMessage
+      );
+      if (!accepted) {
+        return;
+      }
+      await waitForActiveRunEnd(sessionId, outcome.runId);
+      acpChatSessionActions.finishTrackedSteer(sessionId, outcome.runId);
+      void options.onFinish({ status: 'completed' });
       return;
     }
     if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
@@ -314,6 +367,17 @@ function stop(sessionId: string): void {
     return;
   }
 
+  // A tracked steer has no local prompt request; cancel its external run and
+  // let the poll observer clear the active run when the server confirms it stopped.
+  if (snapshot?.activeRunId) {
+    cancelAcpPermissionRequestsForSession(sessionId);
+    cancelAcpElicitationRequestsForSession(sessionId);
+    acpCancelPrompt(sessionId).catch((error) => {
+      console.warn('Failed to cancel ACP run:', error);
+    });
+    return;
+  }
+
   // A session load has nothing to cancel; ending it here would leave the replay fast path.
   if (snapshot?.chatState === ChatState.LoadingConversation) {
     return;
@@ -337,6 +401,10 @@ async function updateMessage(
   const activePromptAttemptId = storedSnapshot?.activePromptAttemptId;
   const currentMessages = currentSnapshot?.messages ?? [];
   const message = currentMessages.find((m) => m.id === messageId);
+
+  if (currentSnapshot?.replaying || storedSnapshot?.replaying) {
+    return;
+  }
 
   if (!message) {
     throw new Error(`Message with id ${messageId} not found in current messages`);

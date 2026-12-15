@@ -32,6 +32,7 @@ export interface SessionListItem {
   workingDir: string;
   updatedAt: string;
   messageCount: number;
+  activeRunId?: string | null;
   lastMessageAt?: string;
   createdAt: string;
   archivedAt?: string;
@@ -113,6 +114,15 @@ export function sessionInfoToSession(s: SessionInfo, loadMeta: LoadSessionMeta =
   };
 }
 
+function sessionInfoActiveRunId(s: SessionInfo): string | null | undefined {
+  const goose = (s._meta as Record<string, unknown> | undefined)?.goose;
+  if (!goose || typeof goose !== 'object' || !('activeRunId' in goose)) {
+    return undefined;
+  }
+  const activeRunId = (goose as { activeRunId?: unknown }).activeRunId;
+  return typeof activeRunId === 'string' || activeRunId === null ? activeRunId : undefined;
+}
+
 function sessionInfoToListItem(s: SessionInfo): SessionListItem {
   const meta = sessionInfoMeta(s);
   return {
@@ -121,6 +131,7 @@ function sessionInfoToListItem(s: SessionInfo): SessionListItem {
     workingDir: s.cwd,
     updatedAt: s.updatedAt ?? '',
     messageCount: meta.messageCount ?? 0,
+    activeRunId: sessionInfoActiveRunId(s),
     lastMessageAt: meta.lastMessageAt,
     createdAt: meta.createdAt ?? s.updatedAt ?? '',
     archivedAt: meta.archivedAt,

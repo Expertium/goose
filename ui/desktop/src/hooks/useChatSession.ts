@@ -22,9 +22,10 @@ import {
   acpChatSessionActions,
   acpChatSessionStore,
   useAcpChatSessionSnapshot,
+  type AcpChatSessionSnapshot,
 } from '../acp/chatSessionStore';
 import { acpSteerSession } from '../acp/prompt';
-import { acpListSessions } from '../acp/sessions';
+import { acpGetSessionListItem } from '../acp/sessions';
 import { isAcpRecovering } from '../acp/acpConnection';
 
 // A window focus reloads an idle chat at most this often.
@@ -66,6 +67,7 @@ export function useChatSession({
   sessionId,
   onStreamFinish,
   onSessionLoaded,
+  isActive = true,
 }: UseChatSessionParams): UseChatSessionResult {
   const intl = useIntl();
   const acpSnapshot = useAcpChatSessionSnapshot(sessionId);
@@ -74,6 +76,7 @@ export function useChatSession({
   const chatState = acpSnapshot?.chatState ?? ChatState.LoadingConversation;
   const progressMessage = acpSnapshot?.progressMessage;
   const sessionLoadError = acpSnapshot?.sessionLoadError;
+  const sessionRefreshError = acpSnapshot?.sessionRefreshError;
   const tokenState = acpSnapshot?.tokenState ?? initialTokenState;
   const queueProcessingBlocked = acpSnapshot?.pendingCancelPromptAttemptId != null;
   const hasActiveRun = acpSnapshot?.activeRunId != null;
@@ -164,8 +167,15 @@ export function useChatSession({
 
   // The transcript can grow while this window is in the background (the phone
   // talks to the same session), so opening or refocusing a chat re-fetches it.
+  // Refresh failures are background failures: they keep the visible chat and
+  // surface a retry instead of replacing the transcript with an error page.
   const reloadSession = useCallback(
-    () => acpChatSessionController.loadSession(sessionId, { onSessionLoaded, force: true }),
+    () =>
+      acpChatSessionController.loadSession(sessionId, {
+        onSessionLoaded,
+        force: true,
+        background: true,
+      }),
     [sessionId, onSessionLoaded]
   );
   const lastReloadAt = useRef(0);
@@ -192,14 +202,20 @@ export function useChatSession({
   // not free).
   useEffect(() => {
     const handleFocus = () => {
+      if (!isActive) {
+        return;
+      }
       const snapshot = getCurrentSnapshot();
       if (!snapshot?.session || snapshot.sessionLoadError) {
         return;
       }
-      if (snapshot.chatState !== ChatState.Idle) {
+      if (snapshot.replaying || snapshot.chatState !== ChatState.Idle) {
         return;
       }
       if (snapshot.activePromptAttemptId || snapshot.pendingCancelPromptAttemptId) {
+        return;
+      }
+      if (snapshot.activeRunId) {
         return;
       }
       if (Date.now() - lastReloadAt.current < FOCUS_RELOAD_MIN_INTERVAL_MS) {
@@ -211,34 +227,54 @@ export function useChatSession({
 
     window.addEventListener('focus', handleFocus);
     return () => window.removeEventListener('focus', handleFocus);
-  }, [getCurrentSnapshot, reloadSession]);
+  }, [getCurrentSnapshot, isActive, reloadSession]);
 
-  // Keep an idle chat in step with turns another client runs (the phone). The
-  // message count is the cheap signal; a change means new rows in the session.
-  const knownMessageCount = useRef<number | null>(null);
+  // Keep an idle chat in step with turns another client runs (the phone), and
+  // watch a tracked external run until it ends. The message count and run id
+  // come from one session-info lookup; the baseline is the message count of the
+  // transcript this window actually replayed, not a high-water mark.
   useEffect(() => {
     let stopped = false;
     let timer: number | undefined;
 
+    const canPoll = (snapshot: AcpChatSessionSnapshot | undefined): boolean =>
+      Boolean(
+        snapshot?.session &&
+        !snapshot.replaying &&
+        !snapshot.activePromptAttemptId &&
+        !snapshot.pendingCancelPromptAttemptId
+      );
+
     const poll = async () => {
       const snapshot = getCurrentSnapshot();
-      const idle =
-        snapshot?.session &&
-        snapshot.chatState === ChatState.Idle &&
-        !snapshot.activePromptAttemptId &&
-        !snapshot.pendingCancelPromptAttemptId;
-      if (idle && !isAcpRecovering()) {
+      if (canPoll(snapshot) && !isAcpRecovering()) {
         try {
-          const page = await acpListSessions();
-          const mine = page.sessions.find((entry) => entry.id === sessionId);
-          if (!stopped && mine) {
-            if (knownMessageCount.current === null) {
-              knownMessageCount.current = mine.messageCount;
-            } else if (mine.messageCount > knownMessageCount.current) {
-              knownMessageCount.current = mine.messageCount;
-              lastReloadAt.current = Date.now();
-              void reloadSession();
-            }
+          const mine = await acpGetSessionListItem(sessionId);
+          if (stopped) {
+            return;
+          }
+          let latest = getCurrentSnapshot();
+          if (!canPoll(latest) || !latest?.session) {
+            return;
+          }
+          if (typeof mine.activeRunId !== 'undefined' && latest.activeRunId !== mine.activeRunId) {
+            latest = acpChatSessionActions.setSessionActiveRunId(sessionId, mine.activeRunId);
+          }
+          const idleForReload = Boolean(
+            latest?.session &&
+            !latest.replaying &&
+            !latest.activePromptAttemptId &&
+            !latest.pendingCancelPromptAttemptId &&
+            latest.activeRunId === null &&
+            latest.chatState === ChatState.Idle
+          );
+          if (
+            idleForReload &&
+            mine.messageCount !== latest?.session?.message_count &&
+            Date.now() - lastReloadAt.current >= FOCUS_RELOAD_MIN_INTERVAL_MS
+          ) {
+            lastReloadAt.current = Date.now();
+            void reloadSession();
           }
         } catch {
           // A poll that fails is retried on the next tick.
@@ -269,6 +305,7 @@ export function useChatSession({
 
       if (
         !currentSnapshot?.session ||
+        currentSnapshot.replaying ||
         currentSnapshot.chatState === ChatState.LoadingConversation ||
         currentSnapshot.chatState === ChatState.Streaming ||
         currentSnapshot.chatState === ChatState.Thinking ||
@@ -447,6 +484,7 @@ export function useChatSession({
 
   return {
     sessionLoadError,
+    sessionRefreshError,
     messages,
     session,
     chatState,

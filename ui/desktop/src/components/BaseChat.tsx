@@ -45,6 +45,10 @@ const i18n = defineMessages({
     id: 'baseChat.failedToLoadSession',
     defaultMessage: 'Failed to Load Session',
   },
+  failedToRefreshSession: {
+    id: 'baseChat.failedToRefreshSession',
+    defaultMessage: 'Failed to refresh this chat',
+  },
   goHome: {
     id: 'baseChat.goHome',
     defaultMessage: 'Go home',
@@ -155,6 +159,7 @@ export default function BaseChat({
     retrySessionLoad,
     refreshSession,
     sessionLoadError,
+    sessionRefreshError,
     tokenState,
     notifications: toolCallNotifications,
     pauseQueueOnStop,
@@ -164,6 +169,7 @@ export default function BaseChat({
   } = useChatSession({
     sessionId,
     onStreamFinish,
+    isActive: isActiveSession,
   });
   const appendToChat = useCallback(
     (text: string) => handleSubmit({ msg: text, images: [] }),
@@ -537,6 +543,20 @@ export default function BaseChat({
         {acpRecovering && (
           <div role="status" className="mx-4 mb-2 text-sm text-text-secondary">
             {intl.formatMessage(i18n.reconnecting)}
+          </div>
+        )}
+
+        {sessionRefreshError && (
+          <div
+            role="status"
+            className="mx-4 mb-2 flex items-center justify-between gap-2 text-sm text-red-700 dark:text-red-300"
+          >
+            <span>
+              {intl.formatMessage(i18n.failedToRefreshSession)}: {sessionRefreshError}
+            </span>
+            <Button variant="outline" onClick={() => void refreshSession()}>
+              {intl.formatMessage(i18n.retry)}
+            </Button>
           </div>
         )}
 

@@ -11,6 +11,7 @@ import {
 } from '../chatSessionStore';
 import { acpCancelPrompt, acpPromptSession, acpSteerSession } from '../prompt';
 import {
+  acpForkSession,
   acpLoadSession,
   acpTruncateSessionConversation,
   isAcpSessionLoadInFlight,
@@ -24,12 +25,16 @@ vi.mock('../../utils/extensionErrorUtils', () => ({
 vi.mock('../chatSessionStore', () => ({
   acpChatSessionStore: {
     getSnapshot: vi.fn(),
+    subscribe: vi.fn(() => vi.fn()),
   },
   acpChatSessionActions: {
     startSessionLoad: vi.fn(),
     finishSessionLoad: vi.fn(),
     failSessionLoad: vi.fn(),
+    failSessionRefresh: vi.fn(),
     startPromptAttempt: vi.fn(),
+    acceptSteeredPromptAttempt: vi.fn(),
+    finishTrackedSteer: vi.fn(),
     finishPromptAttemptIfCurrent: vi.fn(),
     isCurrentPromptAttempt: vi.fn(),
     setMessages: vi.fn(),
@@ -40,6 +45,7 @@ vi.mock('../chatSessionStore', () => ({
     restorePromptCancellation: vi.fn(),
     waitForPromptCancellation: vi.fn(),
     setChatState: vi.fn(),
+    setSessionActiveRunId: vi.fn(),
     setSessionMetadata: vi.fn(),
     setSessionLoadError: vi.fn(),
   },
@@ -113,6 +119,8 @@ function snapshotWithActivePrompt(activePromptAttemptId: string | null): AcpChat
     progressMessage: undefined,
     chatState: activePromptAttemptId ? ChatState.Streaming : ChatState.Idle,
     sessionLoadError: undefined,
+    sessionRefreshError: undefined,
+    replaying: false,
     activePromptAttemptId,
     activeRunId: activePromptAttemptId ? 'run-1' : null,
     pendingCancelPromptAttemptId: null,
@@ -198,6 +206,23 @@ describe('acpChatSessionController.loadSession', () => {
     expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
   });
 
+  it('keeps a visible chat when a background refresh fails', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+    });
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    vi.mocked(acpLoadSession).mockRejectedValueOnce(new Error('network down'));
+
+    await acpChatSessionController.loadSession(SESSION_ID, { force: true, background: true });
+
+    expect(acpChatSessionActions.failSessionRefresh).toHaveBeenCalledWith(
+      SESSION_ID,
+      'network down'
+    );
+    expect(acpChatSessionActions.failSessionLoad).not.toHaveBeenCalled();
+  });
+
   it('restores a cached session from the server', async () => {
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
       ...snapshotWithActivePrompt(null),
@@ -216,13 +241,20 @@ describe('acpChatSessionController.loadSession', () => {
   });
 });
 
-describe('acpChatSessionController.submitMessage into another client\'s run', () => {
+describe("acpChatSessionController.submitMessage into another client's run", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(snapshotWithActivePrompt(null));
+    vi.mocked(acpChatSessionStore.subscribe).mockReturnValue(vi.fn());
     vi.mocked(acpChatSessionActions.clearPromptCancellation).mockReturnValue(undefined);
     vi.mocked(acpChatSessionActions.finishPromptAttemptIfCurrent).mockReturnValue(true);
-    vi.mocked(acpSteerSession).mockResolvedValue({} as Awaited<ReturnType<typeof acpSteerSession>>);
+    vi.mocked(acpChatSessionActions.acceptSteeredPromptAttempt).mockReturnValue(
+      snapshotWithActivePrompt(null)
+    );
+    vi.mocked(acpSteerSession).mockResolvedValue({
+      runId: 'run_49000226-a3a4-47b1-9e0d-deacd39130cc',
+      messageId: 'steer_1',
+    } as Awaited<ReturnType<typeof acpSteerSession>>);
   });
 
   const onFinish = vi.fn();
@@ -244,6 +276,54 @@ describe('acpChatSessionController.submitMessage into another client\'s run', ()
       expect.objectContaining({ id: 'message-1' }),
       'run_49000226-a3a4-47b1-9e0d-deacd39130cc'
     );
+    expect(onFinish).toHaveBeenCalledWith({ status: 'completed' });
+  });
+
+  it('keeps a steered submission active until the external run ends', async () => {
+    let listener: ((snapshot: AcpChatSessionSnapshot) => void) | undefined;
+    vi.mocked(acpChatSessionActions.acceptSteeredPromptAttempt).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      activeRunId: 'run_9',
+    });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      activeRunId: 'run_9',
+    });
+    vi.mocked(acpChatSessionStore.subscribe).mockImplementation((_id, next) => {
+      listener = next;
+      return vi.fn();
+    });
+    vi.mocked(acpPromptSession).mockRejectedValue(
+      new Error('session already has active run `run_9`; use _goose/unstable/session/steer')
+    );
+    vi.mocked(acpSteerSession).mockResolvedValue({
+      runId: 'run_9',
+      messageId: 'steer_9',
+    } as Awaited<ReturnType<typeof acpSteerSession>>);
+
+    const pending = acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt('attempt-1'),
+      onFinish,
+    });
+
+    await vi.waitFor(() => {
+      expect(acpChatSessionActions.acceptSteeredPromptAttempt).toHaveBeenCalledWith(
+        SESSION_ID,
+        expect.any(String),
+        'run_9',
+        'message-1',
+        expect.objectContaining({
+          id: 'steer_9',
+          metadata: expect.objectContaining({ steer: true }),
+        })
+      );
+    });
+    expect(onFinish).not.toHaveBeenCalled();
+
+    listener?.({ ...snapshotWithActivePrompt(null), activeRunId: null });
+    await pending;
+
+    expect(acpChatSessionActions.finishTrackedSteer).toHaveBeenCalledWith(SESSION_ID, 'run_9');
     expect(onFinish).toHaveBeenCalledWith({ status: 'completed' });
   });
 
@@ -320,9 +400,7 @@ describe('acpChatSessionController.submitMessage into another client\'s run', ()
     });
 
     expect(acpSteerSession).not.toHaveBeenCalled();
-    expect(onFinish).toHaveBeenCalledWith(
-      expect.objectContaining({ status: 'failed' })
-    );
+    expect(onFinish).toHaveBeenCalledWith(expect.objectContaining({ status: 'failed' }));
   });
 });
 
@@ -347,6 +425,22 @@ describe('activeRunIdFromError', () => {
     expect(
       activeRunIdFromError(new Error('session already has active run `run_plain`; use steer'))
     ).toBe('run_plain');
+  });
+
+  it('accepts a resumed run id', () => {
+    const error = new RequestError(
+      -32602,
+      'Invalid params',
+      'session already has active run `resume_ab-12`; use _goose/unstable/session/steer'
+    );
+
+    expect(activeRunIdFromError(error)).toBe('resume_ab-12');
+  });
+
+  it('reads a resumed run id from an object payload', () => {
+    const error = new RequestError(-32602, 'Invalid params', { actualRunId: 'resume_z' });
+
+    expect(activeRunIdFromError(error)).toBe('resume_z');
   });
 
   it('finds nothing in an unrelated failure', () => {
@@ -640,5 +734,41 @@ describe('acpChatSessionController.updateMessage', () => {
       SESSION_ID,
       'attempt-1'
     );
+  });
+
+  it('ignores edits while the transcript is replaying', async () => {
+    const existingMessage = userMessage();
+    const replayingSnapshot: AcpChatSessionSnapshot = {
+      ...snapshotWithActivePrompt(null),
+      messages: [existingMessage],
+      replaying: true,
+    };
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(replayingSnapshot);
+
+    await expect(
+      acpChatSessionController.updateMessage(
+        SESSION_ID,
+        existingMessage.id,
+        'Updated',
+        'edit',
+        [],
+        { getCurrentSnapshot: () => replayingSnapshot, onFinish: vi.fn() }
+      )
+    ).resolves.toBeUndefined();
+
+    await expect(
+      acpChatSessionController.updateMessage(
+        SESSION_ID,
+        existingMessage.id,
+        'Updated',
+        'fork',
+        [],
+        { getCurrentSnapshot: () => replayingSnapshot, onFinish: vi.fn() }
+      )
+    ).resolves.toBeUndefined();
+
+    expect(acpTruncateSessionConversation).not.toHaveBeenCalled();
+    expect(acpPromptSession).not.toHaveBeenCalled();
+    expect(acpForkSession).not.toHaveBeenCalled();
   });
 });
