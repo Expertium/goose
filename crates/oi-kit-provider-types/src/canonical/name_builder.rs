@@ -381,15 +381,17 @@ pub fn snapshot_suffix(model: &str) -> &str {
     while changed {
         changed = false;
         for pattern in STRIP_PATTERNS.iter() {
-            if let Some(found) = pattern.find(&model[..end]) {
-                if found.end() == end {
-                    end = found.start();
-                    changed = true;
+            if let Some(prefix) = model.get(..end) {
+                if let Some(found) = pattern.find(prefix) {
+                    if found.end() == end {
+                        end = found.start();
+                        changed = true;
+                    }
                 }
             }
         }
     }
-    &model[end..]
+    model.get(end..).unwrap_or("")
 }
 
 #[cfg(test)]
