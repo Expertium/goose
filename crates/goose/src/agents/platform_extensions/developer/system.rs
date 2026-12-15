@@ -1,5 +1,7 @@
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(windows)]
+use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -23,10 +25,12 @@ const MAX_PROCESS_LIMIT: usize = 100;
 const DEFAULT_JOB_LIMIT: usize = 20;
 const MAX_JOB_LIMIT: usize = 100;
 const MAX_WAIT_SECS: u64 = 60;
+#[cfg(windows)]
 const MAX_SCHEDULED_TASKS: usize = 50;
 const LOG_TAIL_MAX_BYTES: u64 = 6000;
 const LOG_TAIL_MAX_LINES: usize = 30;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(windows)]
 const SCHTASKS_TIMEOUT: Duration = Duration::from_secs(10);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -162,6 +166,7 @@ struct GpuInfo {
     temperature: String,
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ScheduledTask {
     name: String,
@@ -592,6 +597,9 @@ async fn launch_job(
     kind: ShellKind,
     session_id: Option<&str>,
 ) -> Result<u32, String> {
+    #[cfg(not(windows))]
+    let _ = kind;
+
     #[cfg(windows)]
     {
         let log_file = OpenOptions::new()
@@ -1174,6 +1182,7 @@ fn parse_nvidia_smi_output(output: &str) -> Vec<GpuInfo> {
         .collect()
 }
 
+#[cfg(any(windows, test))]
 fn parse_schtasks_csv(output: &str) -> Vec<ScheduledTask> {
     let mut seen = HashSet::new();
     let mut tasks = Vec::new();
