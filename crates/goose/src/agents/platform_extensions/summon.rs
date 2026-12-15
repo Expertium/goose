@@ -23,6 +23,7 @@ use rmcp::model::{
     ServerCapabilities, Tool,
 };
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -59,6 +60,15 @@ pub struct DelegateParams {
 }
 
 const DEFAULT_RESUME_INSTRUCTIONS: &str = "Continue the task from where you left off.";
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoadParams {
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    args: Option<String>,
+}
 
 struct SubagentConfig {
     provider_name: String,
@@ -455,19 +465,26 @@ impl SummonClient {
             "properties": {
                 "source": {
                     "type": "string",
-                    "description": "Name of the source to load. If omitted, lists all available sources."
+                    "description": "Name of the source or skill to load. If omitted, lists all available sources and skills."
+                },
+                "args": {
+                    "type": "string",
+                    "description": "Optional arguments for a skill (only valid when source names a skill)."
                 }
-            }
+            },
+            "additionalProperties": false
         });
 
         Tool::new(
             "load",
             "Load knowledge into your current context or discover available sources.\n\n\
-             Call with no arguments to list all available sources (subrecipes, recipes, agents).\n\
-             Call with a source name to load its content into your context.\n\n\
+             Call with no arguments to list available sources (subrecipes, recipes, agents) and skills.\n\
+             Call with a source name to load its content into your context. A skill name also works; \
+             load_skill(name) is the dedicated tool for skills and their supporting files.\n\n\
              Examples:\n\
-             - load() → Lists available sources\n\
-             - load(source: \"deploy\") → Loads the deploy recipe"
+             - load() → Lists available sources and skills\n\
+             - load(source: \"deploy\") → Loads the deploy recipe\n\
+             - load(source: \"web-search\") → Loads the web-search skill (or call load_skill(\"web-search\"))"
                 .to_string(),
             schema.as_object().unwrap().clone(),
         )
@@ -728,21 +745,35 @@ impl SummonClient {
         working_dir: &Path,
         arguments: Option<JsonObject>,
     ) -> Result<CallToolResult, String> {
-        let source_name = arguments
-            .as_ref()
-            .and_then(|args| args.get("source"))
-            .and_then(|v| v.as_str());
+        let params: LoadParams = match arguments {
+            Some(arguments) => serde_json::from_value(Value::Object(arguments)).map_err(|e| {
+                format!("Invalid arguments: {e}. `load` accepts only `source` and optional `args`.")
+            })?,
+            None => LoadParams::default(),
+        };
 
-        if source_name.is_none() {
-            return self
-                .handle_load_discovery(session_id, working_dir)
-                .await
-                .map(CallToolResult::success);
+        if let Some(source) = params.source.as_deref() {
+            if source.trim().is_empty() {
+                return Err(
+                    "`source` cannot be empty; omit it to list available sources and skills."
+                        .to_string(),
+                );
+            }
+            let content = self
+                .handle_load_source_with_args(
+                    session_id,
+                    source,
+                    params.args.as_deref(),
+                    working_dir,
+                )
+                .await?;
+            return Ok(CallToolResult::success(content));
         }
 
-        let name = source_name.unwrap();
-
-        self.handle_load_source(session_id, name, working_dir)
+        if params.args.is_some() {
+            return Err("`args` requires `source` naming a skill.".to_string());
+        }
+        self.handle_load_discovery(session_id, working_dir)
             .await
             .map(CallToolResult::success)
     }
@@ -758,10 +789,11 @@ impl SummonClient {
         }
 
         let sources = self.get_sources(session_id, working_dir).await;
+        let skills = crate::skills::skills_for_session(working_dir).unwrap_or_default();
 
-        if sources.is_empty() {
+        if sources.is_empty() && skills.is_empty() {
             return Ok(vec![ContentBlock::text(
-                "No sources available for load/delegate.\n\n\
+                "No sources or skills available for load/delegate.\n\n\
                  Sources are discovered from:\n\
                  • Current recipe's sub_recipes\n\
                  • .agents/recipes/, .agents/agents/ (project-level)\n\
@@ -786,8 +818,22 @@ impl SummonClient {
             }
         }
 
-        output.push_str("\nUse load(source: \"name\") to load into context.\n");
-        output.push_str("Use delegate(source: \"name\") to run as subagent.");
+        if !skills.is_empty() {
+            output.push_str(
+                "\nSkills (use load_skill(name), or load(source: name) without arguments):\n",
+            );
+            for skill in &skills {
+                output.push_str(&format!(
+                    "• {} - {}\n",
+                    skill.name,
+                    safe_truncate(&skill.description, SUBAGENT_DESCRIPTION_BUDGET)
+                ));
+            }
+        }
+
+        output.push_str("\nUse load(source: \"name\") to load a source into context.\n");
+        output.push_str("Use delegate(source: \"name\") to run a source as a subagent.\n");
+        output.push_str("Use load_skill(\"skill-name\") for skills (and load_skill(\"skill-name/file\") for supporting files).");
 
         Ok(vec![ContentBlock::text(output)])
     }
@@ -798,53 +844,129 @@ impl SummonClient {
         name: &str,
         working_dir: &Path,
     ) -> Result<Vec<ContentBlock>, String> {
+        self.handle_load_source_with_args(session_id, name, None, working_dir)
+            .await
+    }
+
+    async fn handle_load_source_with_args(
+        &self,
+        session_id: &str,
+        name: &str,
+        args: Option<&str>,
+        working_dir: &Path,
+    ) -> Result<Vec<ContentBlock>, String> {
         let source = self.resolve_source(session_id, name, working_dir).await?;
 
-        match source {
-            Some(mut source) => {
-                if source.source_type == SourceType::Subrecipe && source.content.is_empty() {
-                    source.content = self
-                        .load_subrecipe_content(session_id, &source.name)
-                        .await?;
-                }
-                let content = source.to_load_text();
-
-                let output = format!(
-                    "# Loaded: {} ({})\n\n{}\n\n---\nThis knowledge is now available in your context.",
-                    source.name, source.source_type, content
-                );
-
-                Ok(vec![ContentBlock::text(output)])
+        if let Some(mut source) = source {
+            if args.is_some() {
+                return Err(format!(
+                    "`args` is only supported when loading a skill; '{}' is a {}. Remove `args`, or call load_skill for skills.",
+                    source.name, source.source_type
+                ));
             }
-            None => {
-                let sources = self.get_sources(session_id, working_dir).await;
+            if source.source_type == SourceType::Subrecipe && source.content.is_empty() {
+                source.content = self
+                    .load_subrecipe_content(session_id, &source.name)
+                    .await?;
+            }
+            let content = source.to_load_text();
 
-                let suggestions: Vec<&str> = sources
+            let output = format!(
+                "# Loaded: {} ({})\n\n{}\n\n---\nThis knowledge is now available in your context.",
+                source.name, source.source_type, content
+            );
+
+            return Ok(vec![ContentBlock::text(output)]);
+        }
+
+        let skills = crate::skills::skills_for_session(working_dir)
+            .map_err(|e| format!("Failed to discover skills: {e}"))?;
+
+        if let Some(skill) = skills.iter().find(|skill| skill.name == name) {
+            return Self::load_skill_content(skill, args);
+        }
+
+        if let Some((skill_name, relative_path)) = name.split_once('/') {
+            if let Some(skill) = skills.iter().find(|skill| skill.name == skill_name) {
+                if args.is_some() {
+                    return Err(format!(
+                        "`args` is only supported when loading a skill itself, not supporting file '{name}'."
+                    ));
+                }
+                let skill_dir = Path::new(&skill.path);
+                let normalized = relative_path.replace('\\', "/");
+                let available: Vec<_> = skill
+                    .supporting_files
                     .iter()
-                    .filter(|s| {
-                        s.name.to_lowercase().contains(&name.to_lowercase())
-                            || name.to_lowercase().contains(&s.name.to_lowercase())
-                    })
-                    .take(3)
-                    .map(|s| s.name.as_str())
+                    .filter_map(|file| Path::new(file).strip_prefix(skill_dir).ok())
+                    .map(|path| path.to_string_lossy().replace('\\', "/"))
                     .collect();
-
-                let error_msg = if suggestions.is_empty() {
-                    format!(
-                        "Source '{}' not found. Use load() to see available sources.",
-                        name
-                    )
-                } else {
-                    format!(
-                        "Source '{}' not found. Did you mean: {}?",
-                        name,
-                        suggestions.join(", ")
-                    )
-                };
-
-                Err(error_msg)
+                if let Some(relative) = available.iter().find(|path| *path == &normalized) {
+                    let text =
+                        crate::skills::load_supporting_file(skill_dir, Path::new(relative), name)
+                            .map_err(|e| format!("Failed to load supporting file '{name}': {e}"))?;
+                    return Ok(vec![ContentBlock::text(text)]);
+                }
+                if available.is_empty() {
+                    return Err(format!("Skill '{}' has no supporting files.", skill.name));
+                }
+                let shown: Vec<&str> = available.iter().take(10).map(String::as_str).collect();
+                return Err(format!(
+                    "Supporting file '{name}' not found. Available: {}",
+                    shown.join(", ")
+                ));
             }
         }
+
+        let lowercase = name.to_lowercase();
+        let mut suggestions: Vec<String> = self
+            .get_sources(session_id, working_dir)
+            .await
+            .iter()
+            .filter(|s| {
+                s.name.to_lowercase().contains(&lowercase)
+                    || lowercase.contains(&s.name.to_lowercase())
+            })
+            .take(3)
+            .map(|s| s.name.clone())
+            .collect();
+        let skill_suggestions: Vec<String> = skills
+            .iter()
+            .filter(|skill| {
+                let skill_name = skill.name.to_lowercase();
+                skill_name.contains(&lowercase) || lowercase.contains(&skill_name)
+            })
+            .take(3)
+            .map(|skill| skill.name.clone())
+            .collect();
+        suggestions.extend(skill_suggestions);
+
+        if suggestions.is_empty() {
+            Err(format!(
+                "Source '{name}' not found. Use load() to see available sources and skills. If '{name}' is a skill, call load_skill('{name}') — skills such as web-search are loaded with load_skill."
+            ))
+        } else {
+            let skill_hint = if skills.iter().any(|skill| suggestions.contains(&skill.name)) {
+                " (skills can also be loaded with load_skill)"
+            } else {
+                ""
+            };
+            Err(format!(
+                "Source '{}' not found. Did you mean: {}?{skill_hint}",
+                name,
+                suggestions.join(", ")
+            ))
+        }
+    }
+
+    fn load_skill_content(
+        skill: &SourceEntry,
+        args: Option<&str>,
+    ) -> Result<Vec<ContentBlock>, String> {
+        let content = oi_kit_agent::skills::skill_content_with_args(skill, args)
+            .map_err(|e| format!("Failed to parse skill arguments: {e}"))?;
+        let output = oi_kit_agent::skills::loaded_skill_context(skill, &content);
+        Ok(vec![ContentBlock::text(output)])
     }
 
     async fn handle_delegate(
@@ -2436,6 +2558,57 @@ You review code."#;
 
         assert!(err.contains("not found"));
         assert!(err.contains("Use load()"));
+    }
+
+    #[tokio::test]
+    async fn test_load_rejects_unknown_arguments() {
+        let temp_dir = TempDir::new().unwrap();
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let arguments = serde_json::json!({"source": "deploy", "bogus": true})
+            .as_object()
+            .unwrap()
+            .clone();
+
+        let err = client
+            .handle_load("test", temp_dir.path(), Some(arguments))
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("bogus"), "{err}");
+        assert!(err.contains("`source`"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_load_accepts_project_skill_name() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill_dir = temp_dir.path().join(".agents/skills/demo-skill");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Demo skill for tests\n---\nFollow the demo steps.\n",
+        )
+        .unwrap();
+
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let blocks = client
+            .handle_load_source("test", "demo-skill", temp_dir.path())
+            .await
+            .unwrap();
+        let text = blocks[0].as_text().expect("text block").text.clone();
+        assert!(text.contains("# Loaded Skill: demo-skill"), "{text}");
+        assert!(text.contains("Follow the demo steps."), "{text}");
+    }
+
+    #[tokio::test]
+    async fn test_unknown_load_mentions_load_skill() {
+        let temp_dir = TempDir::new().unwrap();
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let err = client
+            .handle_load_source("test", "zzz-not-a-skill", temp_dir.path())
+            .await
+            .unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        assert!(err.contains("load_skill"), "{err}");
     }
 
     #[tokio::test]
