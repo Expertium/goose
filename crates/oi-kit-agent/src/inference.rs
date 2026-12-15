@@ -44,6 +44,17 @@ pub trait InferenceRequestPreparer<S>: MaybeSend + MaybeSync {
         conversation: &Conversation,
         input: InferenceInput,
     ) -> Result<PreparedInferenceRequest>;
+
+    /// Rewrites the provider-ready messages immediately before the request is sent.
+    async fn prepare_provider_messages(
+        &self,
+        _session: &S,
+        _conversation: &Conversation,
+        _messages: &mut Vec<Message>,
+        _tools: &[rmcp::model::Tool],
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub struct IdentityInferenceRequestPreparer;
@@ -551,15 +562,14 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
             let conversation_for_provider = Conversation::new_unvalidated(
                 merge_consecutive_messages_for_request(fixed.messages().clone()),
             );
+            let mut provider_messages = conversation_for_provider.messages().to_vec();
+            self.request_preparer
+                .prepare_provider_messages(session, conversation, &mut provider_messages, &tools)
+                .await?;
             let attempt_start = self.output().usage.len();
             let stream = self
                 .provider
-                .stream(
-                    &model_config,
-                    &system_prompt,
-                    conversation_for_provider.messages(),
-                    &tools,
-                )
+                .stream(&model_config, &system_prompt, &provider_messages, &tools)
                 .await;
 
             let mut stream = match stream {

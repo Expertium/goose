@@ -25,6 +25,7 @@ mod state_machine_builder;
 pub mod subagent_execution_tool;
 pub(crate) mod subagent_handler;
 pub(crate) mod subagent_task_config;
+pub(crate) mod tool_call_placeholders;
 mod tool_confirmation_coordinator;
 pub mod tool_execution;
 pub mod tool_snapshot;
