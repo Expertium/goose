@@ -119,6 +119,9 @@
   "baseChat.failedToLoadSession": {
     "defaultMessage": "Gagal Memuatkan Sesi"
   },
+  "baseChat.failedToRefreshSession": {
+    "defaultMessage": "Gagal menyegarkan sembang ini"
+  },
   "baseChat.goHome": {
     "defaultMessage": "Pergi ke laman utama"
   },

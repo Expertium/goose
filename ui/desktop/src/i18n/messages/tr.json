@@ -119,6 +119,9 @@
   "baseChat.failedToLoadSession": {
     "defaultMessage": "Oturum Yüklenemedi"
   },
+  "baseChat.failedToRefreshSession": {
+    "defaultMessage": "Bu sohbet yenilenemedi"
+  },
   "baseChat.goHome": {
     "defaultMessage": "Ana sayfaya git"
   },

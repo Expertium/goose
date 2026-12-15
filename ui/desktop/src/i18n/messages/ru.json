@@ -119,6 +119,9 @@
   "baseChat.failedToLoadSession": {
     "defaultMessage": "Не удалось загрузить сеанс"
   },
+  "baseChat.failedToRefreshSession": {
+    "defaultMessage": "Не удалось обновить этот чат"
+  },
   "baseChat.goHome": {
     "defaultMessage": "На главную"
   },

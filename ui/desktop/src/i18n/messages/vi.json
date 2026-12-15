@@ -119,6 +119,9 @@
   "baseChat.failedToLoadSession": {
     "defaultMessage": "Không thể tải phiên"
   },
+  "baseChat.failedToRefreshSession": {
+    "defaultMessage": "Không thể làm mới cuộc trò chuyện này"
+  },
   "baseChat.goHome": {
     "defaultMessage": "Về trang chủ"
   },

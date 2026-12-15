@@ -119,6 +119,9 @@
   "baseChat.failedToLoadSession": {
     "defaultMessage": "सत्र लोड करने में विफल"
   },
+  "baseChat.failedToRefreshSession": {
+    "defaultMessage": "इस चैट को ताज़ा नहीं किया जा सका"
+  },
   "baseChat.goHome": {
     "defaultMessage": "घर जाओ"
   },

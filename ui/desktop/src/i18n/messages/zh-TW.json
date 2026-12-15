@@ -119,6 +119,9 @@
   "baseChat.failedToLoadSession": {
     "defaultMessage": "無法載入工作階段"
   },
+  "baseChat.failedToRefreshSession": {
+    "defaultMessage": "無法重新整理此聊天"
+  },
   "baseChat.goHome": {
     "defaultMessage": "回到首頁"
   },

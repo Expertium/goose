@@ -119,6 +119,9 @@
   "baseChat.failedToLoadSession": {
     "defaultMessage": "세션을 로드하지 못했습니다."
   },
+  "baseChat.failedToRefreshSession": {
+    "defaultMessage": "이 채팅을 새로 고치지 못했습니다"
+  },
   "baseChat.goHome": {
     "defaultMessage": "홈으로 이동"
   },

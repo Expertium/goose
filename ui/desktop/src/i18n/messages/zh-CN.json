@@ -119,6 +119,9 @@
   "baseChat.failedToLoadSession": {
     "defaultMessage": "加载会话失败"
   },
+  "baseChat.failedToRefreshSession": {
+    "defaultMessage": "无法刷新此对话"
+  },
   "baseChat.goHome": {
     "defaultMessage": "回到首页"
   },

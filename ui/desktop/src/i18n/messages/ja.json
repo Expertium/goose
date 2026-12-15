@@ -119,6 +119,9 @@
   "baseChat.failedToLoadSession": {
     "defaultMessage": "セッションの読み込みに失敗しました"
   },
+  "baseChat.failedToRefreshSession": {
+    "defaultMessage": "このチャットを更新できませんでした"
+  },
   "baseChat.goHome": {
     "defaultMessage": "ホームへ"
   },

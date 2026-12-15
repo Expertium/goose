@@ -119,6 +119,9 @@
   "baseChat.failedToLoadSession": {
     "defaultMessage": "Sitzung konnte nicht geladen werden"
   },
+  "baseChat.failedToRefreshSession": {
+    "defaultMessage": "Dieser Chat konnte nicht aktualisiert werden"
+  },
   "baseChat.goHome": {
     "defaultMessage": "Zur Startseite"
   },

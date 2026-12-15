@@ -140,6 +140,9 @@
   "baseChat.failedToLoadSession": {
     "defaultMessage": "Sessie laden mislukt"
   },
+  "baseChat.failedToRefreshSession": {
+    "defaultMessage": "Kan deze chat niet vernieuwen"
+  },
   "baseChat.goHome": {
     "defaultMessage": "Naar start"
   },
