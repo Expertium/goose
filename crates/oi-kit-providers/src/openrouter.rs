@@ -784,16 +784,21 @@ mod tests {
 
     #[test]
     fn retry_config_rides_out_a_rate_limited_pool() {
+        let _guard = env_lock::lock_env([("OPENROUTER_MAX_RETRIES", None::<&str>)]);
         let config = openrouter_retry_config();
         assert!(config.transient_only, "a plain 400 must not be retried");
         assert!(
             config.max_interval_ms <= 30_000,
             "no single retry may sleep longer than half a minute"
         );
-        if std::env::var("OPENROUTER_MAX_RETRIES").is_err() {
-            assert_eq!(config.max_retries, OPENROUTER_DEFAULT_MAX_RETRIES);
-        }
+        assert_eq!(config.max_retries, OPENROUTER_DEFAULT_MAX_RETRIES);
         assert!(config.max_retries >= 1);
+    }
+
+    #[test]
+    fn retry_config_respects_the_override_environment_variable() {
+        let _guard = env_lock::lock_env([("OPENROUTER_MAX_RETRIES", Some("2"))]);
+        assert_eq!(openrouter_retry_config().max_retries, 2);
     }
 
     #[tokio::test]
@@ -857,6 +862,7 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let _guard = env_lock::lock_env([("OPENROUTER_MAX_RETRIES", None::<&str>)]);
         let server = MockServer::start().await;
         let seen = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&seen);
