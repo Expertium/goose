@@ -1,14 +1,15 @@
+import { RequestError } from '@agentclientprotocol/sdk/unstable';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Message } from '../../types/message';
 import { ChatState } from '../../types/chatState';
 import type { Session } from '../../types/session';
-import { acpChatSessionController } from '../chatSessionController';
+import { acpChatSessionController, activeRunIdFromError } from '../chatSessionController';
 import {
   acpChatSessionActions,
   acpChatSessionStore,
   type AcpChatSessionSnapshot,
 } from '../chatSessionStore';
-import { acpCancelPrompt, acpPromptSession } from '../prompt';
+import { acpCancelPrompt, acpPromptSession, acpSteerSession } from '../prompt';
 import {
   acpLoadSession,
   acpTruncateSessionConversation,
@@ -55,6 +56,7 @@ vi.mock('../sessions', () => ({
 vi.mock('../prompt', () => ({
   acpCancelPrompt: vi.fn(),
   acpPromptSession: vi.fn(),
+  acpSteerSession: vi.fn(),
 }));
 
 const SESSION_ID = 'session-1';
@@ -183,6 +185,19 @@ describe('acpChatSessionController.loadSession', () => {
     expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
   });
 
+  it('replays a cached session when the load is forced', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+    });
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+
+    await acpChatSessionController.loadSession(SESSION_ID, { force: true });
+
+    expect(acpChatSessionActions.startSessionLoad).toHaveBeenCalledWith(SESSION_ID);
+    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
+  });
+
   it('restores a cached session from the server', async () => {
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
       ...snapshotWithActivePrompt(null),
@@ -198,6 +213,145 @@ describe('acpChatSessionController.loadSession', () => {
       SESSION_ID,
       loadedSession()
     );
+  });
+});
+
+describe('acpChatSessionController.submitMessage into another client\'s run', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(snapshotWithActivePrompt(null));
+    vi.mocked(acpChatSessionActions.clearPromptCancellation).mockReturnValue(undefined);
+    vi.mocked(acpChatSessionActions.finishPromptAttemptIfCurrent).mockReturnValue(true);
+    vi.mocked(acpSteerSession).mockResolvedValue({} as Awaited<ReturnType<typeof acpSteerSession>>);
+  });
+
+  const onFinish = vi.fn();
+
+  it('steers the message into the run the server names', async () => {
+    vi.mocked(acpPromptSession).mockRejectedValue(
+      new Error(
+        'session already has active run `run_49000226-a3a4-47b1-9e0d-deacd39130cc`; use _goose/unstable/session/steer'
+      )
+    );
+
+    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt('attempt-1'),
+      onFinish,
+    });
+
+    expect(acpSteerSession).toHaveBeenCalledWith(
+      SESSION_ID,
+      expect.objectContaining({ id: 'message-1' }),
+      'run_49000226-a3a4-47b1-9e0d-deacd39130cc'
+    );
+    expect(onFinish).toHaveBeenCalledWith({ status: 'completed' });
+  });
+
+  it('steers with a run id that only the error data names', async () => {
+    // The server sends -32602 with data = "session already has active run `run_77`; ..." and the
+    // message is just "Invalid params", which is all the old code looked at.
+    vi.mocked(acpPromptSession).mockRejectedValue(
+      new RequestError(
+        -32602,
+        'Invalid params',
+        'session already has active run `run_77`; use _goose/unstable/session/steer'
+      )
+    );
+
+    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt('attempt-1'),
+      onFinish,
+    });
+
+    expect(acpSteerSession).toHaveBeenCalledWith(
+      SESSION_ID,
+      expect.objectContaining({ id: 'message-1' }),
+      'run_77'
+    );
+    expect(onFinish).toHaveBeenCalledWith({ status: 'completed' });
+  });
+
+  it('prompts again when the steer error data says the run is gone', async () => {
+    vi.mocked(acpPromptSession)
+      .mockRejectedValueOnce(
+        new RequestError(
+          -32602,
+          'Invalid params',
+          'session already has active run `run_1`; use _goose/unstable/session/steer'
+        )
+      )
+      .mockResolvedValueOnce({} as Awaited<ReturnType<typeof acpPromptSession>>);
+    vi.mocked(acpSteerSession).mockRejectedValue(
+      new RequestError(-32602, 'Invalid params', 'no active run to steer')
+    );
+
+    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt('attempt-1'),
+      onFinish,
+    });
+
+    expect(acpPromptSession).toHaveBeenCalledTimes(2);
+    expect(onFinish).toHaveBeenCalledWith({ status: 'completed' });
+  });
+
+  it('prompts again when that run ended in between', async () => {
+    vi.mocked(acpPromptSession)
+      .mockRejectedValueOnce(
+        new Error('session already has active run `run_1`; use _goose/unstable/session/steer')
+      )
+      .mockResolvedValueOnce({} as Awaited<ReturnType<typeof acpPromptSession>>);
+    vi.mocked(acpSteerSession).mockRejectedValue(new Error('no active run to steer'));
+
+    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt('attempt-1'),
+      onFinish,
+    });
+
+    expect(acpPromptSession).toHaveBeenCalledTimes(2);
+    expect(onFinish).toHaveBeenCalledWith({ status: 'completed' });
+  });
+
+  it('reports any other failure as before', async () => {
+    vi.mocked(acpPromptSession).mockRejectedValue(new Error('HTTP 500'));
+
+    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt('attempt-1'),
+      onFinish,
+    });
+
+    expect(acpSteerSession).not.toHaveBeenCalled();
+    expect(onFinish).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'failed' })
+    );
+  });
+});
+
+describe('activeRunIdFromError', () => {
+  it('reads the run id from the error data', () => {
+    const error = new RequestError(
+      -32602,
+      'Invalid params',
+      'session already has active run `run_ab-12`; use _goose/unstable/session/steer'
+    );
+
+    expect(activeRunIdFromError(error)).toBe('run_ab-12');
+  });
+
+  it('reads an object payload', () => {
+    const error = new RequestError(-32602, 'Invalid params', { actualRunId: 'run_z' });
+
+    expect(activeRunIdFromError(error)).toBe('run_z');
+  });
+
+  it('still reads a plain message', () => {
+    expect(
+      activeRunIdFromError(new Error('session already has active run `run_plain`; use steer'))
+    ).toBe('run_plain');
+  });
+
+  it('finds nothing in an unrelated failure', () => {
+    expect(activeRunIdFromError(new Error('HTTP 500'))).toBeNull();
+    expect(activeRunIdFromError(new RequestError(-32602, 'Invalid params', 'other'))).toBeNull();
   });
 });
 
