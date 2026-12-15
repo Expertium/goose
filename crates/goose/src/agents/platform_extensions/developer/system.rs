@@ -1,3 +1,4 @@
+#[cfg(any(windows, test))]
 use std::collections::HashSet;
 use std::fs;
 #[cfg(windows)]
