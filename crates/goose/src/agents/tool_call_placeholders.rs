@@ -18,7 +18,7 @@ use crate::token_counter::TokenCounter;
 const EXTENSION_NAME: &str = "tool_call_placeholders";
 const VERSION: &str = "v1";
 
-pub const DEFAULT_KEEP_TOOL_CALLS: usize = 5;
+pub const DEFAULT_KEEP_TOOL_CALLS: usize = 7;
 pub const DEFAULT_MIN_RATIO: f64 = 2.0;
 /// Do not move the placeholder boundary when the provider already reports a
 /// context size close to the auto-compaction threshold. The window between the
