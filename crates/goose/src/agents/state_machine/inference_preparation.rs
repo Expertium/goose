@@ -1,8 +1,8 @@
 //! Goose-specific inference request preparation.
 
 use crate::agents::tool_call_placeholders::{
-    advance_tool_call_placeholders, apply_tool_call_placeholders, ToolCallPlaceholderSettings,
-    ToolCallPlaceholderState,
+    advance_tool_call_placeholders, apply_tool_call_placeholders, is_near_compaction,
+    ToolCallPlaceholderSettings, ToolCallPlaceholderState,
 };
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::PromptManager;
@@ -112,20 +112,27 @@ impl InferenceRequestPreparer<Session> for GooseInferenceRequestPreparer<'_> {
                 return Ok(());
             }
         };
-        if let Some(next) =
-            advance_tool_call_placeholders(&state, messages, tools, settings, &counter)
-        {
-            if next != state {
-                if let Err(error) = self
-                    .services
-                    .session_manager
-                    .set_extension_state(&session.id, &next)
-                    .await
-                {
-                    tracing::warn!("Failed to persist tool placeholder state: {error}");
-                    return Ok(());
+        let compaction_threshold = crate::context_mgmt::auto_compact_threshold(self.context_limit);
+        if !is_near_compaction(
+            session.usage.total_tokens,
+            self.context_limit,
+            compaction_threshold,
+        ) {
+            if let Some(next) =
+                advance_tool_call_placeholders(&state, messages, tools, settings, &counter)
+            {
+                if next != state {
+                    if let Err(error) = self
+                        .services
+                        .session_manager
+                        .set_extension_state(&session.id, &next)
+                        .await
+                    {
+                        tracing::warn!("Failed to persist tool placeholder state: {error}");
+                        return Ok(());
+                    }
+                    state = next;
                 }
-                state = next;
             }
         }
         apply_tool_call_placeholders(messages, &state);

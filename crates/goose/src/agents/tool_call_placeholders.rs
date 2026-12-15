@@ -18,8 +18,30 @@ use crate::token_counter::TokenCounter;
 const EXTENSION_NAME: &str = "tool_call_placeholders";
 const VERSION: &str = "v1";
 
-pub const DEFAULT_KEEP_TOOL_CALLS: usize = 10;
+pub const DEFAULT_KEEP_TOOL_CALLS: usize = 5;
 pub const DEFAULT_MIN_RATIO: f64 = 2.0;
+/// Do not move the placeholder boundary when the provider already reports a
+/// context size close to the auto-compaction threshold. The window between the
+/// cache invalidation and the next compaction is too short to amortize the
+/// cache miss.
+const NEAR_COMPACTION_FRACTION: f64 = 0.9;
+
+/// Returns true when `reported_tokens` is close enough to the auto-compaction
+/// threshold that an advance would likely be invalidated by compaction before
+/// it pays for its cache miss.
+pub fn is_near_compaction(
+    reported_tokens: Option<i64>,
+    context_limit: usize,
+    compaction_threshold: f64,
+) -> bool {
+    if context_limit == 0 || compaction_threshold <= 0.0 || compaction_threshold >= 1.0 {
+        return false;
+    }
+    let Some(tokens) = reported_tokens else {
+        return false;
+    };
+    (tokens.max(0) as f64 / context_limit as f64) >= compaction_threshold * NEAR_COMPACTION_FRACTION
+}
 
 #[derive(Clone, Debug)]
 pub struct ToolCallPlaceholderSettings {
@@ -571,5 +593,15 @@ mod tests {
             .as_tool_response_text()
             .unwrap()
             .contains("read_file, read-only, src/a.rs, success"));
+    }
+    #[test]
+    fn near_compaction_guard_stops_advances_close_to_the_limit() {
+        assert!(is_near_compaction(Some(107_181), 131_072, 0.8));
+        assert!(is_near_compaction(Some(25_789), 32_768, 0.8));
+        assert!(!is_near_compaction(Some(37_176), 65_536, 0.8));
+        assert!(!is_near_compaction(Some(45_056), 65_536, 0.8));
+        assert!(!is_near_compaction(None, 65_536, 0.8));
+        assert!(!is_near_compaction(Some(60_000), 65_536, 1.0));
+        assert!(!is_near_compaction(Some(60_000), 0, 0.8));
     }
 }
