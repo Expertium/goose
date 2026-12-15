@@ -576,7 +576,11 @@ mod tests {
         let result = grep(dir.path(), grep_params("alpha", Some("src"), Some("*.rs")));
         assert_eq!(result.is_error, Some(false));
         let text = first_text(&result);
-        assert!(text.contains("src\\a.rs:1: fn alpha() {}"), "{text}");
+        assert!(
+            text.contains("src\\a.rs:1: fn alpha() {}")
+                || text.contains("src/a.rs:1: fn alpha() {}"),
+            "{text}"
+        );
         assert!(!text.contains("b.py"), "{text}");
         assert!(
             text.contains("Searched 1 file(s)") || text.contains("Searched 2 file(s)"),

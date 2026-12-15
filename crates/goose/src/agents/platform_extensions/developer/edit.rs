@@ -223,7 +223,10 @@ fn normalize_for_match(input: &str, tolerance: MatchTolerance) -> NormalizedText
     let mut out = NormalizedText::new();
     let mut cursor = 0;
     while cursor < input.len() {
-        let newline_pos = input[cursor..].find('\n').map(|offset| cursor + offset);
+        let newline_pos = input
+            .get(cursor..)
+            .and_then(|rest| rest.find('\n'))
+            .map(|offset| cursor + offset);
         let (content_end, next_cursor) = match newline_pos {
             Some(newline_pos) => {
                 let content_end =
@@ -236,7 +239,7 @@ fn normalize_for_match(input: &str, tolerance: MatchTolerance) -> NormalizedText
             }
             None => (input.len(), input.len()),
         };
-        let line = &input[cursor..content_end];
+        let line = input.get(cursor..content_end).unwrap_or("");
         let (kept, kept_offset) = match tolerance {
             MatchTolerance::Exact | MatchTolerance::LineEndings => (line, cursor),
             MatchTolerance::TrailingWhitespace => (line.trim_end(), cursor),
@@ -282,21 +285,31 @@ fn expand_match_span(content: &str, span: MatchSpan, tolerance: MatchTolerance) 
     let mut end = span.end;
 
     if tolerance == MatchTolerance::Whitespace && start > 0 {
-        let line_start = content[..start]
+        let line_start = content
+            .get(..start)
+            .unwrap_or("")
             .rfind('\n')
             .map(|index| index + 1)
             .unwrap_or(0);
-        if start > line_start && content[line_start..start].chars().all(char::is_whitespace) {
+        if start > line_start
+            && content
+                .get(line_start..start)
+                .unwrap_or("")
+                .chars()
+                .all(char::is_whitespace)
+        {
             start = line_start;
         }
     }
 
-    if !content[..end].ends_with('\n') {
-        let line_end = content[end..]
+    if !content.get(..end).unwrap_or("").ends_with('\n') {
+        let line_end = content
+            .get(end..)
+            .unwrap_or("")
             .find('\n')
             .map(|offset| end + offset)
             .unwrap_or(content.len());
-        let tail = &content[end..line_end];
+        let tail = content.get(end..line_end).unwrap_or("");
         if !tail.is_empty() && tail.chars().all(char::is_whitespace) {
             end = line_end;
         }
@@ -458,7 +471,7 @@ fn apply_edit(content: &str, params: &FileEditParams) -> Result<EditOutcome, Str
 
     let all_already_replaced = selected
         .iter()
-        .all(|span| &content[span.start..span.end] == replacement);
+        .all(|span| content.get(span.start..span.end).unwrap_or("") == replacement);
     if all_already_replaced {
         let line = match_lines(content, &selected[0]).0;
         return Ok(EditOutcome::Unchanged(format!(

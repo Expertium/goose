@@ -347,10 +347,10 @@ fn extract_unrecognized_command(line: &str) -> Option<String> {
     let lower = line.to_ascii_lowercase();
     let marker = "is not recognized as an internal or external command";
     let marker_start = lower.find(marker)?;
-    let before = &line[..marker_start];
+    let before = line.get(..marker_start).unwrap_or("");
     let close_quote = before.rfind('\'')?;
-    let open_quote = before[..close_quote].rfind('\'')?;
-    let name = before[open_quote + 1..close_quote].trim();
+    let open_quote = before.get(..close_quote).unwrap_or("").rfind('\'')?;
+    let name = before.get(open_quote + 1..close_quote).unwrap_or("").trim();
     (!name.is_empty()).then(|| name.to_string())
 }
 
@@ -399,8 +399,10 @@ mod tests {
             .decode(encoded)
             .expect("valid base64");
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         String::from_utf16(&units).expect("valid UTF-16LE")
     }
