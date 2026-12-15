@@ -40,6 +40,9 @@ interface StoreEntry extends AcpChatSessionSnapshot {
   pendingUserInputRequestIds: Set<string>;
   pendingLocalSteerMessageIds: Set<string>;
   preConfirmedSteerMessageIds: Set<string>;
+  // A session-load replay is streaming into the adapter: messages are materialized once in
+  // finishSessionLoad instead of being copied per notification.
+  replaying: boolean;
   // Cached result of the last notify(); reused while a session-load replay is
   // in flight so per-notification reads don't deep-clone the growing message
   // array (see applyAcpSessionNotification / getSnapshot).
@@ -131,7 +134,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     // While a session-load replay is streaming in, serve the snapshot cached
     // by the last notify() instead of deep-cloning the growing message array
     // on every read (getSnapshot is called per replay notification).
-    if (entry.chatState === ChatState.LoadingConversation && entry.lastSnapshot) {
+    if (entry.replaying && entry.lastSnapshot) {
       return entry.lastSnapshot;
     }
     return snapshotFromEntry(entry);
@@ -186,6 +189,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       pendingUserInputRequestIds: new Set(),
       pendingLocalSteerMessageIds: new Set(),
       preConfirmedSteerMessageIds: new Set(),
+      replaying: false,
       adapter: createAcpSessionNotificationAdapter(),
     };
     sessionsById.set(sessionId, entry);
@@ -212,15 +216,28 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
   const startSessionLoad: AcpChatSessionActions['startSessionLoad'] = (sessionId) => {
     const entry = getOrCreateEntry(sessionId);
+    // A chat that is already on screen keeps its messages and its chat state while the server
+    // replays: blanking the view showed "loading conversation..." for a second or two every time
+    // another device added a turn.
+    const visibleMessages = entry.messages;
+    const visibleChatState = entry.chatState;
     resetReplayState(entry);
     entry.sessionLoadError = undefined;
     entry.progressMessage = undefined;
-    entry.chatState = ChatState.LoadingConversation;
+    entry.replaying = true;
+    if (visibleMessages.length > 0) {
+      entry.messages = visibleMessages;
+      entry.chatState =
+        visibleChatState === ChatState.LoadingConversation ? ChatState.Idle : visibleChatState;
+    } else {
+      entry.chatState = ChatState.LoadingConversation;
+    }
     return notify(sessionId, entry);
   };
 
   const finishSessionLoad: AcpChatSessionActions['finishSessionLoad'] = (sessionId, session) => {
     const entry = getOrCreateEntry(sessionId);
+    entry.replaying = false;
     entry.session = session;
     entry.sessionLoadError = undefined;
     entry.progressMessage = undefined;
@@ -237,7 +254,11 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     sessionLoadError
   ) => {
     const entry = getOrCreateEntry(sessionId);
+    // Whatever was on screen before the reload stays on screen when the reload fails.
+    const visibleMessages = entry.messages;
     resetReplayState(entry);
+    entry.messages = visibleMessages;
+    entry.replaying = false;
     entry.sessionLoadError = sessionLoadError;
     entry.progressMessage = undefined;
     entry.chatState = ChatState.Idle;
@@ -462,7 +483,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     // and are materialized once in finishSessionLoad. Copying them into the
     // entry and re-notifying per replayed message is O(n^2) over the whole
     // conversation and freezes the renderer on large sessions.
-    if (entry.chatState === ChatState.LoadingConversation && entry.lastSnapshot) {
+    if (entry.replaying && entry.lastSnapshot) {
       applyChatStateChanges(
         entry,
         changes.filter((change) => change.type !== 'messages')
@@ -478,7 +499,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       const entry = getOrCreateEntry(notification.sessionId);
       const changes = entry.adapter.applyGoose(notification);
       // Same session-load replay fast path as applyAcpSessionNotification.
-      if (entry.chatState === ChatState.LoadingConversation && entry.lastSnapshot) {
+      if (entry.replaying && entry.lastSnapshot) {
         applyChatStateChanges(
           entry,
           changes.filter((change) => change.type !== 'messages')

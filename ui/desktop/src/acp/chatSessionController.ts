@@ -17,13 +17,14 @@ import {
 } from './chatSessionStore';
 import { cancelAcpElicitationRequestsForSession } from './elicitationRequests';
 import {
+  acpErrorMessage,
   formatAcpError,
   isAcpTurnError,
   parseAcpCreditsExhaustedError,
   type AcpCreditsExhaustedError,
 } from './errors';
 import { cancelAcpPermissionRequestsForSession } from './permissionRequests';
-import { acpCancelPrompt, acpPromptSession } from './prompt';
+import { acpCancelPrompt, acpPromptSession, acpSteerSession } from './prompt';
 import {
   acpForkSession,
   acpLoadSession,
@@ -36,6 +37,8 @@ import {
 
 export interface AcpLoadSessionOptions {
   onSessionLoaded?: () => void;
+  /** Replay the transcript from the server even when a snapshot is cached. */
+  force?: boolean;
 }
 
 export interface AcpSnapshotOptions {
@@ -133,13 +136,18 @@ async function createSession(
 }
 
 async function loadSession(sessionId: string, options: AcpLoadSessionOptions = {}): Promise<void> {
-  const cached = acpChatSessionStore.getSnapshot(sessionId);
-  if (cached?.session && !cached.sessionLoadError) {
-    window.dispatchEvent(
-      new CustomEvent(AppEvents.SESSION_EXTENSIONS_LOADED, { detail: { sessionId } })
-    );
-    options.onSessionLoaded?.();
-    return;
+  // A cached snapshot is only good for the moment it was taken: another client
+  // (the phone bridge, another window) may have added to the transcript since.
+  // `force` is how the chat view asks for the transcript as it is now.
+  if (!options.force) {
+    const cached = acpChatSessionStore.getSnapshot(sessionId);
+    if (cached?.session && !cached.sessionLoadError) {
+      window.dispatchEvent(
+        new CustomEvent(AppEvents.SESSION_EXTENSIONS_LOADED, { detail: { sessionId } })
+      );
+      options.onSessionLoaded?.();
+      return;
+    }
   }
 
   await loadSessionFromServer(sessionId, options);
@@ -172,6 +180,73 @@ async function loadSessionFromServer(
   }
 }
 
+const ACTIVE_RUN_IN_ERROR = /active run `(run_[A-Za-z0-9_-]+)`/;
+const ACTIVE_RUN_ID_FIELD = /"actualRunId"\s*:\s*"(run_[A-Za-z0-9_-]+)"/;
+const NO_ACTIVE_RUN = /no active run/i;
+
+/**
+ * Every text an ACP error carries. JSON-RPC keeps the useful detail in `data` and leaves
+ * `message` as the category ("Invalid params"), so the message alone is not enough.
+ */
+function errorTexts(error: unknown): string[] {
+  const texts: string[] = [];
+  const detail = acpErrorMessage(error);
+  if (detail) {
+    texts.push(detail);
+  }
+  if (error instanceof Error) {
+    texts.push(error.message);
+  } else if (typeof error === 'string') {
+    texts.push(error);
+  }
+  const data = (error as { data?: unknown } | null | undefined)?.data;
+  if (typeof data === 'string') {
+    texts.push(data);
+  } else if (data && typeof data === 'object') {
+    try {
+      texts.push(JSON.stringify(data));
+    } catch {
+      // A payload that cannot be serialized has no text to offer.
+    }
+  }
+  return texts;
+}
+
+export function activeRunIdFromError(error: unknown): string | null {
+  for (const text of errorTexts(error)) {
+    const match = ACTIVE_RUN_IN_ERROR.exec(text) ?? ACTIVE_RUN_ID_FIELD.exec(text);
+    if (match) {
+      return match[1];
+    }
+  }
+  return null;
+}
+
+/**
+ * The phone bridge (or another window) can hold the session. The server then
+ * refuses the prompt but names the run to steer, so the message goes into that
+ * run instead of failing: one conversation, two devices.
+ */
+async function promptOrSteer(sessionId: string, userMessage: Message): Promise<void> {
+  try {
+    await acpPromptSession(sessionId, userMessage);
+    return;
+  } catch (error) {
+    const runId = activeRunIdFromError(error);
+    if (!runId) {
+      throw error;
+    }
+    try {
+      await acpSteerSession(sessionId, userMessage, runId);
+    } catch (steerError) {
+      if (!errorTexts(steerError).some((text) => NO_ACTIVE_RUN.test(text))) {
+        throw steerError;
+      }
+      await acpPromptSession(sessionId, userMessage);
+    }
+  }
+}
+
 async function submitMessage(
   sessionId: string,
   userMessage: Message,
@@ -188,7 +263,7 @@ async function submitMessage(
   acpChatSessionActions.startPromptAttempt(sessionId, promptAttemptId);
 
   try {
-    await acpPromptSession(sessionId, userMessage);
+    await promptOrSteer(sessionId, userMessage);
     if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
       return;
     }

@@ -24,7 +24,15 @@ import {
   useAcpChatSessionSnapshot,
 } from '../acp/chatSessionStore';
 import { acpSteerSession } from '../acp/prompt';
+import { acpListSessions } from '../acp/sessions';
 import { isAcpRecovering } from '../acp/acpConnection';
+
+// A window focus reloads an idle chat at most this often.
+const FOCUS_RELOAD_MIN_INTERVAL_MS = 3000;
+// Another device can add to the transcript at any moment, so an idle chat watches
+// the server's message count and re-fetches when it grows. A reload no longer blanks the
+// view, so the poll can be short without a visible cost.
+const MIRROR_POLL_INTERVAL_MS = 1500;
 
 const initialTokenState: TokenState = {
   inputTokens: 0,
@@ -154,15 +162,101 @@ export function useChatSession({
     [sessionId, onSessionLoaded]
   );
 
+  // The transcript can grow while this window is in the background (the phone
+  // talks to the same session), so opening or refocusing a chat re-fetches it.
+  const reloadSession = useCallback(
+    () => acpChatSessionController.loadSession(sessionId, { onSessionLoaded, force: true }),
+    [sessionId, onSessionLoaded]
+  );
+  const lastReloadAt = useRef(0);
+
   const refreshSession = useCallback(
     () => acpChatSessionController.restoreSession(sessionId),
     [sessionId]
   );
 
-  // Load session on mount or sessionId change
+  // Load session on mount or sessionId change, always from the server. A turn
+  // that is still running is already live in this window, so it keeps its snapshot.
   useEffect(() => {
-    void retrySessionLoad();
-  }, [retrySessionLoad]);
+    lastReloadAt.current = Date.now();
+    const snapshot = getCurrentSnapshot();
+    const turnInFlight =
+      snapshot?.chatState !== undefined &&
+      snapshot.chatState !== ChatState.Idle &&
+      snapshot.chatState !== ChatState.LoadingConversation;
+    void (turnInFlight ? retrySessionLoad() : reloadSession());
+  }, [getCurrentSnapshot, reloadSession, retrySessionLoad]);
+
+  // Coming back to the window: refresh an idle chat, never one mid-turn, and
+  // not more often than once every few seconds (a replay of a long session is
+  // not free).
+  useEffect(() => {
+    const handleFocus = () => {
+      const snapshot = getCurrentSnapshot();
+      if (!snapshot?.session || snapshot.sessionLoadError) {
+        return;
+      }
+      if (snapshot.chatState !== ChatState.Idle) {
+        return;
+      }
+      if (snapshot.activePromptAttemptId || snapshot.pendingCancelPromptAttemptId) {
+        return;
+      }
+      if (Date.now() - lastReloadAt.current < FOCUS_RELOAD_MIN_INTERVAL_MS) {
+        return;
+      }
+      lastReloadAt.current = Date.now();
+      void reloadSession();
+    };
+
+    window.addEventListener('focus', handleFocus);
+    return () => window.removeEventListener('focus', handleFocus);
+  }, [getCurrentSnapshot, reloadSession]);
+
+  // Keep an idle chat in step with turns another client runs (the phone). The
+  // message count is the cheap signal; a change means new rows in the session.
+  const knownMessageCount = useRef<number | null>(null);
+  useEffect(() => {
+    let stopped = false;
+    let timer: number | undefined;
+
+    const poll = async () => {
+      const snapshot = getCurrentSnapshot();
+      const idle =
+        snapshot?.session &&
+        snapshot.chatState === ChatState.Idle &&
+        !snapshot.activePromptAttemptId &&
+        !snapshot.pendingCancelPromptAttemptId;
+      if (idle && !isAcpRecovering()) {
+        try {
+          const page = await acpListSessions();
+          const mine = page.sessions.find((entry) => entry.id === sessionId);
+          if (!stopped && mine) {
+            if (knownMessageCount.current === null) {
+              knownMessageCount.current = mine.messageCount;
+            } else if (mine.messageCount > knownMessageCount.current) {
+              knownMessageCount.current = mine.messageCount;
+              lastReloadAt.current = Date.now();
+              void reloadSession();
+            }
+          }
+        } catch {
+          // A poll that fails is retried on the next tick.
+        }
+      }
+      if (!stopped) {
+        timer = window.setTimeout(poll, MIRROR_POLL_INTERVAL_MS);
+      }
+    };
+
+    timer = window.setTimeout(poll, MIRROR_POLL_INTERVAL_MS);
+    return () => {
+      stopped = true;
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
+    };
+  }, [getCurrentSnapshot, reloadSession, sessionId]);
 
   const handleSubmit = useCallback(
     async (input: UserInput) => {

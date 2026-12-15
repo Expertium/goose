@@ -521,6 +521,46 @@ describe('acpChatSessionStore', () => {
     expect(nextSnapshot.notifications).toEqual([]);
   });
 
+  it('keeps the transcript on screen while a reload replays it', () => {
+    const currentSessionId = sessionId('session-1');
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-1', 'Hello')
+    );
+    acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(acpChatSessionStore.getSnapshot(currentSessionId)?.chatState).toBe(ChatState.Idle);
+
+    // Another device added a turn, so the chat view asks for the transcript again.
+    const reloading = acpChatSessionActions.startSessionLoad(currentSessionId);
+
+    expect(reloading.chatState).toBe(ChatState.Idle);
+    expect(reloading.messages.map((item) => item.id)).toEqual(['message-1']);
+
+    // The replay streams into the adapter; what is on screen stays until it finishes.
+    const during = acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-1', 'Hello')
+    );
+    expect(during.messages.map((item) => item.id)).toEqual(['message-1']);
+
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'World')
+    );
+    const finished = acpChatSessionActions.finishSessionLoad(
+      currentSessionId,
+      session(currentSessionId)
+    );
+
+    expect(finished.chatState).toBe(ChatState.Idle);
+    expect(finished.messages.map((item) => item.id)).toEqual(['message-1', 'message-2']);
+  });
+
+  it('still shows the loading state when nothing is on screen yet', () => {
+    const snapshot = acpChatSessionActions.startSessionLoad(sessionId('session-2'));
+
+    expect(snapshot.chatState).toBe(ChatState.LoadingConversation);
+    expect(snapshot.messages).toEqual([]);
+  });
+
   it('resets replayed messages before starting an unloaded session load', () => {
     const currentSessionId = sessionId('session-1');
     const replayedChunk = agentMessageChunkNotification(currentSessionId, 'message-1', 'Hello');
