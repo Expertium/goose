@@ -789,7 +789,8 @@ impl SummonClient {
         }
 
         let sources = self.get_sources(session_id, working_dir).await;
-        let skills = crate::skills::skills_for_session(working_dir).unwrap_or_default();
+        let skills = crate::skills::skills_for_session(working_dir)
+            .map_err(|e| format!("Failed to discover skills: {e}"))?;
 
         if sources.is_empty() && skills.is_empty() {
             return Ok(vec![ContentBlock::text(
@@ -903,9 +904,15 @@ impl SummonClient {
                     .map(|path| path.to_string_lossy().replace('\\', "/"))
                     .collect();
                 if let Some(relative) = available.iter().find(|path| *path == &normalized) {
-                    let text =
-                        crate::skills::load_supporting_file(skill_dir, Path::new(relative), name)
-                            .map_err(|e| format!("Failed to load supporting file '{name}': {e}"))?;
+                    let canonical_skill_dir = skill_dir.canonicalize().map_err(|e| {
+                        format!("Failed to resolve skill directory '{}': {e}", skill.path)
+                    })?;
+                    let text = crate::skills::load_supporting_file(
+                        &canonical_skill_dir,
+                        Path::new(relative),
+                        name,
+                    )
+                    .map_err(|e| format!("Failed to load supporting file '{name}': {e}"))?;
                     return Ok(vec![ContentBlock::text(text)]);
                 }
                 if available.is_empty() {
@@ -2598,6 +2605,35 @@ You review code."#;
         let text = blocks[0].as_text().expect("text block").text.clone();
         assert!(text.contains("# Loaded Skill: demo-skill"), "{text}");
         assert!(text.contains("Follow the demo steps."), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_load_supporting_file_under_symlinked_skill_directory() {
+        let temp_dir = TempDir::new().unwrap();
+        let real_skill = temp_dir.path().join("plugins/demo-skill");
+        fs::create_dir_all(real_skill.join("references")).unwrap();
+        fs::write(
+            real_skill.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Demo skill for tests\n---\nFollow the demo steps.\n",
+        )
+        .unwrap();
+        fs::write(
+            real_skill.join("references/guide.md"),
+            "Symlinked guidance.",
+        )
+        .unwrap();
+        let skills_dir = temp_dir.path().join(".agents/skills");
+        fs::create_dir_all(&skills_dir).unwrap();
+        std::os::unix::fs::symlink(&real_skill, skills_dir.join("demo-skill")).unwrap();
+
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let blocks = client
+            .handle_load_source("test", "demo-skill/references/guide.md", temp_dir.path())
+            .await
+            .unwrap();
+        let text = blocks[0].as_text().expect("text block").text.clone();
+        assert!(text.contains("Symlinked guidance."), "{text}");
     }
 
     #[tokio::test]
