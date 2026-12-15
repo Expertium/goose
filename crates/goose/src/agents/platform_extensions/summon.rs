@@ -838,6 +838,7 @@ impl SummonClient {
         Ok(vec![ContentBlock::text(output)])
     }
 
+    #[cfg(test)]
     async fn handle_load_source(
         &self,
         session_id: &str,
