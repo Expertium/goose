@@ -162,7 +162,7 @@ impl TurnSettings {
             tool_pair_summarization: crate::context_mgmt::tool_pair_summarization_enabled(),
             tool_call_placeholders: config
                 .get_param::<bool>("GOOSE_TOOL_CALL_PLACEHOLDERS")
-                .unwrap_or(false)
+                .unwrap_or(true)
                 .then(|| {
                     use crate::agents::tool_call_placeholders::{
                         ToolCallPlaceholderSettings, DEFAULT_KEEP_TOOL_CALLS, DEFAULT_MIN_RATIO,
