@@ -5,7 +5,7 @@ use std::{
 };
 
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::conversation::token_usage::Usage;
 
@@ -91,6 +91,19 @@ pub trait LoggerHandleExt {
     fn write<Payload>(&mut self, data: &Payload, usage: Option<&Usage>) -> Result<(), LogError>
     where
         Payload: Serialize;
+
+    fn write_with_provider<Payload>(
+        &mut self,
+        data: &Payload,
+        usage: Option<&Usage>,
+        provider: Option<&str>,
+    ) -> Result<(), LogError>
+    where
+        Payload: Serialize,
+    {
+        let _ = provider;
+        self.write(data, usage)
+    }
     fn error<E>(&mut self, error: E) -> Result<(), LogError>
     where
         E: Display;
@@ -111,6 +124,33 @@ impl LoggerHandleExt for Option<Box<dyn RequestLogHandle>> {
             "data": data,
             "usage": usage,
         }))?;
+
+        Ok(log.write(line.as_str())?)
+    }
+
+    fn write_with_provider<Payload>(
+        &mut self,
+        data: &Payload,
+        usage: Option<&Usage>,
+        provider: Option<&str>,
+    ) -> Result<(), LogError>
+    where
+        Payload: Serialize,
+    {
+        let log = if let Some(log) = self {
+            log
+        } else {
+            return Ok(());
+        };
+
+        let mut record = json!({
+            "data": data,
+            "usage": usage,
+        });
+        if let Some(provider) = provider {
+            record["provider"] = Value::String(provider.to_string());
+        }
+        let line = serialize(&record)?;
 
         Ok(log.write(line.as_str())?)
     }

@@ -182,6 +182,14 @@ where
     Ok(value.filter(|reason| !reason.is_empty()))
 }
 
+fn string_or_none<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| value.as_str().map(str::to_string)))
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 struct StreamingChunk {
     choices: Vec<StreamingChoice>,
@@ -189,6 +197,8 @@ struct StreamingChunk {
     id: Option<String>,
     usage: Option<Value>,
     model: Option<String>,
+    #[serde(default, deserialize_with = "string_or_none")]
+    provider: Option<String>,
 }
 
 fn extract_content_and_signature(
@@ -1044,6 +1054,16 @@ pub fn get_cost(usage: &Value) -> Option<f64> {
         .filter(|c| c.is_finite() && *c >= 0.0)
 }
 
+fn attach_provider(mut usage: ProviderUsage, provider: Option<&str>) -> ProviderUsage {
+    if let Some(provider) = provider {
+        usage
+            .additional_data
+            .get_or_insert_with(Default::default)
+            .insert("provider".to_string(), Value::String(provider.to_string()));
+    }
+    usage
+}
+
 fn extract_usage_with_output_tokens(
     chunk: &StreamingChunk,
     fallback_model: Option<&str>,
@@ -1359,6 +1379,7 @@ where
         // reasoning_content in a later chunk would produce duplicated reasoning.
         let mut pending_inline_thinking = String::new();
         let mut last_seen_model: Option<String> = None;
+        let mut last_provider: Option<String> = None;
         let mut last_response_id: Option<String> = None;
         let mut last_finish_reason: Option<String> = None;
         let mut output_token_limit_reached = false;
@@ -1386,6 +1407,9 @@ where
             if let Some(model) = &chunk.model {
                 last_seen_model = Some(model.clone());
             }
+            if let Some(provider) = &chunk.provider {
+                last_provider = Some(provider.clone());
+            }
             if let Some(id) = &chunk.id {
                 last_response_id = Some(id.clone());
             }
@@ -1410,7 +1434,12 @@ where
                 last_finish_reason = Some(reason);
             }
             let mut usage = extract_usage_with_output_tokens(&chunk, last_seen_model.as_deref())
-                .map(|usage| usage.with_first_token_at(first_token_at));
+                .map(|usage| {
+                    attach_provider(
+                        usage.with_first_token_at(first_token_at),
+                        last_provider.as_deref(),
+                    )
+                });
             if let Some(u) = usage.as_mut() {
                 if let Some(reason) = &last_finish_reason {
                     u.finish_reasons = Some(vec![reason.clone()]);
@@ -1462,6 +1491,9 @@ where
                                 if let Some(model) = &tool_chunk.model {
                                     last_seen_model = Some(model.clone());
                                 }
+                                if let Some(provider) = &tool_chunk.provider {
+                                    last_provider = Some(provider.clone());
+                                }
                                 if let Some(id) = &tool_chunk.id {
                                     last_response_id = Some(id.clone());
                                 }
@@ -1470,7 +1502,10 @@ where
                                 }
 
                                 if let Some(chunk_usage) = extract_usage_with_output_tokens(&tool_chunk, last_seen_model.as_deref()) {
-                                    let mut chunk_usage = chunk_usage.with_first_token_at(first_token_at);
+                                    let mut chunk_usage = attach_provider(
+                                        chunk_usage.with_first_token_at(first_token_at),
+                                        last_provider.as_deref(),
+                                    );
                                     if let Some(reason) = &last_finish_reason {
                                         chunk_usage.finish_reasons = Some(vec![reason.clone()]);
                                     }
@@ -1770,11 +1805,14 @@ where
         }
 
         if !usage_emitted && (last_response_id.is_some() || last_finish_reason.is_some()) {
-            let mut usage = ProviderUsage::new(
-                last_seen_model.unwrap_or_else(|| "unknown".to_string()),
-                Usage::default(),
-            )
-            .with_first_token_at(first_token_at);
+            let mut usage = attach_provider(
+                ProviderUsage::new(
+                    last_seen_model.unwrap_or_else(|| "unknown".to_string()),
+                    Usage::default(),
+                )
+                .with_first_token_at(first_token_at),
+                last_provider.as_deref(),
+            );
             usage.response_id = last_response_id;
             usage.finish_reasons = last_finish_reason.map(|reason| vec![reason]);
             yield (None, Some(usage))
@@ -4220,6 +4258,31 @@ data: [DONE]
             usage.response_id.as_deref(),
             Some("gen-1768896871-9HgAQqS1Z72C6gApaidi")
         );
+        assert_eq!(
+            usage
+                .additional_data
+                .as_ref()
+                .and_then(|metadata| metadata.get("provider"))
+                .and_then(|provider| provider.as_str()),
+            Some("OpenInference")
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_streaming_chunk_ignores_non_string_provider() -> anyhow::Result<()> {
+        let chunk = parse_streaming_chunk(
+            r#"{"choices":[{"index":0,"delta":{"content":"hi"}}],"provider":{"name":42}}"#,
+        )?
+        .unwrap();
+        assert_eq!(chunk.provider, None);
+
+        let chunk = parse_streaming_chunk(
+            r#"{"choices":[{"index":0,"delta":{"content":"hi"}}],"provider":7}"#,
+        )?
+        .unwrap();
+        assert_eq!(chunk.provider, None);
 
         Ok(())
     }

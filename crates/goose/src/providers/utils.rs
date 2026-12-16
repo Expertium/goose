@@ -74,21 +74,78 @@ fn request_log_name(index: usize) -> String {
     format!("llm_request.{index}.jsonl")
 }
 
+fn rotation_suffix() -> u128 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default()
+}
+
 #[cfg(unix)]
-struct LogDir {
+pub(crate) struct LogDir {
     path: PathBuf,
     handle: std::fs::File,
 }
 
 #[cfg(unix)]
 impl LogDir {
-    fn open() -> Result<Self> {
-        let dir = Self {
+    pub(crate) fn open_private() -> Result<Self> {
+        Ok(Self {
             path: Paths::in_state_dir("logs"),
             handle: crate::logging::open_private_log_dir()?,
-        };
+        })
+    }
+
+    fn open() -> Result<Self> {
+        let dir = Self::open_private()?;
         dir.tighten_request_logs(crate::logging::current_uid())?;
         Ok(dir)
+    }
+
+    pub(crate) fn append_line(&self, name: &str, line: &str, max_bytes: u64) -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let path = self.path.join(name);
+        let open = || {
+            self.open_at(
+                name.as_ref(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+                0o600,
+            )
+        };
+        let mut file = match open() {
+            Ok(file) => file,
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                anyhow::bail!("Log file {} is a symbolic link", path.display());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata()?;
+        check_request_log(
+            metadata.is_file(),
+            metadata.uid(),
+            metadata.nlink() == 1,
+            &path,
+            crate::logging::current_uid(),
+        )?;
+        if metadata.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        if metadata.len() > max_bytes {
+            drop(file);
+            let stem = name.trim_end_matches(".jsonl");
+            let rotated = format!("{stem}.{}.jsonl", rotation_suffix());
+            if self.rename(name, &rotated).is_ok() {
+                file = open()?;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            } else {
+                file = open()?;
+            }
+        }
+        use std::io::Write;
+        writeln!(file, "{line}")?;
+        Ok(())
     }
 
     /// Narrows request logs left by older versions or interrupted runs to 0600, after
@@ -251,28 +308,56 @@ fn check_request_log(
     owner: u32,
 ) -> Result<()> {
     if !is_file {
-        anyhow::bail!("Request log {} is not a regular file", path.display());
+        anyhow::bail!("Log file {} is not a regular file", path.display());
     }
     if uid != owner {
-        anyhow::bail!("Request log {} is owned by another user", path.display());
+        anyhow::bail!("Log file {} is owned by another user", path.display());
     }
     if !single_link {
-        anyhow::bail!("Request log {} has other hard links", path.display());
+        anyhow::bail!("Log file {} has other hard links", path.display());
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-struct LogDir {
+pub(crate) struct LogDir {
     path: PathBuf,
 }
 
 #[cfg(not(unix))]
 impl LogDir {
-    fn open() -> Result<Self> {
+    pub(crate) fn open_private() -> Result<Self> {
         let path = Paths::in_state_dir("logs");
         fs_err::create_dir_all(&path)?;
         Ok(Self { path })
+    }
+
+    fn open() -> Result<Self> {
+        Self::open_private()
+    }
+
+    pub(crate) fn append_line(&self, name: &str, line: &str, max_bytes: u64) -> Result<()> {
+        use std::io::Write;
+
+        let path = self.path.join(name);
+        if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+            if metadata.file_type().is_symlink() {
+                anyhow::bail!("Log file {} is a symbolic link", path.display());
+            }
+            if metadata.len() > max_bytes {
+                let stem = name.trim_end_matches(".jsonl");
+                let rotated = self
+                    .path
+                    .join(format!("{stem}.{}.jsonl", rotation_suffix()));
+                let _ = std::fs::rename(&path, rotated);
+            }
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        writeln!(file, "{line}")?;
+        Ok(())
     }
 
     fn create_new(&self, name: &str) -> std::io::Result<std::fs::File> {

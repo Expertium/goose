@@ -133,7 +133,19 @@ impl InferenceRequestPreparer<Session> for GooseInferenceRequestPreparer<'_> {
                             .set_extension_state(&session.id, &next)
                             .await
                         {
-                            Ok(()) => state = next,
+                            Ok(()) => {
+                                let placeholders_before = state.placeholders.len();
+                                let placeholders_after = next.placeholders.len();
+                                state = next;
+                                crate::providers::cache_events::record_cache_event(
+                                    "tool_call_placeholder_advance",
+                                    serde_json::json!({
+                                        "placeholders_before": placeholders_before,
+                                        "placeholders_after": placeholders_after,
+                                        "new_placeholders": placeholders_after.saturating_sub(placeholders_before),
+                                    }),
+                                );
+                            }
                             Err(error) => {
                                 tracing::warn!("Failed to persist tool placeholder state: {error}");
                             }

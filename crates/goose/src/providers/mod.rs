@@ -14,6 +14,7 @@ pub mod azureauth;
 pub mod base;
 #[cfg(feature = "aws-providers")]
 pub mod bedrock;
+pub(crate) mod cache_events;
 pub mod canonical {
     pub use oi_kit_providers::canonical::*;
 }
