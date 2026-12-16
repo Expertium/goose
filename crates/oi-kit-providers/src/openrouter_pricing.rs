@@ -10,6 +10,7 @@ pub struct EndpointOption {
     pub completion: f64,
     pub cache_read: f64,
     pub cache_write: f64,
+    pub discount: f64,
     pub context_length: Option<u64>,
     pub max_prompt_tokens: Option<u64>,
     pub max_completion_tokens: Option<u64>,
@@ -64,6 +65,9 @@ pub fn filter_endpoints<'a>(
         })
         .collect();
 
+    if available.is_empty() {
+        return (Vec::new(), false);
+    }
     let has_known_quantization = endpoints.iter().any(|endpoint| {
         endpoint
             .quantization
@@ -79,13 +83,10 @@ pub fn filter_endpoints<'a>(
             })
         })
         .collect();
-    let use_quantization_filter = has_known_quantization && !quantization_matches.is_empty();
-    if use_quantization_filter {
+    if has_known_quantization && !quantization_matches.is_empty() {
         (quantization_matches, true)
-    } else if !available.is_empty() {
-        (available, false)
     } else {
-        (endpoints.iter().collect(), false)
+        (available, false)
     }
 }
 
@@ -100,6 +101,7 @@ pub fn rates_for(
         cache_read: endpoint.cache_read,
         cache_write: endpoint.cache_write,
     };
+    let discount_factor = 1.0 - endpoint.discount.clamp(0.0, 1.0);
     for override_value in &endpoint.overrides {
         if let Some(min_prompt_tokens) = override_value
             .get("min_prompt_tokens")
@@ -131,6 +133,10 @@ pub fn rates_for(
             rates.cache_write = price;
         }
     }
+    rates.prompt *= discount_factor;
+    rates.completion *= discount_factor;
+    rates.cache_read *= discount_factor;
+    rates.cache_write *= discount_factor;
     rates
 }
 
@@ -189,9 +195,6 @@ fn parse_endpoint(value: &Value) -> Option<EndpointOption> {
         .or_else(|| value.get("discount").and_then(price_from_value))
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
-    if discount >= 1.0 {
-        return None;
-    }
     let overrides = pricing
         .get("overrides")
         .and_then(Value::as_array)
@@ -212,6 +215,7 @@ fn parse_endpoint(value: &Value) -> Option<EndpointOption> {
         completion,
         cache_read,
         cache_write,
+        discount,
         context_length: value.get("context_length").and_then(Value::as_u64),
         max_prompt_tokens: value.get("max_prompt_tokens").and_then(Value::as_u64),
         max_completion_tokens: value.get("max_completion_tokens").and_then(Value::as_u64),
@@ -250,14 +254,16 @@ fn utc_override_matches(override_value: &Value, now: &chrono::DateTime<Utc>) -> 
     let start = override_value
         .get("utc_start")
         .and_then(price_from_value)
-        .map(|value| if value > 24.0 { value / 100.0 } else { value });
+        .and_then(parse_utc_hour);
     let end = override_value
         .get("utc_end")
         .and_then(price_from_value)
-        .map(|value| if value > 24.0 { value / 100.0 } else { value });
+        .and_then(parse_utc_hour);
     if let (Some(start), Some(end)) = (start, end) {
         let hour = now.hour() as f64 + now.minute() as f64 / 60.0;
-        let matches_time = if start < end {
+        let matches_time = if (start - end).abs() < f64::EPSILON {
+            false
+        } else if start < end {
             hour >= start && hour < end
         } else {
             hour >= start || hour < end
@@ -267,6 +273,21 @@ fn utc_override_matches(override_value: &Value, now: &chrono::DateTime<Utc>) -> 
         }
     }
     true
+}
+
+fn parse_utc_hour(value: f64) -> Option<f64> {
+    if !(0.0..=2400.0).contains(&value) {
+        return None;
+    }
+    if value <= 24.0 {
+        return Some(value);
+    }
+    let hours = (value / 100.0).floor();
+    let minutes = value - hours * 100.0;
+    if hours > 24.0 || minutes >= 60.0 {
+        return None;
+    }
+    Some(hours + minutes / 60.0)
 }
 
 fn effective_input_rate(rates: Rates, hit_rate: f64, cache_write_every: f64) -> f64 {
@@ -295,6 +316,7 @@ mod tests {
             completion,
             cache_read,
             cache_write: 0.0,
+            discount: 0.0,
             context_length: Some(1_000_000),
             max_prompt_tokens: None,
             max_completion_tokens: None,
@@ -375,5 +397,58 @@ mod tests {
             .with_timezone(&Utc);
         let rates = rates_for(&parsed[0], 10_000, &later);
         assert!((rates.prompt - 50e-9).abs() < 1e-18);
+    }
+
+    #[test]
+    fn filter_returns_empty_when_no_endpoint_is_eligible() {
+        let mut down = endpoint("down", "Down", 10.0e-9, 1.0e-9, 20.0e-9);
+        down.status = -1;
+        let mut small = endpoint("small", "Small", 10.0e-9, 1.0e-9, 20.0e-9);
+        small.context_length = Some(1_000);
+        let endpoints = vec![down, small];
+        let allowed = vec!["fp8".to_string()];
+        let (filtered, applied) = filter_endpoints(&endpoints, Some(100_000), &allowed);
+        assert!(filtered.is_empty());
+        assert!(!applied);
+    }
+
+    #[test]
+    fn discount_is_applied_to_rates() {
+        let endpoint = &parse_endpoints(&json!({
+            "data": {
+                "endpoints": [{
+                    "tag": "discount/test",
+                    "provider_name": "Discounted",
+                    "pricing": {
+                        "prompt": "0.0000001",
+                        "completion": "0.0000002",
+                        "input_cache_read": "0.00000005",
+                        "discount": 0.5
+                    }
+                }]
+            }
+        }))[0];
+        assert_eq!(endpoint.discount, 0.5);
+        let rates = rates_for(endpoint, 10_000, &fixed_time());
+        assert!((rates.prompt - 50e-9).abs() < 1e-18);
+        assert!((rates.completion - 100e-9).abs() < 1e-18);
+        assert!((rates.cache_read - 25e-9).abs() < 1e-18);
+    }
+
+    #[test]
+    fn utc_override_parses_hhmm_and_rejects_zero_length_window() {
+        let at = |timestamp: &str| {
+            chrono::DateTime::parse_from_rfc3339(timestamp)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let window = json!({"utc_start": 130, "utc_end": 230});
+        assert!(utc_override_matches(&window, &at("2026-01-01T01:45:00Z")));
+        assert!(!utc_override_matches(&window, &at("2026-01-01T02:45:00Z")));
+        let zero_length = json!({"utc_start": 100, "utc_end": 100});
+        assert!(!utc_override_matches(
+            &zero_length,
+            &at("2026-01-01T01:30:00Z")
+        ));
     }
 }
