@@ -22,13 +22,14 @@ use crate::model::ModelConfig;
 use crate::openai_compatible::{handle_status, stream_openai_compat};
 use crate::openrouter_format;
 use crate::request_log::{start_log, LoggerHandleExt};
-use crate::retry::ProviderRetry;
+use crate::retry::{ProviderRetry, RetryConfig};
 use rmcp::model::Tool;
 
 pub const OPENROUTER_PROVIDER_NAME: &str = "openrouter";
 const OPENROUTER_PARAMETERS_CONFIG_KEY: &str = "OPENROUTER_PARAMETERS";
 pub const OPENROUTER_DEFAULT_MODEL: &str = "anthropic/claude-sonnet-5.5";
 pub const OPENROUTER_DECISION_DEFAULT_MODEL: &str = "typesafe/jev-1.13";
+pub const OPENROUTER_DEFAULT_MAX_RETRIES: usize = 6;
 
 pub const OPENROUTER_KNOWN_MODELS: &[&str] = &[
     OPENROUTER_DEFAULT_MODEL,
@@ -553,6 +554,26 @@ impl DecisionProvider for OpenRouterProvider {
     }
 }
 
+/// A pinned endpoint pool can be rate-limited for longer than the provider-wide
+/// default of three attempts over seven seconds, and the failure surfaces to the
+/// user as "Rate limit exceeded: Provider returned error" with an answer one
+/// retry away. Six attempts over roughly 90 s (2, 4, 8, 16, 30, 30 s) ride out
+/// the short windows; a `retry_after` hint from OpenRouter still wins over the
+/// computed delay. `OPENROUTER_MAX_RETRIES` overrides the attempt count.
+pub fn openrouter_retry_config() -> RetryConfig {
+    let max_retries = std::env::var("OPENROUTER_MAX_RETRIES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(OPENROUTER_DEFAULT_MAX_RETRIES);
+    RetryConfig {
+        max_retries,
+        initial_interval_ms: 2_000,
+        backoff_multiplier: 2.0,
+        max_interval_ms: 30_000,
+        transient_only: true,
+    }
+}
+
 #[async_trait]
 impl Provider for OpenRouterProvider {
     fn get_name(&self) -> &str {
@@ -561,6 +582,10 @@ impl Provider for OpenRouterProvider {
 
     fn skip_canonical_filtering(&self) -> bool {
         true
+    }
+
+    fn retry_config(&self) -> RetryConfig {
+        openrouter_retry_config()
     }
 
     async fn get_context_limit(&self, model: &str, override_limit: Option<usize>) -> usize {
@@ -757,6 +782,25 @@ mod tests {
         assert_eq!(request_params["verbosity"], json!("xhigh"));
     }
 
+    #[test]
+    fn retry_config_rides_out_a_rate_limited_pool() {
+        let _guard = env_lock::lock_env([("OPENROUTER_MAX_RETRIES", None::<&str>)]);
+        let config = openrouter_retry_config();
+        assert!(config.transient_only, "a plain 400 must not be retried");
+        assert!(
+            config.max_interval_ms <= 30_000,
+            "no single retry may sleep longer than half a minute"
+        );
+        assert_eq!(config.max_retries, OPENROUTER_DEFAULT_MAX_RETRIES);
+        assert!(config.max_retries >= 1);
+    }
+
+    #[test]
+    fn retry_config_respects_the_override_environment_variable() {
+        let _guard = env_lock::lock_env([("OPENROUTER_MAX_RETRIES", Some("2"))]);
+        assert_eq!(openrouter_retry_config().max_retries, 2);
+    }
+
     #[tokio::test]
     async fn stream_downgrades_reasoning_disable_on_mandatory_endpoint() {
         use wiremock::matchers::{body_partial_json, method, path};
@@ -810,6 +854,56 @@ mod tests {
             .stream(&config, "system", &[Message::user().with_text("hi")], &[])
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_retries_until_an_endpoint_answers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _guard = env_lock::lock_env([("OPENROUTER_MAX_RETRIES", None::<&str>)]);
+        let server = MockServer::start().await;
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&seen);
+        Mock::given(method("POST"))
+            .and(path("/api/v1/chat/completions"))
+            .respond_with(move |_request: &wiremock::Request| {
+                if counter.fetch_add(1, Ordering::SeqCst) < 2 {
+                    ResponseTemplate::new(400).set_body_json(json!({
+                        "error": { "message": "Provider returned error" }
+                    }))
+                } else {
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string("data: [DONE]\n\n")
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let provider = OpenRouterProvider::new(
+            ApiClient::new_with_tls(
+                server.uri(),
+                crate::api_client::AuthMethod::BearerToken("test-key".to_string()),
+                None,
+            )
+            .unwrap(),
+            None,
+            None,
+        );
+
+        let config = model_config("z-ai/glm-5.2");
+        let _stream = provider
+            .stream(&config, "system", &[Message::user().with_text("hi")], &[])
+            .await
+            .expect("a dead endpoint twice must not fail the request");
+
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            3,
+            "two upstream failures then a success"
+        );
     }
 
     #[tokio::test]

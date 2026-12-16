@@ -273,6 +273,33 @@ fn apply_retry_after(
     }
 }
 
+/// OpenRouter wraps upstream provider failures as `{"error":{"message":"Provider returned error","metadata":{"raw":"..."}}}`
+/// and hides the real reason in `metadata.raw`. Keep a bounded copy in the error message so retry
+/// classification (permanent vs transient) and the user can see what actually went wrong.
+const MAX_ERROR_DETAIL_CHARS: usize = 4096;
+
+fn upstream_error_detail(payload: &Value) -> Option<&str> {
+    payload
+        .get("error")
+        .and_then(|error| error.get("metadata"))
+        .and_then(|metadata| metadata.get("raw"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+}
+
+fn append_upstream_detail(message: String, payload: Option<&Value>) -> String {
+    let Some(detail) = payload.and_then(upstream_error_detail) else {
+        return message;
+    };
+    let detail: String = detail.chars().take(MAX_ERROR_DETAIL_CHARS).collect();
+    if message.contains(&detail) {
+        message
+    } else {
+        format!("{message}: {detail}")
+    }
+}
+
 /// Folds the request id into the message text so every variant carries it without a new field.
 pub fn map_http_error(
     status: StatusCode,
@@ -291,6 +318,7 @@ pub fn map_http_error(
                     .map(String::from)
             })
             .unwrap_or_else(|| payload.as_ref().map(|p| p.to_string()).unwrap_or_default());
+        let message = append_upstream_detail(message, payload.as_ref());
         format!("{message}{}", request_id_message_suffix(request_id))
     };
 
@@ -1044,6 +1072,74 @@ mod tests {
                 "unexpected classification for {case}: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn openrouter_upstream_detail_reaches_the_error_and_blocks_retries() {
+        use oi_kit_provider_types::retry::{should_retry, RetryConfig};
+
+        let payload = json!({
+            "error": {
+                "message": "Provider returned error",
+                "code": 400,
+                "metadata": {
+                    "raw": "messages.3.content.1: `thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.",
+                    "provider_name": "anthropic"
+                }
+            }
+        });
+        let err = map_http_error_to_provider_error(
+            StatusCode::BAD_REQUEST,
+            Some(payload),
+            "http://test/endpoint",
+        );
+        assert!(matches!(err, ProviderError::RequestFailed(_)));
+        let text = err.to_string();
+        assert!(text.contains("Provider returned error"), "got: {text}");
+        assert!(text.contains("cannot be modified"), "got: {text}");
+        assert!(!should_retry(
+            &err,
+            &RetryConfig::default().transient_only()
+        ));
+        assert!(!should_retry(&err, &RetryConfig::default()));
+    }
+
+    #[test]
+    fn wrapped_context_length_is_classified_from_upstream_detail() {
+        let payload = json!({
+            "error": {
+                "message": "Provider returned error",
+                "code": 400,
+                "metadata": {
+                    "raw": "This request exceeds the maximum context length"
+                }
+            }
+        });
+        let err = map_http_error_to_provider_error(
+            StatusCode::BAD_REQUEST,
+            Some(payload),
+            "http://test/endpoint",
+        );
+        assert!(matches!(err, ProviderError::ContextLengthExceeded(_)));
+    }
+
+    #[test]
+    fn upstream_detail_is_bounded() {
+        let raw = "x".repeat(MAX_ERROR_DETAIL_CHARS + 100);
+        let payload = json!({
+            "error": {
+                "message": "Provider returned error",
+                "metadata": { "raw": raw }
+            }
+        });
+        let err = map_http_error_to_provider_error(
+            StatusCode::BAD_REQUEST,
+            Some(payload),
+            "http://test/endpoint",
+        );
+        let text = err.to_string();
+        assert!(!text.contains(&raw), "raw detail must be truncated");
+        assert!(text.contains(&"x".repeat(MAX_ERROR_DETAIL_CHARS)));
     }
 
     #[test]
