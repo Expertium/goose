@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine;
-use image::GenericImageView;
 use rmcp::model::{Annotations, CallToolResult, ContentBlock, TextContent};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -29,7 +28,7 @@ pub struct ImageReadParams {
     pub crop: Option<CropParams>,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct CropParams {
     /// Left edge of the crop rectangle in pixels.
     pub x: u32,
@@ -67,7 +66,8 @@ impl ImageTool {
                     "bytes": loaded.bytes_len,
                     "originalWidth": loaded.original_width,
                     "originalHeight": loaded.original_height,
-                    "crop": params.crop,
+                    "crop": loaded.crop,
+                    "cropNote": loaded.crop_note,
                 }));
                 result
             }
@@ -92,23 +92,30 @@ struct LoadedImage {
     original_width: u32,
     original_height: u32,
     cropped: bool,
+    crop: Option<CropParams>,
+    crop_note: Option<String>,
 }
 
 impl LoadedImage {
     fn summary(&self, source: &str) -> String {
-        let crop_note = if self.cropped {
-            format!(
+        let mut summary = format!(
+            "Loaded image from {source} ({} bytes, {}, {}x{}).",
+            self.bytes_len, self.mime_type, self.width, self.height
+        );
+        if self.cropped {
+            summary.push_str(&format!(
                 " Cropped from {}x{} to {}x{}.",
                 self.original_width, self.original_height, self.width, self.height
-            )
-        } else {
-            String::new()
-        };
-
-        format!(
-            "Loaded image from {source} ({} bytes, {}, {}x{}).{crop_note}",
-            self.bytes_len, self.mime_type, self.width, self.height
-        )
+            ));
+        }
+        if let Some(note) = &self.crop_note {
+            summary.push(' ');
+            summary.push_str(note);
+            if !note.ends_with('.') {
+                summary.push('.');
+            }
+        }
+        summary
     }
 }
 
@@ -123,15 +130,23 @@ async fn load_image(
     let bytes = load_image_bytes(&params.source, working_dir).await?;
     ensure_image_size(bytes.len() as u64)?;
 
-    let format = image::guess_format(&bytes).map_err(|_| {
-        "unsupported image format; read_image only supports png, jpeg, gif, and webp. To read text files, use the shell tool (for example, cat or type).".to_string()
-    })?;
+    let format = image::guess_format(&bytes).map_err(|_| unsupported_format_error(&bytes))?;
     let mime_type = mime_type(format)?;
-    let image = image::load_from_memory_with_format(&bytes, format)
-        .map_err(|error| format!("failed to decode image: {error}"))?;
-    let (original_width, original_height) = image.dimensions();
+    let dimensions_reader = image::io::Reader::with_format(Cursor::new(&bytes), format);
+    let (original_width, original_height) = dimensions_reader
+        .into_dimensions()
+        .map_err(|error| format!("failed to read image dimensions ({format:?}): {error}"))?;
 
-    let Some(crop) = &params.crop else {
+    let applied_crop = match &params.crop {
+        Some(crop) => Some(clamp_crop(crop, original_width, original_height)?),
+        None => None,
+    };
+
+    let image = image::load_from_memory_with_format(&bytes, format).map_err(|error| {
+        format!("failed to decode image ({original_width}x{original_height}, {format:?}): {error}")
+    })?;
+
+    let Some(after_crop) = applied_crop else {
         return Ok(LoadedImage {
             data: base64::prelude::BASE64_STANDARD.encode(&bytes),
             mime_type: mime_type.to_string(),
@@ -141,15 +156,22 @@ async fn load_image(
             original_width,
             original_height,
             cropped: false,
+            crop: None,
+            crop_note: None,
         });
     };
 
-    validate_crop(crop, original_width, original_height)?;
+    let crop = after_crop.crop;
     let cropped = image.crop_imm(crop.x, crop.y, crop.width, crop.height);
     let mut cropped_bytes = Cursor::new(Vec::new());
     cropped
         .write_to(&mut cropped_bytes, image::ImageFormat::Png)
-        .map_err(|error| format!("failed to encode cropped image: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "failed to encode cropped image ({}x{} crop from {original_width}x{original_height}): {error}",
+                crop.width, crop.height
+            )
+        })?;
     let cropped_bytes = cropped_bytes.into_inner();
     ensure_image_size(cropped_bytes.len() as u64)?;
 
@@ -162,6 +184,8 @@ async fn load_image(
         original_width,
         original_height,
         cropped: true,
+        crop: Some(crop),
+        crop_note: after_crop.note,
     })
 }
 
@@ -250,28 +274,76 @@ fn read_bounded(reader: impl Read, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn validate_crop(crop: &CropParams, image_width: u32, image_height: u32) -> Result<(), String> {
+struct AppliedCrop {
+    crop: CropParams,
+    note: Option<String>,
+}
+
+fn clamp_crop(
+    crop: &CropParams,
+    image_width: u32,
+    image_height: u32,
+) -> Result<AppliedCrop, String> {
     if crop.width == 0 || crop.height == 0 {
-        return Err("crop width and height must be greater than zero".to_string());
-    }
-
-    let right = crop
-        .x
-        .checked_add(crop.width)
-        .ok_or_else(|| "crop rectangle is out of bounds".to_string())?;
-    let bottom = crop
-        .y
-        .checked_add(crop.height)
-        .ok_or_else(|| "crop rectangle is out of bounds".to_string())?;
-
-    if right > image_width || bottom > image_height {
         return Err(format!(
-            "crop rectangle {}x{} at {},{} exceeds image bounds {}x{}",
-            crop.width, crop.height, crop.x, crop.y, image_width, image_height
+            "crop width and height must be greater than zero (got {}x{} for image {}x{})",
+            crop.width, crop.height, image_width, image_height
+        ));
+    }
+    if crop.x >= image_width || crop.y >= image_height {
+        return Err(format!(
+            "crop origin ({},{}) is outside image bounds {}x{}",
+            crop.x, crop.y, image_width, image_height
         ));
     }
 
-    Ok(())
+    let available_width = image_width - crop.x;
+    let available_height = image_height - crop.y;
+    let width = crop.width.min(available_width);
+    let height = crop.height.min(available_height);
+    let applied = CropParams {
+        x: crop.x,
+        y: crop.y,
+        width,
+        height,
+    };
+    let note = (width != crop.width || height != crop.height).then(|| {
+        format!(
+            "crop rectangle {}x{} at {},{} exceeded image bounds {}x{} and was clamped to {}x{} at {},{}",
+            crop.width, crop.height, crop.x, crop.y, image_width, image_height, width, height, crop.x, crop.y
+        )
+    });
+    Ok(AppliedCrop {
+        crop: applied,
+        note,
+    })
+}
+
+fn looks_like_text(bytes: &[u8]) -> bool {
+    let sample = &bytes[..bytes.len().min(8192)];
+    if sample.is_empty() || sample.contains(&0) {
+        return false;
+    }
+    let mut control = 0usize;
+    for &byte in sample {
+        let readable = byte == b'\t'
+            || byte == b'\n'
+            || byte == b'\r'
+            || (byte >= 0x20 && byte != 0x7f)
+            || byte >= 0x80;
+        if !readable {
+            control += 1;
+        }
+    }
+    control * 20 < sample.len()
+}
+
+fn unsupported_format_error(bytes: &[u8]) -> String {
+    if looks_like_text(bytes) {
+        "this is a text file, not an image. Use read_file(path, start_line, end_line) to read it. read_image only supports png, jpeg, gif, and webp.".to_string()
+    } else {
+        "unsupported image format; read_image only supports png, jpeg, gif, and webp. The file is not a recognized image header; for text files use read_file.".to_string()
+    }
 }
 
 fn ensure_image_size(len: u64) -> Result<(), String> {
@@ -297,7 +369,7 @@ fn mime_type(format: image::ImageFormat) -> Result<&'static str, String> {
         image::ImageFormat::Gif => Ok("image/gif"),
         image::ImageFormat::WebP => Ok("image/webp"),
         _ => Err(
-            "unsupported image format; read_image only supports png, jpeg, gif, and webp. To read text files, use the shell tool (for example, cat or type).".to_string(),
+            "unsupported image format; read_image only supports png, jpeg, gif, and webp. To read text files, use read_file.".to_string(),
         ),
     }
 }
@@ -363,11 +435,20 @@ mod local_file_tests {
         }
     }
 
+    fn encode_png(width: u32, height: u32) -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(width, height, image::Rgba([255, 0, 0, 255]));
+        let mut cursor = Cursor::new(Vec::new());
+        image
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        cursor.into_inner()
+    }
+
     #[tokio::test]
-    async fn invalid_local_file_keeps_unsupported_format_error() {
+    async fn text_file_is_reported_as_text_not_format_error() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("not-an-image.bin");
-        std::fs::write(&path, b"not an image").unwrap();
+        std::fs::write(&path, b"not an image\nsecond line\n").unwrap();
 
         let error = load_image(
             &ImageReadParams {
@@ -381,7 +462,109 @@ mod local_file_tests {
 
         assert_eq!(
             error,
-            "unsupported image format; read_image only supports png, jpeg, gif, and webp. To read text files, use the shell tool (for example, cat or type)."
+            "this is a text file, not an image. Use read_file(path, start_line, end_line) to read it. read_image only supports png, jpeg, gif, and webp."
+        );
+    }
+
+    #[tokio::test]
+    async fn binary_file_keeps_unsupported_format_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data.bin");
+        std::fs::write(&path, [0u8, 1, 2, 3, 4, 5]).unwrap();
+
+        let error = load_image(
+            &ImageReadParams {
+                source: path.to_string_lossy().into_owned(),
+                crop: None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.starts_with("unsupported image format"), "{error}");
+        assert!(error.contains("read_file"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn crop_is_clamped_to_image_bounds_and_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("four-by-three.png");
+        std::fs::write(&path, encode_png(4, 3)).unwrap();
+
+        let loaded = load_image(
+            &ImageReadParams {
+                source: path.to_string_lossy().into_owned(),
+                crop: Some(CropParams {
+                    x: 2,
+                    y: 1,
+                    width: 10,
+                    height: 10,
+                }),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!((loaded.original_width, loaded.original_height), (4, 3));
+        assert_eq!((loaded.width, loaded.height), (2, 2));
+        let crop = loaded.crop.as_ref().expect("applied crop");
+        assert_eq!((crop.x, crop.y, crop.width, crop.height), (2, 1, 2, 2));
+        let note = loaded.crop_note.as_ref().expect("clamp note");
+        assert!(note.contains("exceeded image bounds 4x3"), "{note}");
+        assert!(note.contains("clamped to 2x2 at 2,1"), "{note}");
+        assert!(loaded
+            .summary("four-by-three.png")
+            .contains("clamped to 2x2"));
+    }
+
+    #[tokio::test]
+    async fn crop_origin_outside_bounds_is_rejected_with_dimensions() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("four-by-three.png");
+        std::fs::write(&path, encode_png(4, 3)).unwrap();
+
+        let error = load_image(
+            &ImageReadParams {
+                source: path.to_string_lossy().into_owned(),
+                crop: Some(CropParams {
+                    x: 5,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                }),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("outside image bounds 4x3"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn decode_error_reports_header_dimensions() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("truncated.png");
+        let png = encode_png(4, 3);
+        let truncated = &png[..png.len().saturating_sub(12)];
+        std::fs::write(&path, truncated).unwrap();
+
+        let error = load_image(
+            &ImageReadParams {
+                source: path.to_string_lossy().into_owned(),
+                crop: None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("4x3"), "{error}");
+        assert!(
+            error.contains("decode") || error.contains("dimensions"),
+            "{error}"
         );
     }
 }

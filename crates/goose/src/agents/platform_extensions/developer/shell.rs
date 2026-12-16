@@ -19,6 +19,7 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::agents::tool_execution::ToolCallNotificationEmitter;
 use crate::subprocess::SubprocessExt;
 
+use super::shell_multiline;
 pub use super::shell_output_streaming::{
     parse_shell_output_notification, ShellOutputNotificationChunk, ShellOutputNotificationParams,
     ShellOutputStream, DEVELOPER_SHELL_OUTPUT_NOTIFICATION_METHOD,
@@ -113,7 +114,7 @@ fn windows_shell() -> String {
 /// pick the right argument style on Windows and to tell the LLM which
 /// dialect to write in the tool description.
 #[cfg(windows)]
-fn shell_basename(shell: &str) -> String {
+pub(super) fn shell_basename(shell: &str) -> String {
     Path::new(shell)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -122,7 +123,7 @@ fn shell_basename(shell: &str) -> String {
 }
 
 #[cfg(not(windows))]
-fn shell_basename(shell: &str) -> String {
+pub(super) fn shell_basename(shell: &str) -> String {
     std::path::Path::new(shell)
         .file_name()
         .and_then(|s| s.to_str())
@@ -140,6 +141,20 @@ pub fn shell_display_name() -> String {
 #[cfg(not(windows))]
 pub fn shell_display_name() -> String {
     shell_basename(&unix_shell())
+}
+
+#[cfg(windows)]
+pub(super) fn configured_shell() -> (String, String) {
+    let shell = windows_shell();
+    let name = shell_basename(&shell);
+    (shell, name)
+}
+
+#[cfg(not(windows))]
+pub(super) fn configured_shell() -> (String, String) {
+    let shell = unix_shell();
+    let name = shell_basename(&shell);
+    (shell, name)
 }
 
 /// The shell tool runs commands with `-c "..."`, and LLMs routinely emit
@@ -277,18 +292,18 @@ impl ShellTool {
             return Self::error_result("Command cannot be empty.", None);
         }
 
-        #[cfg(windows)]
-        if shell_basename(&windows_shell()) == "cmd" && params.command.contains(['\n', '\r']) {
-            return Self::error_result(
-                "cmd.exe silently truncates commands at newlines — only the first line executes, \
-                 with exit code 0. Use `&` to chain commands on one line \
-                 (e.g. `echo a & echo b`), or set GOOSE_SHELL=powershell.",
-                None,
-            );
-        }
+        let shell_name = shell_display_name();
+        let prepared = match shell_multiline::prepare_for_shell(
+            &params.command,
+            self.output_dir.path(),
+            &shell_name,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => return Self::error_result(&error, None),
+        };
 
         let execution = match run_command(
-            &params.command,
+            &prepared.command_line,
             params.timeout_secs,
             working_dir,
             session_id,
@@ -366,6 +381,12 @@ impl ShellTool {
 
         if let Some(code) = execution.exit_code.filter(|c| *c != 0) {
             rendered.push_str(&format!("\n\nCommand exited with code {code}"));
+        }
+
+        if let Some(hint) =
+            shell_multiline::missing_command_hint(&shell_name, &raw_stdout, &raw_stderr)
+        {
+            rendered.push_str(&format!("\n\nHint: {hint}"));
         }
 
         let mut content_blocks = vec![Self::visible_text(rendered)];
@@ -705,8 +726,16 @@ async fn flatpak_shell_command(
 
 const AGENT_ENVIRONMENT: [(&str, &str); 2] = [("AGENT", "goose"), ("GOOSE_TERMINAL", "1")];
 
-fn apply_session_environment(command: &mut tokio::process::Command, session_id: Option<&str>) {
+pub(super) fn apply_session_environment(
+    command: &mut tokio::process::Command,
+    session_id: Option<&str>,
+) {
     command.envs(AGENT_ENVIRONMENT);
+    #[cfg(windows)]
+    {
+        command.env("PYTHONIOENCODING", "utf-8");
+        command.env("PYTHONUTF8", "1");
+    }
     if let Some(session_id) = session_id.filter(|id| !id.is_empty()) {
         command.env("AGENT_SESSION_ID", session_id);
     } else {
@@ -1065,6 +1094,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     fn extract_shell_output(result: &CallToolResult) -> ShellOutput {
         let value = result
             .structured_content
@@ -1721,11 +1751,70 @@ mod tests {
                 Some(true),
                 "expected error for {command:?}"
             );
+            let text = extract_text(&result);
             assert!(
-                extract_text(&result).contains("cmd.exe"),
+                text.contains("cmd.exe"),
                 "error should mention cmd.exe for {command:?}"
             );
+            assert!(text.contains("GOOSE_SHELL=powershell"), "{text}");
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cmd_runs_multiline_python_and_powershell_commands() {
+        if which::which("python").is_ok() {
+            let tool = ShellTool::new().unwrap();
+            let result = tool
+                .shell(ShellParams {
+                    command: "python -c \"print('multi-a')\nprint('multi-b')\"".to_string(),
+                    timeout_secs: None,
+                })
+                .await;
+            assert_eq!(result.is_error, Some(false), "{}", extract_text(&result));
+            let text = extract_text(&result);
+            assert!(text.contains("multi-a"), "{text}");
+            assert!(text.contains("multi-b"), "{text}");
+        }
+
+        let powershell = if which::which("powershell").is_ok() {
+            Some("powershell")
+        } else if which::which("pwsh").is_ok() {
+            Some("pwsh")
+        } else {
+            None
+        };
+        if let Some(shell) = powershell {
+            let tool = ShellTool::new().unwrap();
+            let command =
+                format!("{shell} -NoProfile -Command \"Write-Output 'ps-a'\nWrite-Output 'ps-b'\"");
+            let result = tool
+                .shell(ShellParams {
+                    command,
+                    timeout_secs: None,
+                })
+                .await;
+            assert_eq!(result.is_error, Some(false), "{}", extract_text(&result));
+            let text = extract_text(&result);
+            assert!(text.contains("ps-a"), "{text}");
+            assert!(text.contains("ps-b"), "{text}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cmd_failure_adds_helpful_hint() {
+        let tool = ShellTool::new().unwrap();
+        let result = tool
+            .shell(ShellParams {
+                command: "Select-Object -First 1".to_string(),
+                timeout_secs: None,
+            })
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let text = extract_text(&result);
+        assert!(text.contains("Hint:"), "{text}");
+        assert!(text.contains("PowerShell command"), "{text}");
     }
 
     #[test]

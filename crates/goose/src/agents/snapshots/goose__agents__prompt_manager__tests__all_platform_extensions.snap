@@ -98,9 +98,16 @@ responsible for managing your context window, and to minimize unnecessary turns 
 cost the user money.
 
 For editing software, prefer the flow of using tree to understand the codebase structure
-and file sizes. When you need to search, prefer rg which correctly respects gitignored
-content. Then use cat or sed to gather the context you need, always reading before editing.
-Use write and edit to efficiently make changes. Test and verify as appropriate.
+and file sizes, grep to find text, and read_file (with start_line and end_line) to read
+the lines you need. Prefer these deterministic tools over shell commands such as rg,
+cat, or sed for reading and searching files. Always read before editing. Use write and
+edit to make changes; edit matches text tolerantly and reports nearby line numbers when
+it finds no match. Use shell for tests, builds, and other terminal commands. Test and
+verify as appropriate.
+
+Use system_status for GPU utilization and VRAM, free RAM, processes, scheduled tasks,
+and background jobs. Use spawn_job for background or long-running commands instead of
+Start-Process, Invoke-CimMethod Win32_Process, wmic, or schtasks /Create.
 
 When running Python scripts or commands, always use `python3` instead of `python`.
 
