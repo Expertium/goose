@@ -31,6 +31,7 @@ pub const DEFAULT_MAX_ORDER_ENDPOINTS: usize = 5;
 pub const DEFAULT_MAX_COMPLETION_TOKENS_CAP: u64 = 32_768;
 pub const SESSION_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
 
+static PERSIST_FILE_LOCK: Mutex<()> = Mutex::new(());
 const NEGATIVE_ENDPOINT_TTL_SECS: u64 = 60;
 const USAGE_PERSIST_INTERVAL_SECS: u64 = 1;
 const ALLOWED_QUANTIZATIONS: &[&str] = &["fp4", "mxfp4", "nvfp4", "fp6", "fp8", "mxfp8", "int8"];
@@ -81,7 +82,6 @@ pub struct OpenRouterRoutingConfig {
     pub max_order_endpoints: usize,
     pub quantizations: Vec<String>,
     pub max_completion_tokens_cap: Option<u64>,
-    pub 
 }
 
 impl Default for OpenRouterRoutingConfig {
@@ -101,7 +101,6 @@ impl Default for OpenRouterRoutingConfig {
             fallback_threshold: DEFAULT_FALLBACK_THRESHOLD,
             max_order_endpoints: DEFAULT_MAX_ORDER_ENDPOINTS,
             max_completion_tokens_cap: Some(DEFAULT_MAX_COMPLETION_TOKENS_CAP),
-
             quantizations: ALLOWED_QUANTIZATIONS
                 .iter()
                 .map(|value| value.to_string())
@@ -214,7 +213,6 @@ struct CachedEndpoints {
 pub struct OpenRouterRouting {
     config: OpenRouterRoutingConfig,
     state: Mutex<RoutingState>,
-    persist_lock: Mutex<()>,
     last_usage_persist_at: AtomicU64,
     state_path: Option<PathBuf>,
     endpoints_cache: tokio::sync::Mutex<HashMap<String, CachedEndpoints>>,
@@ -230,7 +228,6 @@ impl OpenRouterRouting {
         Self {
             config,
             state: Mutex::new(state),
-            persist_lock: Mutex::new(()),
             last_usage_persist_at: AtomicU64::new(0),
             state_path,
             endpoints_cache: tokio::sync::Mutex::new(HashMap::new()),
@@ -412,7 +409,7 @@ impl OpenRouterRouting {
         let mut state = self.state.lock().expect("routing state mutex poisoned");
         state.sessions.retain(|candidate, route| {
             candidate == &key
-                ||             now_s.saturating_sub(route.last_request_at) <= SESSION_RETENTION_SECS
+                || now_s.saturating_sub(route.last_request_at) <= SESSION_RETENTION_SECS
         });
 
         let prompt_tokens = state
@@ -572,7 +569,9 @@ impl OpenRouterRouting {
             home_endpoint.max_completion_tokens,
             self.config.max_completion_tokens_cap,
         ) {
-            (Some(endpoint_max), cap) => Some(cap.map_or(endpoint_max, |cap| endpoint_max.min(cap))),
+            (Some(endpoint_max), cap) => {
+                Some(cap.map_or(endpoint_max, |cap| endpoint_max.min(cap)))
+            }
             (None, _) => None,
         };
         Some(ProviderRoutingDecision {
@@ -685,8 +684,7 @@ impl OpenRouterRouting {
         let Some(path) = &self.state_path else {
             return;
         };
-        let _persist_guard = self
-            .persist_lock
+        let _persist_guard = PERSIST_FILE_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut snapshot = {
@@ -700,7 +698,7 @@ impl OpenRouterRouting {
                 snapshot
                     .sessions
                     .get(key)
-                    .map_or(true, |local| route.last_request_at > local.last_request_at)
+                    .is_none_or(|local| route.last_request_at > local.last_request_at)
             });
             snapshot.sessions.extend(disk.sessions);
         }
@@ -741,7 +739,6 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::Arc;
 
     fn endpoint(
         tag: &str,
@@ -798,34 +795,6 @@ mod tests {
                 )
                 .is_none());
         }
-    }
-
-    #[test]
-    fn concurrent_state_updates_persist_valid_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("routing").join("state.json");
-        let routing = Arc::new(OpenRouterRouting::new(
-            OpenRouterRoutingConfig::default(),
-            Some(path.clone()),
-        ));
-        let handles: Vec<_> = (0..4)
-            .map(|worker| {
-                let routing = Arc::clone(&routing);
-                std::thread::spawn(move || {
-                    let usage = ProviderUsage::new("m".to_string(), Default::default());
-                    for _ in 0..10 {
-                        routing.record_usage(&format!("s{worker}"), "m", &usage);
-                    }
-                })
-            })
-            .collect();
-        for handle in handles {
-            handle.join().unwrap();
-        }
-        routing.persist();
-        let persisted: Value =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert_eq!(persisted["sessions"].as_object().unwrap().len(), 4);
     }
 
     #[test]
@@ -898,16 +867,16 @@ mod tests {
     }
 
     #[test]
-    fn independent_instances_merge_persisted_sessions() {
+    fn concurrent_independent_instances_merge_persisted_sessions() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("routing").join("state.json");
-        let first =
-            OpenRouterRouting::new(OpenRouterRoutingConfig::default(), Some(path.clone()));
-        let second =
-            OpenRouterRouting::new(OpenRouterRoutingConfig::default(), Some(path.clone()));
+        let path = dir.path().join("state.json");
+        let first = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), Some(path.clone()));
+        let second = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), Some(path.clone()));
         let usage = ProviderUsage::new("m".to_string(), Default::default());
-        first.record_usage("s1", "m", &usage);
-        second.record_usage("s2", "m", &usage);
+        std::thread::scope(|scope| {
+            scope.spawn(|| first.record_usage("s1", "m", &usage));
+            scope.spawn(|| second.record_usage("s2", "m", &usage));
+        });
         let persisted: Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(persisted["sessions"].as_object().unwrap().len(), 2);

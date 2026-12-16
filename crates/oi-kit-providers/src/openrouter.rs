@@ -751,10 +751,8 @@ impl Provider for OpenRouterProvider {
         };
         let response = response.inspect_err(|error| {
             let _ = log.error(error);
-            if is_routing_provider_failure(error) {
-                if let Some(routing) = &self.routing {
-                    routing.record_failure(&session_id, &model_config.model_name);
-                }
+            if let (true, Some(routing)) = (is_routing_provider_failure(error), &self.routing) {
+                routing.record_failure(&session_id, &model_config.model_name);
             }
         })?;
 
@@ -766,7 +764,9 @@ impl Provider for OpenRouterProvider {
                 let session_id = session_id.clone();
                 return Ok(Box::pin(futures::StreamExt::map(stream, move |item| {
                     match &item {
-                        Ok((_, Some(usage))) => routing.record_usage(&session_id, &model_name, usage),
+                        Ok((_, Some(usage))) => {
+                            routing.record_usage(&session_id, &model_name, usage)
+                        }
                         Err(error) if is_routing_provider_failure(error) => {
                             routing.record_failure(&session_id, &model_name);
                         }
@@ -784,6 +784,19 @@ impl Provider for OpenRouterProvider {
 mod tests {
     use super::*;
     use crate::base::ProviderDescriptor;
+
+    #[test]
+    fn routing_failure_classification_ignores_client_request_errors() {
+        assert!(is_routing_provider_failure(&ProviderError::ServerError(
+            "upstream".into()
+        )));
+        assert!(is_routing_provider_failure(&ProviderError::RequestFailed(
+            "Provider returned error".into()
+        )));
+        assert!(!is_routing_provider_failure(&ProviderError::RequestFailed(
+            "invalid request".into()
+        )));
+    }
 
     fn model_config(model_name: &str) -> ModelConfig {
         ModelConfig {
