@@ -9,7 +9,7 @@ pub use resolver::{
 use super::base::{ConfigKey, ModelInfo, Provider, ProviderType};
 use super::canonical::{
     map_provider_name, map_to_canonical_model, maybe_get_canonical_model_with_variant_fallback,
-    CanonicalModelRegistry,
+    snapshot_suffix, CanonicalModelRegistry,
 };
 use crate::config::declarative_providers::{DeclarativeProviderConfig, ProviderEngine};
 use crate::config::Config;
@@ -1080,16 +1080,22 @@ fn enrich_model_ids_with_canonical(
     }
 
     let mut models: Vec<InventoryModel> = Vec::new();
-    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
 
     for id in model_ids {
         let model = enriched_model(provider_family, id, None);
+        // A dated snapshot resolves to its base model's canonical row, so it would
+        // otherwise borrow the base model's display name and be dropped as a duplicate.
+        // It is a separate catalogue entry with its own price and behaviour, so the
+        // snapshot suffix is part of the identity here; only ids that differ by spelling
+        // alone share a row.
         let dedup_key = if is_databricks_v2_model_service(provider_family, id) {
-            id
+            (id.clone(), String::new())
         } else {
-            &model.name
+            (model.name.clone(), snapshot_suffix(id).to_string())
         };
-        if !seen_keys.insert(dedup_key.clone()) {
+        if !seen_keys.insert(dedup_key) {
             continue;
         }
         models.push(model);
@@ -1099,10 +1105,13 @@ fn enrich_model_ids_with_canonical(
     // Re-scan: if a later model_id with "goose-" prefix maps to the same display name,
     // swap it in.
     if matches!(provider_family, "databricks" | "databricks_v2") {
-        let mut name_to_idx: HashMap<String, usize> = HashMap::new();
+        let mut name_to_idx: HashMap<(String, String), usize> = HashMap::new();
         for (idx, model) in models.iter().enumerate() {
             if !is_databricks_v2_model_service(provider_family, &model.id) {
-                name_to_idx.insert(model.name.clone(), idx);
+                name_to_idx.insert(
+                    (model.name.clone(), snapshot_suffix(&model.id).to_string()),
+                    idx,
+                );
             }
         }
         for id in model_ids {
@@ -1110,7 +1119,11 @@ fn enrich_model_ids_with_canonical(
                 continue;
             }
             let candidate = enriched_model(provider_family, id, None);
-            if let Some(&idx) = name_to_idx.get(&candidate.name) {
+            let key = (
+                candidate.name.clone(),
+                snapshot_suffix(&candidate.id).to_string(),
+            );
+            if let Some(&idx) = name_to_idx.get(&key) {
                 if !models[idx].id.starts_with("goose-") {
                     models[idx].id = candidate.id;
                 }
@@ -1263,6 +1276,36 @@ pub async fn create_tables(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn openrouter_inventory_keeps_dated_snapshots() {
+        let ids = vec![
+            "openai/gpt-4o".to_string(),
+            "openai/gpt-4o-2024-11-20".to_string(),
+            "openai/gpt-4o-2024-11-20:batch".to_string(),
+        ];
+        let models = enrich_model_ids_with_canonical("openrouter", &ids);
+
+        assert_eq!(
+            models.iter().map(|model| &model.id).collect::<Vec<_>>(),
+            ids.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(models[1].name, models[0].name);
+        assert_eq!(models[1].family, models[0].family);
+        assert_eq!(models[1].context_limit, models[0].context_limit);
+    }
+
+    #[test]
+    fn openrouter_inventory_still_merges_spelling_duplicates() {
+        let ids = vec![
+            "anthropic/claude-sonnet-4.5".to_string(),
+            "anthropic/claude-sonnet-4-5".to_string(),
+        ];
+        let models = enrich_model_ids_with_canonical("openrouter", &ids);
+
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "anthropic/claude-sonnet-4.5");
+    }
+
     fn test_identity(provider_id: &str, inventory_key: &str) -> InventoryIdentity {
         InventoryIdentity {
             provider_id: provider_id.to_string(),
@@ -1412,6 +1455,24 @@ mod tests {
         assert!(
             !models.iter().any(|model| model.id == "databricks-gpt-5-5"),
             "expected databricks-gpt-5-5 to be replaced by goose-gpt-5-5, got {models:?}"
+        );
+    }
+
+    #[test]
+    fn databricks_v2_goose_swap_preserves_dated_snapshot() {
+        let model_ids = [
+            "goose-gpt-5-5".to_string(),
+            "databricks-gpt-5-5-20250101".to_string(),
+        ];
+        let models = enrich_model_ids_with_canonical("databricks_v2", &model_ids);
+        let ids = models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>();
+        assert!(ids.contains(&"goose-gpt-5-5"), "got {ids:?}");
+        assert!(
+            ids.contains(&"databricks-gpt-5-5-20250101"),
+            "dated snapshot must not be dropped, got {ids:?}"
         );
     }
 

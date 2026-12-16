@@ -366,9 +366,53 @@ pub fn strip_version_suffix(model: &str) -> String {
     result
 }
 
+/// The trailing version or snapshot marker that [`strip_version_suffix`] removes from
+/// `model`, or an empty string when it removes nothing.
+///
+/// The marker tells two catalogue entries apart when both resolve to the same canonical
+/// model: `openai/gpt-4o-2024-05-13` carries `-2024-05-13`, while the version
+/// normalization `strip_version_suffix` also performs (`-4-5` becomes `-4.5`) is a
+/// spelling difference and is not reported here. Every stripped pattern is anchored at
+/// the end of the string and only removes characters, so the result is always a suffix
+/// of `model`.
+pub fn snapshot_suffix(model: &str) -> &str {
+    let mut end = model.len();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for pattern in STRIP_PATTERNS.iter() {
+            if let Some(prefix) = model.get(..end) {
+                if let Some(found) = pattern.find(prefix) {
+                    if found.end() == end {
+                        end = found.start();
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    model.get(end..).unwrap_or("")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_snapshot_suffix() {
+        assert_eq!(snapshot_suffix("deepseek/deepseek-v4.1-flash"), "");
+        assert_eq!(
+            snapshot_suffix("deepseek/deepseek-v4.1-flash-1017"),
+            "-1017"
+        );
+        assert_eq!(snapshot_suffix("openai/gpt-4o-2024-05-13"), "-2024-05-13");
+        assert_eq!(snapshot_suffix("mistralai/mistral-large-2407"), "-2407");
+        assert_eq!(snapshot_suffix("z-ai/glm-5.4@20240101"), "@20240101");
+        assert_eq!(snapshot_suffix("~openai/gpt-terra-latest"), "-latest");
+        assert_eq!(snapshot_suffix("anthropic/claude-3-5-bedrock"), "-bedrock");
+        // A differently written version is a spelling difference, not a snapshot.
+        assert_eq!(snapshot_suffix("anthropic/claude-sonnet-4-5"), "");
+    }
 
     #[test]
     fn test_map_to_canonical_model() {
