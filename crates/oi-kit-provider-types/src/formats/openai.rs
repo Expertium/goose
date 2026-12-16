@@ -182,6 +182,14 @@ where
     Ok(value.filter(|reason| !reason.is_empty()))
 }
 
+fn string_or_none<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| value.as_str().map(str::to_string)))
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 struct StreamingChunk {
     choices: Vec<StreamingChoice>,
@@ -189,7 +197,7 @@ struct StreamingChunk {
     id: Option<String>,
     usage: Option<Value>,
     model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string_or_none")]
     provider: Option<String>,
 }
 
@@ -4258,6 +4266,23 @@ data: [DONE]
                 .and_then(|provider| provider.as_str()),
             Some("OpenInference")
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_streaming_chunk_ignores_non_string_provider() -> anyhow::Result<()> {
+        let chunk = parse_streaming_chunk(
+            r#"{"choices":[{"index":0,"delta":{"content":"hi"}}],"provider":{"name":42}}"#,
+        )?
+        .unwrap();
+        assert_eq!(chunk.provider, None);
+
+        let chunk = parse_streaming_chunk(
+            r#"{"choices":[{"index":0,"delta":{"content":"hi"}}],"provider":7}"#,
+        )?
+        .unwrap();
+        assert_eq!(chunk.provider, None);
 
         Ok(())
     }
