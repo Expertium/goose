@@ -136,6 +136,15 @@ impl ToolInspectionManager {
         }
     }
 
+    pub fn permission_action_for_tool(
+        &self,
+        tool_name: &str,
+        goose_mode: GooseMode,
+    ) -> Option<InspectionAction> {
+        self.get_permission_inspector()
+            .map(|inspector| inspector.action_for_tool(tool_name, goose_mode))
+    }
+
     pub async fn update_permission_manager(
         &self,
         tool_name: &str,

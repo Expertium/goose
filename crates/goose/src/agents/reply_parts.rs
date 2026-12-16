@@ -2,6 +2,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use oi_kit_providers::errors::ProviderError;
 use regex::Regex;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_stream::try_stream;
@@ -203,26 +204,139 @@ fn is_mergeable_assistant_chunk(message: &Message) -> bool {
         })
 }
 
+/// Unprefixed platform tools hidden from the direct tool list in code mode.
+/// They stay in the tool snapshot, are listed by `list_functions`, and remain
+/// callable through `tools.call` in `execute_javascript`.
+#[cfg(feature = "code-mode")]
+pub(crate) const CODE_MODE_DEFAULT_HIDDEN_TOOLS: &[&str] =
+    &["analyze", "load", "tree", "system_status", "spawn_job"];
+
+/// Tools that must stay directly advertised in code mode even if a hidden-tools
+/// setting names them: the code-mode entry points, skills, image reading (image
+/// content cannot pass through `tools.call`), and delegation (excluded from the
+/// code-mode catalog).
+#[cfg(feature = "code-mode")]
+const CODE_MODE_ALWAYS_DIRECT_TOOLS: &[&str] = &[
+    "execute_javascript",
+    "list_functions",
+    "get_function_details",
+    "load_skill",
+    "read_image",
+    "delegate",
+];
+
+#[cfg(feature = "code-mode")]
+const CODE_MODE_HIDDEN_TOOLS_CONFIG: &str = "GOOSE_CODE_MODE_HIDDEN_TOOLS";
+
+#[cfg(feature = "code-mode")]
+fn parse_code_mode_hidden_tools(value: &str) -> HashSet<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "none" | "off" | "false" | "0" | "disable" | "disabled"
+        )
+    {
+        return HashSet::new();
+    }
+    trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(feature = "code-mode")]
+fn default_code_mode_hidden_tools() -> HashSet<String> {
+    CODE_MODE_DEFAULT_HIDDEN_TOOLS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+#[cfg(feature = "code-mode")]
+fn parse_code_mode_hidden_tools_value(value: &Value) -> HashSet<String> {
+    match value {
+        Value::String(value) => parse_code_mode_hidden_tools(value),
+        Value::Bool(false) => HashSet::new(),
+        Value::Number(number) if number.as_f64() == Some(0.0) => HashSet::new(),
+        _ => default_code_mode_hidden_tools(),
+    }
+}
+
+#[cfg(feature = "code-mode")]
+fn code_mode_hidden_tools_from_config(config: &Config) -> HashSet<String> {
+    match config.get_param::<Value>(CODE_MODE_HIDDEN_TOOLS_CONFIG) {
+        Ok(value) => parse_code_mode_hidden_tools_value(&value),
+        Err(_) => default_code_mode_hidden_tools(),
+    }
+}
+
+#[cfg(feature = "code-mode")]
+fn code_mode_hidden_tools() -> HashSet<String> {
+    code_mode_hidden_tools_from_config(Config::global())
+}
+
+#[cfg(feature = "code-mode")]
+fn code_mode_keeps_tool_direct(tool: &Tool, hidden: &HashSet<String>) -> bool {
+    CODE_MODE_ALWAYS_DIRECT_TOOLS.contains(&tool.name.as_ref())
+        || !hidden.contains(tool.name.as_ref())
+}
+
 pub(crate) fn prepare_inference_tools(
+    tools: Vec<Tool>,
+    code_execution_active: bool,
+    goose_mode: crate::config::GooseMode,
+    tool_inspection_manager: &crate::tool_inspection::ToolInspectionManager,
+) -> Vec<Tool> {
+    #[cfg(feature = "code-mode")]
+    let hidden = if code_execution_active {
+        let mut hidden = code_mode_hidden_tools();
+        hidden.retain(|name| {
+            !matches!(
+                tool_inspection_manager.permission_action_for_tool(name, goose_mode),
+                Some(crate::tool_inspection::InspectionAction::RequireApproval(_))
+            )
+        });
+        hidden
+    } else {
+        HashSet::new()
+    };
+    #[cfg(not(feature = "code-mode"))]
+    let hidden = {
+        let _ = (code_execution_active, goose_mode, tool_inspection_manager);
+        HashSet::new()
+    };
+    prepare_inference_tools_with_hidden(tools, code_execution_active, &hidden)
+}
+
+fn prepare_inference_tools_with_hidden(
     mut tools: Vec<Tool>,
     code_execution_active: bool,
+    hidden: &HashSet<String>,
 ) -> Vec<Tool> {
     #[cfg(feature = "code-mode")]
     if code_execution_active {
         tools.retain(|tool| {
             let owner = crate::agents::extension_manager::get_tool_owner(tool);
-            (owner.is_none()
+            let owner_name = owner.as_deref();
+            let unprefixed_platform = owner_name.is_some_and(|owner| {
+                crate::agents::platform_extensions::is_unprefixed_extension(owner)
+            });
+            if unprefixed_platform && !code_mode_keeps_tool_direct(tool, hidden) {
+                return false;
+            }
+            (owner_name.is_none()
                 && (tool.name == oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME
                     || tool.name == oi_kit_agent::skills::LOAD_SKILL_TOOL_NAME))
-                || owner.is_some_and(|owner| {
-                    crate::agents::platform_extensions::is_unprefixed_extension(&owner)
-                })
+                || unprefixed_platform
                 || crate::agents::extension_manager::get_tool_resource_uri(tool).is_some()
         });
     }
 
     #[cfg(not(feature = "code-mode"))]
-    let _ = code_execution_active;
+    let _ = (code_execution_active, hidden);
 
     // Filter out tools not visible to the model per MCP Apps visibility spec.
     // Tools with `_meta.ui.visibility` that doesn't include "model" are app-only.
@@ -1482,6 +1596,7 @@ mod tests {
         let hidden = make_tool_with_meta(Some(
             serde_json::json!({"goose_extension": "developer", "ui": {"visibility": ["app"]}}),
         ));
+        let inspection_manager = crate::tool_inspection::ToolInspectionManager::new();
         let filtered = prepare_inference_tools(
             vec![
                 ordinary,
@@ -1492,12 +1607,161 @@ mod tests {
                 extension_final_output,
             ],
             true,
+            crate::config::GooseMode::Auto,
+            &inspection_manager,
         );
         let names = filtered
             .iter()
             .map(|tool| tool.name.as_ref())
             .collect::<Vec<_>>();
         assert_eq!(names, [FINAL_OUTPUT_TOOL_NAME, "resource__view", "shell"]);
+    }
+
+    #[cfg(feature = "code-mode")]
+    #[test]
+    fn code_mode_hides_configured_unprefixed_tools_but_keeps_essential_ones() {
+        fn owned(name: &str, owner: &str) -> Tool {
+            let mut tool = make_tool_with_meta(Some(serde_json::json!({"goose_extension": owner})));
+            tool.name = name.to_string().into();
+            tool
+        }
+        fn unowned(name: &str) -> Tool {
+            let mut tool = make_tool_with_meta(None);
+            tool.name = name.to_string().into();
+            tool
+        }
+        let mut resource = make_tool_with_meta(Some(
+            serde_json::json!({"ui": {"resourceUri": "ui://example"}}),
+        ));
+        resource.name = "resource__view".into();
+
+        let hidden: HashSet<String> = [
+            "analyze",
+            "load",
+            "tree",
+            "system_status",
+            "spawn_job",
+            "read_image",
+            "delegate",
+            "execute_javascript",
+            "list_functions",
+            "get_function_details",
+            "load_skill",
+            "final_output",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let filtered = prepare_inference_tools_with_hidden(
+            vec![
+                owned("read_file", "developer"),
+                owned("shell", "developer"),
+                owned("system_status", "developer"),
+                owned("spawn_job", "developer"),
+                owned("tree", "developer"),
+                owned("read_image", "developer"),
+                owned("analyze", "analyze"),
+                owned("load", "summon"),
+                owned("delegate", "summon"),
+                owned("execute_javascript", "code_execution"),
+                owned("list_functions", "code_execution"),
+                owned("get_function_details", "code_execution"),
+                unowned("load_skill"),
+                unowned(oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME),
+                resource,
+                make_tool_with_meta(None),
+            ],
+            true,
+            &hidden,
+        );
+        let names = filtered
+            .iter()
+            .map(|tool| tool.name.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "delegate",
+                "execute_javascript",
+                "final_output",
+                "get_function_details",
+                "list_functions",
+                "load_skill",
+                "read_file",
+                "read_image",
+                "resource__view",
+                "shell",
+            ]
+        );
+    }
+
+    #[cfg(feature = "code-mode")]
+    #[test]
+    fn code_mode_hidden_tools_setting_parses_and_defaults_are_safe() {
+        let parsed = parse_code_mode_hidden_tools(" analyze, tree ,, system_status ");
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed.contains("analyze"));
+        assert!(parsed.contains("tree"));
+        assert!(parsed.contains("system_status"));
+        for value in ["", "none", "off", "false", "0", "disable", "disabled"] {
+            assert!(parse_code_mode_hidden_tools(value).is_empty(), "{value}");
+        }
+        for name in CODE_MODE_DEFAULT_HIDDEN_TOOLS {
+            assert!(
+                !CODE_MODE_ALWAYS_DIRECT_TOOLS.contains(name),
+                "default hidden tool {name} must not be direct-only"
+            );
+        }
+        for required in [
+            "execute_javascript",
+            "list_functions",
+            "get_function_details",
+            "load_skill",
+            "read_image",
+            "delegate",
+        ] {
+            assert!(CODE_MODE_ALWAYS_DIRECT_TOOLS.contains(&required));
+        }
+    }
+
+    #[cfg(feature = "code-mode")]
+    #[test]
+    fn code_mode_hidden_tools_scalar_config_values_are_normalized() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.yaml");
+        let _guard = env_lock::lock_env([("GOOSE_CODE_MODE_HIDDEN_TOOLS", None::<&str>)]);
+        let parse = |yaml: &str| {
+            std::fs::write(&config_path, yaml).unwrap();
+            let config = Config::new(&config_path, "test").unwrap();
+            code_mode_hidden_tools_from_config(&config)
+        };
+
+        assert!(parse("GOOSE_CODE_MODE_HIDDEN_TOOLS: false\n").is_empty());
+        assert!(parse("GOOSE_CODE_MODE_HIDDEN_TOOLS: 0\n").is_empty());
+        assert_eq!(
+            parse("GOOSE_CODE_MODE_HIDDEN_TOOLS: true\n"),
+            default_code_mode_hidden_tools()
+        );
+        let hidden = parse("GOOSE_CODE_MODE_HIDDEN_TOOLS: analyze, tree\n");
+        assert_eq!(hidden.len(), 2);
+        assert!(hidden.contains("analyze"));
+        assert!(hidden.contains("tree"));
+    }
+
+    #[cfg(feature = "code-mode")]
+    #[test]
+    fn code_mode_hidden_tools_env_scalars_disable_hiding() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.yaml");
+        std::fs::write(&config_path, "").unwrap();
+        for value in ["false", "0"] {
+            let _guard = env_lock::lock_env([("GOOSE_CODE_MODE_HIDDEN_TOOLS", Some(value))]);
+            let config = Config::new(&config_path, "test").unwrap();
+            assert!(
+                code_mode_hidden_tools_from_config(&config).is_empty(),
+                "{value}"
+            );
+        }
     }
 }
 
