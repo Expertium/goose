@@ -1,8 +1,10 @@
+use crate::openrouter_state_store::{read_private_file, write_private_atomic};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,7 +29,10 @@ pub const DEFAULT_DEGRADED_SECS: u64 = 600;
 pub const DEFAULT_FALLBACK_THRESHOLD: u32 = 2;
 pub const DEFAULT_MAX_ORDER_ENDPOINTS: usize = 5;
 pub const DEFAULT_MAX_COMPLETION_TOKENS_CAP: u64 = 32_768;
+pub const DEFAULT_SESSION_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
 
+const NEGATIVE_ENDPOINT_TTL_SECS: u64 = 60;
+const USAGE_PERSIST_INTERVAL_SECS: u64 = 1;
 const ALLOWED_QUANTIZATIONS: &[&str] = &["fp4", "mxfp4", "nvfp4", "fp6", "fp8", "mxfp8", "int8"];
 
 pub fn routing_enabled_from_env() -> bool {
@@ -76,6 +81,7 @@ pub struct OpenRouterRoutingConfig {
     pub max_order_endpoints: usize,
     pub quantizations: Vec<String>,
     pub max_completion_tokens_cap: Option<u64>,
+    pub session_retention_secs: u64,
 }
 
 impl Default for OpenRouterRoutingConfig {
@@ -95,6 +101,7 @@ impl Default for OpenRouterRoutingConfig {
             fallback_threshold: DEFAULT_FALLBACK_THRESHOLD,
             max_order_endpoints: DEFAULT_MAX_ORDER_ENDPOINTS,
             max_completion_tokens_cap: Some(DEFAULT_MAX_COMPLETION_TOKENS_CAP),
+            session_retention_secs: DEFAULT_SESSION_RETENTION_SECS,
             quantizations: ALLOWED_QUANTIZATIONS
                 .iter()
                 .map(|value| value.to_string())
@@ -147,6 +154,10 @@ impl OpenRouterRoutingConfig {
             config.max_order_endpoints,
         )
         .max(1);
+        config.session_retention_secs = env_u64(
+            "OPENROUTER_ROUTING_SESSION_RETENTION_SECS",
+            config.session_retention_secs,
+        );
         let configured_cap = env_u64(
             "OPENROUTER_ROUTING_MAX_COMPLETION_TOKENS",
             DEFAULT_MAX_COMPLETION_TOKENS_CAP,
@@ -201,11 +212,14 @@ struct RoutingState {
 struct CachedEndpoints {
     fetched_at: u64,
     endpoints: Vec<EndpointOption>,
+    failed: bool,
 }
 
 pub struct OpenRouterRouting {
     config: OpenRouterRoutingConfig,
     state: Mutex<RoutingState>,
+    persist_lock: Mutex<()>,
+    last_usage_persist_at: AtomicU64,
     state_path: Option<PathBuf>,
     endpoints_cache: tokio::sync::Mutex<HashMap<String, CachedEndpoints>>,
 }
@@ -213,13 +227,15 @@ pub struct OpenRouterRouting {
 impl OpenRouterRouting {
     pub fn new(config: OpenRouterRoutingConfig, state_path: Option<PathBuf>) -> Self {
         let state = state_path
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
+            .as_deref()
+            .and_then(read_private_file)
             .and_then(|text| serde_json::from_str::<RoutingState>(&text).ok())
             .unwrap_or_default();
         Self {
             config,
             state: Mutex::new(state),
+            persist_lock: Mutex::new(()),
+            last_usage_persist_at: AtomicU64::new(0),
             state_path,
             endpoints_cache: tokio::sync::Mutex::new(HashMap::new()),
         }
@@ -236,7 +252,11 @@ impl OpenRouterRouting {
         session_id: &str,
         existing_provider: Option<&Value>,
     ) -> Option<ProviderRoutingDecision> {
-        if session_id.is_empty() || model_name.is_empty() || model_name.ends_with(":free") {
+        if session_id.is_empty()
+            || model_name.is_empty()
+            || model_name.ends_with(":free")
+            || has_explicit_provider_constraints(existing_provider)
+        {
             return None;
         }
 
@@ -247,16 +267,29 @@ impl OpenRouterRouting {
         .await
         {
             Ok(Ok(endpoints)) if !endpoints.is_empty() => endpoints,
+            Ok(Ok(_)) => return None,
             _ => {
-                let cached = self
-                    .endpoints_cache
-                    .lock()
-                    .await
-                    .get(model_name)
-                    .map(|cached| cached.endpoints.clone());
-                match cached {
-                    Some(endpoints) if !endpoints.is_empty() => endpoints,
-                    _ => return None,
+                let now = now_secs();
+                let mut cache = self.endpoints_cache.lock().await;
+                match cache.get(model_name).cloned() {
+                    Some(mut cached) if !cached.endpoints.is_empty() => {
+                        cached.fetched_at = now;
+                        cached.failed = true;
+                        let endpoints = cached.endpoints.clone();
+                        cache.insert(model_name.to_string(), cached);
+                        endpoints
+                    }
+                    _ => {
+                        cache.insert(
+                            model_name.to_string(),
+                            CachedEndpoints {
+                                fetched_at: now,
+                                endpoints: Vec::new(),
+                                failed: true,
+                            },
+                        );
+                        return None;
+                    }
                 }
             }
         };
@@ -278,7 +311,12 @@ impl OpenRouterRouting {
         let now = now_secs();
         let cached = self.endpoints_cache.lock().await.get(model_name).cloned();
         if let Some(cached) = &cached {
-            if now.saturating_sub(cached.fetched_at) < self.config.price_ttl_secs {
+            let ttl = if cached.failed {
+                self.config.price_ttl_secs.min(NEGATIVE_ENDPOINT_TTL_SECS)
+            } else {
+                self.config.price_ttl_secs
+            };
+            if now.saturating_sub(cached.fetched_at) < ttl {
                 return Ok(cached.endpoints.clone());
             }
         }
@@ -301,14 +339,30 @@ impl OpenRouterRouting {
                 CachedEndpoints {
                     fetched_at: now,
                     endpoints: endpoints.clone(),
+                    failed: false,
                 },
             );
             return Ok(endpoints);
         }
 
-        if let Some(cached) = cached {
-            return Ok(cached.endpoints);
+        if let Some(mut cached) = cached {
+            cached.fetched_at = now;
+            cached.failed = true;
+            let endpoints = cached.endpoints.clone();
+            self.endpoints_cache
+                .lock()
+                .await
+                .insert(model_name.to_string(), cached);
+            return Ok(endpoints);
         }
+        self.endpoints_cache.lock().await.insert(
+            model_name.to_string(),
+            CachedEndpoints {
+                fetched_at: now,
+                endpoints: Vec::new(),
+                failed: true,
+            },
+        );
         Ok(Vec::new())
     }
 
@@ -354,9 +408,16 @@ impl OpenRouterRouting {
         existing_provider: Option<&Value>,
         now: chrono::DateTime<Utc>,
     ) -> Option<ProviderRoutingDecision> {
+        if has_explicit_provider_constraints(existing_provider) {
+            return None;
+        }
         let now_s = now.timestamp().max(0) as u64;
         let key = route_key(session_id, model_name);
         let mut state = self.state.lock().expect("routing state mutex poisoned");
+        state.sessions.retain(|candidate, route| {
+            candidate == &key
+                || now_s.saturating_sub(route.last_request_at) <= self.config.session_retention_secs
+        });
 
         let prompt_tokens = state
             .sessions
@@ -501,11 +562,7 @@ impl OpenRouterRouting {
         drop(state);
         self.persist();
 
-        let mut block = existing_provider
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_else(Map::new);
-        block.remove("only");
+        let mut block = Map::new();
         block.insert("order".to_string(), json!(ordered_tags));
         block.insert("sort".to_string(), json!("price"));
         block.insert("allow_fallbacks".to_string(), json!(true));
@@ -514,8 +571,6 @@ impl OpenRouterRouting {
                 "quantizations".to_string(),
                 json!(self.config.quantizations),
             );
-        } else {
-            block.remove("quantizations");
         }
         let max_completion_tokens = match (
             home_endpoint.max_completion_tokens,
@@ -590,7 +645,7 @@ impl OpenRouterRouting {
             });
         }
         drop(state);
-        self.persist();
+        self.persist_throttled();
     }
 
     pub fn record_failure(&self, session_id: &str, model_name: &str) {
@@ -622,10 +677,24 @@ impl OpenRouterRouting {
         route.last_switch_at = now_s;
     }
 
+    fn persist_throttled(&self) {
+        let now = now_secs();
+        let last = self.last_usage_persist_at.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < USAGE_PERSIST_INTERVAL_SECS {
+            return;
+        }
+        self.persist();
+        self.last_usage_persist_at.store(now, Ordering::Relaxed);
+    }
+
     fn persist(&self) {
         let Some(path) = &self.state_path else {
             return;
         };
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let snapshot = {
             let state = self.state.lock().expect("routing state mutex poisoned");
             state.clone()
@@ -634,14 +703,15 @@ impl OpenRouterRouting {
             return;
         };
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::remove_file(path);
-            let _ = std::fs::rename(&tmp, path);
+            let _ = write_private_atomic(parent, path, &bytes);
         }
     }
+}
+
+fn has_explicit_provider_constraints(existing_provider: Option<&Value>) -> bool {
+    existing_provider
+        .and_then(Value::as_object)
+        .is_some_and(|block| !block.is_empty())
 }
 
 fn route_key(session_id: &str, model_name: &str) -> String {
@@ -668,6 +738,7 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::Arc;
 
     fn endpoint(
         tag: &str,
@@ -707,24 +778,51 @@ mod tests {
         ];
         let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
         let block = routing
-            .decide_provider_block(
-                "session",
-                "model",
-                &endpoints,
-                Some(&json!({"only": ["stale/fp8"]})),
-                fixed_time(),
-            )
+            .decide_provider_block("session", "model", &endpoints, None, fixed_time())
             .unwrap()
             .provider;
         assert_eq!(block["order"][0], json!("cheap-cache"));
         assert_eq!(block["order"][1], json!("expensive-cache"));
-        assert!(block.get("only").is_none());
         assert_eq!(block["allow_fallbacks"], json!(true));
-        assert_eq!(block["sort"], json!("price"));
-        assert_eq!(
-            block["quantizations"],
-            json!(["fp4", "mxfp4", "nvfp4", "fp6", "fp8", "mxfp8", "int8"])
-        );
+        for constraints in [json!({"only": ["A"]}), json!({"allow_fallbacks": false})] {
+            assert!(routing
+                .decide_provider_block(
+                    "session",
+                    "model",
+                    &endpoints,
+                    Some(&constraints),
+                    fixed_time()
+                )
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn concurrent_state_updates_persist_valid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing").join("state.json");
+        let routing = Arc::new(OpenRouterRouting::new(
+            OpenRouterRoutingConfig::default(),
+            Some(path.clone()),
+        ));
+        let handles: Vec<_> = (0..4)
+            .map(|worker| {
+                let routing = Arc::clone(&routing);
+                std::thread::spawn(move || {
+                    let usage = ProviderUsage::new("m".to_string(), Default::default());
+                    for _ in 0..10 {
+                        routing.record_usage(&format!("s{worker}"), "m", &usage);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        routing.persist();
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(persisted["sessions"].as_object().unwrap().len(), 4);
     }
 
     #[test]

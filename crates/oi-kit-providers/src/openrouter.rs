@@ -210,6 +210,15 @@ fn is_mandatory_reasoning_error(error: &ProviderError) -> bool {
     matches!(error, ProviderError::RequestFailed(message) if message.contains("Reasoning is mandatory"))
 }
 
+fn is_routing_provider_failure(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::ServerError(_)
+            | ProviderError::NetworkError(_)
+            | ProviderError::RateLimitExceeded { .. }
+    ) || matches!(error, ProviderError::RequestFailed(message) if message.contains("Provider returned error"))
+}
+
 fn is_gemini_model(model_name: &str) -> bool {
     model_name.starts_with("google/gemini")
 }
@@ -740,16 +749,15 @@ impl Provider for OpenRouterProvider {
             }
             result => result,
         };
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                let _ = log.error(&error);
+        let response = response.map_err(|error| {
+            let _ = log.error(&error);
+            if is_routing_provider_failure(&error) {
                 if let Some(routing) = &self.routing {
                     routing.record_failure(&session_id, &model_config.model_name);
                 }
-                return Err(error);
             }
-        };
+            error
+        })?;
 
         let stream = stream_openai_compat(response, log)?;
         if let Some(routing) = &self.routing {
