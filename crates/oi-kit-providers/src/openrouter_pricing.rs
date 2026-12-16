@@ -232,7 +232,10 @@ fn utc_override_matches(override_value: &Value, now: &chrono::DateTime<Utc>) -> 
         return true;
     }
 
-    if let Some(days) = override_value.get("utc_days").and_then(Value::as_array) {
+    if let Some(days_value) = override_value.get("utc_days") {
+        let Some(days) = days_value.as_array() else {
+            return false;
+        };
         let weekday = match now.weekday() {
             chrono::Weekday::Mon => "monday",
             chrono::Weekday::Tue => "tuesday",
@@ -251,15 +254,20 @@ fn utc_override_matches(override_value: &Value, now: &chrono::DateTime<Utc>) -> 
         }
     }
 
-    let start = override_value
-        .get("utc_start")
-        .and_then(price_from_value)
-        .and_then(parse_utc_hour);
-    let end = override_value
-        .get("utc_end")
-        .and_then(price_from_value)
-        .and_then(parse_utc_hour);
-    if let (Some(start), Some(end)) = (start, end) {
+    let has_start = override_value.get("utc_start").is_some();
+    let has_end = override_value.get("utc_end").is_some();
+    if has_start || has_end {
+        let start = override_value
+            .get("utc_start")
+            .and_then(price_from_value)
+            .and_then(parse_utc_hour);
+        let end = override_value
+            .get("utc_end")
+            .and_then(price_from_value)
+            .and_then(parse_utc_hour);
+        let (Some(start), Some(end)) = (start, end) else {
+            return false;
+        };
         let hour = now.hour() as f64 + now.minute() as f64 / 60.0;
         let matches_time = if (start - end).abs() < f64::EPSILON {
             false
@@ -450,5 +458,21 @@ mod tests {
             &zero_length,
             &at("2026-01-01T01:30:00Z")
         ));
+    }
+
+    #[test]
+    fn malformed_utc_override_constraints_do_not_match() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-01-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        for override_value in [
+            json!({"utc_start": 100}),
+            json!({"utc_end": 400}),
+            json!({"utc_start": 100, "utc_end": 2360}),
+            json!({"utc_days": "monday"}),
+            json!({"utc_days": ["monday"], "utc_start": 100}),
+        ] {
+            assert!(!utc_override_matches(&override_value, &at));
+        }
     }
 }
