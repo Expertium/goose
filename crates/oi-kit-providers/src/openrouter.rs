@@ -765,8 +765,12 @@ impl Provider for OpenRouterProvider {
                 let model_name = model_config.model_name.clone();
                 let session_id = session_id.clone();
                 return Ok(Box::pin(futures::StreamExt::map(stream, move |item| {
-                    if let Ok((_, Some(usage))) = &item {
-                        routing.record_usage(&session_id, &model_name, usage);
+                    match &item {
+                        Ok((_, Some(usage))) => routing.record_usage(&session_id, &model_name, usage),
+                        Err(error) if is_routing_provider_failure(error) => {
+                            routing.record_failure(&session_id, &model_name);
+                        }
+                        _ => {}
                     }
                     item
                 })));
