@@ -17,13 +17,14 @@ import {
 } from './chatSessionStore';
 import { cancelAcpElicitationRequestsForSession } from './elicitationRequests';
 import {
+  acpErrorMessage,
   formatAcpError,
   isAcpTurnError,
   parseAcpCreditsExhaustedError,
   type AcpCreditsExhaustedError,
 } from './errors';
 import { cancelAcpPermissionRequestsForSession } from './permissionRequests';
-import { acpCancelPrompt, acpPromptSession } from './prompt';
+import { acpCancelPrompt, acpPromptSession, acpSteerSession } from './prompt';
 import {
   acpForkSession,
   acpLoadSession,
@@ -36,6 +37,10 @@ import {
 
 export interface AcpLoadSessionOptions {
   onSessionLoaded?: () => void;
+  /** Replay the transcript from the server even when a snapshot is cached. */
+  force?: boolean;
+  /** Keep a failed refresh from replacing an already visible chat. */
+  background?: boolean;
 }
 
 export interface AcpSnapshotOptions {
@@ -133,20 +138,25 @@ async function createSession(
 }
 
 async function loadSession(sessionId: string, options: AcpLoadSessionOptions = {}): Promise<void> {
-  const cached = acpChatSessionStore.getSnapshot(sessionId);
-  if (cached?.session && !cached.sessionLoadError) {
-    window.dispatchEvent(
-      new CustomEvent(AppEvents.SESSION_EXTENSIONS_LOADED, { detail: { sessionId } })
-    );
-    options.onSessionLoaded?.();
-    return;
+  // A cached snapshot is only good for the moment it was taken: another client
+  // (the phone bridge, another window) may have added to the transcript since.
+  // `force` is how the chat view asks for the transcript as it is now.
+  if (!options.force) {
+    const cached = acpChatSessionStore.getSnapshot(sessionId);
+    if (cached?.session && !cached.sessionLoadError) {
+      window.dispatchEvent(
+        new CustomEvent(AppEvents.SESSION_EXTENSIONS_LOADED, { detail: { sessionId } })
+      );
+      options.onSessionLoaded?.();
+      return;
+    }
   }
 
   await loadSessionFromServer(sessionId, options);
 }
 
 async function restoreSession(sessionId: string): Promise<void> {
-  await loadSessionFromServer(sessionId);
+  await loadSessionFromServer(sessionId, { background: true });
 }
 
 async function loadSessionFromServer(
@@ -168,8 +178,105 @@ async function loadSessionFromServer(
     options.onSessionLoaded?.();
   } catch (error) {
     console.error('Failed to load ACP session:', error);
-    acpChatSessionActions.failSessionLoad(sessionId, formatAcpError(error));
+    const message = formatAcpError(error);
+    const hasVisibleSession = Boolean(acpChatSessionStore.getSnapshot(sessionId)?.session);
+    if (options.background && hasVisibleSession) {
+      acpChatSessionActions.failSessionRefresh(sessionId, message);
+    } else {
+      acpChatSessionActions.failSessionLoad(sessionId, message);
+    }
   }
+}
+
+const RUN_ID_PATTERN = '(?:run|resume)_[A-Za-z0-9_-]+';
+const ACTIVE_RUN_IN_ERROR = new RegExp(`active run \`(${RUN_ID_PATTERN})\``);
+const ACTIVE_RUN_ID_FIELD = new RegExp(`"actualRunId"\\s*:\\s*"(${RUN_ID_PATTERN})"`);
+const NO_ACTIVE_RUN = /no active run/i;
+
+/**
+ * Every text an ACP error carries. JSON-RPC keeps the useful detail in `data` and leaves
+ * `message` as the category ("Invalid params"), so the message alone is not enough.
+ */
+function errorTexts(error: unknown): string[] {
+  const texts: string[] = [];
+  const detail = acpErrorMessage(error);
+  if (detail) {
+    texts.push(detail);
+  }
+  if (error instanceof Error) {
+    texts.push(error.message);
+  } else if (typeof error === 'string') {
+    texts.push(error);
+  }
+  const data = (error as { data?: unknown } | null | undefined)?.data;
+  if (typeof data === 'string') {
+    texts.push(data);
+  } else if (data && typeof data === 'object') {
+    try {
+      texts.push(JSON.stringify(data));
+    } catch {
+      // A payload that cannot be serialized has no text to offer.
+    }
+  }
+  return texts;
+}
+
+export function activeRunIdFromError(error: unknown): string | null {
+  for (const text of errorTexts(error)) {
+    const match = ACTIVE_RUN_IN_ERROR.exec(text) ?? ACTIVE_RUN_ID_FIELD.exec(text);
+    if (match) {
+      return match[1];
+    }
+  }
+  return null;
+}
+
+type PromptOrSteerOutcome =
+  { kind: 'completed' } | { kind: 'steered'; runId: string; messageId: string };
+
+/**
+ * The phone bridge (or another window) can hold the session. The server then
+ * refuses the prompt but names the run to steer, so the message goes into that
+ * run instead of failing: one conversation, two devices.
+ */
+async function promptOrSteer(
+  sessionId: string,
+  userMessage: Message
+): Promise<PromptOrSteerOutcome> {
+  try {
+    await acpPromptSession(sessionId, userMessage);
+    return { kind: 'completed' };
+  } catch (error) {
+    const runId = activeRunIdFromError(error);
+    if (!runId) {
+      throw error;
+    }
+    try {
+      const response = await acpSteerSession(sessionId, userMessage, runId);
+      return { kind: 'steered', runId: response.runId || runId, messageId: response.messageId };
+    } catch (steerError) {
+      if (!errorTexts(steerError).some((text) => NO_ACTIVE_RUN.test(text))) {
+        throw steerError;
+      }
+      await acpPromptSession(sessionId, userMessage);
+      return { kind: 'completed' };
+    }
+  }
+}
+
+function waitForActiveRunEnd(sessionId: string, runId: string): Promise<void> {
+  const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+  if (!snapshot || snapshot.activeRunId !== runId) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const unsubscribe = acpChatSessionStore.subscribe(sessionId, (next) => {
+      if (next.activeRunId !== runId) {
+        unsubscribe();
+        resolve();
+      }
+    });
+  });
 }
 
 async function submitMessage(
@@ -188,8 +295,29 @@ async function submitMessage(
   acpChatSessionActions.startPromptAttempt(sessionId, promptAttemptId);
 
   try {
-    await acpPromptSession(sessionId, userMessage);
+    const outcome = await promptOrSteer(sessionId, userMessage);
     if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
+      return;
+    }
+    if (outcome.kind === 'steered') {
+      const steeredMessage: Message = {
+        ...userMessage,
+        id: outcome.messageId,
+        metadata: { ...userMessage.metadata, steer: true },
+      };
+      const accepted = acpChatSessionActions.acceptSteeredPromptAttempt(
+        sessionId,
+        promptAttemptId,
+        outcome.runId,
+        userMessage.id,
+        steeredMessage
+      );
+      if (!accepted) {
+        return;
+      }
+      await waitForActiveRunEnd(sessionId, outcome.runId);
+      acpChatSessionActions.finishTrackedSteer(sessionId, outcome.runId);
+      void options.onFinish({ status: 'completed' });
       return;
     }
     if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
@@ -239,6 +367,17 @@ function stop(sessionId: string): void {
     return;
   }
 
+  // A tracked steer has no local prompt request; cancel its external run and
+  // let the poll observer clear the active run when the server confirms it stopped.
+  if (snapshot?.activeRunId) {
+    cancelAcpPermissionRequestsForSession(sessionId);
+    cancelAcpElicitationRequestsForSession(sessionId);
+    acpCancelPrompt(sessionId).catch((error) => {
+      console.warn('Failed to cancel ACP run:', error);
+    });
+    return;
+  }
+
   // A session load has nothing to cancel; ending it here would leave the replay fast path.
   if (snapshot?.chatState === ChatState.LoadingConversation) {
     return;
@@ -262,6 +401,10 @@ async function updateMessage(
   const activePromptAttemptId = storedSnapshot?.activePromptAttemptId;
   const currentMessages = currentSnapshot?.messages ?? [];
   const message = currentMessages.find((m) => m.id === messageId);
+
+  if (currentSnapshot?.replaying || storedSnapshot?.replaying) {
+    return;
+  }
 
   if (!message) {
     throw new Error(`Message with id ${messageId} not found in current messages`);

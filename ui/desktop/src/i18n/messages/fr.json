@@ -119,6 +119,9 @@
   "baseChat.failedToLoadSession": {
     "defaultMessage": "Échec du chargement de la session"
   },
+  "baseChat.failedToRefreshSession": {
+    "defaultMessage": "Impossible d'actualiser ce chat"
+  },
   "baseChat.goHome": {
     "defaultMessage": "Aller à l'accueil"
   },

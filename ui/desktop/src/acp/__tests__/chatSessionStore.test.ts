@@ -423,7 +423,7 @@ describe('acpChatSessionStore', () => {
     expect(firstMessage?.content[0]).toMatchObject({ type: 'text', text: 'hello' });
   });
 
-  it('keeps steer message confirmed when queuedSteer arrives before addPendingLocalSteerMessage', () => {
+  it('drops a queued steer that was never picked up when cancellation starts', () => {
     const currentSessionId = sessionId('session-1');
     const localSteerMessage = {
       ...message('steer-1', 'hello'),
@@ -432,25 +432,21 @@ describe('acpChatSessionStore', () => {
 
     acpChatSessionActions.startPromptAttempt(currentSessionId, 'attempt-1');
 
-    // queuedSteer notification arrives before addPendingLocalSteerMessage (race condition)
+    // queuedSteer only confirms queue acceptance; pickup needs a user_message_chunk.
     acpChatSessionActions.applyAcpSessionNotification(
       queuedSteerNotification(currentSessionId, 'steer-1')
     );
 
-    // Now the UI adds the pending message after the RPC response returns
     acpChatSessionActions.addPendingLocalSteerMessage(currentSessionId, localSteerMessage);
 
-    // Message should be present and NOT in pending (already confirmed via queuedSteer)
     const snapshot = acpChatSessionStore.getSnapshot(currentSessionId);
     expect(snapshot?.messages).toHaveLength(1);
 
-    // Cancellation should keep it because it's confirmed, not pending
     const cancellationSnapshot = acpChatSessionActions.startPromptCancellation(
       currentSessionId,
       'attempt-1'
     );
-    expect(cancellationSnapshot?.messages).toHaveLength(1);
-    expect(cancellationSnapshot?.messages[0].id).toBe('steer-1');
+    expect(cancellationSnapshot?.messages).toHaveLength(0);
   });
 
   it('stores active run ids from session info notifications', () => {
@@ -519,6 +515,139 @@ describe('acpChatSessionStore', () => {
     const nextSnapshot = acpChatSessionActions.startPromptAttempt(currentSessionId, 'attempt-1');
 
     expect(nextSnapshot.notifications).toEqual([]);
+  });
+
+  it('keeps the transcript on screen while a reload replays it', () => {
+    const currentSessionId = sessionId('session-1');
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-1', 'Hello')
+    );
+    acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(acpChatSessionStore.getSnapshot(currentSessionId)?.chatState).toBe(ChatState.Idle);
+
+    // Another device added a turn, so the chat view asks for the transcript again.
+    const reloading = acpChatSessionActions.startSessionLoad(currentSessionId);
+
+    expect(reloading.chatState).toBe(ChatState.Idle);
+    expect(reloading.messages.map((item) => item.id)).toEqual(['message-1']);
+
+    // The replay streams into the adapter; what is on screen stays until it finishes.
+    const during = acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-1', 'Hello')
+    );
+    expect(during.messages.map((item) => item.id)).toEqual(['message-1']);
+
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'World')
+    );
+    const finished = acpChatSessionActions.finishSessionLoad(
+      currentSessionId,
+      session(currentSessionId)
+    );
+
+    expect(finished.chatState).toBe(ChatState.Idle);
+    expect(finished.messages.map((item) => item.id)).toEqual(['message-1', 'message-2']);
+  });
+
+  it('marks a visible chat as replaying while preserving its messages', () => {
+    const currentSessionId = sessionId('session-1');
+    acpChatSessionActions.setMessages(currentSessionId, [message('message-1', 'Hello')]);
+
+    const reloading = acpChatSessionActions.startSessionLoad(currentSessionId);
+
+    expect(reloading.replaying).toBe(true);
+    expect(reloading.chatState).toBe(ChatState.Idle);
+    expect(reloading.messages.map((item) => item.id)).toEqual(['message-1']);
+  });
+
+  it('keeps a pending steer across a reload until the transcript confirms it', () => {
+    const currentSessionId = sessionId('session-1');
+    const steerMessage = {
+      ...message('steer-1', 'queued guidance'),
+      metadata: { userVisible: true, agentVisible: true, steer: true },
+    };
+    acpChatSessionActions.startPromptAttempt(currentSessionId, 'attempt-1');
+    acpChatSessionActions.addPendingLocalSteerMessage(currentSessionId, steerMessage);
+
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'World')
+    );
+    const afterFirstReplay = acpChatSessionActions.finishSessionLoad(
+      currentSessionId,
+      session(currentSessionId)
+    );
+    expect(afterFirstReplay.messages.map((item) => item.id)).toEqual(['message-2', 'steer-1']);
+
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      userSteerChunkNotification(currentSessionId, 'steer-1', 'queued guidance')
+    );
+    const afterSecondReplay = acpChatSessionActions.finishSessionLoad(
+      currentSessionId,
+      session(currentSessionId)
+    );
+    expect(afterSecondReplay.messages.filter((item) => item.id === 'steer-1')).toHaveLength(1);
+  });
+
+  it('surfaces a background refresh failure without replacing the visible chat', () => {
+    const currentSessionId = sessionId('session-1');
+    acpChatSessionActions.setMessages(currentSessionId, [message('message-1', 'Hello')]);
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-partial', 'Partial')
+    );
+
+    const failed = acpChatSessionActions.failSessionRefresh(currentSessionId, 'refresh failed');
+
+    expect(failed.sessionLoadError).toBeUndefined();
+    expect(failed.sessionRefreshError).toBe('refresh failed');
+    expect(failed.replaying).toBe(false);
+    expect(failed.messages.map((item) => item.id)).toEqual(['message-1']);
+
+    const late = acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'Later')
+    );
+    expect(late.messages.map((item) => item.id)).toEqual(['message-1', 'message-2']);
+  });
+
+  it('accepts a steered prompt attempt and tracks its run until it ends', () => {
+    const currentSessionId = sessionId('session-1');
+    const original = message('message-1', 'Hello');
+    const steered = {
+      ...message('steer-9', 'Hello'),
+      metadata: { userVisible: true, agentVisible: true, steer: true },
+    };
+    acpChatSessionActions.setMessages(currentSessionId, [original]);
+    acpChatSessionActions.startPromptAttempt(currentSessionId, 'attempt-1');
+
+    const accepted = acpChatSessionActions.acceptSteeredPromptAttempt(
+      currentSessionId,
+      'attempt-1',
+      'run_9',
+      'message-1',
+      steered
+    );
+
+    expect(accepted).toMatchObject({
+      activePromptAttemptId: null,
+      activeRunId: 'run_9',
+      chatState: ChatState.Streaming,
+    });
+    expect(accepted?.messages.map((item) => item.id)).toEqual(['steer-9']);
+
+    const ended = acpChatSessionActions.finishTrackedSteer(currentSessionId, 'run_9');
+    expect(ended.activeRunId).toBeNull();
+    expect(ended.chatState).toBe(ChatState.Idle);
+    expect(ended.messages.map((item) => item.id)).toEqual([]);
+  });
+
+  it('still shows the loading state when nothing is on screen yet', () => {
+    const snapshot = acpChatSessionActions.startSessionLoad(sessionId('session-2'));
+
+    expect(snapshot.chatState).toBe(ChatState.LoadingConversation);
+    expect(snapshot.messages).toEqual([]);
   });
 
   it('resets replayed messages before starting an unloaded session load', () => {

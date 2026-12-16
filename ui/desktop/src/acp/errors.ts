@@ -94,7 +94,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function acpErrorMessage(error: unknown): string | null {
+export function acpErrorMessage(error: unknown): string | null {
   if (!isRecord(error)) {
     return null;
   }

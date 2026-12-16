@@ -7,6 +7,7 @@ export interface UseChatSessionParams {
   sessionId: string;
   onStreamFinish: () => void;
   onSessionLoaded?: () => void;
+  isActive?: boolean;
 }
 
 export interface UseChatSessionResult {
@@ -25,6 +26,7 @@ export interface UseChatSessionResult {
   retrySessionLoad: () => Promise<void>;
   refreshSession: () => Promise<void>;
   sessionLoadError?: string;
+  sessionRefreshError?: string;
   tokenState: TokenState;
   notifications: Map<string, NotificationEvent[]>;
   pauseQueueOnStop: boolean;
