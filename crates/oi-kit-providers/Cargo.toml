@@ -57,6 +57,9 @@ sec1 = { version = "0.8", default-features = false, features = ["der", "std"], o
 include_dir = { workspace = true }
 reqwest-websocket = { version = "0.6", default-features = false, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2.182", default-features = false, features = ["std"] }
+
 [dev-dependencies]
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 http = { workspace = true }

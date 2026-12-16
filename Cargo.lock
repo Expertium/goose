@@ -6777,6 +6777,7 @@ dependencies = [
  "futures",
  "http 1.5.0",
  "include_dir",
+ "libc",
  "oi-kit-local-inference",
  "oi-kit-provider-types",
  "pem",
