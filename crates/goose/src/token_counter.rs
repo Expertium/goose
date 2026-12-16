@@ -8,6 +8,7 @@ use tokio::sync::OnceCell;
 use crate::conversation::message::Message;
 
 static TOKENIZER: OnceCell<Arc<CoreBPE>> = OnceCell::const_new();
+static SHARED_COUNTER: OnceCell<Arc<TokenCounter>> = OnceCell::const_new();
 
 const MAX_TOKEN_CACHE_SIZE: usize = 1_024;
 
@@ -222,6 +223,14 @@ async fn get_tokenizer() -> Result<Arc<CoreBPE>, String> {
 
 pub async fn create_token_counter() -> Result<TokenCounter, String> {
     TokenCounter::new().await
+}
+
+/// Returns a process-wide counter so repeated calls reuse the token cache.
+pub async fn shared_token_counter() -> Result<Arc<TokenCounter>, String> {
+    SHARED_COUNTER
+        .get_or_try_init(|| async { TokenCounter::new().await.map(Arc::new) })
+        .await
+        .cloned()
 }
 
 #[cfg(test)]

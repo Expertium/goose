@@ -6,7 +6,7 @@
 //! least `min_ratio`, so a cache miss from changing older messages is paid
 //! rarely and amortized over later requests.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, TextContent, Tool};
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,10 @@ impl ExtensionState for ToolCallPlaceholderState {
 pub struct ToolCallPlaceholder {
     pub text: String,
     pub is_error: bool,
+    /// Occurrence key of the response matched to this request. Empty in states
+    /// written before reused tool call ids were tracked separately.
+    #[serde(default)]
+    pub response_key: String,
 }
 
 struct RequestInfo {
@@ -102,17 +106,19 @@ pub fn advance_tool_call_placeholders(
     settings: &ToolCallPlaceholderSettings,
     counter: &TokenCounter,
 ) -> Option<ToolCallPlaceholderState> {
-    let mut order: Vec<String> = Vec::new();
-    let mut requests: HashMap<String, RequestInfo> = HashMap::new();
-    let mut responses: HashMap<String, ResponseInfo> = HashMap::new();
+    let mut order: Vec<(String, usize)> = Vec::new();
+    let mut requests: HashMap<(String, usize), RequestInfo> = HashMap::new();
+    let mut responses: HashMap<(String, usize), ResponseInfo> = HashMap::new();
+    let mut request_counts: HashMap<String, usize> = HashMap::new();
+    let mut response_counts: HashMap<String, usize> = HashMap::new();
+    let mut pending_requests: HashMap<String, VecDeque<usize>> = HashMap::new();
+    let mut paired_responses: HashMap<(String, usize), usize> = HashMap::new();
 
     for (message_index, message) in messages.iter().enumerate() {
         for content in &message.content {
             match content {
                 MessageContent::ToolRequest(request) => {
-                    if requests.contains_key(&request.id) {
-                        continue;
-                    }
+                    let ordinal = next_ordinal(&mut request_counts, &request.id);
                     let (name, arguments, tokens) = match &request.tool_call {
                         Ok(call) => {
                             let tokens = counter.count_tokens(&format!(
@@ -123,9 +129,9 @@ pub fn advance_tool_call_placeholders(
                         }
                         Err(_) => ("unknown".to_string(), None, 0),
                     };
-                    order.push(request.id.clone());
+                    order.push((request.id.clone(), ordinal));
                     requests.insert(
-                        request.id.clone(),
+                        (request.id.clone(), ordinal),
                         RequestInfo {
                             message_index,
                             read_only: is_read_only(tools, &name),
@@ -134,11 +140,16 @@ pub fn advance_tool_call_placeholders(
                             tokens,
                         },
                     );
+                    pending_requests
+                        .entry(request.id.clone())
+                        .or_default()
+                        .push_back(ordinal);
                 }
                 MessageContent::ToolResponse(response) => {
+                    let ordinal = next_ordinal(&mut response_counts, &response.id);
                     let (is_error, error_message, tokens) = response_details(content, counter);
                     responses.insert(
-                        response.id.clone(),
+                        (response.id.clone(), ordinal),
                         ResponseInfo {
                             message_index,
                             is_error,
@@ -146,49 +157,52 @@ pub fn advance_tool_call_placeholders(
                             tokens,
                         },
                     );
+                    if let Some(request_ordinal) = pending_requests
+                        .get_mut(&response.id)
+                        .and_then(VecDeque::pop_front)
+                    {
+                        paired_responses.insert((response.id.clone(), request_ordinal), ordinal);
+                    }
                 }
                 _ => {}
             }
         }
     }
 
-    let protected: HashSet<&str> = order
+    let protected: HashSet<String> = order
         .iter()
         .rev()
         .take(settings.keep)
-        .map(String::as_str)
+        .map(|(id, ordinal)| occurrence_key(id, *ordinal))
         .collect();
-    let eligible: Vec<&str> = order
+    let eligible: Vec<(String, usize)> = order
         .iter()
-        .map(String::as_str)
-        .filter(|id| {
-            !protected.contains(id)
-                && !current.placeholders.contains_key(*id)
-                && requests.contains_key(*id)
-                && responses.contains_key(*id)
+        .filter(|(id, ordinal)| {
+            let key = occurrence_key(id, *ordinal);
+            let pair = (id.clone(), *ordinal);
+            !protected.contains(&key)
+                && !current.placeholders.contains_key(&key)
+                && requests.contains_key(&pair)
+                && paired_responses.contains_key(&pair)
         })
+        .cloned()
         .collect();
     if eligible.is_empty() {
         return None;
     }
 
-    let first_changed = eligible
-        .iter()
-        .filter_map(|id| {
-            let request = requests.get(*id)?;
-            let response = responses.get(*id)?;
-            Some(request.message_index.min(response.message_index))
-        })
-        .min()?;
-
     let mut new_placeholders = current.placeholders.clone();
     let mut total_savings = 0usize;
-    for id in &eligible {
-        let request = &requests[*id];
-        let response = &responses[*id];
+    let mut first_changed: Option<usize> = None;
+    for (id, ordinal) in &eligible {
+        let pair = (id.clone(), *ordinal);
+        let response_ordinal = *paired_responses.get(&pair)?;
+        let request = &requests[&pair];
+        let response = &responses[&(id.clone(), response_ordinal)];
         let pair_tokens = request.tokens + response.tokens;
 
         let targets = extract_targets(request.arguments.as_ref());
+        let omitted_tokens = omitted_arguments_tokens(counter, id, &request.name);
         let provisional = format_placeholder(
             &request.name,
             request.read_only,
@@ -197,36 +211,51 @@ pub fn advance_tool_call_placeholders(
             response.error_message.as_deref(),
             0,
         );
-        let omitted_tokens = omitted_arguments_tokens(counter, id, &request.name);
-        let provisional_cost = counter.count_tokens(&provisional) + omitted_tokens;
-        let saved = pair_tokens.saturating_sub(provisional_cost);
-        let text = format_placeholder(
-            &request.name,
-            request.read_only,
-            &targets,
-            response.is_error,
-            response.error_message.as_deref(),
-            saved,
-        );
-        let cost = counter.count_tokens(&text) + omitted_tokens;
-        let saved = pair_tokens.saturating_sub(cost);
-        let text = format_placeholder(
-            &request.name,
-            request.read_only,
-            &targets,
-            response.is_error,
-            response.error_message.as_deref(),
-            saved,
-        );
-        total_savings += pair_tokens.saturating_sub(counter.count_tokens(&text) + omitted_tokens);
+        let mut saved =
+            pair_tokens.saturating_sub(counter.count_tokens(&provisional) + omitted_tokens);
+        let mut text = provisional;
+        for _ in 0..3 {
+            text = format_placeholder(
+                &request.name,
+                request.read_only,
+                &targets,
+                response.is_error,
+                response.error_message.as_deref(),
+                saved,
+            );
+            let cost = counter.count_tokens(&text) + omitted_tokens;
+            let updated = pair_tokens.saturating_sub(cost);
+            if updated == saved {
+                break;
+            }
+            saved = updated;
+        }
+        if saved == 0 {
+            continue;
+        }
+        total_savings += saved;
+        let message_index = request.message_index.min(response.message_index);
+        first_changed = Some(first_changed.map_or(message_index, |first| first.min(message_index)));
         new_placeholders.insert(
-            id.to_string(),
+            occurrence_key(id, *ordinal),
             ToolCallPlaceholder {
                 text,
                 is_error: response.is_error,
+                response_key: occurrence_key(id, response_ordinal),
             },
         );
     }
+    let first_changed = first_changed?;
+    if total_savings == 0 {
+        return None;
+    }
+
+    // Drop placeholders whose tool calls are no longer part of the history.
+    let visible: HashSet<String> = requests
+        .keys()
+        .map(|(id, ordinal)| occurrence_key(id, *ordinal))
+        .collect();
+    new_placeholders.retain(|key, _| visible.contains(key));
 
     let visible_from_boundary: usize = messages[first_changed..]
         .iter()
@@ -234,7 +263,7 @@ pub fn advance_tool_call_placeholders(
         .sum();
     let visible_after = visible_from_boundary.saturating_sub(total_savings);
     let threshold = settings.min_ratio.max(0.0) * visible_after as f64;
-    if total_savings == 0 || (total_savings as f64) < threshold {
+    if (total_savings as f64) < threshold {
         return None;
     }
 
@@ -248,18 +277,38 @@ pub fn apply_tool_call_placeholders(messages: &mut [Message], state: &ToolCallPl
     if state.placeholders.is_empty() {
         return;
     }
+    let response_lookup: HashMap<String, &ToolCallPlaceholder> = state
+        .placeholders
+        .iter()
+        .map(|(request_key, placeholder)| {
+            let response_key = if placeholder.response_key.is_empty() {
+                request_key.clone()
+            } else {
+                placeholder.response_key.clone()
+            };
+            (response_key, placeholder)
+        })
+        .collect();
+    let mut request_counts: HashMap<String, usize> = HashMap::new();
+    let mut response_counts: HashMap<String, usize> = HashMap::new();
     for message in messages {
         for content in &mut message.content {
             match content {
                 MessageContent::ToolRequest(request) => {
-                    if state.placeholders.contains_key(&request.id) {
+                    let ordinal = next_ordinal(&mut request_counts, &request.id);
+                    if state
+                        .placeholders
+                        .contains_key(&occurrence_key(&request.id, ordinal))
+                    {
                         if let Ok(call) = &mut request.tool_call {
                             call.arguments = Some(omitted_arguments());
                         }
                     }
                 }
                 MessageContent::ToolResponse(response) => {
-                    if let Some(placeholder) = state.placeholders.get(&response.id) {
+                    let ordinal = next_ordinal(&mut response_counts, &response.id);
+                    let key = occurrence_key(&response.id, ordinal);
+                    if let Some(placeholder) = response_lookup.get(&key) {
                         let mut result = CallToolResult::success(vec![ContentBlock::Text(
                             TextContent::new(placeholder.text.clone()),
                         )]);
@@ -271,6 +320,21 @@ pub fn apply_tool_call_placeholders(messages: &mut [Message], state: &ToolCallPl
             }
         }
     }
+}
+
+fn occurrence_key(id: &str, ordinal: usize) -> String {
+    if ordinal == 0 {
+        id.to_string()
+    } else {
+        format!("{id}#{ordinal}")
+    }
+}
+
+fn next_ordinal(counts: &mut HashMap<String, usize>, id: &str) -> usize {
+    let count = counts.entry(id.to_string()).or_insert(0);
+    let ordinal = *count;
+    *count += 1;
+    ordinal
 }
 
 fn omitted_arguments() -> JsonObject {
@@ -349,15 +413,54 @@ fn provider_message_tokens(message: &Message, counter: &TokenCounter) -> usize {
     tokens
 }
 
+fn is_path_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let exact = matches!(
+        lower.as_str(),
+        "path"
+            | "paths"
+            | "file"
+            | "files"
+            | "filename"
+            | "filenames"
+            | "file_name"
+            | "file_names"
+            | "dir"
+            | "dirs"
+            | "directory"
+            | "directories"
+            | "cwd"
+            | "working_dir"
+            | "working_directory"
+    );
+    if exact {
+        return true;
+    }
+    [
+        "_path",
+        "_paths",
+        "_file",
+        "_files",
+        "_filename",
+        "_filenames",
+        "_file_name",
+        "_file_names",
+        "_dir",
+        "_dirs",
+        "_directory",
+        "_directories",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+}
+
 fn extract_targets(arguments: Option<&JsonObject>) -> Vec<String> {
     let Some(arguments) = arguments else {
         return Vec::new();
     };
     let mut targets = Vec::new();
     for (key, value) in arguments {
-        let lower = key.to_ascii_lowercase();
-        let is_path_key = lower.contains("path") || lower.contains("file") || lower.contains("dir");
-        if !is_path_key {
+        if !is_path_key(key) {
             continue;
         }
         match value {
@@ -594,6 +697,148 @@ mod tests {
             .unwrap()
             .contains("read_file, read-only, src/a.rs, success"));
     }
+    #[test]
+    fn reused_tool_call_ids_only_mask_the_older_occurrence() {
+        let counter = counter();
+        let tools = vec![tool("read_file", true)];
+        let mut messages = vec![
+            Message::assistant().with_tool_request(
+                "call-0",
+                Ok(call("read_file", serde_json::json!({"path": "src/a.rs"}))),
+            ),
+            Message::user()
+                .with_tool_response("call-0", Ok(response_text(&"old output\n".repeat(500)))),
+            Message::assistant().with_tool_request(
+                "call-0",
+                Ok(call("read_file", serde_json::json!({"path": "src/b.rs"}))),
+            ),
+            Message::user()
+                .with_tool_response("call-0", Ok(response_text(&"new output\n".repeat(500)))),
+        ];
+        let settings = ToolCallPlaceholderSettings {
+            keep: 1,
+            min_ratio: 0.0,
+        };
+        let state = advance_tool_call_placeholders(
+            &ToolCallPlaceholderState::default(),
+            &messages,
+            &tools,
+            &settings,
+            &counter,
+        )
+        .unwrap();
+        apply_tool_call_placeholders(&mut messages, &state);
+
+        let old_args = messages[0].content[0]
+            .as_tool_request()
+            .unwrap()
+            .tool_call
+            .as_ref()
+            .unwrap()
+            .arguments
+            .clone();
+        assert_eq!(old_args, Some(omitted_arguments()));
+        assert!(messages[1].content[0]
+            .as_tool_response_text()
+            .unwrap()
+            .starts_with("Tool call and result omitted: read_file, read-only, src/a.rs,"));
+
+        let new_args = messages[2].content[0]
+            .as_tool_request()
+            .unwrap()
+            .tool_call
+            .as_ref()
+            .unwrap()
+            .arguments
+            .clone();
+        assert_eq!(
+            new_args,
+            Some(
+                serde_json::json!({"path": "src/b.rs"})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            )
+        );
+        assert_eq!(
+            messages[3].content[0].as_tool_response_text().unwrap(),
+            "new output\n".repeat(500)
+        );
+    }
+
+    #[test]
+    fn path_targets_skip_content_bearing_arguments() {
+        let arguments = serde_json::json!({
+            "file_content": "secret contents",
+            "file_text": "more contents",
+            "file_path": "src/main.rs",
+            "paths": ["src/lib.rs"],
+            "patch": "@@ -1 +1 @@"
+        });
+        let targets = extract_targets(arguments.as_object());
+        assert_eq!(targets, vec!["src/main.rs", "src/lib.rs"]);
+    }
+
+    #[test]
+    fn zero_savings_placeholders_are_not_added() {
+        let counter = counter();
+        let tools = vec![tool("read_file", true)];
+        let messages = vec![
+            Message::assistant()
+                .with_tool_request("short", Ok(call("read_file", serde_json::json!({})))),
+            Message::user().with_tool_response("short", Ok(response_text("ok"))),
+        ];
+        let settings = ToolCallPlaceholderSettings {
+            keep: 0,
+            min_ratio: 0.0,
+        };
+        let state = advance_tool_call_placeholders(
+            &ToolCallPlaceholderState::default(),
+            &messages,
+            &tools,
+            &settings,
+            &counter,
+        );
+        assert!(state.is_none());
+    }
+
+    #[test]
+    fn placeholders_for_removed_messages_are_pruned() {
+        let counter = counter();
+        let tools = vec![tool("read_file", true)];
+        let large = "line of output\n".repeat(500);
+        let full = vec![
+            Message::assistant().with_tool_request(
+                "call-0",
+                Ok(call("read_file", serde_json::json!({"path": "src/a.rs"}))),
+            ),
+            Message::user().with_tool_response("call-0", Ok(response_text(&large))),
+            Message::assistant().with_tool_request(
+                "call-1",
+                Ok(call("read_file", serde_json::json!({"path": "src/b.rs"}))),
+            ),
+            Message::user().with_tool_response("call-1", Ok(response_text(&large))),
+        ];
+        let settings = ToolCallPlaceholderSettings {
+            keep: 1,
+            min_ratio: 0.0,
+        };
+        let state = advance_tool_call_placeholders(
+            &ToolCallPlaceholderState::default(),
+            &full,
+            &tools,
+            &settings,
+            &counter,
+        )
+        .unwrap();
+        assert!(state.placeholders.contains_key("call-0"));
+        assert!(!state.placeholders.contains_key("call-1"));
+
+        let truncated = &full[2..];
+        let next = advance_tool_call_placeholders(&state, truncated, &tools, &settings, &counter);
+        assert!(next.is_none());
+    }
+
     #[test]
     fn near_compaction_guard_stops_advances_close_to_the_limit() {
         assert!(is_near_compaction(Some(107_181), 131_072, 0.8));

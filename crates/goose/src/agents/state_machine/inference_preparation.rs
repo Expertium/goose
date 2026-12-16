@@ -105,33 +105,36 @@ impl InferenceRequestPreparer<Session> for GooseInferenceRequestPreparer<'_> {
         };
         let mut state = ToolCallPlaceholderState::from_extension_data(&session.extension_data)
             .unwrap_or_default();
-        let counter = match crate::token_counter::create_token_counter().await {
-            Ok(counter) => counter,
+        let counter = match crate::token_counter::shared_token_counter().await {
+            Ok(counter) => Some(counter),
             Err(error) => {
                 tracing::warn!("Failed to create token counter for tool placeholders: {error}");
-                return Ok(());
+                None
             }
         };
         let compaction_threshold = crate::context_mgmt::auto_compact_threshold(self.context_limit);
-        if !is_near_compaction(
-            session.usage.total_tokens,
-            self.context_limit,
-            compaction_threshold,
-        ) {
-            if let Some(next) =
-                advance_tool_call_placeholders(&state, messages, tools, settings, &counter)
-            {
-                if next != state {
-                    if let Err(error) = self
-                        .services
-                        .session_manager
-                        .set_extension_state(&session.id, &next)
-                        .await
-                    {
-                        tracing::warn!("Failed to persist tool placeholder state: {error}");
-                        return Ok(());
+        if let Some(counter) = counter {
+            if !is_near_compaction(
+                session.usage.total_tokens,
+                self.context_limit,
+                compaction_threshold,
+            ) {
+                if let Some(next) =
+                    advance_tool_call_placeholders(&state, messages, tools, settings, &counter)
+                {
+                    if next != state {
+                        match self
+                            .services
+                            .session_manager
+                            .set_extension_state(&session.id, &next)
+                            .await
+                        {
+                            Ok(()) => state = next,
+                            Err(error) => {
+                                tracing::warn!("Failed to persist tool placeholder state: {error}");
+                            }
+                        }
                     }
-                    state = next;
                 }
             }
         }
