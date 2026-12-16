@@ -749,14 +749,13 @@ impl Provider for OpenRouterProvider {
             }
             result => result,
         };
-        let response = response.map_err(|error| {
-            let _ = log.error(&error);
-            if is_routing_provider_failure(&error) {
+        let response = response.inspect_err(|error| {
+            let _ = log.error(error);
+            if is_routing_provider_failure(error) {
                 if let Some(routing) = &self.routing {
                     routing.record_failure(&session_id, &model_config.model_name);
                 }
             }
-            error
         })?;
 
         let stream = stream_openai_compat(response, log)?;
