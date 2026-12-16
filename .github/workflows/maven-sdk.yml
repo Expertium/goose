@@ -39,8 +39,9 @@ jobs:
       matrix:
         include:
           - name: darwin-aarch64
-            os: macos-15
+            os: macos-15-intel
             resource-prefix: darwin-aarch64
+            rust-target: aarch64-apple-darwin
           - name: linux-x86-64
             os: ubuntu-latest
             container: quay.io/pypa/manylinux_2_28_x86_64@sha256:441c35fdc6ee809ff9260894f8468ab4fea8c15dc880f8700a3f81b7922c1cda
@@ -65,15 +66,25 @@ jobs:
 
       - name: Build native library
         shell: bash
-        run: cargo build -p oi-kit-bindings --features uniffi --release
+        run: |
+          if [ -n "${{ matrix.rust-target }}" ]; then
+            rustup target add "${{ matrix.rust-target }}"
+            cargo build -p oi-kit-bindings --features uniffi --release --target "${{ matrix.rust-target }}"
+          else
+            cargo build -p oi-kit-bindings --features uniffi --release
+          fi
 
       - name: Stage native library
         shell: bash
         run: |
+          target_dir="target"
+          if [ -n "${{ matrix.rust-target }}" ]; then
+            target_dir="target/${{ matrix.rust-target }}"
+          fi
           case "${{ runner.os }}" in
-            Linux) lib="target/release/liboi_kit_bindings.so" ;;
-            macOS) lib="target/release/liboi_kit_bindings.dylib" ;;
-            Windows) lib="target/release/oi_kit_bindings.dll" ;;
+            Linux) lib="$target_dir/release/liboi_kit_bindings.so" ;;
+            macOS) lib="$target_dir/release/liboi_kit_bindings.dylib" ;;
+            Windows) lib="$target_dir/release/oi_kit_bindings.dll" ;;
             *) echo "unsupported runner OS: ${{ runner.os }}" >&2; exit 1 ;;
           esac
           mkdir -p "maven-native/${{ matrix.resource-prefix }}"

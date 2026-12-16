@@ -936,6 +936,7 @@ async fn build_test_pipeline(
             on_failure_timeout: std::time::Duration::from_secs(1),
             stop_hook_block_cap: 3,
             tool_pair_summarization: true,
+            tool_call_placeholders: None,
             defer_tools: false,
             always_load_tools: Vec::new(),
             compaction_threshold: COMPACTION_THRESHOLD,
