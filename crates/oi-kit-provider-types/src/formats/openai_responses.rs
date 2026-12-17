@@ -546,17 +546,9 @@ fn add_message_items(
     current_model: &str,
 ) {
     for message in messages.iter().filter(|m| m.is_agent_visible()) {
-        let is_agent_message = message
-            .content
-            .iter()
-            .any(|block| matches!(block, MessageContentBlock::AgentMessage(_)));
-        let role = if is_agent_message {
-            "system"
-        } else {
-            match message.role {
-                Role::User => "user",
-                Role::Assistant => "assistant",
-            }
+        let role = match message.role {
+            Role::User => "user",
+            Role::Assistant => "assistant",
         };
 
         let mut text_items = Vec::new();

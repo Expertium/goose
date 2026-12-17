@@ -71,6 +71,11 @@ where
             MessageContentBlock::ToolResponse(response) => {
                 sanitize_tool_result_in_place(&mut response.tool_result);
             }
+            MessageContentBlock::AgentMessage(agent) => {
+                agent.body = sanitize_unicode_tags(&agent.body);
+                agent.from_title = sanitize_unicode_tags(&agent.from_title);
+                agent.from_session_id = sanitize_unicode_tags(&agent.from_session_id);
+            }
             _ => {}
         }
     }
@@ -733,10 +738,11 @@ impl MessageContentBlock {
         None
     }
 
-    /// Get the text content if this is a TextContent variant
+    /// Get the text content if this is a Text or AgentMessage variant
     pub fn as_text(&self) -> Option<&str> {
         match self {
             MessageContentBlock::Text(text) => Some(&text.text),
+            MessageContentBlock::AgentMessage(agent) => Some(&agent.body),
             _ => None,
         }
     }
@@ -1041,7 +1047,7 @@ impl MessageMetadata {
     }
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[derive(Clone, PartialEq, Serialize, Debug)]
 /// A message to or from an LLM
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -1051,6 +1057,73 @@ pub struct Message {
     #[serde(deserialize_with = "deserialize_sanitized_content")]
     pub content: Vec<MessageContentBlock>,
     pub metadata: MessageMetadata,
+}
+
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LegacyAgentMessage {
+            from_session_id: String,
+            from_title: String,
+            body: Option<String>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MessageMetadataWire {
+            #[serde(flatten)]
+            metadata: MessageMetadata,
+            #[serde(default)]
+            agent_message: Option<LegacyAgentMessage>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MessageWire {
+            id: Option<String>,
+            role: Role,
+            created: i64,
+            #[serde(deserialize_with = "deserialize_sanitized_content")]
+            content: Vec<MessageContentBlock>,
+            metadata: MessageMetadataWire,
+        }
+
+        let wire = MessageWire::deserialize(deserializer)?;
+        let mut content = wire.content;
+        if let Some(legacy) = wire.metadata.agent_message {
+            if !content
+                .iter()
+                .any(|block| matches!(block, MessageContentBlock::AgentMessage(_)))
+            {
+                let body = legacy.body.unwrap_or_else(|| {
+                    content
+                        .iter()
+                        .filter_map(|block| block.as_text())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+                content = vec![MessageContentBlock::AgentMessage(Box::new(
+                    AgentMessageContent {
+                        from_session_id: sanitize_unicode_tags(&legacy.from_session_id),
+                        from_title: sanitize_unicode_tags(&legacy.from_title),
+                        body: sanitize_unicode_tags(&body),
+                    },
+                ))];
+            }
+        }
+
+        Ok(Message {
+            id: wire.id,
+            role: wire.role,
+            created: wire.created,
+            content,
+            metadata: wire.metadata.metadata,
+        })
+    }
 }
 
 impl Message {
@@ -2649,5 +2722,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_legacy_agent_message_metadata_migrates_to_agent_content() {
+        let legacy = serde_json::json!({
+            "role": "user",
+            "created": 1,
+            "content": [{ "type": "text", "text": "[Message from another chat] hello" }],
+            "metadata": {
+                "userVisible": true,
+                "agentVisible": true,
+                "agentMessage": {
+                    "fromSessionId": "session-a",
+                    "fromTitle": "Chat A",
+                    "body": "hello"
+                }
+            }
+        });
+        let message: Message = serde_json::from_value(legacy).unwrap();
+        let agent = message
+            .content
+            .iter()
+            .find_map(|block| match block {
+                MessageContentBlock::AgentMessage(agent) => Some(agent.as_ref()),
+                _ => None,
+            })
+            .expect("migrated agent message content");
+        assert_eq!(agent.from_session_id, "session-a");
+        assert_eq!(agent.from_title, "Chat A");
+        assert_eq!(agent.body, "hello");
+    }
+
+    #[test]
+    fn test_agent_message_sanitizes_unicode_tags_on_deserialization() {
+        let tag = '󠁁';
+        let raw = serde_json::json!({
+            "role": "user",
+            "created": 1,
+            "content": [{
+                "type": "agentMessage",
+                "fromSessionId": format!("session{tag}"),
+                "fromTitle": format!("Chat{tag} A"),
+                "body": format!("hello{tag}")
+            }],
+            "metadata": { "userVisible": true, "agentVisible": true }
+        });
+        let message: Message = serde_json::from_value(raw).unwrap();
+        let MessageContentBlock::AgentMessage(agent) = &message.content[0] else {
+            panic!("expected agent message");
+        };
+        assert_eq!(agent.from_session_id, "session");
+        assert_eq!(agent.from_title, "Chat A");
+        assert_eq!(agent.body, "hello");
     }
 }

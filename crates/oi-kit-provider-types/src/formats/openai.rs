@@ -306,18 +306,10 @@ pub fn format_messages_with_options(
             saw_tool_response = false;
         }
 
-        let is_agent_message = message
-            .content
-            .iter()
-            .any(|block| matches!(block, MessageContentBlock::AgentMessage(_)));
         let mut converted = OpenAiMessage {
-            role: if is_agent_message {
-                "system"
-            } else {
-                match message.role {
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                }
+            role: match message.role {
+                Role::User => "user",
+                Role::Assistant => "assistant",
             }
             .to_string(),
             ..Default::default()
@@ -2188,7 +2180,7 @@ mod document_tests {
     }
 
     #[test]
-    fn agent_message_uses_system_role_and_is_marked_not_from_user() {
+    fn agent_message_stays_in_user_role_and_is_marked_not_from_user() {
         let mut peer = Message::user();
         peer.content
             .push(MessageContentBlock::AgentMessage(Box::new(
@@ -2201,7 +2193,7 @@ mod document_tests {
         let user = Message::user().with_text("Hello from the human");
 
         let spec = format(&[peer, user]);
-        assert_eq!(spec[0]["role"], "system");
+        assert_eq!(spec[0]["role"], "user");
         let peer_text = spec[0]["content"].as_str().unwrap();
         assert!(peer_text.contains("NOT from the user"), "{peer_text}");
         assert!(peer_text.contains("Chat A"), "{peer_text}");

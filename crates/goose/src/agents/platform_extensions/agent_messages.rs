@@ -18,6 +18,7 @@ use crate::conversation::message::{
 };
 use crate::permission::Permission;
 use crate::session::{Session, SessionType};
+use crate::utils::sanitize_unicode_tags;
 use oi_kit_agent::mcp::client::Error;
 
 pub const EXTENSION_NAME: &str = "agent_messages";
@@ -354,9 +355,9 @@ fn build_agent_message(from_session_id: &str, from_title: &str, body: &str) -> M
     message.content.clear();
     message.content.push(MessageContent::AgentMessage(Box::new(
         AgentMessageContent {
-            from_session_id: from_session_id.to_string(),
-            from_title: from_title.to_string(),
-            body: body.to_string(),
+            from_session_id: sanitize_unicode_tags(from_session_id),
+            from_title: sanitize_unicode_tags(from_title),
+            body: sanitize_unicode_tags(body),
         },
     )));
     message

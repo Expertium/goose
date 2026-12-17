@@ -533,10 +533,18 @@ fn merge_consecutive(
     let mut issues = Vec::new();
     let mut merged_messages: Vec<Message> = Vec::new();
 
+    let has_agent_message = |message: &Message| {
+        message
+            .content
+            .iter()
+            .any(|content| matches!(content, MessageContentBlock::AgentMessage(_)))
+    };
+
     for message in messages {
         if let Some(last) = merged_messages.last_mut() {
             let effective = effective_role(&message);
             if effective_role(last) == effective
+                && has_agent_message(last) == has_agent_message(&message)
                 && (across_visibility
                     || (last.metadata.user_visible == message.metadata.user_visible
                         && last.metadata.turn_context == message.metadata.turn_context))
