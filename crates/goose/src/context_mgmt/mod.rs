@@ -171,6 +171,13 @@ impl oi_kit_context_management::CompactionModel for GooseCompactionModel {
             &session_id,
             "compaction",
         );
+        crate::providers::cache_events::record_cache_event(
+            "compaction_start",
+            serde_json::json!({
+                "messages": messages.len(),
+                "system_chars": system.len(),
+            }),
+        );
         let result = crate::model_config::complete_one_shot(
             self.provider.as_ref(),
             &self.model_config,
@@ -181,6 +188,10 @@ impl oi_kit_context_management::CompactionModel for GooseCompactionModel {
         )
         .instrument(span.clone())
         .await;
+        crate::providers::cache_events::record_cache_event(
+            "compaction_complete",
+            serde_json::json!({ "ok": result.is_ok() }),
+        );
         match &result {
             Ok((_, usage)) => oi_kit_agent::inference::record_chat_usage(&span, usage),
             Err(error) => {
