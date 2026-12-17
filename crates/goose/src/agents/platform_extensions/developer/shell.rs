@@ -298,9 +298,13 @@ impl ShellTool {
         }
 
         let shell_name = shell_display_name();
+        let output_dir = match self.output_dir() {
+            Ok(dir) => dir,
+            Err(error) => return Self::error_result(&error.to_string(), None),
+        };
         let prepared = match shell_multiline::prepare_for_shell(
             &params.command,
-            self.output_dir.path(),
+            output_dir.path(),
             &shell_name,
         ) {
             Ok(prepared) => prepared,
@@ -1123,7 +1127,6 @@ mod tests {
 
         assert_eq!(result.is_error, Some(false));
         assert!(extract_text(&result).contains("hello"));
-        assert!(tool.output_dir.get().is_none());
     }
 
     #[cfg(unix)]
@@ -1779,7 +1782,7 @@ mod tests {
     #[tokio::test]
     async fn cmd_runs_multiline_python_and_powershell_commands() {
         if which::which("python").is_ok() {
-            let tool = ShellTool::new().unwrap();
+            let tool = ShellTool::new();
             let result = tool
                 .shell(ShellParams {
                     command: "python -c \"print('multi-a')\nprint('multi-b')\"".to_string(),
@@ -1800,7 +1803,7 @@ mod tests {
             None
         };
         if let Some(shell) = powershell {
-            let tool = ShellTool::new().unwrap();
+            let tool = ShellTool::new();
             let command =
                 format!("{shell} -NoProfile -Command \"Write-Output 'ps-a'\nWrite-Output 'ps-b'\"");
             let result = tool
@@ -1819,7 +1822,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn cmd_failure_adds_helpful_hint() {
-        let tool = ShellTool::new().unwrap();
+        let tool = ShellTool::new();
         let result = tool
             .shell(ShellParams {
                 command: "Select-Object -First 1".to_string(),

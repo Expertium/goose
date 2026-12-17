@@ -1293,7 +1293,7 @@ impl Provider for ChatGptCodexProvider {
             .iter()
             .find(|m| m.name == model)
             .and_then(|m| m.context_limit);
-        oi_kit_providers::context_limit::ContextLimitResolver::new(self.catalog_provider_id())
+        oi_kit_providers::context_limit::ContextLimitResolver::new(self.get_name())
             .resolve(model, override_limit, || async { Ok(known_limit) })
             .await
     }
