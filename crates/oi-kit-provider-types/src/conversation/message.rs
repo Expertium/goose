@@ -1099,20 +1099,28 @@ impl<'de> Deserialize<'de> for Message {
                 .iter()
                 .any(|block| matches!(block, MessageContentBlock::AgentMessage(_)))
             {
-                let body = legacy.body.unwrap_or_else(|| {
-                    content
-                        .iter()
-                        .filter_map(|block| block.as_text())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
-                content = vec![MessageContentBlock::AgentMessage(Box::new(
+                let legacy_text = content
+                    .iter()
+                    .filter_map(|block| match block {
+                        MessageContentBlock::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let body = legacy.body.unwrap_or(legacy_text);
+                let mut migrated = vec![MessageContentBlock::AgentMessage(Box::new(
                     AgentMessageContent {
                         from_session_id: sanitize_unicode_tags(&legacy.from_session_id),
                         from_title: sanitize_unicode_tags(&legacy.from_title),
                         body: sanitize_unicode_tags(&body),
                     },
                 ))];
+                migrated.extend(
+                    content
+                        .into_iter()
+                        .filter(|block| !matches!(block, MessageContentBlock::Text(_))),
+                );
+                content = migrated;
             }
         }
 
@@ -1328,6 +1336,18 @@ impl Message {
         self.content
             .iter()
             .filter_map(|c| c.as_text())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Get concatenated ordinary text content, excluding messages received from another AI agent
+    pub fn as_plain_text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|content| match content {
+                MessageContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -2752,6 +2772,36 @@ mod tests {
         assert_eq!(agent.from_session_id, "session-a");
         assert_eq!(agent.from_title, "Chat A");
         assert_eq!(agent.body, "hello");
+    }
+
+    #[test]
+    fn test_legacy_agent_message_migration_preserves_other_content_blocks() {
+        let legacy = serde_json::json!({
+            "role": "user",
+            "created": 1,
+            "content": [
+                { "type": "text", "text": "hello" },
+                { "type": "image", "data": "aGVsbG8=", "mimeType": "image/png" }
+            ],
+            "metadata": {
+                "userVisible": true,
+                "agentVisible": true,
+                "agentMessage": {
+                    "fromSessionId": "session-a",
+                    "fromTitle": "Chat A"
+                }
+            }
+        });
+        let message: Message = serde_json::from_value(legacy).unwrap();
+        assert_eq!(message.content.len(), 2);
+        let MessageContentBlock::AgentMessage(agent) = &message.content[0] else {
+            panic!("expected migrated agent message first");
+        };
+        assert_eq!(agent.body, "hello");
+        assert!(
+            matches!(message.content[1], MessageContentBlock::Image(_)),
+            "non-text blocks must survive legacy migration"
+        );
     }
 
     #[test]

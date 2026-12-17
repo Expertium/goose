@@ -544,9 +544,9 @@ fn merge_consecutive(
         if let Some(last) = merged_messages.last_mut() {
             let effective = effective_role(&message);
             if effective_role(last) == effective
-                && has_agent_message(last) == has_agent_message(&message)
                 && (across_visibility
-                    || (last.metadata.user_visible == message.metadata.user_visible
+                    || (has_agent_message(last) == has_agent_message(&message)
+                        && last.metadata.user_visible == message.metadata.user_visible
                         && last.metadata.turn_context == message.metadata.turn_context))
             {
                 last.content.extend(message.content);
@@ -934,6 +934,44 @@ mod tests {
             1,
             "the request form still merges to satisfy role alternation"
         );
+    }
+
+    #[test]
+    fn request_merge_keeps_agent_message_and_user_text_in_one_user_turn() {
+        use crate::conversation::message::AgentMessageContent;
+
+        let peer = Message::user().with_content(MessageContentBlock::AgentMessage(Box::new(
+            AgentMessageContent {
+                from_session_id: "session-a".to_string(),
+                from_title: "Chat A".to_string(),
+                body: "hi".to_string(),
+            },
+        )));
+        let user = Message::user().with_text("hello");
+
+        let (persisted, _) =
+            crate::conversation::merge_consecutive_messages(vec![peer.clone(), user.clone()]);
+        assert_eq!(
+            persisted.len(),
+            2,
+            "persisted messages keep peer content separate from user text"
+        );
+
+        let request = crate::conversation::merge_consecutive_messages_for_request(persisted);
+        assert_eq!(
+            request.len(),
+            1,
+            "request messages merge to satisfy role alternation"
+        );
+        assert_eq!(request[0].content.len(), 2);
+        assert!(matches!(
+            request[0].content[0],
+            MessageContentBlock::AgentMessage(_)
+        ));
+        assert!(matches!(
+            request[0].content[1],
+            MessageContentBlock::Text(_)
+        ));
     }
 
     #[test]
