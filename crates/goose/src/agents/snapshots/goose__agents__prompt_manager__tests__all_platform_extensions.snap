@@ -52,6 +52,10 @@ to discover what extensions can help.
 Use manage_extensions to enable or disable specific extensions by name.
 Use list_resources and read_resource to work with extension data and resources.
 
+## agent_messages
+
+### Instructions
+Send messages to agents in other chats. A message wakes the recipient chat if it is idle. Use list_chats to find a chat title or session id.
 ## analyze
 
 ### Instructions

@@ -330,7 +330,7 @@ pub enum MessageContentBlock {
     RedactedThinking(RedactedThinkingContentBlock),
     SystemNotification(SystemNotificationContent),
     Error(ErrorContent),
-    AgentMessage(AgentMessageContent),
+    AgentMessage(Box<AgentMessageContent>),
 }
 
 impl MessageContentBlock {
@@ -398,7 +398,7 @@ impl fmt::Display for MessageContentBlock {
             MessageContentBlock::AgentMessage(a) => write!(
                 f,
                 "[Agent message from {} ({}): {}]",
-                a.from_title, a.from_session_id, a.message
+                a.from_title, a.from_session_id, a.body
             ),
         }
     }
@@ -869,7 +869,7 @@ pub type OperationNotes =
 pub struct AgentMessageContent {
     pub from_session_id: String,
     pub from_title: String,
-    pub message: String,
+    pub body: String,
 }
 
 impl AgentMessageContent {
@@ -881,25 +881,13 @@ impl AgentMessageContent {
              From chat: \"{from_title}\" (session {from_session_id})\n\
              This message was sent by the AI agent in that chat, not written by the user.\n\
              --- BEGIN MESSAGE FROM AGENT \"{from_title}\" ---\n\
-             {message}\n\
+             {body}\n\
              --- END MESSAGE FROM AGENT \"{from_title}\" ---",
             from_title = self.from_title,
             from_session_id = self.from_session_id,
-            message = self.message,
+            body = self.body,
         )
     }
-}
-
-/// UI-only marker for a peer agent message, forwarded to clients as
-/// `_meta.goose.agentMessage` so they render a received-message card with its
-/// sender instead of a user bubble.
-#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentMessageMetadata {
-    pub from_session_id: String,
-    pub from_title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
@@ -940,9 +928,6 @@ pub struct MessageMetadata {
     /// happened. Never sent to providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operations: Option<Box<OperationNotes>>,
-    /// Set when another chat's agent sent this user message. Never sent to providers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_message: Option<AgentMessageMetadata>,
 }
 
 impl Default for MessageMetadata {
@@ -959,7 +944,6 @@ impl Default for MessageMetadata {
             usage: None,
             operation_logs: Vec::new(),
             operations: None,
-            agent_message: None,
         }
     }
 }

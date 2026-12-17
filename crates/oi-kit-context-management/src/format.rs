@@ -68,7 +68,7 @@ pub fn format_message_for_compacting(msg: &Message) -> String {
             }
             MessageContent::AgentMessage(agent) => Some(format!(
                 "agent_message(from \"{}\" session {}): {}",
-                agent.from_title, agent.from_session_id, agent.message
+                agent.from_title, agent.from_session_id, agent.body
             )),
             MessageContent::Error(error) => Some(format!("error: {}", error.message)),
         })

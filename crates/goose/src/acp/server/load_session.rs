@@ -203,7 +203,7 @@ fn replay_conversation_to_client(
                         cx,
                         &session_id,
                         message,
-                        ContentBlock::Text(TextContent::new(agent.message.clone())),
+                        ContentBlock::Text(TextContent::new(agent.body.clone())),
                     )?;
                 }
                 MessageContent::SystemNotification(_) => {}

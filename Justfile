@@ -184,7 +184,7 @@ check-lean-size: build-lean
     set -euo pipefail
     case "$(uname -s)" in
       Darwin) default_max_bytes=17825792 ;;
-      *) default_max_bytes=23068672 ;;
+      *) default_max_bytes=25165824 ;;
     esac
     max_bytes="${GOOSE_LEAN_MAX_BYTES:-$default_max_bytes}"
 

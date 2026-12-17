@@ -2190,13 +2190,14 @@ mod document_tests {
     #[test]
     fn agent_message_uses_system_role_and_is_marked_not_from_user() {
         let mut peer = Message::user();
-        peer.content.push(MessageContentBlock::AgentMessage(
-            crate::conversation::message::AgentMessageContent {
-                from_session_id: "20261217_1".to_string(),
-                from_title: "Chat A".to_string(),
-                message: "Please check the numbers".to_string(),
-            },
-        ));
+        peer.content
+            .push(MessageContentBlock::AgentMessage(Box::new(
+                crate::conversation::message::AgentMessageContent {
+                    from_session_id: "20261217_1".to_string(),
+                    from_title: "Chat A".to_string(),
+                    body: "Please check the numbers".to_string(),
+                },
+            )));
         let user = Message::user().with_text("Hello from the human");
 
         let spec = format(&[peer, user]);
