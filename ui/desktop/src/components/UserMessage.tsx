@@ -106,6 +106,8 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
   const [error, setError] = useState<string | null>(null);
 
   const { textContent, imagePaths } = getTextAndImageContent(message);
+  const agentMessage = message.metadata.agentMessage;
+  const receivedText = agentMessage?.body ?? textContent;
   const timestamp = formatMessageTimestamp(message.created);
   const messageDir = getTextDirection(textContent) ?? undefined;
   const editDir = getTextDirection(editContent) ?? undefined;
@@ -233,7 +235,36 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
   return (
     <div className="w-full mt-[16px] opacity-0 animate-[appear_150ms_ease-in_forwards]">
       <div className="flex flex-col group">
-        {isEditing ? (
+        {agentMessage ? (
+          <div className="message flex justify-start w-full">
+            <div className="flex-col max-w-[85%] w-fit">
+              <div className="flex flex-col group">
+                <div
+                  className="rounded-xl border border-border-primary bg-background-secondary text-text-primary py-2.5 px-4"
+                  dir={messageDir}
+                >
+                  <div className="mb-1 text-xs font-medium text-text-secondary">
+                    Received a message from &apos;{agentMessage.fromTitle}&apos;
+                  </div>
+                  <div ref={contentRef}>
+                    <MarkdownContent
+                      content={receivedText}
+                      className="!text-inherit prose-a:!text-inherit prose-headings:!text-inherit prose-strong:!text-inherit prose-em:!text-inherit prose-li:!text-inherit prose-p:!text-inherit"
+                    />
+                  </div>
+                </div>
+                <div className="relative h-[22px] flex justify-start text-left">
+                  <div className="absolute w-40 font-mono left-0 text-xs text-text-secondary pt-1">
+                    {timestamp}
+                  </div>
+                  <div className="absolute left-0 pt-1 flex items-center gap-2">
+                    <MessageCopyLink text={receivedText} contentRef={contentRef} />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : isEditing ? (
           <div className="w-full max-w-4xl mx-auto text-text-primary rounded-xl border border-border-primary shadow-lg py-4 px-4 my-2 transition-all duration-200 ease-in-out">
             <textarea
               ref={textareaRef}

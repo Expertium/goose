@@ -1,4 +1,4 @@
-use crate::conversation::message::{Message, MessageContent};
+use crate::conversation::message::{AgentMessageMetadata, Message, MessageContent};
 use crate::output_token_limit::OutputTokenLimit;
 use agent_client_protocol::schema::v1::{ContentBlock, ContentChunk, MessageId, Meta};
 use serde::Serialize;
@@ -28,6 +28,8 @@ struct GooseMessageMeta<'a> {
     inference: Option<GooseInferenceMeta<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     operation_logs: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_message: Option<&'a AgentMessageMetadata>,
 }
 
 // The provider session id stays on the server: clients only need to know which model answered.
@@ -63,6 +65,7 @@ fn goose_message_meta(
             }),
         operation_logs: (!message.metadata.operation_logs.is_empty())
             .then_some(message.metadata.operation_logs.as_slice()),
+        agent_message: message.metadata.agent_message.as_ref(),
     };
 
     match serde_json::to_value(message_meta) {
@@ -193,6 +196,28 @@ mod tests {
             .meta
             .and_then(|meta| meta.get("goose").cloned())
             .is_some_and(|goose| goose.get("liveTranscript").is_none()));
+    }
+
+    #[test]
+    fn message_meta_includes_agent_message_sender() {
+        let mut message = Message::new(Role::User, 1_700_000_000, vec![]).with_id("msg_agent");
+        message.metadata.agent_message = Some(AgentMessageMetadata {
+            from_session_id: "20261217_1".to_string(),
+            from_title: "Planner".to_string(),
+            body: Some("Hello".to_string()),
+        });
+        assert_eq!(
+            message_meta(&message).get("goose"),
+            Some(&serde_json::json!({
+                "created": 1_700_000_000,
+                "messageId": "msg_agent",
+                "agentMessage": {
+                    "fromSessionId": "20261217_1",
+                    "fromTitle": "Planner",
+                    "body": "Hello",
+                },
+            })),
+        );
     }
 
     #[test]

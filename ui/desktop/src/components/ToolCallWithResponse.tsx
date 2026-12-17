@@ -252,6 +252,59 @@ export default function ToolCallWithResponse({
     return null;
   }
 
+  if (toolCall.name === 'agent_messages__send_message' || toolCall.name === 'send_message') {
+    const args = (toolCall.arguments ?? {}) as Record<string, unknown>;
+    const recipientArg = typeof args.to === 'string' ? args.to : '';
+    const messageText = typeof args.message === 'string' ? args.message : '';
+    const sendResult = toolResponse?.toolResult as ToolResultWithMeta | undefined;
+    let recipientLabel = recipientArg;
+    let sendError: string | undefined;
+    if (sendResult?.status === 'success' && sendResult.value) {
+      const structured = sendResult.value.structuredContent as { recipient?: unknown } | undefined;
+      if (typeof structured?.recipient === 'string') {
+        recipientLabel = structured.recipient;
+      }
+      if (sendResult.value.isError) {
+        const errorBlock = sendResult.value.content.find((block) => block.type === 'text');
+        sendError = (errorBlock as { text?: string } | undefined)?.text ?? 'Unknown error';
+      }
+    } else if (sendResult?.status === 'error') {
+      sendError =
+        typeof (sendResult as { error?: unknown }).error === 'string'
+          ? (sendResult as { error: string }).error
+          : 'Unknown error';
+    }
+    const pending = !toolResponse;
+    const label = sendError
+      ? `Could not send a message to '${recipientLabel}'`
+      : pending
+        ? `Sending a message to '${recipientLabel}'...`
+        : `Sent a message to '${recipientLabel}'`;
+    return (
+      <div
+        className={cn(
+          'w-full text-sm font-sans rounded-lg border px-3 py-2',
+          sendError ? 'border-red-500/40' : 'border-border-primary bg-background-secondary'
+        )}
+      >
+        <div className="flex items-start gap-2 min-w-0">
+          <span className="mt-0.5 text-base leading-none" aria-hidden="true">
+            {sendError ? '!' : '➜'}
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="font-medium text-text-primary">{label}</div>
+            {messageText && (
+              <div className="mt-0.5 text-xs text-text-secondary line-clamp-2 break-words">
+                {messageText}
+              </div>
+            )}
+            {sendError && <div className="mt-1 text-xs text-red-500 break-words">{sendError}</div>}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const resultWithMeta = toolResponse?.toolResult as ToolResultWithMeta;
   const hasMcpAppResourceURI = Boolean(resultWithMeta?.value?._meta?.ui?.resourceUri);
 

@@ -853,6 +853,19 @@ impl MessageUsage {
 pub type OperationNotes =
     std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>;
 
+/// Marks a user message delivered from the agent of another chat. UI-only:
+/// clients render it as a received message with its sender, never as text
+/// the user typed. `body` is the raw message without the context wrapper
+/// included in the stored content for the model.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMessageMetadata {
+    pub from_session_id: String,
+    pub from_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 /// Metadata for message visibility and model inference details
 #[serde(rename_all = "camelCase")]
@@ -891,6 +904,9 @@ pub struct MessageMetadata {
     /// happened. Never sent to providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operations: Option<Box<OperationNotes>>,
+    /// Set when another chat's agent sent this user message. Never sent to providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_message: Option<AgentMessageMetadata>,
 }
 
 impl Default for MessageMetadata {
@@ -907,6 +923,7 @@ impl Default for MessageMetadata {
             usage: None,
             operation_logs: Vec::new(),
             operations: None,
+            agent_message: None,
         }
     }
 }

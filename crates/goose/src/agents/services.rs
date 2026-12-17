@@ -633,6 +633,10 @@ impl StateMachineServices {
         services
     }
 
+    pub fn session_is_busy(&self, session_id: &str) -> bool {
+        self.runtime.is_busy(session_id)
+    }
+
     pub async fn steer(&self, session_id: &str, message: Message) -> Result<()> {
         let session = self.session_manager.get_session(session_id, false).await?;
         let prompt = agent_visible_message_text(&message);

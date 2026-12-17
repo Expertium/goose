@@ -1,6 +1,7 @@
 import type { ToolCall, ToolCallUpdate } from '@agentclientprotocol/sdk/unstable';
 import type { TokenState } from '../../types/chat';
 import type {
+  AgentMessageMetadata,
   InferenceMetadata,
   Message,
   NotificationEvent,
@@ -29,6 +30,7 @@ export interface AdapterState {
 export type ToolCallState = Omit<ToolCallUpdate, '_meta'>;
 
 export interface GooseMessageMeta {
+  agentMessage?: AgentMessageMetadata;
   messageId?: string;
   created?: number;
   outputTokenLimitReached?: boolean;
@@ -83,14 +85,32 @@ export function getGooseMessageMeta(update: { _meta?: unknown }): GooseMessageMe
     : undefined;
 
   return {
+    agentMessage: getAgentMessageMeta(goose.agentMessage),
     created: typeof goose.created === 'number' ? goose.created : undefined,
     messageId: typeof goose.messageId === 'string' ? goose.messageId : undefined,
     outputTokenLimitReached: outputTokenLimitReached ? true : undefined,
     fallbackContent: goose.fallbackContent === true ? true : undefined,
-    outputTokenLimitKind: OUTPUT_TOKEN_LIMIT_KINDS.find((kind) => kind === goose.outputTokenLimitKind),
+    outputTokenLimitKind: OUTPUT_TOKEN_LIMIT_KINDS.find(
+      (kind) => kind === goose.outputTokenLimitKind
+    ),
     operationLogs,
     steer: goose.steer === true ? true : undefined,
     inference: getInferenceMeta(goose.inference),
+  };
+}
+
+function getAgentMessageMeta(value: unknown): AgentMessageMetadata | undefined {
+  if (
+    !isRecord(value) ||
+    typeof value.fromSessionId !== 'string' ||
+    typeof value.fromTitle !== 'string'
+  ) {
+    return undefined;
+  }
+  return {
+    fromSessionId: value.fromSessionId,
+    fromTitle: value.fromTitle,
+    ...(typeof value.body === 'string' ? { body: value.body } : {}),
   };
 }
 

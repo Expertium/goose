@@ -181,7 +181,14 @@ export type MessageUsage = {
 
 export type OutputTokenLimitKind = 'partial' | 'empty' | 'reasoning';
 
+export type AgentMessageMetadata = {
+  fromSessionId: string;
+  fromTitle: string;
+  body?: string;
+};
+
 export type MessageMetadata = {
+  agentMessage?: AgentMessageMetadata;
   agentVisible: boolean;
   fallbackContent?: boolean;
   inference?: InferenceMetadata | null;
