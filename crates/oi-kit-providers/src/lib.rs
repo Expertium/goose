@@ -34,6 +34,7 @@ pub mod openai_live_voice_provider;
 pub mod openrouter;
 pub mod openrouter_format;
 pub mod openrouter_pricing;
+pub mod openrouter_routing;
 pub mod openrouter_state_store;
 pub mod typesafe;
 
