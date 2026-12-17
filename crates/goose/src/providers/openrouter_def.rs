@@ -4,6 +4,7 @@ use oi_kit_providers::{
     api_client::{ApiClient, AuthMethod, TlsConfig},
     base::{ProviderDescriptor, ProviderMetadata},
     openrouter::OpenRouterProvider,
+    openrouter_routing::{routing_enabled_from_env, OpenRouterRouting, OpenRouterRoutingConfig},
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -59,11 +60,21 @@ async fn from_env(tls_config: Option<TlsConfig>) -> Result<OpenRouterProvider> {
         .with_header("X-Title", "goose")?
         .with_header("X-OpenRouter-Categories", "cli-agent,productivity")?;
 
-    Ok(OpenRouterProvider::new(
+    let provider = OpenRouterProvider::new(
         api_client,
         configured_parameters,
         Some(Box::new(crate::session_context::current_session_id)),
-    ))
+    );
+    if routing_enabled_from_env() {
+        let state_path =
+            crate::config::paths::Paths::in_state_dir("routing").join("openrouter_routing.json");
+        Ok(provider.with_routing(OpenRouterRouting::new(
+            OpenRouterRoutingConfig::from_env(),
+            Some(state_path),
+        )))
+    } else {
+        Ok(provider)
+    }
 }
 
 fn configured_openrouter_parameters(config: &Config) -> Result<Option<HashMap<String, Value>>> {
