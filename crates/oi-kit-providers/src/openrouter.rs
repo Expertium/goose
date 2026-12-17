@@ -21,6 +21,7 @@ use crate::http_status::read_json_response;
 use crate::model::ModelConfig;
 use crate::openai_compatible::{handle_status, stream_openai_compat};
 use crate::openrouter_format;
+use crate::openrouter_routing::OpenRouterRouting;
 use crate::request_log::{start_log, LoggerHandleExt};
 use crate::retry::{ProviderRetry, RetryConfig};
 use rmcp::model::Tool;
@@ -73,6 +74,8 @@ pub struct OpenRouterProvider {
     session_id_provider: Option<OpenRouterSessionIdProvider>,
     #[serde(skip)]
     cached_models: tokio::sync::Mutex<Option<CachedModels>>,
+    #[serde(skip)]
+    routing: Option<Arc<OpenRouterRouting>>,
 }
 
 impl OpenRouterProvider {
@@ -88,7 +91,13 @@ impl OpenRouterProvider {
             configured_parameters,
             session_id_provider,
             cached_models: tokio::sync::Mutex::new(None),
+            routing: None,
         }
+    }
+
+    pub fn with_routing(mut self, routing: OpenRouterRouting) -> Self {
+        self.routing = Some(Arc::new(routing));
+        self
     }
 
     async fn get_or_fetch_models(&self) -> Result<Arc<[OpenRouterModel]>, ProviderError> {
@@ -199,6 +208,15 @@ impl OpenRouterProvider {
 
 fn is_mandatory_reasoning_error(error: &ProviderError) -> bool {
     matches!(error, ProviderError::RequestFailed(message) if message.contains("Reasoning is mandatory"))
+}
+
+fn is_routing_provider_failure(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::ServerError(_)
+            | ProviderError::NetworkError(_)
+            | ProviderError::RateLimitExceeded { .. }
+    ) || matches!(error, ProviderError::RequestFailed(message) if message.contains("Provider returned error"))
 }
 
 fn is_gemini_model(model_name: &str) -> bool {
@@ -645,6 +663,41 @@ impl Provider for OpenRouterProvider {
             model_config
         };
 
+        let mut routed_model;
+        let model_config = if let Some(routing) = &self.routing {
+            routed_model = model_config.clone();
+            let existing_provider = routed_model
+                .request_params
+                .as_ref()
+                .and_then(|params| params.get("provider"))
+                .cloned();
+            if let Some(decision) = routing
+                .provider_block(
+                    &self.api_client,
+                    &routed_model.model_name,
+                    &session_id,
+                    existing_provider.as_ref(),
+                )
+                .await
+            {
+                routed_model
+                    .request_params
+                    .get_or_insert_with(HashMap::new)
+                    .insert("provider".to_string(), decision.provider);
+                if let (Some(current), Some(limit)) =
+                    (routed_model.max_tokens, decision.max_completion_tokens)
+                {
+                    let cap = limit.min(i32::MAX as u64) as i32;
+                    if current > cap {
+                        routed_model.max_tokens = Some(cap);
+                    }
+                }
+            }
+            &routed_model
+        } else {
+            model_config
+        };
+
         let mut payload = create_request(
             model_config,
             system,
@@ -695,12 +748,35 @@ impl Provider for OpenRouterProvider {
                 self.post_chat_completions(model_config, &payload).await
             }
             result => result,
-        }
-        .inspect_err(|e| {
-            let _ = log.error(e);
+        };
+        let response = response.inspect_err(|error| {
+            let _ = log.error(error);
+            if let (true, Some(routing)) = (is_routing_provider_failure(error), &self.routing) {
+                routing.record_failure(&session_id, &model_config.model_name);
+            }
         })?;
 
-        stream_openai_compat(response, log)
+        let stream = stream_openai_compat(response, log)?;
+        if let Some(routing) = &self.routing {
+            if !session_id.is_empty() {
+                let routing = routing.clone();
+                let model_name = model_config.model_name.clone();
+                let session_id = session_id.clone();
+                return Ok(Box::pin(futures::StreamExt::map(stream, move |item| {
+                    match &item {
+                        Ok((_, Some(usage))) => {
+                            routing.record_usage(&session_id, &model_name, usage)
+                        }
+                        Err(error) if is_routing_provider_failure(error) => {
+                            routing.record_failure(&session_id, &model_name);
+                        }
+                        _ => {}
+                    }
+                    item
+                })));
+            }
+        }
+        Ok(stream)
     }
 }
 
@@ -708,6 +784,19 @@ impl Provider for OpenRouterProvider {
 mod tests {
     use super::*;
     use crate::base::ProviderDescriptor;
+
+    #[test]
+    fn routing_failure_classification_ignores_client_request_errors() {
+        assert!(is_routing_provider_failure(&ProviderError::ServerError(
+            "upstream".into()
+        )));
+        assert!(is_routing_provider_failure(&ProviderError::RequestFailed(
+            "Provider returned error".into()
+        )));
+        assert!(!is_routing_provider_failure(&ProviderError::RequestFailed(
+            "invalid request".into()
+        )));
+    }
 
     fn model_config(model_name: &str) -> ModelConfig {
         ModelConfig {
