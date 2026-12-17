@@ -330,6 +330,7 @@ pub enum MessageContentBlock {
     RedactedThinking(RedactedThinkingContentBlock),
     SystemNotification(SystemNotificationContent),
     Error(ErrorContent),
+    AgentMessage(AgentMessageContent),
 }
 
 impl MessageContentBlock {
@@ -338,7 +339,8 @@ impl MessageContentBlock {
             MessageContentBlock::Text(text) => !text.text.trim().is_empty(),
             MessageContentBlock::Image(_)
             | MessageContentBlock::Document(_)
-            | MessageContentBlock::ToolRequest(_) => true,
+            | MessageContentBlock::ToolRequest(_)
+            | MessageContentBlock::AgentMessage(_) => true,
             MessageContentBlock::Thinking(_)
             | MessageContentBlock::RedactedThinking(_)
             | MessageContentBlock::ToolResponse(_)
@@ -393,6 +395,11 @@ impl fmt::Display for MessageContentBlock {
                 write!(f, "[SystemNotification: {}]", r.msg)
             }
             MessageContentBlock::Error(e) => write!(f, "[Error: {}]", e.message),
+            MessageContentBlock::AgentMessage(a) => write!(
+                f,
+                "[Agent message from {} ({}): {}]",
+                a.from_title, a.from_session_id, a.message
+            ),
         }
     }
 }
@@ -853,10 +860,39 @@ impl MessageUsage {
 pub type OperationNotes =
     std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>;
 
-/// Marks a user message delivered from the agent of another chat. UI-only:
-/// clients render it as a received message with its sender, never as text
-/// the user typed. `body` is the raw message without the context wrapper
-/// included in the stored content for the model.
+/// A message sent by the agent of another chat. This is a dedicated content
+/// block, never ordinary user text: model prompt formats render it as an
+/// explicit peer-agent message, clients render it as a received message with
+/// its sender, and it cannot be confused with something the user typed.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMessageContent {
+    pub from_session_id: String,
+    pub from_title: String,
+    pub message: String,
+}
+
+impl AgentMessageContent {
+    /// Text shown to the model for this peer message. It states explicitly that
+    /// the message comes from another AI agent and not from the user.
+    pub fn to_model_text(&self) -> String {
+        format!(
+            "[Message from another AI agent — NOT from the user of this chat]\n\
+             From chat: \"{from_title}\" (session {from_session_id})\n\
+             This message was sent by the AI agent in that chat, not written by the user.\n\
+             --- BEGIN MESSAGE FROM AGENT \"{from_title}\" ---\n\
+             {message}\n\
+             --- END MESSAGE FROM AGENT \"{from_title}\" ---",
+            from_title = self.from_title,
+            from_session_id = self.from_session_id,
+            message = self.message,
+        )
+    }
+}
+
+/// UI-only marker for a peer agent message, forwarded to clients as
+/// `_meta.goose.agentMessage` so they render a received-message card with its
+/// sender instead of a user bubble.
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentMessageMetadata {

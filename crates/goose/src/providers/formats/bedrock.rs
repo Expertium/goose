@@ -213,6 +213,7 @@ pub fn to_bedrock_message_content(
 ) -> Result<bedrock::ContentBlock> {
     Ok(match content {
         MessageContent::Text(text) => bedrock::ContentBlock::Text(text.text.to_string()),
+        MessageContent::AgentMessage(agent) => bedrock::ContentBlock::Text(agent.to_model_text()),
         MessageContent::ToolConfirmationRequest(_) => {
             bail!("ToolConfirmationRequest should be filtered before Bedrock conversion")
         }

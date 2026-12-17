@@ -306,10 +306,18 @@ pub fn format_messages_with_options(
             saw_tool_response = false;
         }
 
+        let is_agent_message = message
+            .content
+            .iter()
+            .any(|block| matches!(block, MessageContentBlock::AgentMessage(_)));
         let mut converted = OpenAiMessage {
-            role: match message.role {
-                Role::User => "user",
-                Role::Assistant => "assistant",
+            role: if is_agent_message {
+                "system"
+            } else {
+                match message.role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                }
             }
             .to_string(),
             ..Default::default()
@@ -348,6 +356,9 @@ pub fn format_messages_with_options(
                             content_array.push(json!({"type": "text", "text": text.text}));
                         }
                     }
+                }
+                MessageContentBlock::AgentMessage(agent) => {
+                    content_array.push(json!({"type": "text", "text": agent.to_model_text()}));
                 }
                 MessageContentBlock::Thinking(t) => {
                     reasoning_text.push_str(&t.thinking);
@@ -2174,6 +2185,31 @@ mod document_tests {
         assert!(text.contains("rows.csv"), "{text}");
         assert!(text.contains("application/pdf"), "{text}");
         assert!(!text.contains("cm93cw=="), "{text}");
+    }
+
+    #[test]
+    fn agent_message_uses_system_role_and_is_marked_not_from_user() {
+        let mut peer = Message::user();
+        peer.content.push(MessageContentBlock::AgentMessage(
+            crate::conversation::message::AgentMessageContent {
+                from_session_id: "20261217_1".to_string(),
+                from_title: "Chat A".to_string(),
+                message: "Please check the numbers".to_string(),
+            },
+        ));
+        let user = Message::user().with_text("Hello from the human");
+
+        let spec = format(&[peer, user]);
+        assert_eq!(spec[0]["role"], "system");
+        let peer_text = spec[0]["content"].as_str().unwrap();
+        assert!(peer_text.contains("NOT from the user"), "{peer_text}");
+        assert!(peer_text.contains("Chat A"), "{peer_text}");
+        assert!(
+            peer_text.contains("Please check the numbers"),
+            "{peer_text}"
+        );
+        assert_eq!(spec[1]["role"], "user");
+        assert_eq!(spec[1]["content"], "Hello from the human");
     }
 }
 

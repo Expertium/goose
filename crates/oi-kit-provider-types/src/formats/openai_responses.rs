@@ -546,9 +546,17 @@ fn add_message_items(
     current_model: &str,
 ) {
     for message in messages.iter().filter(|m| m.is_agent_visible()) {
-        let role = match message.role {
-            Role::User => "user",
-            Role::Assistant => "assistant",
+        let is_agent_message = message
+            .content
+            .iter()
+            .any(|block| matches!(block, MessageContentBlock::AgentMessage(_)));
+        let role = if is_agent_message {
+            "system"
+        } else {
+            match message.role {
+                Role::User => "user",
+                Role::Assistant => "assistant",
+            }
         };
 
         let mut text_items = Vec::new();
@@ -569,6 +577,12 @@ fn add_message_items(
                             "text": text.text
                         }));
                     }
+                }
+                MessageContentBlock::AgentMessage(agent) => {
+                    text_items.push(json!({
+                        "type": "input_text",
+                        "text": agent.to_model_text()
+                    }));
                 }
                 // Streamed text is stored ahead of the reasoning that produced it,
                 // so pending text is left to flush after the reasoning item.

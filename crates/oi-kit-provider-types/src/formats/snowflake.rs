@@ -30,6 +30,12 @@ pub fn format_messages(messages: &[Message]) -> Vec<Value> {
                     }
                     text_content.push_str(&text.text);
                 }
+                MessageContentBlock::AgentMessage(agent) => {
+                    if !text_content.is_empty() {
+                        text_content.push('\n');
+                    }
+                    text_content.push_str(&agent.to_model_text());
+                }
                 MessageContentBlock::ToolRequest(_tool_request) => {
                     // Skip tool requests in message formatting - tools are handled separately
                     // through the tools parameter in the API request

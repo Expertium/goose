@@ -14,7 +14,8 @@ use crate::agents::platform_extensions::{PlatformExtension, PlatformExtensionCon
 use crate::agents::tool_execution::ToolCallContext;
 use crate::agents::{AgentEvent, SessionConfig, StateMachineServices};
 use crate::conversation::message::{
-    ActionRequiredData, AgentMessageMetadata, Message, MessageContent, MessageMetadata,
+    ActionRequiredData, AgentMessageContent, AgentMessageMetadata, Message, MessageContent,
+    MessageMetadata,
 };
 use crate::permission::Permission;
 use crate::session::{Session, SessionType};
@@ -350,10 +351,6 @@ fn ambiguous_error(query: &str, matches: &[&ChatSummary]) -> String {
 }
 
 fn build_agent_message(from_session_id: &str, from_title: &str, body: &str) -> Message {
-    let content = format!(
-        "[Message from another chat — \"{from_title}\" (session {from_session_id}). \
-         This was sent by the agent of that chat, not by the user of this chat.]\n\n{body}"
-    );
     let metadata = MessageMetadata {
         agent_message: Some(AgentMessageMetadata {
             from_session_id: from_session_id.to_string(),
@@ -362,7 +359,15 @@ fn build_agent_message(from_session_id: &str, from_title: &str, body: &str) -> M
         }),
         ..Default::default()
     };
-    Message::user().with_text(content).with_metadata(metadata)
+    let mut message = Message::user().with_metadata(metadata);
+    message
+        .content
+        .push(MessageContent::AgentMessage(AgentMessageContent {
+            from_session_id: from_session_id.to_string(),
+            from_title: from_title.to_string(),
+            message: body.to_string(),
+        }));
+    message
 }
 
 async fn run_background_reply(

@@ -129,6 +129,9 @@ pub fn format_messages(messages: &[Message], nested_function_response_media: boo
                             parts.push(json!({"text": text.text}));
                         }
                     }
+                    MessageContentBlock::AgentMessage(agent) => {
+                        parts.push(json!({"text": agent.to_model_text()}));
+                    }
                     MessageContentBlock::ToolRequest(request) => match &request.tool_call {
                         Ok(tool_call) => {
                             let name = sanitize_function_name(&tool_call.name);
