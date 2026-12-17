@@ -37,6 +37,9 @@ export function applyContentChunk(
     const existingMessageHasContent = existing.content.length > 0;
     const shouldSkipFallbackChunk = isOutputLimitFallbackChunk && existingMessageHasContent;
 
+    if (gooseMeta.agentMessage) {
+      existing.metadata.agentMessage = gooseMeta.agentMessage;
+    }
     existing.metadata.outputTokenLimitReached = gooseMeta.outputTokenLimitReached;
     existing.metadata.outputTokenLimitKind = gooseMeta.outputTokenLimitKind;
     existing.metadata.fallbackContent = shouldSkipFallbackChunk
@@ -73,6 +76,7 @@ export function applyContentChunk(
       content: [content],
       metadata: {
         ...DEFAULT_VISIBLE_MESSAGE_METADATA,
+        ...(gooseMeta.agentMessage ? { agentMessage: gooseMeta.agentMessage } : {}),
         ...(gooseMeta.steer ? { steer: true } : {}),
         outputTokenLimitReached: gooseMeta.outputTokenLimitReached,
         outputTokenLimitKind: gooseMeta.outputTokenLimitKind,

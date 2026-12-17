@@ -60,6 +60,10 @@ impl ToolCallContext {
         self
     }
 
+    pub(crate) fn services(&self) -> Option<&Arc<StateMachineServices>> {
+        self.services.as_ref()
+    }
+
     pub(crate) fn with_tool_snapshot(mut self, tool_snapshot: Arc<ToolSnapshot>) -> Self {
         self.tool_snapshot = Some(tool_snapshot);
         self

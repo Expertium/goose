@@ -26,4 +26,26 @@ describe('UserMessage', () => {
 
     expect(screen.queryByRole('button', { name: /Edit message/ })).not.toBeInTheDocument();
   });
+
+  it('shows messages received from another chat without editing', () => {
+    const received: Message = {
+      ...message,
+      metadata: {
+        agentMessage: {
+          fromSessionId: 'session-a',
+          fromTitle: 'Alpha chat',
+          body: 'Please review this.',
+        },
+        agentVisible: true,
+        userVisible: true,
+      },
+    };
+    render(<UserMessage message={received} onMessageUpdate={vi.fn()} />, {
+      wrapper: IntlTestWrapper,
+    });
+
+    expect(screen.getByText("Received a message from 'Alpha chat'")).toBeInTheDocument();
+    expect(screen.getByText('Please review this.')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Edit message/ })).not.toBeInTheDocument();
+  });
 });
