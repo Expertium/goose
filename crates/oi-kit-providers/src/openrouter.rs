@@ -1079,16 +1079,12 @@ mod tests {
             .mount(&server)
             .await;
 
-        let state_path = std::env::temp_dir().join(format!(
-            "openrouter-midstream-route-{}-{}.json",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut routing_config = crate::openrouter_routing::OpenRouterRoutingConfig::default();
-        routing_config.fallback_threshold = 1;
+        let state_dir = tempfile::tempdir().unwrap();
+        let state_path = state_dir.path().join("routing.json");
+        let routing_config = crate::openrouter_routing::OpenRouterRoutingConfig {
+            fallback_threshold: 1,
+            ..Default::default()
+        };
         let routing = OpenRouterRouting::new(routing_config, Some(state_path.clone()));
         let provider = OpenRouterProvider::new(
             ApiClient::new_with_tls(
