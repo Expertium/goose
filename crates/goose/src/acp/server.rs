@@ -187,17 +187,28 @@ fn thinking_effort_error(error: anyhow::Error) -> agent_client_protocol::Error {
     base.data(format!("Failed to update thinking effort: {error:#}"))
 }
 
+async fn effective_agent_model_name(services: &StateMachineServices, session_id: &str) -> String {
+    services
+        .effective_model_config_for_session(session_id)
+        .await
+        .map(|config| config.model_name)
+        .unwrap_or_default()
+}
+
 async fn resume_saved_provider_session(
     provider: &Arc<dyn Provider>,
     conversation: Option<&Conversation>,
+    model_name: &str,
 ) {
     let Some(conversation) = conversation else {
         return;
     };
     let provider_name = provider.get_name();
-    let Some(session_id) =
-        crate::agents::latest_provider_session_id(conversation.messages(), provider_name)
-    else {
+    let Some(session_id) = crate::agents::latest_provider_session_id(
+        conversation.messages(),
+        provider_name,
+        model_name,
+    ) else {
         return;
     };
     if let Err(error) = provider.resume(session_id).await {
@@ -2322,10 +2333,12 @@ impl AcpConnection {
         }
 
         let user_message = Self::convert_acp_prompt_to_message(&args.prompt);
-        // The client's trace context must stay attached while the turn's spans and tool calls are polled.
+        // Without a valid client traceparent, start a new trace instead of adopting the
+        // ambient span, which every prompt on the connection shares. The client's trace
+        // context must stay attached while the turn's spans and tool calls are polled.
         #[cfg(feature = "otel")]
-        let trace_cx = crate::otel::trace_context::extract_from_meta(args.meta.as_ref())
-            .unwrap_or_else(opentelemetry::Context::current);
+        let trace_cx =
+            crate::otel::trace_context::extract_from_meta(args.meta.as_ref()).unwrap_or_default();
         let session_config = SessionConfig {
             id: session_id.clone(),
             schedule_id: None,

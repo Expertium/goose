@@ -425,7 +425,8 @@ impl AcpConnection {
             .provider(&session.id)
             .await
             .internal_err_ctx("Failed to get provider while loading ACP session")?;
-        resume_saved_provider_session(&provider, session.conversation.as_ref()).await;
+        let model_name = effective_agent_model_name(&self.services, &session.id).await;
+        resume_saved_provider_session(&provider, session.conversation.as_ref(), &model_name).await;
         session = self
             .services
             .session_manager
@@ -535,12 +536,36 @@ mod tests {
         )]);
 
         let provider_dyn: Arc<dyn Provider> = provider.clone();
-        resume_saved_provider_session(&provider_dyn, Some(&conversation)).await;
+        resume_saved_provider_session(&provider_dyn, Some(&conversation), "current").await;
 
         let ThinkingEffortSupport::Options(capability) = provider.thinking_effort_support() else {
             panic!("expected resumed effort capability");
         };
         assert_eq!(capability.current.as_deref(), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn saved_provider_session_is_not_resumed_for_a_different_model() {
+        let provider = Arc::new(ResumeEffortProvider {
+            resumed: AtomicBool::new(false),
+        });
+        let conversation = Conversation::new_unvalidated([Message::assistant().with_inference(
+            InferenceMetadata {
+                provider: "claude-acp".to_string(),
+                requested_model: "previous".to_string(),
+                resolved_model: None,
+                provider_session_id: Some("saved-inner-session".to_string()),
+            },
+        )]);
+
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        resume_saved_provider_session(&provider_dyn, Some(&conversation), "current").await;
+
+        assert!(!provider.resumed.load(Ordering::SeqCst));
+        let ThinkingEffortSupport::Options(capability) = provider.thinking_effort_support() else {
+            panic!("expected effort capability");
+        };
+        assert_eq!(capability.current.as_deref(), Some("low"));
     }
 
     #[test]

@@ -47,6 +47,13 @@ fn extract_working_dir_from_meta(meta: &MetaObject) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn canonical_tag_key<'a>(tags: impl IntoIterator<Item = &'a str>) -> String {
+    let mut tags: Vec<&str> = tags.into_iter().collect();
+    tags.sort_unstable();
+    tags.dedup();
+    tags.join(" ")
+}
+
 fn memory_error(error: io::Error) -> ErrorData {
     let code = if error.kind() == io::ErrorKind::InvalidInput {
         ErrorCode::INVALID_PARAMS
@@ -277,7 +284,7 @@ impl MemoryServer {
             .create(true)
             .open(&memory_file_path)?;
         if !tags.is_empty() {
-            writeln!(file, "# {}", tags.join(" "))?;
+            writeln!(file, "# {}", canonical_tag_key(tags.iter().copied()))?;
         }
         writeln!(file, "{}\n", data)?;
 
@@ -304,11 +311,10 @@ impl MemoryServer {
             let mut lines = entry.lines();
             if let Some(first_line) = lines.next() {
                 if let Some(stripped) = first_line.strip_prefix('#') {
-                    let tags = stripped
-                        .split_whitespace()
-                        .map(String::from)
-                        .collect::<Vec<_>>();
-                    memories.insert(tags.join(" "), lines.map(String::from).collect());
+                    memories
+                        .entry(canonical_tag_key(stripped.split_whitespace()))
+                        .or_insert_with(Vec::new)
+                        .extend(lines.map(String::from));
                 } else {
                     let entry_data: Vec<String> = std::iter::once(first_line.to_string())
                         .chain(lines.map(String::from))
@@ -589,6 +595,85 @@ mod tests {
         assert!(router
             .clear_all_global_or_local_memories(true, None)
             .is_ok());
+    }
+
+    #[test]
+    fn test_retrieve_accumulates_memories_sharing_tags() {
+        let temp_dir = tempdir().unwrap();
+        let working_dir = temp_dir.path().join("working");
+        let router = MemoryServer {
+            tool_router: ToolRouter::new(),
+            instructions: String::new(),
+            global_memory_dir: temp_dir.path().join("global"),
+        };
+
+        router
+            .remember(
+                "context",
+                "category",
+                "first",
+                &["shared"],
+                false,
+                Some(&working_dir),
+            )
+            .unwrap();
+        router
+            .remember(
+                "context",
+                "category",
+                "second",
+                &["shared"],
+                false,
+                Some(&working_dir),
+            )
+            .unwrap();
+
+        let memories = router
+            .retrieve("category", false, Some(&working_dir))
+            .unwrap();
+        assert_eq!(memories["shared"], vec!["first", "second"]);
+    }
+
+    #[test]
+    fn test_retrieve_groups_reordered_and_duplicate_tags() {
+        let temp_dir = tempdir().unwrap();
+        let working_dir = temp_dir.path().join("working");
+        let router = MemoryServer {
+            tool_router: ToolRouter::new(),
+            instructions: String::new(),
+            global_memory_dir: temp_dir.path().join("global"),
+        };
+        for (data, tags) in [
+            ("first", vec!["rust", "async"]),
+            ("second", vec!["async", "rust"]),
+            ("third", vec!["rust", "rust", "async"]),
+        ] {
+            router
+                .remember(
+                    "context",
+                    "category",
+                    data,
+                    &tags,
+                    false,
+                    Some(&working_dir),
+                )
+                .unwrap();
+        }
+
+        let memories = router
+            .retrieve("category", false, Some(&working_dir))
+            .unwrap();
+        assert_eq!(
+            memories,
+            HashMap::from([(
+                "async rust".to_string(),
+                vec![
+                    "first".to_string(),
+                    "second".to_string(),
+                    "third".to_string()
+                ]
+            )])
+        );
     }
 
     #[test]

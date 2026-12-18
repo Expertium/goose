@@ -62,7 +62,9 @@ impl AcpConnection {
             .provider(&goose_session.id)
             .await
             .internal_err_ctx("Failed to get provider while forking ACP session")?;
-        resume_saved_provider_session(&provider, goose_session.conversation.as_ref()).await;
+        let model_name = effective_agent_model_name(&self.services, &goose_session.id).await;
+        resume_saved_provider_session(&provider, goose_session.conversation.as_ref(), &model_name)
+            .await;
         let effort_support = agent_thinking_effort_support(&self.services, &goose_session.id).await;
 
         let acp_session_id = SessionId::new(new_session_id.clone());

@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::io::Write;
 #[cfg(windows)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -7,7 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::{Context, Result};
 use futures::Stream;
+use once_cell::sync::OnceCell;
 use rmcp::model::{Annotations, CallToolResult, ContentBlock, TextContent};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -195,13 +198,11 @@ const REPLACEMENT_CHAR_LEN_UTF8: usize = '\u{FFFD}'.len_utf8();
 struct TruncateResult {
     /// The (possibly truncated) text to display.
     text: String,
-    /// When output was truncated, the path where the captured output was saved
-    /// and a human-readable reason for the truncation.
     truncation: Option<TruncationInfo>,
 }
 
 struct TruncationInfo {
-    path: PathBuf,
+    saved_output: Result<PathBuf>,
     reason: String,
     is_fragment: bool,
 }
@@ -245,17 +246,21 @@ fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
+#[derive(Default)]
 pub struct ShellTool {
-    output_dir: tempfile::TempDir,
+    output_dir: OnceCell<tempfile::TempDir>,
     call_index: AtomicUsize,
 }
 
 impl ShellTool {
-    pub fn new() -> std::io::Result<Self> {
-        Ok(Self {
-            output_dir: crate::utils::private_tempdir_builder().tempdir()?,
-            call_index: AtomicUsize::new(0),
-        })
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn output_dir(&self) -> Result<&tempfile::TempDir> {
+        self.output_dir
+            .get_or_try_init(|| crate::utils::private_tempdir_builder().tempdir())
+            .context("could not create a shell output directory")
     }
 
     fn visible_text(text: impl Into<String>) -> ContentBlock {
@@ -293,13 +298,33 @@ impl ShellTool {
         }
 
         let shell_name = shell_display_name();
-        let prepared = match shell_multiline::prepare_for_shell(
-            &params.command,
-            self.output_dir.path(),
-            &shell_name,
-        ) {
-            Ok(prepared) => prepared,
-            Err(error) => return Self::error_result(&error, None),
+        let needs_temp_dir = shell_name == "cmd"
+            && params
+                .command
+                .trim_end_matches(['\r', '\n'])
+                .contains(['\n', '\r']);
+        let prepared = if needs_temp_dir {
+            let output_dir = match self.output_dir() {
+                Ok(dir) => dir,
+                Err(error) => return Self::error_result(&error.to_string(), None),
+            };
+            match shell_multiline::prepare_for_shell(
+                &params.command,
+                output_dir.path(),
+                &shell_name,
+            ) {
+                Ok(prepared) => prepared,
+                Err(error) => return Self::error_result(&error, None),
+            }
+        } else {
+            match shell_multiline::prepare_for_shell(
+                &params.command,
+                std::path::Path::new("."),
+                &shell_name,
+            ) {
+                Ok(prepared) => prepared,
+                Err(error) => return Self::error_result(&error, None),
+            }
         };
 
         let execution = match run_command(
@@ -339,15 +364,13 @@ impl ShellTool {
         let structured_content = serde_json::to_value(&shell_output).ok();
         // Saving a single copy keeps this call's disk usage within the capture budget.
         let slot = self.call_index.fetch_add(1, Ordering::Relaxed) % OUTPUT_SLOTS;
-        let render_result = match render_output(
-            &interleaved,
-            &format!("output-{slot}"),
-            self.output_dir.path(),
-            capture_dropped_bytes > 0,
-        ) {
-            Ok(r) => r,
-            Err(error) => return Self::error_result(&error, None),
-        };
+        let render_result = render_output(&interleaved, capture_dropped_bytes > 0, || {
+            save_full_output(
+                &interleaved,
+                &format!("output-{slot}"),
+                self.output_dir()?.path(),
+            )
+        });
         let mut rendered = render_result.text;
 
         let is_error = if execution.timed_out {
@@ -391,7 +414,7 @@ impl ShellTool {
 
         let mut content_blocks = vec![Self::visible_text(rendered)];
         if let Some(info) = render_result.truncation {
-            content_blocks.push(Self::visible_text(truncation_notice(&info)));
+            content_blocks.push(Self::visible_text(truncation_notice(&info, &shell_name)));
         }
         let mut result = if is_error {
             CallToolResult::error(content_blocks)
@@ -980,14 +1003,36 @@ async fn collect_tagged_lines(
     Ok(())
 }
 
-/// Build a human-readable truncation notice with platform-appropriate commands.
-fn truncation_notice(info: &TruncationInfo) -> String {
-    let path = info.path.display();
-    let commands = if cfg!(windows) {
-        "PowerShell commands like `Get-Content -TotalCount 200`, `Select-String`, or \
-         `Get-Content | Select-Object -Skip 100 -First 100`"
+/// Quote a path that contains whitespace so the suggested commands work when pasted.
+fn quote_path_for_notice(path: &str) -> String {
+    if path.chars().any(char::is_whitespace) {
+        format!("\"{path}\"")
     } else {
-        "shell commands like `head`, `tail`, or `sed -n '100,200p'`"
+        path.to_string()
+    }
+}
+
+/// Build a human-readable truncation notice with commands for the active shell.
+fn truncation_notice(info: &TruncationInfo, shell_name: &str) -> String {
+    let path = match &info.saved_output {
+        Ok(path) => quote_path_for_notice(&path.display().to_string()),
+        Err(error) => {
+            return format!(
+                "[{} Only the preview is available because the captured output could not be saved: {error:#}]",
+                info.reason,
+            );
+        }
+    };
+    let commands = match shell_name {
+        "cmd" => {
+            "cmd commands like `more +100`, `findstr /n`, or \
+                  `powershell -NoProfile -Command \"Get-Content -TotalCount 200\"`"
+        }
+        "powershell" | "pwsh" => {
+            "PowerShell commands like `Get-Content -TotalCount 200`, `Select-String`, or \
+             `Get-Content | Select-Object -Skip 100 -First 100`"
+        }
+        _ => "shell commands like `head`, `tail`, or `sed -n '100,200p'`",
     };
     let saved = if info.is_fragment {
         format!(
@@ -1007,27 +1052,22 @@ fn truncation_notice(info: &TruncationInfo) -> String {
 
 fn render_output(
     full_output: &str,
-    label: &str,
-    output_dir: &std::path::Path,
     is_fragment: bool,
-) -> Result<TruncateResult, String> {
+    save_output: impl FnOnce() -> Result<PathBuf>,
+) -> TruncateResult {
     if full_output.is_empty() {
-        return Ok(TruncateResult {
+        return TruncateResult {
             text: "(no output)".to_string(),
             truncation: None,
-        });
+        };
     }
     let (text, reason) = preview_output(full_output);
-    let truncation = if let Some(reason) = reason {
-        Some(TruncationInfo {
-            path: save_full_output(full_output, label, output_dir)?,
-            reason,
-            is_fragment,
-        })
-    } else {
-        None
-    };
-    Ok(TruncateResult { text, truncation })
+    let truncation = reason.map(|reason| TruncationInfo {
+        saved_output: save_output(),
+        reason,
+        is_fragment,
+    });
+    TruncateResult { text, truncation }
 }
 
 fn preview_output(full_output: &str) -> (String, Option<String>) {
@@ -1072,13 +1112,15 @@ fn truncate_preview_bytes(preview: String) -> String {
     preview[start..].to_string()
 }
 
-fn save_full_output(
-    output: &str,
-    label: &str,
-    output_dir: &std::path::Path,
-) -> Result<PathBuf, String> {
+fn save_full_output(output: &str, label: &str, output_dir: &std::path::Path) -> Result<PathBuf> {
     let path = output_dir.join(label);
-    std::fs::write(&path, output).map_err(|e| format!("Failed to write output buffer: {e}"))?;
+    let mut file = tempfile::NamedTempFile::new_in(output_dir)
+        .context("could not create a shell output file")?;
+    file.write_all(output.as_bytes())
+        .context("could not write the shell output file")?;
+    file.persist(&path)
+        .map_err(|error| error.error)
+        .context("could not replace the shell output file")?;
     Ok(path)
 }
 
@@ -1105,7 +1147,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_executes_command() {
-        let tool = ShellTool::new().unwrap();
+        let tool = ShellTool::new();
         let result = tool
             .shell(ShellParams {
                 command: "echo hello".to_string(),
@@ -1115,6 +1157,7 @@ mod tests {
 
         assert_eq!(result.is_error, Some(false));
         assert!(extract_text(&result).contains("hello"));
+        assert!(tool.output_dir.get().is_none());
     }
 
     #[cfg(unix)]
@@ -1122,8 +1165,8 @@ mod tests {
     fn output_directory_is_owner_only() {
         use std::os::unix::fs::PermissionsExt;
 
-        let tool = ShellTool::new().unwrap();
-        let mode = std::fs::metadata(tool.output_dir.path())
+        let tool = ShellTool::new();
+        let mode = std::fs::metadata(tool.output_dir().unwrap().path())
             .unwrap()
             .permissions()
             .mode();
@@ -1134,7 +1177,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn full_live_notification_channel_does_not_change_final_output() {
-        let tool = ShellTool::new().unwrap();
+        let tool = ShellTool::new();
         let (sender, _receiver) = tokio::sync::mpsc::channel(1);
         let result = tool
             .shell_with_cwd_and_emitter(
@@ -1159,7 +1202,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn shell_returns_error_for_non_zero_exit() {
-        let tool = ShellTool::new().unwrap();
+        let tool = ShellTool::new();
         let result = tool
             .shell(ShellParams {
                 command: "echo fail && exit 7".to_string(),
@@ -1175,7 +1218,7 @@ mod tests {
     #[tokio::test]
     async fn shell_uses_working_dir_for_relative_execution() {
         let dir = tempfile::tempdir().unwrap();
-        let tool = ShellTool::new().unwrap();
+        let tool = ShellTool::new();
         let result = tool
             .shell_with_cwd(
                 ShellParams {
@@ -1244,7 +1287,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn shell_kills_child_on_cancellation() {
-        let tool = ShellTool::new().unwrap();
+        let tool = ShellTool::new();
         let token = CancellationToken::new();
         let token_clone = token.clone();
 
@@ -1353,8 +1396,11 @@ mod tests {
         let (_, _, interleaved) =
             split_records(&records, head_count, buffer.dropped_stdout_bytes, 0);
         let dir = tempfile::tempdir().unwrap();
-        let result = render_output(&interleaved, "output-0", dir.path(), true).unwrap();
-        let saved = std::fs::read_to_string(result.truncation.unwrap().path).unwrap();
+        let result = render_output(&interleaved, true, || {
+            save_full_output(&interleaved, "output-0", dir.path())
+        });
+        let saved =
+            std::fs::read_to_string(result.truncation.unwrap().saved_output.unwrap()).unwrap();
 
         assert!(saved.len() <= limit, "saved {} bytes", saved.len());
         assert!(saved.contains("[... output omitted ...]"));
@@ -1510,15 +1556,47 @@ mod tests {
 
     #[test]
     fn fragment_notice_does_not_promise_any_part_of_the_output() {
-        let notice = truncation_notice(&TruncationInfo {
-            path: PathBuf::from("stdout-0"),
-            reason: "Output exceeded the limit.".to_string(),
-            is_fragment: true,
-        });
+        let notice = truncation_notice(
+            &TruncationInfo {
+                saved_output: Ok(PathBuf::from("output-0")),
+                reason: "Output exceeded the limit.".to_string(),
+                is_fragment: true,
+            },
+            "bash",
+        );
 
         assert!(notice.contains("unrecoverable"));
         assert!(!notice.contains("beginning"));
         assert!(!notice.contains("Full output"));
+    }
+
+    #[test]
+    fn truncation_notice_matches_the_active_shell_and_quotes_spaced_paths() {
+        let info = |path: &str| TruncationInfo {
+            saved_output: Ok(PathBuf::from(path)),
+            reason: "Output exceeded the limit.".to_string(),
+            is_fragment: false,
+        };
+
+        let cmd = truncation_notice(&info("C:\\Temp\\my output.txt"), "cmd");
+        assert!(cmd.contains("cmd commands like `more +100`"), "{cmd}");
+        assert!(!cmd.contains("PowerShell commands like"), "{cmd}");
+        assert!(cmd.contains("\"C:\\Temp\\my output.txt\""), "{cmd}");
+
+        let powershell = truncation_notice(&info("C:\\Temp\\output-0"), "powershell");
+        assert!(
+            powershell.contains("PowerShell commands like"),
+            "{powershell}"
+        );
+        assert!(
+            powershell.contains("saved to C:\\Temp\\output-0"),
+            "{powershell}"
+        );
+
+        let bash = truncation_notice(&info("/tmp/my output.txt"), "bash");
+        assert!(bash.contains("shell commands like `head`"), "{bash}");
+        assert!(!bash.contains("PowerShell commands"), "{bash}");
+        assert!(bash.contains("\"/tmp/my output.txt\""), "{bash}");
     }
 
     #[test]
@@ -1611,21 +1689,19 @@ mod tests {
 
     #[test]
     fn render_output_returns_full_output_when_under_limit() {
-        let dir = tempfile::tempdir().unwrap();
         let input = (0..100)
             .map(|i| format!("line {}", i))
             .collect::<Vec<_>>()
             .join("\n");
 
-        let result = render_output(&input, "test", dir.path(), false).unwrap();
+        let result = render_output(&input, false, || panic!("short output should not be saved"));
         assert_eq!(result.text, input);
         assert!(result.truncation.is_none());
     }
 
     #[test]
     fn render_output_shows_empty_message() {
-        let dir = tempfile::tempdir().unwrap();
-        let result = render_output("", "test", dir.path(), false).unwrap();
+        let result = render_output("", false, || panic!("empty output should not be saved"));
         assert_eq!(result.text, "(no output)");
         assert!(result.truncation.is_none());
     }
@@ -1638,7 +1714,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let result = render_output(&input, "test_lines", dir.path(), false).unwrap();
+        let result = render_output(&input, false, || {
+            save_full_output(&input, "test_lines", dir.path())
+        });
         let preview = &result.text;
 
         assert_eq!(preview.lines().count(), OUTPUT_PREVIEW_LINES);
@@ -1652,7 +1730,7 @@ mod tests {
         assert!(info.reason.contains("2000 line limit"));
         assert!(info.reason.contains("2500 lines total"));
 
-        let notice = truncation_notice(info);
+        let notice = truncation_notice(info, "bash");
         assert!(notice.contains("Full output saved to"));
     }
 
@@ -1667,7 +1745,9 @@ mod tests {
         assert!(input.len() > OUTPUT_LIMIT_BYTES);
         assert!(input.lines().count() <= OUTPUT_LIMIT_LINES);
 
-        let result = render_output(&input, "test_bytes", dir.path(), false).unwrap();
+        let result = render_output(&input, false, || {
+            save_full_output(&input, "test_bytes", dir.path())
+        });
         let info = result
             .truncation
             .as_ref()
@@ -1675,7 +1755,7 @@ mod tests {
         assert!(info.reason.contains("byte limit"));
         assert!(info.reason.contains("bytes total"));
 
-        let notice = truncation_notice(info);
+        let notice = truncation_notice(info, "bash");
         assert!(notice.contains("Full output saved to"));
     }
 
@@ -1684,7 +1764,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let input = "x".repeat(200_000);
 
-        let result = render_output(&input, "test_giant_line", dir.path(), false).unwrap();
+        let result = render_output(&input, false, || {
+            save_full_output(&input, "test_giant_line", dir.path())
+        });
 
         assert!(result.text.len() <= OUTPUT_PREVIEW_BYTES);
         let info = result
@@ -1692,7 +1774,8 @@ mod tests {
             .as_ref()
             .expect("expected truncation info");
         assert!(info.reason.contains("byte limit"));
-        assert_eq!(std::fs::read_to_string(&info.path).unwrap().len(), 200_000);
+        let path = info.saved_output.as_ref().unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap().len(), 200_000);
     }
 
     #[test]
@@ -1709,9 +1792,7 @@ mod tests {
         let path1 = save_full_output("first", "test_reuse", dir.path()).unwrap();
         let path2 = save_full_output("second", "test_reuse", dir.path()).unwrap();
         assert_eq!(path1, path2);
-        // Note: we intentionally don't assert file content here because
-        // parallel tests (render_output_truncates_*) share the same static
-        // temp file and can overwrite the content between our write and read.
+        assert_eq!(std::fs::read_to_string(path2).unwrap(), "second");
     }
 
     #[test]
@@ -1726,7 +1807,7 @@ mod tests {
 
     #[test]
     fn call_index_cycles_through_slots() {
-        let tool = ShellTool::new().unwrap();
+        let tool = ShellTool::new();
         for _cycle in 0..3 {
             for expected in 0..OUTPUT_SLOTS {
                 let slot = tool.call_index.fetch_add(1, Ordering::Relaxed) % OUTPUT_SLOTS;
@@ -1739,7 +1820,7 @@ mod tests {
     #[tokio::test]
     async fn cmd_rejects_newline_in_command() {
         for command in ["echo a\necho b", "echo a\r\necho b", "echo a\recho b"] {
-            let tool = ShellTool::new().unwrap();
+            let tool = ShellTool::new();
             let result = tool
                 .shell(ShellParams {
                     command: command.to_string(),
@@ -1764,7 +1845,7 @@ mod tests {
     #[tokio::test]
     async fn cmd_runs_multiline_python_and_powershell_commands() {
         if which::which("python").is_ok() {
-            let tool = ShellTool::new().unwrap();
+            let tool = ShellTool::new();
             let result = tool
                 .shell(ShellParams {
                     command: "python -c \"print('multi-a')\nprint('multi-b')\"".to_string(),
@@ -1785,7 +1866,7 @@ mod tests {
             None
         };
         if let Some(shell) = powershell {
-            let tool = ShellTool::new().unwrap();
+            let tool = ShellTool::new();
             let command =
                 format!("{shell} -NoProfile -Command \"Write-Output 'ps-a'\nWrite-Output 'ps-b'\"");
             let result = tool
@@ -1804,7 +1885,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn cmd_failure_adds_helpful_hint() {
-        let tool = ShellTool::new().unwrap();
+        let tool = ShellTool::new();
         let result = tool
             .shell(ShellParams {
                 command: "Select-Object -First 1".to_string(),
@@ -1819,7 +1900,7 @@ mod tests {
 
     #[test]
     fn concurrent_calls_get_distinct_slots() {
-        let tool = ShellTool::new().unwrap();
+        let tool = ShellTool::new();
         let mut slots: Vec<usize> = (0..OUTPUT_SLOTS)
             .map(|_| tool.call_index.fetch_add(1, Ordering::Relaxed) % OUTPUT_SLOTS)
             .collect();
@@ -1840,7 +1921,7 @@ mod tests {
             }
         }
 
-        let tool = ShellTool::new().unwrap();
+        let tool = ShellTool::new();
         let start = std::time::Instant::now();
         let result = tool
             .shell(ShellParams {
@@ -1895,7 +1976,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn shell_kills_hanging_command_after_explicit_timeout() {
-        let tool = ShellTool::new().unwrap();
+        let tool = ShellTool::new();
         let start = std::time::Instant::now();
         let result = tool
             .shell(ShellParams {
