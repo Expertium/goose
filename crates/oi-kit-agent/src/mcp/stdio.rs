@@ -79,7 +79,9 @@ fn disconnected_during_discovery(error: &ClientInitializeError) -> bool {
         ClientInitializeError::TransportError { error, context } => {
             matches!(
                 context.as_ref(),
-                "send discover request" | "send initialize request"
+                "send discover request"
+                    | "send initialize request"
+                    | "send initialized notification"
             ) && error
                 .error
                 .downcast_ref::<io::Error>()

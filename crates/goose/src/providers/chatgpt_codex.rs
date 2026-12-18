@@ -1087,6 +1087,8 @@ pub struct ChatGptCodexProvider {
     auth_provider: Arc<ChatGptCodexAuthProvider>,
     #[serde(skip)]
     name: String,
+    #[serde(skip)]
+    request_builder: crate::providers::api_client::RequestBuilderDecorator,
 }
 
 impl ChatGptCodexProvider {
@@ -1105,20 +1107,17 @@ impl ChatGptCodexProvider {
         Ok(Self {
             auth_provider,
             name: CHATGPT_CODEX_PROVIDER_NAME.to_string(),
+            request_builder: crate::session_context::session_id_request_builder(),
         })
     }
 
-    async fn post_streaming(
+    fn build_request(
         &self,
-        payload: &Value,
+        client: &reqwest::Client,
+        token_data: &TokenData,
         session_key: Option<&str>,
-    ) -> Result<reqwest::Response, ProviderError> {
-        let token_data = self
-            .auth_provider
-            .get_valid_token()
-            .await
-            .map_err(|e| ProviderError::Authentication(e.to_string()))?;
-
+        payload: &Value,
+    ) -> Result<reqwest::RequestBuilder, ProviderError> {
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(account_id) = &token_data.account_id {
             headers.insert(
@@ -1135,13 +1134,6 @@ impl ChatGptCodexProvider {
             );
         }
 
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
-            .read_timeout(std::time::Duration::from_secs(
-                DEFAULT_PROVIDER_TIMEOUT_SECS,
-            ))
-            .build()
-            .map_err(|e| ProviderError::ExecutionError(e.to_string()))?;
         let request = client
             .post(format!("{}/responses", CODEX_API_ENDPOINT))
             .header(
@@ -1151,6 +1143,28 @@ impl ChatGptCodexProvider {
             .header("Content-Type", "application/json")
             .headers(headers)
             .json(payload);
+        (self.request_builder)(request).map_err(|e| ProviderError::ExecutionError(e.to_string()))
+    }
+
+    async fn post_streaming(
+        &self,
+        payload: &Value,
+        session_key: Option<&str>,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let token_data = self
+            .auth_provider
+            .get_valid_token()
+            .await
+            .map_err(|e| ProviderError::Authentication(e.to_string()))?;
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
+            .read_timeout(std::time::Duration::from_secs(
+                DEFAULT_PROVIDER_TIMEOUT_SECS,
+            ))
+            .build()
+            .map_err(|e| ProviderError::ExecutionError(e.to_string()))?;
+        let request = self.build_request(&client, &token_data, session_key, payload)?;
         let response = oi_kit_providers::http_status::send_bounded(
             request,
             std::time::Duration::from_secs(DEFAULT_PROVIDER_TIMEOUT_SECS),
@@ -2122,5 +2136,38 @@ mod tests {
         );
         assert_eq!(follow_up_input[2]["call_id"], "call-1");
         assert_eq!(follow_up_input[3]["call_id"], "call-1");
+    }
+
+    #[tokio::test]
+    async fn test_codex_request_keeps_agent_session_id_header() {
+        let provider = ChatGptCodexProvider::from_env(None).await.unwrap();
+        let mut token_data = token_data_with(None, "access-token".to_string());
+        token_data.account_id = Some("account-1".to_string());
+        let client = reqwest::Client::new();
+
+        let request =
+            crate::session_context::with_session_id(Some("goose-session".to_string()), async {
+                provider
+                    .build_request(
+                        &client,
+                        &token_data,
+                        Some("codex-session-key"),
+                        &json!({"model": "gpt-6.3-astra"}),
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap()
+            })
+            .await;
+
+        let headers = request.headers();
+        assert_eq!(
+            headers
+                .get(crate::session_context::SESSION_ID_HEADER)
+                .unwrap(),
+            "goose-session"
+        );
+        assert_eq!(headers.get("session-id").unwrap(), "codex-session-key");
+        assert_eq!(headers.get("chatgpt-account-id").unwrap(), "account-1");
     }
 }

@@ -193,7 +193,7 @@ fn daybreak_access_program(model_name: &str) -> Option<&'static str> {
     let (model, _) = oi_kit_providers::formats::openai::extract_reasoning_effort(model_name);
     match model.to_lowercase().as_str() {
         "gpt-6-sol" | "gpt-6-luna" | "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.1-terra"
-        | "gpt-6.2-sol" | "gpt-6.2-astra" => Some("daybreak_blue"),
+        | "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.3-astra" => Some("daybreak_blue"),
         "gpt-6-cyber" | "gpt-5.6-cyber" | "gpt-5.5-cyber-preview" => Some("daybreak_red"),
         _ => None,
     }
@@ -494,6 +494,8 @@ mod daybreak_tests {
     fn on_picks_the_value_from_the_model() {
         for (model_name, cyber) in [
             ("gpt-6.1-sol", "daybreak_blue"),
+            ("gpt-6.2-astra", "daybreak_blue"),
+            ("gpt-6.3-astra", "daybreak_blue"),
             ("gpt-6-luna", "daybreak_blue"),
             ("gpt-6.1-sol-high", "daybreak_blue"),
             ("gpt-6-cyber", "daybreak_red"),

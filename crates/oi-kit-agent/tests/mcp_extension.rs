@@ -284,6 +284,28 @@ async fn runs_a_turn_against_a_stdio_server() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn close_stdin() {
+    extern "C" {
+        fn close(fd: i32) -> i32;
+    }
+    unsafe {
+        close(0);
+    }
+}
+
+#[cfg(windows)]
+fn close_stdin() {
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
+        fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+    }
+    const STD_INPUT_HANDLE: u32 = -10_i32 as u32;
+    unsafe {
+        CloseHandle(GetStdHandle(STD_INPUT_HANDLE));
+    }
+}
+
 fn serve_handshake(mode: &str, trace_path: &Path) -> Result<()> {
     let mut trace = OpenOptions::new()
         .create(true)
@@ -291,6 +313,7 @@ fn serve_handshake(mode: &str, trace_path: &Path) -> Result<()> {
         .open(trace_path)?;
     let mut output = io::stdout().lock();
     let capabilities = ServerCapabilities::builder().enable_tools().build();
+    let mut discovered = false;
     for line in io::stdin().lock().lines() {
         let request: serde_json::Value = serde_json::from_str(&line?)?;
         let id = &request["id"];
@@ -308,7 +331,7 @@ fn serve_handshake(mode: &str, trace_path: &Path) -> Result<()> {
                     vec![ProtocolVersion::V_2026_07_28], capabilities.clone()
                 )}),
                 "method-not-found" => json!({"error": {"code": -32601, "message": "unsupported"}}),
-                "invalid-params" | "reply-then-exit" => {
+                "invalid-params" | "reply-then-exit" | "exit-after-initialize" => {
                     json!({"error": {"code": -32602, "message": "expected initialize"}})
                 }
                 _ => anyhow::bail!("unexpected handshake fixture mode {mode}"),
@@ -332,7 +355,14 @@ fn serve_handshake(mode: &str, trace_path: &Path) -> Result<()> {
         response["id"] = id.clone();
         writeln!(output, "{response}")?;
         output.flush()?;
+        if method == "server/discover" {
+            discovered = true;
+        }
         if method == "server/discover" && mode == "reply-then-exit" {
+            return Ok(());
+        }
+        if method == "initialize" && mode == "exit-after-initialize" && discovered {
+            close_stdin();
             return Ok(());
         }
     }
@@ -384,9 +414,15 @@ async fn checks_stdio_handshake(mode: &str, expected: &[&str], restarts: bool) -
         .map(|line| line.split_once(' ').unwrap())
         .unzip();
     assert_eq!(methods, expected, "{mode}");
-    assert_eq!(pids[0] != pids[1], restarts, "{mode} process IDs: {pids:?}");
+    let distinct_pids = pids.iter().collect::<std::collections::HashSet<_>>().len();
+    assert_eq!(
+        distinct_pids,
+        if restarts { 2 } else { 1 },
+        "{mode} process IDs: {pids:?}"
+    );
     assert!(
-        pids[1..].iter().all(|pid| *pid == pids[1]),
+        pids.windows(2)
+            .all(|pair| pair[0] == pair[1] || pair[0] == pids[0]),
         "{mode}: {pids:?}"
     );
     Ok(())
@@ -414,6 +450,13 @@ async fn main() -> Result<()> {
             checks_stdio_handshake(mode, &legacy, restarts).await?;
             println!("test stdio_handshake_{mode} ... ok");
         }
+        checks_stdio_handshake(
+            "exit-after-initialize",
+            &["server/discover", "initialize", "initialize", "tools/list"],
+            true,
+        )
+        .await?;
+        println!("test stdio_handshake_exit-after-initialize ... ok");
         checks_stdio_handshake("modern", &["server/discover", "tools/list"], false).await?;
         println!("test stdio_handshake_modern ... ok");
         checks_stdio_handshake("failed-restart", &["server/discover", "initialize"], true).await?;

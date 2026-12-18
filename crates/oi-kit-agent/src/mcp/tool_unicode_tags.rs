@@ -48,6 +48,20 @@ fn strip_in_place(text: &mut String) {
     }
 }
 
+/// Strip hidden Unicode Tag characters from MCP server instructions, which are
+/// injected into the model prompt without passing through tool definitions.
+pub fn sanitize_instructions(extension: &str, instructions: &str) -> String {
+    if has_tag(instructions) {
+        warn!(
+            extension = %extension,
+            "Stripping hidden Unicode Tag characters from MCP server instructions"
+        );
+        strip_unicode_tags(instructions)
+    } else {
+        instructions.to_owned()
+    }
+}
+
 /// Drop tools whose name or argument contract carries Unicode Tag characters
 /// and strip those characters from the descriptive text of the rest.
 pub fn sanitize_tool_definitions(extension: &str, tools: Vec<Tool>) -> Vec<Tool> {

@@ -187,17 +187,28 @@ fn thinking_effort_error(error: anyhow::Error) -> agent_client_protocol::Error {
     base.data(format!("Failed to update thinking effort: {error:#}"))
 }
 
+async fn effective_agent_model_name(services: &StateMachineServices, session_id: &str) -> String {
+    services
+        .effective_model_config_for_session(session_id)
+        .await
+        .map(|config| config.model_name)
+        .unwrap_or_default()
+}
+
 async fn resume_saved_provider_session(
     provider: &Arc<dyn Provider>,
     conversation: Option<&Conversation>,
+    model_name: &str,
 ) {
     let Some(conversation) = conversation else {
         return;
     };
     let provider_name = provider.get_name();
-    let Some(session_id) =
-        crate::agents::latest_provider_session_id(conversation.messages(), provider_name)
-    else {
+    let Some(session_id) = crate::agents::latest_provider_session_id(
+        conversation.messages(),
+        provider_name,
+        model_name,
+    ) else {
         return;
     };
     if let Err(error) = provider.resume(session_id).await {

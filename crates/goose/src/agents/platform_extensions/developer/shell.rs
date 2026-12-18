@@ -414,7 +414,7 @@ impl ShellTool {
 
         let mut content_blocks = vec![Self::visible_text(rendered)];
         if let Some(info) = render_result.truncation {
-            content_blocks.push(Self::visible_text(truncation_notice(&info)));
+            content_blocks.push(Self::visible_text(truncation_notice(&info, &shell_name)));
         }
         let mut result = if is_error {
             CallToolResult::error(content_blocks)
@@ -1003,10 +1003,19 @@ async fn collect_tagged_lines(
     Ok(())
 }
 
-/// Build a human-readable truncation notice with platform-appropriate commands.
-fn truncation_notice(info: &TruncationInfo) -> String {
+/// Quote a path that contains whitespace so the suggested commands work when pasted.
+fn quote_path_for_notice(path: &str) -> String {
+    if path.chars().any(char::is_whitespace) {
+        format!("\"{path}\"")
+    } else {
+        path.to_string()
+    }
+}
+
+/// Build a human-readable truncation notice with commands for the active shell.
+fn truncation_notice(info: &TruncationInfo, shell_name: &str) -> String {
     let path = match &info.saved_output {
-        Ok(path) => path.display(),
+        Ok(path) => quote_path_for_notice(&path.display().to_string()),
         Err(error) => {
             return format!(
                 "[{} Only the preview is available because the captured output could not be saved: {error:#}]",
@@ -1014,11 +1023,16 @@ fn truncation_notice(info: &TruncationInfo) -> String {
             );
         }
     };
-    let commands = if cfg!(windows) {
-        "PowerShell commands like `Get-Content -TotalCount 200`, `Select-String`, or \
-         `Get-Content | Select-Object -Skip 100 -First 100`"
-    } else {
-        "shell commands like `head`, `tail`, or `sed -n '100,200p'`"
+    let commands = match shell_name {
+        "cmd" => {
+            "cmd commands like `more +100`, `findstr /n`, or \
+                  `powershell -NoProfile -Command \"Get-Content -TotalCount 200\"`"
+        }
+        "powershell" | "pwsh" => {
+            "PowerShell commands like `Get-Content -TotalCount 200`, `Select-String`, or \
+             `Get-Content | Select-Object -Skip 100 -First 100`"
+        }
+        _ => "shell commands like `head`, `tail`, or `sed -n '100,200p'`",
     };
     let saved = if info.is_fragment {
         format!(
@@ -1143,6 +1157,7 @@ mod tests {
 
         assert_eq!(result.is_error, Some(false));
         assert!(extract_text(&result).contains("hello"));
+        assert!(tool.output_dir.get().is_none());
     }
 
     #[cfg(unix)]
@@ -1541,15 +1556,47 @@ mod tests {
 
     #[test]
     fn fragment_notice_does_not_promise_any_part_of_the_output() {
-        let notice = truncation_notice(&TruncationInfo {
-            saved_output: Ok(PathBuf::from("output-0")),
-            reason: "Output exceeded the limit.".to_string(),
-            is_fragment: true,
-        });
+        let notice = truncation_notice(
+            &TruncationInfo {
+                saved_output: Ok(PathBuf::from("output-0")),
+                reason: "Output exceeded the limit.".to_string(),
+                is_fragment: true,
+            },
+            "bash",
+        );
 
         assert!(notice.contains("unrecoverable"));
         assert!(!notice.contains("beginning"));
         assert!(!notice.contains("Full output"));
+    }
+
+    #[test]
+    fn truncation_notice_matches_the_active_shell_and_quotes_spaced_paths() {
+        let info = |path: &str| TruncationInfo {
+            saved_output: Ok(PathBuf::from(path)),
+            reason: "Output exceeded the limit.".to_string(),
+            is_fragment: false,
+        };
+
+        let cmd = truncation_notice(&info("C:\\Temp\\my output.txt"), "cmd");
+        assert!(cmd.contains("cmd commands like `more +100`"), "{cmd}");
+        assert!(!cmd.contains("PowerShell commands like"), "{cmd}");
+        assert!(cmd.contains("\"C:\\Temp\\my output.txt\""), "{cmd}");
+
+        let powershell = truncation_notice(&info("C:\\Temp\\output-0"), "powershell");
+        assert!(
+            powershell.contains("PowerShell commands like"),
+            "{powershell}"
+        );
+        assert!(
+            powershell.contains("saved to C:\\Temp\\output-0"),
+            "{powershell}"
+        );
+
+        let bash = truncation_notice(&info("/tmp/my output.txt"), "bash");
+        assert!(bash.contains("shell commands like `head`"), "{bash}");
+        assert!(!bash.contains("PowerShell commands"), "{bash}");
+        assert!(bash.contains("\"/tmp/my output.txt\""), "{bash}");
     }
 
     #[test]
@@ -1683,7 +1730,7 @@ mod tests {
         assert!(info.reason.contains("2000 line limit"));
         assert!(info.reason.contains("2500 lines total"));
 
-        let notice = truncation_notice(info);
+        let notice = truncation_notice(info, "bash");
         assert!(notice.contains("Full output saved to"));
     }
 
@@ -1708,7 +1755,7 @@ mod tests {
         assert!(info.reason.contains("byte limit"));
         assert!(info.reason.contains("bytes total"));
 
-        let notice = truncation_notice(info);
+        let notice = truncation_notice(info, "bash");
         assert!(notice.contains("Full output saved to"));
     }
 

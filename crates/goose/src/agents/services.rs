@@ -820,7 +820,7 @@ impl StateMachineServices {
         crate::agents::provider_manager::model_config_for(&session)
     }
 
-    pub(super) async fn effective_model_config_for_session(
+    pub(crate) async fn effective_model_config_for_session(
         &self,
         session_id: &str,
     ) -> Result<oi_kit_providers::model::ModelConfig> {
@@ -1302,7 +1302,11 @@ impl StateMachineServices {
             .conversation
             .as_ref()
             .and_then(|conversation| {
-                super::latest_provider_session_id(conversation.messages(), provider.get_name())
+                super::latest_provider_session_id(
+                    conversation.messages(),
+                    provider.get_name(),
+                    &model_config.model_name,
+                )
             })
             .map(str::to_string);
         if let Some(saved_provider_session_id) = saved_provider_session_id {
