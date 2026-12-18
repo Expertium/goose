@@ -801,6 +801,23 @@ impl SessionManager {
             .await
     }
 
+    pub async fn update_session_model_and_extension_data<T>(
+        &self,
+        session_id: &str,
+        provider_name: Option<&str>,
+        model_config: &ModelConfig,
+        update: impl FnOnce(&mut ExtensionData) -> Result<T>,
+    ) -> Result<T> {
+        self.storage
+            .update_session_model_and_extension_data(
+                session_id,
+                provider_name,
+                model_config,
+                update,
+            )
+            .await
+    }
+
     /// Reads, changes and writes the selection in one transaction, so
     /// concurrent changes from other connections are not lost.
     pub async fn update_enabled_extensions<R>(
@@ -2152,6 +2169,40 @@ impl SessionStorage {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn update_session_model_and_extension_data<T>(
+        &self,
+        session_id: &str,
+        provider_name: Option<&str>,
+        model_config: &ModelConfig,
+        update: impl FnOnce(&mut ExtensionData) -> Result<T>,
+    ) -> Result<T> {
+        let pool = self.pool().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let json: Option<String> =
+            sqlx::query_scalar("SELECT extension_data FROM sessions WHERE id = ?")
+                .bind(session_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Session not found: {}", session_id))?;
+        let mut data: ExtensionData = json
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?
+            .unwrap_or_default();
+        let output = update(&mut data)?;
+        sqlx::query(
+            "UPDATE sessions SET provider_name = COALESCE(?, provider_name), \
+             model_config_json = ?, extension_data = ?, updated_at = datetime('now') WHERE id = ?",
+        )
+        .bind(provider_name)
+        .bind(serde_json::to_string(model_config)?)
+        .bind(serde_json::to_string(&data)?)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(output)
     }
 
     async fn update_project_for_session_types(

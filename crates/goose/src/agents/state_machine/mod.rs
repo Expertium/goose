@@ -59,7 +59,11 @@ pub(super) use inference_preparation::GooseInferenceRequestPreparer;
 pub(super) use oi_kit_agent::compaction::{CompactionMode, CompactionOperation};
 pub(super) use oi_kit_agent::skills::SkillOperation;
 pub(super) use ops_auto_effort::AutoEffortOperation;
-pub(crate) use ops_auto_effort::{AgentRawThinkingEffort, AgentThinkingEffort};
+#[allow(unused_imports)]
+pub(crate) use ops_auto_effort::{
+    has_manual_thinking_effort, store_manual_thinking_effort, turn_thinking_effort,
+    AgentRawThinkingEffort, AgentThinkingEffort, AgentTurnThinkingEffort,
+};
 pub(super) use ops_context_relevance::{ContextRelevanceOperation, UnavailableDecisions};
 pub(super) use ops_doctor::DoctorOperation;
 pub(super) use ops_final_output::{recipe_unsupported_message, GooseFinalOutputSchemaSource};

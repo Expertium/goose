@@ -1,6 +1,8 @@
 use crate::agents::extension::PlatformExtensionContext;
 use crate::agents::platform_extensions::PlatformExtension;
-use crate::agents::state_machine::DELEGATED_META_KEY;
+use crate::agents::state_machine::{
+    has_manual_thinking_effort, messages_since_kickoff, AgentTurnThinkingEffort, DELEGATED_META_KEY,
+};
 use crate::agents::tool_execution::ToolCallContext;
 use crate::config::paths::Paths;
 use crate::config::{resolve_extensions_for_new_session, Config, GooseMode};
@@ -516,7 +518,7 @@ impl SummonClient {
                 "effort": {
                     "type": "string",
                     "enum": ["low", "medium", "high", "max"],
-                    "description": "Your thinking effort from the next model call onward. Use low for quick simple replies, medium for routine work, high for complex tasks, and max for the hardest problems."
+                    "description": "Your thinking effort for the remaining model calls in the current turn. Use low for quick simple replies, medium for routine work, high for complex tasks, and max for the hardest problems."
                 }
             },
             "required": ["effort"],
@@ -525,8 +527,8 @@ impl SummonClient {
 
         Tool::new(
             "set_thinking_effort",
-            "Adjust your own thinking effort (low, medium, high, max). \
-             The new effort applies to your remaining model calls in this turn and becomes your default for later turns. \
+            "Adjust your own thinking effort (low, medium, high, max) for the rest of the current turn only. \
+             The override resets on the next user turn, and it cannot override a thinking effort explicitly selected by the user. \
              Use low to answer quickly and max for deep, difficult problems."
                 .to_string(),
             schema.as_object().unwrap().clone(),
@@ -1031,24 +1033,36 @@ impl SummonClient {
             .map_err(|e| format!("Invalid parameters: {}", e))?
             .ok_or_else(|| "Missing argument 'effort'".to_string())?;
         let effort = parse_thinking_effort(&params.effort)?;
-        let provider = self
+        let session = self
             .context
-            .provider_for_session(session_id)
+            .session_manager
+            .get_session(session_id, true)
             .await
-            .map_err(|e| format!("Failed to resolve provider: {}", e))?;
-        crate::agents::services::apply_thinking_effort(
-            &self.context.providers,
-            &self.context.session_manager,
-            provider,
-            session_id,
-            &effort.to_string(),
-            Some(effort),
-        )
-        .await
-        .map_err(|error| format!("Failed to set thinking effort: {}", error))?;
+            .map_err(|e| format!("Failed to load session: {}", e))?;
+        if has_manual_thinking_effort(&session) {
+            return Err(
+                "A user-selected thinking effort is active; the agent cannot override it"
+                    .to_string(),
+            );
+        }
+        let kickoff_message_id = session
+            .conversation
+            .as_ref()
+            .and_then(|conversation| messages_since_kickoff(conversation).ok())
+            .and_then(|messages| messages.first().and_then(|message| message.id.clone()))
+            .ok_or_else(|| "No active user turn to scope thinking effort".to_string())?;
+        let selected = AgentTurnThinkingEffort {
+            effort,
+            kickoff_message_id,
+        };
+        self.context
+            .session_manager
+            .set_extension_state(session_id, &selected)
+            .await
+            .map_err(|error| format!("Failed to set thinking effort: {}", error))?;
 
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-            "Thinking effort set to {}.",
+            "Thinking effort set to {} for the rest of this turn.",
             effort
         ))]))
     }
@@ -1754,7 +1768,7 @@ fn resolve_working_dir(parent_dir: &Path, requested: &str) -> Result<PathBuf, an
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::state_machine::AgentThinkingEffort;
+    use crate::agents::state_machine::{AgentThinkingEffort, AgentTurnThinkingEffort};
     use crate::conversation::message::MessageContent;
     use serial_test::serial;
     use std::collections::{HashMap, HashSet};
@@ -1952,27 +1966,6 @@ mod tests {
         );
     }
 
-    #[derive(Debug)]
-    struct UnhandledEffortProvider;
-
-    #[async_trait::async_trait]
-    impl crate::providers::base::Provider for UnhandledEffortProvider {
-        fn get_name(&self) -> &str {
-            "test-effort"
-        }
-
-        async fn stream(
-            &self,
-            _model_config: &oi_kit_providers::model::ModelConfig,
-            _system: &str,
-            _messages: &[Message],
-            _tools: &[rmcp::model::Tool],
-        ) -> Result<crate::providers::base::MessageStream, oi_kit_providers::errors::ProviderError>
-        {
-            unreachable!()
-        }
-    }
-
     #[tokio::test]
     #[serial]
     async fn set_thinking_effort_updates_session_and_current_turn() {
@@ -2007,10 +2000,6 @@ mod tests {
             .unwrap();
 
         let context = create_test_context_with_session_manager(manager.clone());
-        context
-            .providers
-            .set_provider(&session.id, Arc::new(UnhandledEffortProvider))
-            .await;
         let client = SummonClient::new(context).unwrap();
 
         let result = client
@@ -2037,13 +2026,35 @@ mod tests {
 
         let updated = manager.get_session(&session.id, true).await.unwrap();
         assert_eq!(
-            updated.model_config.as_ref().unwrap().thinking_effort(),
-            Some(oi_kit_providers::thinking::ThinkingEffort::Max)
+            updated
+                .model_config
+                .as_ref()
+                .unwrap()
+                .request_params
+                .as_ref()
+                .and_then(|params| params.get("thinking_effort")),
+            None
         );
         assert_eq!(
-            AgentThinkingEffort::from_extension_data(&updated.extension_data)
-                .map(|selected| selected.effort),
-            Some(oi_kit_providers::thinking::ThinkingEffort::Max)
+            AgentTurnThinkingEffort::from_extension_data(&updated.extension_data),
+            Some(AgentTurnThinkingEffort {
+                effort: oi_kit_providers::thinking::ThinkingEffort::Max,
+                kickoff_message_id: "kickoff-1".to_string(),
+            })
+        );
+        assert!(AgentThinkingEffort::from_extension_data(&updated.extension_data).is_none());
+
+        manager
+            .add_message(
+                &session.id,
+                &Message::user().with_text("Next turn").with_id("kickoff-2"),
+            )
+            .await
+            .unwrap();
+        let next_turn = manager.get_session(&session.id, true).await.unwrap();
+        assert_eq!(
+            crate::agents::state_machine::turn_thinking_effort(&next_turn),
+            None
         );
 
         let error = client

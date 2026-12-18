@@ -42,7 +42,7 @@ pub(super) fn manual_thinking_effort(session: &Session) -> Option<ThinkingEffort
         .map(|selected| selected.effort)
 }
 
-pub(super) fn has_manual_thinking_effort(session: &Session) -> bool {
+pub(crate) fn has_manual_thinking_effort(session: &Session) -> bool {
     manual_thinking_effort(session).is_some()
         || AgentRawThinkingEffort::from_extension_data(&session.extension_data).is_some()
 }
@@ -62,6 +62,48 @@ impl AgentRawThinkingEffort {
         let key = format!("{}.{}", Self::EXTENSION_NAME, Self::VERSION);
         extension_data.extension_states.remove(&key).is_some()
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct AgentTurnThinkingEffort {
+    pub effort: ThinkingEffort,
+    pub kickoff_message_id: String,
+}
+
+impl ExtensionState for AgentTurnThinkingEffort {
+    const EXTENSION_NAME: &'static str = "agent_turn_thinking_effort";
+    const VERSION: &'static str = "v0";
+}
+
+pub(crate) fn turn_thinking_effort(session: &Session) -> Option<ThinkingEffort> {
+    let kickoff_id = messages_since_kickoff(session.conversation.as_ref()?)
+        .ok()?
+        .first()?
+        .id
+        .clone()?;
+    AgentTurnThinkingEffort::from_extension_data(&session.extension_data)
+        .filter(|selected| selected.kickoff_message_id == kickoff_id)
+        .map(|selected| selected.effort)
+}
+
+pub(crate) fn store_manual_thinking_effort(
+    extension_data: &mut ExtensionData,
+    effort: &str,
+) -> Result<()> {
+    match effort.parse::<ThinkingEffort>() {
+        Ok(selected) => {
+            AgentThinkingEffort { effort: selected }.to_extension_data(extension_data)?;
+            AgentRawThinkingEffort::clear_from(extension_data);
+        }
+        Err(_) => {
+            AgentThinkingEffort::clear_from(extension_data);
+            AgentRawThinkingEffort {
+                value: effort.to_string(),
+            }
+            .to_extension_data(extension_data)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
