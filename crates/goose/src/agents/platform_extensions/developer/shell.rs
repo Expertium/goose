@@ -298,17 +298,33 @@ impl ShellTool {
         }
 
         let shell_name = shell_display_name();
-        let output_dir = match self.output_dir() {
-            Ok(dir) => dir,
-            Err(error) => return Self::error_result(&error.to_string(), None),
-        };
-        let prepared = match shell_multiline::prepare_for_shell(
-            &params.command,
-            output_dir.path(),
-            &shell_name,
-        ) {
-            Ok(prepared) => prepared,
-            Err(error) => return Self::error_result(&error, None),
+        let needs_temp_dir = shell_name == "cmd"
+            && params
+                .command
+                .trim_end_matches(['\r', '\n'])
+                .contains(['\n', '\r']);
+        let prepared = if needs_temp_dir {
+            let output_dir = match self.output_dir() {
+                Ok(dir) => dir,
+                Err(error) => return Self::error_result(&error.to_string(), None),
+            };
+            match shell_multiline::prepare_for_shell(
+                &params.command,
+                output_dir.path(),
+                &shell_name,
+            ) {
+                Ok(prepared) => prepared,
+                Err(error) => return Self::error_result(&error, None),
+            }
+        } else {
+            match shell_multiline::prepare_for_shell(
+                &params.command,
+                std::path::Path::new("."),
+                &shell_name,
+            ) {
+                Ok(prepared) => prepared,
+                Err(error) => return Self::error_result(&error, None),
+            }
         };
 
         let execution = match run_command(
