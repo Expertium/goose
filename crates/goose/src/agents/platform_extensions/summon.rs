@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use goose_acp_types::custom_requests::{SourceEntry, SourceType};
 use oi_kit_agent::final_output::FinalOutputTool;
 use oi_kit_agent::mcp::client::Error;
+use oi_kit_providers::thinking::ThinkingEffort;
 use rmcp::model::{
     CallToolResult, ContentBlock, Implementation, InitializeResult, JsonObject, MetaObject,
     ServerCapabilities, Tool,
@@ -60,6 +61,24 @@ pub struct DelegateParams {
 }
 
 const DEFAULT_RESUME_INSTRUCTIONS: &str = "Continue the task from where you left off.";
+
+fn parse_thinking_effort(value: &str) -> Result<ThinkingEffort, String> {
+    match value {
+        "low" => Ok(ThinkingEffort::Low),
+        "medium" => Ok(ThinkingEffort::Medium),
+        "high" => Ok(ThinkingEffort::High),
+        "max" => Ok(ThinkingEffort::Max),
+        other => Err(format!(
+            "Invalid thinking_effort '{other}'; expected one of: low, medium, high, max"
+        )),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetThinkingEffortParams {
+    effort: String,
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -485,6 +504,30 @@ impl SummonClient {
              - load() → Lists available sources and skills\n\
              - load(source: \"deploy\") → Loads the deploy recipe\n\
              - load(source: \"web-search\") → Loads the web-search skill (or call load_skill(\"web-search\"))"
+                .to_string(),
+            schema.as_object().unwrap().clone(),
+        )
+    }
+
+    fn create_set_thinking_effort_tool(&self) -> Tool {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "effort": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high", "max"],
+                    "description": "Your thinking effort from the next model call onward. Use low for quick simple replies, medium for routine work, high for complex tasks, and max for the hardest problems."
+                }
+            },
+            "required": ["effort"],
+            "additionalProperties": false
+        });
+
+        Tool::new(
+            "set_thinking_effort",
+            "Adjust your own thinking effort (low, medium, high, max). \
+             The new effort applies to your remaining model calls in this turn and becomes your default for later turns. \
+             Use low to answer quickly and max for deep, difficult problems."
                 .to_string(),
             schema.as_object().unwrap().clone(),
         )
@@ -977,6 +1020,39 @@ impl SummonClient {
         Ok(vec![ContentBlock::text(output)])
     }
 
+    async fn handle_set_thinking_effort(
+        &self,
+        session_id: &str,
+        arguments: Option<JsonObject>,
+    ) -> Result<CallToolResult, String> {
+        let params: SetThinkingEffortParams = arguments
+            .map(|args| serde_json::from_value(serde_json::Value::Object(args)))
+            .transpose()
+            .map_err(|e| format!("Invalid parameters: {}", e))?
+            .ok_or_else(|| "Missing argument 'effort'".to_string())?;
+        let effort = parse_thinking_effort(&params.effort)?;
+        let provider = self
+            .context
+            .provider_for_session(session_id)
+            .await
+            .map_err(|e| format!("Failed to resolve provider: {}", e))?;
+        crate::agents::services::apply_thinking_effort(
+            &self.context.providers,
+            &self.context.session_manager,
+            provider,
+            session_id,
+            &effort.to_string(),
+            Some(effort),
+        )
+        .await
+        .map_err(|error| format!("Failed to set thinking effort: {}", error))?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "Thinking effort set to {}.",
+            effort
+        ))]))
+    }
+
     async fn handle_delegate(
         &self,
         session_id: &str,
@@ -1106,7 +1182,6 @@ impl SummonClient {
         EnabledExtensionsState::new(subagent_config.extensions)
             .to_extension_data(&mut extension_data)
             .map_err(|e| format!("Failed to save delegate extensions: {e}"))?;
-
         let child = self
             .create_subagent_session(
                 &subagent_config.working_dir,
@@ -1580,7 +1655,10 @@ impl PlatformExtension for SummonClient {
             .map(|s| s.session_type == SessionType::SubAgent)
             .unwrap_or(false);
 
-        let mut tools = vec![self.create_load_tool()];
+        let mut tools = vec![
+            self.create_load_tool(),
+            self.create_set_thinking_effort_tool(),
+        ];
 
         if !is_subagent {
             tools.push(self.create_delegate_tool());
@@ -1606,6 +1684,15 @@ impl PlatformExtension for SummonClient {
                     error
                 ))])),
             },
+            "set_thinking_effort" => {
+                match self.handle_set_thinking_effort(session_id, arguments).await {
+                    Ok(result) => Ok(result),
+                    Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "Error: {}",
+                        error
+                    ))])),
+                }
+            }
             "delegate" => {
                 match self
                     .handle_delegate(session_id, &working_dir, arguments)
@@ -1667,6 +1754,7 @@ fn resolve_working_dir(parent_dir: &Path, requested: &str) -> Result<PathBuf, an
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::state_machine::AgentThinkingEffort;
     use crate::conversation::message::MessageContent;
     use serial_test::serial;
     use std::collections::{HashMap, HashSet};
@@ -1862,6 +1950,115 @@ mod tests {
             reloaded_agent.provider(&child.id).await.unwrap().get_name(),
             "openai"
         );
+    }
+
+    #[derive(Debug)]
+    struct UnhandledEffortProvider;
+
+    #[async_trait::async_trait]
+    impl crate::providers::base::Provider for UnhandledEffortProvider {
+        fn get_name(&self) -> &str {
+            "test-effort"
+        }
+
+        async fn stream(
+            &self,
+            _model_config: &oi_kit_providers::model::ModelConfig,
+            _system: &str,
+            _messages: &[Message],
+            _tools: &[rmcp::model::Tool],
+        ) -> Result<crate::providers::base::MessageStream, oi_kit_providers::errors::ProviderError>
+        {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn set_thinking_effort_updates_session_and_current_turn() {
+        let temp_dir = TempDir::new().unwrap();
+        let manager = Arc::new(crate::session::SessionManager::new(
+            temp_dir.path().to_path_buf(),
+        ));
+        let session = manager
+            .create_session(
+                temp_dir.path().to_path_buf(),
+                "Thinking".to_string(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        manager
+            .update(&session.id)
+            .provider_name("test-effort")
+            .model_config(oi_kit_providers::model::ModelConfig::new("mock-model"))
+            .apply()
+            .await
+            .unwrap();
+        manager
+            .add_message(
+                &session.id,
+                &Message::user()
+                    .with_text("Solve a hard problem")
+                    .with_id("kickoff-1"),
+            )
+            .await
+            .unwrap();
+
+        let context = create_test_context_with_session_manager(manager.clone());
+        context
+            .providers
+            .set_provider(&session.id, Arc::new(UnhandledEffortProvider))
+            .await;
+        let client = SummonClient::new(context).unwrap();
+
+        let result = client
+            .handle_set_thinking_effort(
+                &session.id,
+                Some(
+                    serde_json::json!({"effort": "max"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        let text = result
+            .content
+            .into_iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(text.contains("max"), "unexpected tool result: {text}");
+
+        let updated = manager.get_session(&session.id, true).await.unwrap();
+        assert_eq!(
+            updated.model_config.as_ref().unwrap().thinking_effort(),
+            Some(oi_kit_providers::thinking::ThinkingEffort::Max)
+        );
+        assert_eq!(
+            AgentThinkingEffort::from_extension_data(&updated.extension_data)
+                .map(|selected| selected.effort),
+            Some(oi_kit_providers::thinking::ThinkingEffort::Max)
+        );
+
+        let error = client
+            .handle_set_thinking_effort(
+                &session.id,
+                Some(
+                    serde_json::json!({"effort": "extreme"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("Invalid thinking_effort"), "{error}");
     }
 
     async fn create_session(
@@ -2654,7 +2851,11 @@ You review code."#;
 
         let result = client.list_tools("test").await.unwrap();
         let names: Vec<_> = result.iter().map(|t| t.name.as_ref()).collect();
-        assert!(names.contains(&"load") && names.contains(&"delegate"));
+        assert!(
+            names.contains(&"load")
+                && names.contains(&"delegate")
+                && names.contains(&"set_thinking_effort")
+        );
 
         let ctx = ToolCallContext::new("test".to_string(), None, None);
         let result = client
