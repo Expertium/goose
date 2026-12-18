@@ -1121,8 +1121,18 @@ mod tests {
             .and_then(|sessions| sessions.get("session-midstream::z-ai/glm-5.2"))
             .expect("session route should be persisted");
         assert!(
-            route["degraded_until"].as_object().is_some(),
-            "a provider error after the stream started must count as a routing failure: {route}"
+            route["degraded_until"]
+                .as_object()
+                .is_some_and(|degraded| degraded.contains_key("provider-a")),
+            "a provider error after the stream started must degrade provider-a: {route}"
+        );
+        assert!(
+            route["home_tag"].is_null(),
+            "degradation clears home_tag: {route}"
+        );
+        assert!(
+            route["home_provider"].is_null(),
+            "degradation clears home_provider: {route}"
         );
         let _ = std::fs::remove_file(&state_path);
     }
