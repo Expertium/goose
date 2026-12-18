@@ -545,7 +545,8 @@ fn merge_consecutive(
             let effective = effective_role(&message);
             if effective_role(last) == effective
                 && (across_visibility
-                    || (has_agent_message(last) == has_agent_message(&message)
+                    || (!has_agent_message(last)
+                        && !has_agent_message(&message)
                         && last.metadata.user_visible == message.metadata.user_visible
                         && last.metadata.turn_context == message.metadata.turn_context))
             {
@@ -972,6 +973,27 @@ mod tests {
             request[0].content[1],
             MessageContentBlock::Text(_)
         ));
+    }
+
+    #[test]
+    fn persisted_merge_keeps_peer_messages_from_different_senders_separate() {
+        use crate::conversation::message::AgentMessageContent;
+
+        let peer = |session: &str, title: &str| {
+            Message::user().with_content(MessageContentBlock::AgentMessage(Box::new(
+                AgentMessageContent {
+                    from_session_id: session.to_string(),
+                    from_title: title.to_string(),
+                    body: "hello".to_string(),
+                },
+            )))
+        };
+        let (persisted, _) = crate::conversation::merge_consecutive_messages(vec![
+            peer("session-a", "Chat A"),
+            peer("session-b", "Chat B"),
+        ]);
+
+        assert_eq!(persisted.len(), 2);
     }
 
     #[test]

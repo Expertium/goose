@@ -738,11 +738,22 @@ impl MessageContentBlock {
         None
     }
 
-    /// Get the text content if this is a Text or AgentMessage variant
+    /// Get the text content if this is a Text variant
     pub fn as_text(&self) -> Option<&str> {
         match self {
             MessageContentBlock::Text(text) => Some(&text.text),
-            MessageContentBlock::AgentMessage(agent) => Some(&agent.body),
+            _ => None,
+        }
+    }
+
+    /// Text for user-facing summaries: ordinary text as-is, peer messages labelled with their sender.
+    pub fn display_text(&self) -> Option<String> {
+        match self {
+            MessageContentBlock::Text(text) => Some(text.text.clone()),
+            MessageContentBlock::AgentMessage(agent) => Some(format!(
+                "Message from another chat ({}): {}",
+                agent.from_title, agent.body
+            )),
             _ => None,
         }
     }
