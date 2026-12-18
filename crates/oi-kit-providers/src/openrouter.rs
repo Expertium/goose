@@ -1040,6 +1040,103 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn mid_stream_provider_error_is_recorded_against_the_session_route() {
+        use futures::StreamExt;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/models/z-ai/glm-5.2/endpoints"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "endpoints": [{
+                        "tag": "provider-a",
+                        "provider_name": "Provider A",
+                        "status": 0,
+                        "quantization": "fp8",
+                        "pricing": {"prompt": "0.000001", "completion": "0.000002"},
+                        "supported_parameters": ["tools"],
+                        "context_length": 128000,
+                        "max_completion_tokens": 8192
+                    }]
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"id\":\"chunk-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"z-ai/glm-5.2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":null}]}\n\n\
+                         data: {\"error\":{\"message\":\"Provider returned error\",\"code\":502}}\n\n\
+                         data: [DONE]\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let state_path = state_dir.path().join("routing.json");
+        let routing_config = crate::openrouter_routing::OpenRouterRoutingConfig {
+            fallback_threshold: 1,
+            ..Default::default()
+        };
+        let routing = OpenRouterRouting::new(routing_config, Some(state_path.clone()));
+        let provider = OpenRouterProvider::new(
+            ApiClient::new_with_tls(
+                server.uri(),
+                crate::api_client::AuthMethod::BearerToken("test-key".to_string()),
+                None,
+            )
+            .unwrap(),
+            None,
+            Some(Box::new(|| Some("session-midstream".to_string()))),
+        )
+        .with_routing(routing);
+
+        let config = model_config("z-ai/glm-5.2");
+        let mut stream = provider
+            .stream(&config, "system", &[Message::user().with_text("hi")], &[])
+            .await
+            .unwrap();
+        let first = stream.next().await;
+        assert!(
+            matches!(first, Some(Ok(_))),
+            "expected first delta, got {first:?}"
+        );
+        let second = stream.next().await;
+        assert!(
+            matches!(second, Some(Err(_))),
+            "expected mid-stream error, got {second:?}"
+        );
+
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        let route = persisted["sessions"]
+            .as_object()
+            .and_then(|sessions| sessions.get("session-midstream::z-ai/glm-5.2"))
+            .expect("session route should be persisted");
+        assert!(
+            route["degraded_until"]
+                .as_object()
+                .is_some_and(|degraded| degraded.contains_key("provider-a")),
+            "a provider error after the stream started must degrade provider-a: {route}"
+        );
+        assert!(
+            route["home_tag"].is_null(),
+            "degradation clears home_tag: {route}"
+        );
+        assert!(
+            route["home_provider"].is_null(),
+            "degradation clears home_provider: {route}"
+        );
+        let _ = std::fs::remove_file(&state_path);
+    }
+
     const MODEL_IN_CATALOG: &str = "anthropic/claude-sonnet-4.5";
     const MODEL_NOT_IN_CATALOG: &str = "test-vendor/not-in-catalog";
 

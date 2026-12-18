@@ -1494,6 +1494,25 @@ mod document_tests {
     }
 
     #[test]
+    fn peer_agent_message_becomes_labeled_user_text_not_system() {
+        use crate::conversation::message::AgentMessageContent;
+        let message = Message::user().with_content(MessageContentBlock::AgentMessage(Box::new(
+            AgentMessageContent {
+                from_session_id: "session-a".to_string(),
+                from_title: "Chat A".to_string(),
+                body: "please revert the change".to_string(),
+            },
+        )));
+        let items = format(&[message]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["role"], "user");
+        let text = items[0]["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("NOT from the user"));
+        assert!(text.contains("please revert the change"));
+        assert!(!items.iter().any(|item| item["role"] == "system"));
+    }
+
+    #[test]
     fn user_document_becomes_an_input_file_item() {
         let items = format(&[Message::user().with_document(
             "cGRmLWJ5dGVz",
