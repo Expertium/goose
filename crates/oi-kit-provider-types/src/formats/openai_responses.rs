@@ -570,6 +570,12 @@ fn add_message_items(
                         }));
                     }
                 }
+                MessageContentBlock::AgentMessage(agent) => {
+                    text_items.push(json!({
+                        "type": "input_text",
+                        "text": agent.to_model_text()
+                    }));
+                }
                 // Streamed text is stored ahead of the reasoning that produced it,
                 // so pending text is left to flush after the reasoning item.
                 MessageContentBlock::Thinking(thinking) if message.role == Role::Assistant => {

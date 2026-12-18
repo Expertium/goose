@@ -1364,6 +1364,16 @@ impl AcpConnection {
                 };
                 cx.send_notification(SessionNotification::new(session_id.clone(), update))?;
             }
+            MessageContent::AgentMessage(agent) => {
+                let chunk = content_chunk_for_message(
+                    message,
+                    ContentBlock::Text(TextContent::new(agent.to_model_text())),
+                );
+                cx.send_notification(SessionNotification::new(
+                    session_id.clone(),
+                    SessionUpdate::UserMessageChunk(chunk),
+                ))?;
+            }
             MessageContent::ToolRequest(tool_request) => {
                 self.handle_tool_request(tool_request, message, session_id, cx)
                     .await?;

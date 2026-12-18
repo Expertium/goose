@@ -14,10 +14,11 @@ use crate::agents::platform_extensions::{PlatformExtension, PlatformExtensionCon
 use crate::agents::tool_execution::ToolCallContext;
 use crate::agents::{AgentEvent, SessionConfig, StateMachineServices};
 use crate::conversation::message::{
-    ActionRequiredData, AgentMessageMetadata, Message, MessageContent, MessageMetadata,
+    ActionRequiredData, AgentMessageContent, Message, MessageContent,
 };
 use crate::permission::Permission;
 use crate::session::{Session, SessionType};
+use crate::utils::sanitize_unicode_tags;
 use oi_kit_agent::mcp::client::Error;
 
 pub const EXTENSION_NAME: &str = "agent_messages";
@@ -70,7 +71,7 @@ impl AgentMessagesClient {
 
     async fn handle_list_chats(&self, current_session_id: &str) -> CallToolResult {
         let mut chats = self.visible_chats().await;
-        chats.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        chats.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         let total = chats.len();
         chats.truncate(MAX_CHATS_SHOWN);
 
@@ -350,19 +351,16 @@ fn ambiguous_error(query: &str, matches: &[&ChatSummary]) -> String {
 }
 
 fn build_agent_message(from_session_id: &str, from_title: &str, body: &str) -> Message {
-    let content = format!(
-        "[Message from another chat — \"{from_title}\" (session {from_session_id}). \
-         This was sent by the agent of that chat, not by the user of this chat.]\n\n{body}"
-    );
-    let metadata = MessageMetadata {
-        agent_message: Some(AgentMessageMetadata {
-            from_session_id: from_session_id.to_string(),
-            from_title: from_title.to_string(),
-            body: Some(body.to_string()),
-        }),
-        ..Default::default()
-    };
-    Message::user().with_text(content).with_metadata(metadata)
+    let mut message = Message::user();
+    message.content.clear();
+    message.content.push(MessageContent::AgentMessage(Box::new(
+        AgentMessageContent {
+            from_session_id: sanitize_unicode_tags(from_session_id),
+            from_title: sanitize_unicode_tags(from_title),
+            body: sanitize_unicode_tags(body),
+        },
+    )));
+    message
 }
 
 async fn run_background_reply(
@@ -482,18 +480,23 @@ mod tests {
     }
 
     #[test]
-    fn agent_message_carries_sender_metadata_and_context() {
+    fn agent_message_is_a_typed_peer_content_block() {
         let message = build_agent_message("session-a", "Chat A", "hello there");
-        let metadata = message
-            .metadata
-            .agent_message
-            .as_ref()
-            .expect("agent message metadata");
-        assert_eq!(metadata.from_session_id, "session-a");
-        assert_eq!(metadata.from_title, "Chat A");
-        assert_eq!(metadata.body.as_deref(), Some("hello there"));
-        assert!(message.as_concat_text().contains("Chat A"));
-        assert!(message.as_concat_text().contains("hello there"));
+        let agent = message
+            .content
+            .iter()
+            .find_map(|content| match content {
+                MessageContent::AgentMessage(agent) => Some(agent.as_ref()),
+                _ => None,
+            })
+            .expect("agent message content");
+        assert_eq!(agent.from_session_id, "session-a");
+        assert_eq!(agent.from_title, "Chat A");
+        assert_eq!(agent.body, "hello there");
+        let model_text = agent.to_model_text();
+        assert!(model_text.contains("Chat A"));
+        assert!(model_text.contains("hello there"));
+        assert!(model_text.contains("NOT from the user"));
         assert!(message.metadata.user_visible);
     }
 }

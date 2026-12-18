@@ -243,6 +243,10 @@ fn message_part_json(content: &MessageContent) -> Value {
             "type": "system_notification",
             "content": notification.msg,
         }),
+        MessageContent::AgentMessage(agent) => json!({
+            "type": "text",
+            "content": agent.to_model_text(),
+        }),
         MessageContent::Error(error) => json!({
             "type": "error",
             "kind": error.kind,

@@ -198,6 +198,14 @@ fn replay_conversation_to_client(
                         ContentBlock::Text(TextContent::new(error.message.clone())),
                     )?;
                 }
+                MessageContent::AgentMessage(agent) => {
+                    send_replay_content_chunk(
+                        cx,
+                        &session_id,
+                        message,
+                        ContentBlock::Text(TextContent::new(agent.to_model_text())),
+                    )?;
+                }
                 MessageContent::SystemNotification(_) => {}
                 _ => {}
             }

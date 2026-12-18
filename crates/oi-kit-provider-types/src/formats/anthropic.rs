@@ -324,6 +324,12 @@ fn format_messages_with_options(
                         }));
                     }
                 }
+                MessageContentBlock::AgentMessage(agent) => {
+                    content.push(json!({
+                        TYPE_FIELD: TEXT_TYPE,
+                        TEXT_TYPE: agent.to_model_text()
+                    }));
+                }
                 MessageContentBlock::ToolRequest(tool_request) => {
                     match &tool_request.tool_call {
                         Ok(tool_call) => {

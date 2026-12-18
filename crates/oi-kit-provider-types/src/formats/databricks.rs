@@ -176,6 +176,12 @@ fn format_messages(
                         has_multiple_content |= multi;
                     }
                 }
+                MessageContentBlock::AgentMessage(agent) => {
+                    let (items, multi) =
+                        format_text_content(&agent.to_model_text(), image_format, supports_vision);
+                    content_array.extend(items);
+                    has_multiple_content |= multi;
+                }
                 MessageContentBlock::Thinking(content) => {
                     if !thinking_is_stale {
                         has_multiple_content = true;

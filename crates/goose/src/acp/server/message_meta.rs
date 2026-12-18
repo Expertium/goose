@@ -1,4 +1,4 @@
-use crate::conversation::message::{AgentMessageMetadata, Message, MessageContent};
+use crate::conversation::message::{AgentMessageContent, Message, MessageContent};
 use crate::output_token_limit::OutputTokenLimit;
 use agent_client_protocol::schema::v1::{ContentBlock, ContentChunk, MessageId, Meta};
 use serde::Serialize;
@@ -29,7 +29,7 @@ struct GooseMessageMeta<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     operation_logs: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    agent_message: Option<&'a AgentMessageMetadata>,
+    agent_message: Option<&'a AgentMessageContent>,
 }
 
 // The provider session id stays on the server: clients only need to know which model answered.
@@ -47,6 +47,10 @@ fn goose_message_meta(
     steer: bool,
 ) -> serde_json::Map<String, serde_json::Value> {
     let output_token_limit_kind = output_token_limit_fallback_kind(message);
+    let agent_message = message.content.iter().find_map(|content| match content {
+        MessageContent::AgentMessage(agent) => Some(agent.as_ref()),
+        _ => None,
+    });
     let message_meta = GooseMessageMeta {
         created: message.created,
         message_id: message.id.as_deref(),
@@ -65,7 +69,7 @@ fn goose_message_meta(
             }),
         operation_logs: (!message.metadata.operation_logs.is_empty())
             .then_some(message.metadata.operation_logs.as_slice()),
-        agent_message: message.metadata.agent_message.as_ref(),
+        agent_message,
     };
 
     match serde_json::to_value(message_meta) {
@@ -200,12 +204,18 @@ mod tests {
 
     #[test]
     fn message_meta_includes_agent_message_sender() {
-        let mut message = Message::new(Role::User, 1_700_000_000, vec![]).with_id("msg_agent");
-        message.metadata.agent_message = Some(AgentMessageMetadata {
-            from_session_id: "20261217_1".to_string(),
-            from_title: "Planner".to_string(),
-            body: Some("Hello".to_string()),
-        });
+        let message = Message::new(
+            Role::User,
+            1_700_000_000,
+            vec![MessageContent::AgentMessage(Box::new(
+                AgentMessageContent {
+                    from_session_id: "20261217_1".to_string(),
+                    from_title: "Planner".to_string(),
+                    body: "Hello".to_string(),
+                },
+            ))],
+        )
+        .with_id("msg_agent");
         assert_eq!(
             message_meta(&message).get("goose"),
             Some(&serde_json::json!({
