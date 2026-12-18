@@ -1,7 +1,8 @@
 use crate::agents::extension::PlatformExtensionContext;
 use crate::agents::platform_extensions::PlatformExtension;
 use crate::agents::state_machine::{
-    has_manual_thinking_effort, messages_since_kickoff, AgentTurnThinkingEffort, DELEGATED_META_KEY,
+    has_manual_thinking_effort, messages_since_kickoff, AgentRawThinkingEffort,
+    AgentThinkingEffort, AgentTurnThinkingEffort, DELEGATED_META_KEY,
 };
 use crate::agents::tool_execution::ToolCallContext;
 use crate::config::paths::Paths;
@@ -56,6 +57,7 @@ pub struct DelegateParams {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub temperature: Option<f32>,
+    pub thinking_effort: Option<String>,
     pub max_turns: Option<usize>,
     pub context: Option<String>,
     pub working_dir: Option<String>,
@@ -594,6 +596,12 @@ impl SummonClient {
                 "temperature": {
                     "type": "number",
                     "description": "Override temperature."
+                },
+                "thinking_effort": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high", "max"],
+                    "default": "high",
+                    "description": "Thinking effort for the delegate. Inherits the parent's effort when the parent model is inherited and the parent has one; otherwise defaults to high. Omit when resuming."
                 },
                 "max_turns": {
                     "type": "integer",
@@ -1237,6 +1245,23 @@ impl SummonClient {
         EnabledExtensionsState::new(subagent_config.extensions)
             .to_extension_data(&mut extension_data)
             .map_err(|e| format!("Failed to save delegate extensions: {e}"))?;
+        if let Some(effort) = subagent_config.model_config.thinking_effort() {
+            AgentThinkingEffort { effort }
+                .to_extension_data(&mut extension_data)
+                .map_err(|e| format!("Failed to save delegate thinking effort: {e}"))?;
+        } else if let Some(raw) = subagent_config
+            .model_config
+            .request_params
+            .as_ref()
+            .and_then(|params| params.get("thinking_effort"))
+        {
+            AgentRawThinkingEffort {
+                value: raw.as_str().map(str::to_string).unwrap_or(raw.to_string()),
+            }
+            .to_extension_data(&mut extension_data)
+            .map_err(|e| format!("Failed to save delegate thinking effort: {e}"))?;
+        }
+
         let child = self
             .create_subagent_session(
                 &subagent_config.working_dir,
@@ -1282,6 +1307,7 @@ impl SummonClient {
             ("provider", params.provider.is_some()),
             ("model", params.model.is_some()),
             ("temperature", params.temperature.is_some()),
+            ("thinking_effort", params.thinking_effort.is_some()),
             ("context", params.context.is_some()),
             ("working_dir", params.working_dir.is_some()),
             ("max_turns", params.max_turns.is_some()),
@@ -1312,6 +1338,10 @@ impl SummonClient {
             if max < 1 {
                 return Err("'max_turns' must be at least 1".to_string());
             }
+        }
+
+        if let Some(effort) = &params.thinking_effort {
+            parse_thinking_effort(effort)?;
         }
 
         Ok(())
@@ -1582,7 +1612,7 @@ impl SummonClient {
             .and_then(serde_json::Value::as_str);
         let matches_provider =
             |candidate: Option<&str>| candidate.is_none() || candidate == Some(provider_name);
-        let model = recipe_settings
+        let explicit_model = recipe_settings
             .and_then(|settings| settings.goose_model.clone())
             .filter(|_| {
                 matches_provider(
@@ -1604,25 +1634,30 @@ impl SummonClient {
                 configured_model
                     .filter(|_| matches_provider(configured_provider))
                     .map(str::to_string)
-            })
-            .or_else(|| {
-                session
-                    .model_config
-                    .as_ref()
-                    .filter(|_| matches_provider(session.provider_name.as_deref()))
-                    .map(|config| config.model_name.clone())
-            })
-            .or_else(|| {
-                provider_default_model
-                    .filter(|model| !model.is_empty())
-                    .map(str::to_string)
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "No model configured for provider '{}'; set GOOSE_SUBAGENT_MODEL",
-                    provider_name
-                )
-            })?;
+            });
+        let parent_model = session
+            .model_config
+            .as_ref()
+            .filter(|_| matches_provider(session.provider_name.as_deref()))
+            .map(|config| config.model_name.clone());
+        let (model, inherited_model_from_parent) = match explicit_model {
+            Some(model) => (model, false),
+            None => match parent_model {
+                Some(model) => (model, true),
+                None => (
+                    provider_default_model
+                        .filter(|model| !model.is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "No model configured for provider '{}'; set GOOSE_SUBAGENT_MODEL",
+                                provider_name
+                            )
+                        })?,
+                    false,
+                ),
+            },
+        };
 
         let parent = session.model_config.as_ref();
         let mut model_config = if parent.is_some_and(|config| {
@@ -1649,6 +1684,25 @@ impl SummonClient {
             model_config = model_config.with_temperature(Some(temp));
         } else if let Some(temp) = recipe.settings.as_ref().and_then(|s| s.temperature) {
             model_config = model_config.with_temperature(Some(temp));
+        }
+
+        let model_requests_effort = oi_kit_providers::model::ModelConfig::new(&model)
+            .request_params
+            .as_ref()
+            .and_then(|params| params.get("thinking_effort"))
+            .is_some();
+        let parent_requests_effort = inherited_model_from_parent
+            && parent
+                .and_then(|config| config.request_params.as_ref())
+                .and_then(|params| params.get("thinking_effort"))
+                .is_some();
+        let thinking_effort = match &params.thinking_effort {
+            Some(value) => Some(parse_thinking_effort(value).map_err(anyhow::Error::msg)?),
+            None if model_requests_effort || parent_requests_effort => None,
+            None => Some(ThinkingEffort::High),
+        };
+        if let Some(thinking_effort) = thinking_effort {
+            model_config = model_config.with_thinking_effort(thinking_effort);
         }
 
         Ok(model_config)
@@ -1809,7 +1863,7 @@ fn resolve_working_dir(parent_dir: &Path, requested: &str) -> Result<PathBuf, an
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::state_machine::{AgentThinkingEffort, AgentTurnThinkingEffort};
+    use crate::agents::state_machine::AgentTurnThinkingEffort;
     use crate::conversation::message::MessageContent;
     use serial_test::serial;
     use std::collections::{HashMap, HashSet};
@@ -1954,6 +2008,15 @@ mod tests {
             child.model_config.as_ref().unwrap().cache_ttl().as_deref(),
             Some("5m")
         );
+        assert_eq!(
+            child.model_config.as_ref().unwrap().thinking_effort(),
+            Some(oi_kit_providers::thinking::ThinkingEffort::High)
+        );
+        assert_eq!(
+            AgentThinkingEffort::from_extension_data(&child.extension_data)
+                .map(|selected| selected.effort),
+            Some(oi_kit_providers::thinking::ThinkingEffort::High)
+        );
         let recipe = child.recipe.as_ref().unwrap();
         assert_eq!(recipe.settings.as_ref().unwrap().max_turns, Some(3));
         assert_eq!(
@@ -2004,6 +2067,81 @@ mod tests {
         assert_eq!(
             reloaded_agent.provider(&child.id).await.unwrap().get_name(),
             "openai"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn delegate_persists_raw_inherited_effort_marker() {
+        let temp_dir = TempDir::new().unwrap();
+        let child_dir = temp_dir.path().join("child");
+        fs::create_dir(&child_dir).unwrap();
+        let manager = Arc::new(crate::session::SessionManager::new(
+            temp_dir.path().to_path_buf(),
+        ));
+        let parent = manager
+            .create_session(
+                temp_dir.path().to_path_buf(),
+                "Parent".to_string(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let mut model_config = oi_kit_providers::model::ModelConfig::new("test-model");
+        model_config.request_params = Some(HashMap::from([(
+            "thinking_effort".to_string(),
+            serde_json::json!("default"),
+        )]));
+        manager
+            .update(&parent.id)
+            .provider_name("openai")
+            .model_config(model_config)
+            .apply()
+            .await
+            .unwrap();
+        let client =
+            SummonClient::new(create_test_context_with_session_manager(manager.clone())).unwrap();
+        let args = serde_json::json!({
+            "instructions": "Review the change",
+            "extensions": [],
+            "working_dir": "child",
+            "max_turns": 3
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let result = {
+            let _env =
+                env_lock::lock_env([("OPENAI_HOST", None), ("OPENAI_BASE_URL", Some("http://"))]);
+            client
+                .handle_delegate(&parent.id, temp_dir.path(), Some(args))
+                .await
+                .unwrap()
+        };
+        let child_id = result.meta.as_ref().unwrap().0["subagent_session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let reloaded = crate::session::SessionManager::new(temp_dir.path().to_path_buf());
+        let child = reloaded.get_session(&child_id, true).await.unwrap();
+        assert_eq!(
+            child
+                .model_config
+                .as_ref()
+                .unwrap()
+                .request_params
+                .as_ref()
+                .and_then(|params| params.get("thinking_effort")),
+            Some(&serde_json::json!("default"))
+        );
+        assert!(AgentThinkingEffort::from_extension_data(&child.extension_data).is_none());
+        assert_eq!(
+            AgentRawThinkingEffort::from_extension_data(&child.extension_data),
+            Some(AgentRawThinkingEffort {
+                value: "default".to_string()
+            })
         );
     }
 
@@ -3150,18 +3288,18 @@ You review code."#;
 
     #[tokio::test]
     #[serial]
-    async fn test_resolve_model_config_inherits_thinking_effort_on_override() {
+    async fn test_resolve_model_config_defaults_subagent_thinking_effort_to_high() {
         let _env = env_lock::lock_env([
             ("GOOSE_CONTEXT_LIMIT", None::<&str>),
             ("GOOSE_MAX_TOKENS", None::<&str>),
             ("GOOSE_SUBAGENT_MODEL", None::<&str>),
         ]);
 
-        // Reasoning controls are model-family-agnostic and should be inherited,
-        // while provider-specific params like anthropic_beta must not.
+        // Subagents default to high effort, while other model-family-agnostic
+        // reasoning controls are inherited and provider-specific params are not.
         let mut parent = parent_config();
         parent.request_params = Some(HashMap::from([
-            ("thinking_effort".to_string(), serde_json::json!("high")),
+            ("thinking_effort".to_string(), serde_json::json!("low")),
             ("budget_tokens".to_string(), serde_json::json!(8192)),
             (
                 "anthropic_beta".to_string(),
@@ -3177,7 +3315,7 @@ You review code."#;
                 .as_ref()
                 .and_then(|p| p.get("thinking_effort")),
             Some(&serde_json::json!("high")),
-            "thinking_effort should be inherited across model families"
+            "subagents should default to high thinking effort"
         );
         assert_eq!(
             resolved
@@ -3194,6 +3332,145 @@ You review code."#;
                 .and_then(|p| p.get("anthropic_beta")),
             None,
             "anthropic_beta must not be inherited alongside reasoning controls"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_resolve_model_config_applies_delegate_thinking_effort() {
+        let _env = env_lock::lock_env([
+            ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+            ("GOOSE_SUBAGENT_MODEL", None::<&str>),
+        ]);
+
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let params = DelegateParams {
+            thinking_effort: Some("max".to_string()),
+            ..Default::default()
+        };
+        let resolved = client
+            .resolve_model_config(
+                &params,
+                &empty_recipe(),
+                &session_with(parent_config()),
+                PROVIDER,
+                None,
+            )
+            .expect("resolve_model_config");
+
+        assert_eq!(
+            resolved
+                .request_params
+                .as_ref()
+                .and_then(|p| p.get("thinking_effort")),
+            Some(&serde_json::json!("max"))
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_resolve_model_config_preserves_thinking_effort_suffix() {
+        let _env = env_lock::lock_env([
+            ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+            ("GOOSE_SUBAGENT_MODEL", None::<&str>),
+        ]);
+
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let params = DelegateParams {
+            model: Some("gpt-5.2-low".to_string()),
+            ..Default::default()
+        };
+        let resolved = client
+            .resolve_model_config(
+                &params,
+                &empty_recipe(),
+                &session_with(parent_config()),
+                PROVIDER,
+                None,
+            )
+            .expect("resolve_model_config");
+
+        assert_eq!(
+            resolved
+                .request_params
+                .as_ref()
+                .and_then(|p| p.get("thinking_effort")),
+            Some(&serde_json::json!("low")),
+            "an explicit model suffix should not be replaced by the high default"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_resolve_model_config_preserves_inherited_parent_effort() {
+        let _env = env_lock::lock_env([
+            ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+            ("GOOSE_SUBAGENT_MODEL", None::<&str>),
+        ]);
+
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let session = session_with(parent_config().with_thinking_effort(ThinkingEffort::Low));
+        let inherited = client
+            .resolve_model_config(
+                &DelegateParams::default(),
+                &empty_recipe(),
+                &session,
+                PROVIDER,
+                None,
+            )
+            .expect("resolve_model_config");
+        assert_eq!(
+            inherited
+                .request_params
+                .as_ref()
+                .and_then(|p| p.get("thinking_effort")),
+            Some(&serde_json::json!("low"))
+        );
+
+        let explicit = client
+            .resolve_model_config(
+                &DelegateParams {
+                    thinking_effort: Some("high".to_string()),
+                    ..Default::default()
+                },
+                &empty_recipe(),
+                &session,
+                PROVIDER,
+                None,
+            )
+            .expect("resolve_model_config");
+        assert_eq!(
+            explicit
+                .request_params
+                .as_ref()
+                .and_then(|p| p.get("thinking_effort")),
+            Some(&serde_json::json!("high"))
+        );
+
+        let mut raw_parent = parent_config();
+        raw_parent.request_params = Some(HashMap::from([(
+            "thinking_effort".to_string(),
+            serde_json::json!("default"),
+        )]));
+        let inherited_raw = client
+            .resolve_model_config(
+                &DelegateParams::default(),
+                &empty_recipe(),
+                &session_with(raw_parent),
+                PROVIDER,
+                None,
+            )
+            .expect("resolve_model_config");
+        assert_eq!(
+            inherited_raw
+                .request_params
+                .as_ref()
+                .and_then(|p| p.get("thinking_effort")),
+            Some(&serde_json::json!("default")),
+            "an unparseable parent harness effort must stay inherited instead of becoming high"
         );
     }
 
