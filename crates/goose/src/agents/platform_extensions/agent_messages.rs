@@ -499,4 +499,21 @@ mod tests {
         assert!(model_text.contains("NOT from the user"));
         assert!(message.metadata.user_visible);
     }
+
+    #[test]
+    fn peer_message_sanitizes_unicode_tags_from_sender_and_body() {
+        let message = build_agent_message(
+            "session-a\u{E0041}",
+            "Chat A\u{E0042}",
+            "hello\u{E0043}world",
+        );
+        let MessageContent::AgentMessage(agent) = &message.content[0] else {
+            panic!("expected agent message");
+        };
+        assert_eq!(agent.from_session_id, "session-a");
+        assert_eq!(agent.from_title, "Chat A");
+        assert_eq!(agent.body, "helloworld");
+        assert!(!agent.to_model_text().contains('\u{E0041}'));
+        assert!(!agent.to_model_text().contains('\u{E0043}'));
+    }
 }

@@ -1667,8 +1667,8 @@ mod document_tests {
 #[cfg(test)]
 mod tests {
     use crate::conversation::message::{
-        ActionRequiredData, Message, MessageContentBlock, MessageErrorKind, MessageMetadata,
-        ProviderMetadata, SystemNotificationType, ToolResponse,
+        ActionRequiredData, AgentMessageContent, Message, MessageContentBlock, MessageErrorKind,
+        MessageMetadata, ProviderMetadata, SystemNotificationType, ToolResponse,
     };
     use crate::errors::ProviderError;
     use base64::Engine;
@@ -2836,5 +2836,22 @@ mod tests {
         assert_eq!(agent.from_session_id, "session");
         assert_eq!(agent.from_title, "Chat A");
         assert_eq!(agent.body, "hello");
+    }
+
+    #[test]
+    fn agent_message_body_is_not_plain_text_but_display_text_is_labeled() {
+        let message = Message::user().with_content(MessageContentBlock::AgentMessage(Box::new(
+            AgentMessageContent {
+                from_session_id: "session-a".to_string(),
+                from_title: "Chat A".to_string(),
+                body: "peer secret body".to_string(),
+            },
+        )));
+
+        assert_eq!(message.content[0].as_text(), None);
+        assert!(!message.as_concat_text().contains("peer secret body"));
+        let display = message.content[0].display_text().expect("display text");
+        assert!(display.contains("Chat A"));
+        assert!(display.contains("peer secret body"));
     }
 }

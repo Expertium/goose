@@ -881,4 +881,123 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(persisted["sessions"].as_object().unwrap().len(), 2);
     }
+
+    #[test]
+    fn unknown_endpoint_completion_cap_is_not_guessed() {
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let time = fixed_time();
+
+        let mut unknown_cap = endpoint("a", "A", 10.0e-9, 1.0e-9, 20.0e-9);
+        unknown_cap.max_completion_tokens = None;
+        let decision = routing
+            .decide_provider_block("s", "m", &[unknown_cap], None, time)
+            .unwrap();
+        assert_eq!(decision.max_completion_tokens, None);
+
+        let mut known_cap = endpoint("b", "B", 10.0e-9, 1.0e-9, 20.0e-9);
+        known_cap.max_completion_tokens = Some(4_096);
+        let decision = routing
+            .decide_provider_block("s", "m", &[known_cap], None, time)
+            .unwrap();
+        assert_eq!(decision.max_completion_tokens, Some(4_096));
+
+        let mut large_cap = endpoint("c", "C", 10.0e-9, 1.0e-9, 20.0e-9);
+        large_cap.max_completion_tokens = Some(DEFAULT_MAX_COMPLETION_TOKENS_CAP * 4);
+        let decision = routing
+            .decide_provider_block("s", "m", &[large_cap], None, time)
+            .unwrap();
+        assert_eq!(
+            decision.max_completion_tokens,
+            Some(DEFAULT_MAX_COMPLETION_TOKENS_CAP)
+        );
+    }
+
+    #[test]
+    fn stale_routes_are_pruned_and_idle_routes_reset() {
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let time = fixed_time();
+        let now_s = time.timestamp() as u64;
+        let model = "m";
+        let idle_route = SessionRoute {
+            home_tag: Some("old".to_string()),
+            home_provider: Some("Old".to_string()),
+            last_request_at: now_s.saturating_sub(routing.config.idle_reset_secs + 1),
+            fallback_count: 2,
+            failures: 1,
+            ..Default::default()
+        };
+        let stale_route = SessionRoute {
+            last_request_at: now_s.saturating_sub(SESSION_RETENTION_SECS + 1),
+            ..Default::default()
+        };
+        {
+            let mut state = routing.state.lock().unwrap();
+            state.sessions.insert(route_key("idle", model), idle_route);
+            state
+                .sessions
+                .insert(route_key("stale", model), stale_route);
+        }
+        let endpoints = vec![endpoint("fresh", "Fresh", 10.0e-9, 0.0, 20.0e-9)];
+        routing
+            .decide_provider_block("idle", model, &endpoints, None, time)
+            .unwrap();
+
+        let state = routing.state.lock().unwrap();
+        assert!(!state.sessions.contains_key(&route_key("stale", model)));
+        let route = state.sessions.get(&route_key("idle", model)).unwrap();
+        assert_eq!(route.home_tag.as_deref(), Some("fresh"));
+        assert_eq!(route.home_provider.as_deref(), Some("Fresh"));
+        assert_eq!(route.fallback_count, 0);
+        assert_eq!(route.failures, 0);
+    }
+
+    #[test]
+    fn served_home_provider_resets_failure_streak() {
+        let config = OpenRouterRoutingConfig {
+            fallback_threshold: 2,
+            ..Default::default()
+        };
+        let routing = OpenRouterRouting::new(config, None);
+        let time = fixed_time();
+        let endpoints = vec![
+            endpoint("a", "A", 10.0e-9, 0.0, 20.0e-9),
+            endpoint("b", "B", 20.0e-9, 0.0, 40.0e-9),
+        ];
+        routing
+            .decide_provider_block("s", "m", &endpoints, None, time)
+            .unwrap();
+
+        routing.record_failure("s", "m");
+        let usage = ProviderUsage {
+            additional_data: Some(
+                [("provider".to_string(), Value::String("A".to_string()))]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..ProviderUsage::new("m".to_string(), Default::default())
+        };
+        routing.record_usage("s", "m", &usage);
+        routing.record_failure("s", "m");
+        let second = routing
+            .decide_provider_block("s", "m", &endpoints, None, time)
+            .unwrap();
+        assert_eq!(
+            second.provider["order"][0].as_str(),
+            Some("a"),
+            "a served completion must reset the failure streak"
+        );
+    }
+
+    #[test]
+    fn explicit_provider_constraints_disable_automatic_routing() {
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let endpoints = vec![endpoint("a", "A", 10.0e-9, 0.0, 20.0e-9)];
+        let existing = serde_json::json!({"order": ["custom"]});
+        assert!(
+            routing
+                .decide_provider_block("s", "m", &endpoints, Some(&existing), fixed_time())
+                .is_none(),
+            "a user-supplied provider block must not be overridden by automatic routing"
+        );
+    }
 }
