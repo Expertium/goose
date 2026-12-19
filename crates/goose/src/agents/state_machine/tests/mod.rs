@@ -392,7 +392,7 @@ async fn auto_effort_is_scoped_to_each_turn_and_reused_across_inferences() -> Re
             Some(ThinkingEffort::High),
             Some(ThinkingEffort::High),
             Some(ThinkingEffort::Off),
-            Some(ThinkingEffort::High),
+            crate::config::Config::global().get_goose_thinking_effort(),
         ]
     );
 
