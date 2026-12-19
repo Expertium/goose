@@ -1624,16 +1624,13 @@ pub(crate) async fn switch_provider_with_effort_for(
         None => model_config.clone(),
     };
 
-    // A provider that manages its own model has to be told about the
-    // selection before the next config snapshot is built. Failures are not
-    // fatal here: the selection is re-applied at stream time.
+    // Tell self-managed providers early; failures are retried at stream time.
     if let Err(e) = provider
         .apply_model_selection(&effective_model_config)
         .await
     {
         warn!("Failed to apply model selection to provider: {e}");
     }
-
     let previous_effective_config =
         crate::agents::provider_manager::model_config_for(&previous_session).ok();
     let update_extension = crate::agents::state_machine::model_selection_updater(
@@ -1768,6 +1765,8 @@ fn selection(session: &Session) -> Vec<ExtensionConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+    use std::collections::HashMap;
 
     #[tokio::test]
     async fn cli_resume_filters_tools_without_removing_saved_extensions() -> Result<()> {
@@ -2805,28 +2804,16 @@ mod tests {
             .is_none());
     }
 
-    async fn selected_effort(
+    async fn session_effort_state(
         services: &Arc<StateMachineServices>,
         session_id: &str,
-    ) -> Option<String> {
-        let session = services
-            .session_manager
-            .get_session(session_id, false)
-            .await
-            .unwrap();
-        crate::agents::state_machine::effort_selection(&session)
-    }
-
-    async fn stored_requested_model(
-        services: &Arc<StateMachineServices>,
-        session_id: &str,
-    ) -> Option<String> {
-        let session = services
-            .session_manager
-            .get_session(session_id, false)
-            .await
-            .unwrap();
-        crate::agents::state_machine::requested_model(&session)
+    ) -> (Option<String>, Option<String>) {
+        let manager = &services.session_manager;
+        let session = manager.get_session(session_id, false).await.unwrap();
+        (
+            crate::agents::state_machine::effort_selection(&session),
+            crate::agents::state_machine::requested_model(&session),
+        )
     }
 
     #[tokio::test]
@@ -2858,7 +2845,6 @@ mod tests {
         assert_eq!(selections.len(), 3);
         assert_eq!(selections[2], "mock-model");
     }
-
     #[tokio::test]
     async fn legacy_switch_without_requested_model_preserves_raw_model_and_selection() {
         let (services, session_id, provider, _data_dir) =
@@ -2882,16 +2868,9 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            selected_effort(&services, &session_id).await.as_deref(),
-            Some("high")
-        );
-        assert_eq!(
-            stored_requested_model(&services, &session_id)
-                .await
-                .as_deref(),
-            Some("mock-model-high")
-        );
+        let (effort, model) = session_effort_state(&services, &session_id).await;
+        assert_eq!(effort.as_deref(), Some("high"));
+        assert_eq!(model.as_deref(), Some("mock-model-high"));
         services
             .switch_provider(
                 &session_id,
@@ -2900,13 +2879,9 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(selected_effort(&services, &session_id).await, None);
-        assert_eq!(
-            stored_requested_model(&services, &session_id)
-                .await
-                .as_deref(),
-            Some("other-model")
-        );
+        let (effort, model) = session_effort_state(&services, &session_id).await;
+        assert_eq!(effort, None);
+        assert_eq!(model.as_deref(), Some("other-model"));
     }
 
     #[tokio::test]
@@ -2924,7 +2899,6 @@ mod tests {
             )
             .await
             .unwrap();
-
         assert!(services
             .update_thinking_effort(&session.id, "medium")
             .await

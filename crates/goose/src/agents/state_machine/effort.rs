@@ -94,12 +94,6 @@ pub(crate) fn effort_selection(session: &Session) -> Option<String> {
     EffortSelection::from_extension_data(&session.extension_data).map(|selection| selection.value)
 }
 
-/// Resolve the effort used for a request.
-///
-/// A per-session user or agent selection wins over the automatic classifier,
-/// which wins over the persisted model effort, configured default, and `High`
-/// fallback. Unrecognised raw values resolve to `None` instead of falling
-/// through, because the provider may manage that raw value itself.
 pub(crate) fn default_effort(
     configured: Option<ThinkingEffort>,
     supports_reasoning_effort: bool,
@@ -113,16 +107,12 @@ pub(crate) fn resolve_effort(
     model_effort: Option<&str>,
     default: Option<ThinkingEffort>,
 ) -> Option<ThinkingEffort> {
-    if let Some(value) = selected {
-        return value.parse().ok();
+    match (selected, classifier, model_effort) {
+        (Some(value), _, _) => value.parse().ok(),
+        (_, Some(classifier), _) => Some(classifier),
+        (_, _, Some(raw)) => raw.parse().ok(),
+        _ => default,
     }
-    if classifier.is_some() {
-        return classifier;
-    }
-    if let Some(raw) = model_effort {
-        return raw.parse().ok();
-    }
-    default
 }
 
 #[cfg(test)]
@@ -131,26 +121,23 @@ mod tests {
 
     #[test]
     fn resolver_precedence_and_unparseable_values() {
-        let high = Some(ThinkingEffort::High);
-        let low = Some(ThinkingEffort::Low);
-        assert_eq!(
-            resolve_effort(Some("low"), Some(ThinkingEffort::Medium), None, high),
-            low
-        );
-        assert_eq!(
-            resolve_effort(None, Some(ThinkingEffort::Low), None, high),
-            low
-        );
-        assert_eq!(resolve_effort(None, None, Some("low"), high), low);
-        assert_eq!(resolve_effort(None, None, None, high), high);
-        assert_eq!(resolve_effort(None, None, None, None), None);
-        assert_eq!(
-            resolve_effort(Some("provider-specific"), low, None, high),
-            None
-        );
-        assert_eq!(resolve_effort(None, None, Some("default"), None), None);
+        let (high, low) = (Some(ThinkingEffort::High), Some(ThinkingEffort::Low));
+        let cases = [
+            ((Some("low"), Some(ThinkingEffort::Medium), None), high, low),
+            ((None, Some(ThinkingEffort::Low), None), high, low),
+            ((None, None, Some("low")), high, low),
+            ((None, None, None), high, high),
+            ((None, None, None), None, None),
+            ((Some("provider-specific"), low, None), high, None),
+            ((None, None, Some("default")), None, None),
+        ];
+        for ((selected, classifier, model_effort), default, expected) in cases {
+            assert_eq!(
+                resolve_effort(selected, classifier, model_effort, default),
+                expected
+            );
+        }
     }
-
     #[test]
     fn default_effort_is_high_only_for_reasoning_models() {
         assert_eq!(default_effort(None, false), None);
@@ -160,15 +147,11 @@ mod tests {
             Some(ThinkingEffort::Low)
         );
     }
-
     #[test]
     fn requested_model_state_round_trips() {
         let mut data = ExtensionData::default();
         store_requested_model(&mut data, "o3-mini-high").unwrap();
-        let model = RequestedModel::from_extension_data(&data);
-        assert_eq!(
-            model.map(|model| model.value).as_deref(),
-            Some("o3-mini-high")
-        );
+        let value = RequestedModel::from_extension_data(&data).map(|model| model.value);
+        assert_eq!(value.as_deref(), Some("o3-mini-high"));
     }
 }

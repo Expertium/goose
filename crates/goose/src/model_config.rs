@@ -69,18 +69,18 @@ pub fn model_config_from_user_config_with_session_settings(
 ) -> Result<ModelConfig> {
     let config = Config::global();
     let model = base_model_config_from_user_config(provider_name, model_name.as_ref())?;
-    let inherited = previous.cloned().map(|mut config| {
-        if !inherit_thinking_effort {
-            if let Some(params) = config.request_params.as_mut() {
-                params.remove("thinking_effort");
-            }
+    let previous_has_effort =
+        previous.is_some_and(|config| config.request_param::<String>("thinking_effort").is_some());
+    let mut inherited = previous.cloned();
+    if !inherit_thinking_effort {
+        if let Some(params) = inherited
+            .as_mut()
+            .and_then(|config| config.request_params.as_mut())
+        {
+            params.remove("thinking_effort");
         }
-        config
-    });
+    }
     let mut model = materialize_model_config_inner(model, provider_name, false)?;
-    let previous_has_effort = previous
-        .and_then(|config| config.request_param::<String>("thinking_effort"))
-        .is_some();
     if inherit_thinking_effort && previous_has_effort {
         if let Some(params) = model.request_params.as_mut() {
             params.remove("thinking_effort");
@@ -611,86 +611,59 @@ mod daybreak_tests {
 mod thinking_effort_inheritance_tests {
     use super::*;
 
+    fn resolved(
+        model: &str,
+        parent: &ModelConfig,
+        effort: Option<&str>,
+        inherit: bool,
+    ) -> Option<ThinkingEffort> {
+        let params = effort.map(|value| {
+            HashMap::from([("thinking_effort".to_string(), serde_json::json!(value))])
+        });
+        model_config_from_user_config_with_session_settings(
+            "openai",
+            model,
+            Some(parent),
+            params,
+            inherit,
+            None,
+        )
+        .unwrap()
+        .thinking_effort()
+    }
+
     #[test]
     fn inherit_flag_drops_only_inherited_effort() {
         let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", Some("medium"))]);
         let parent = ModelConfig::new("old-model").with_thinking_effort(ThinkingEffort::Low);
-        let kept = model_config_from_user_config_with_session_settings(
-            "openai",
-            "new-model",
-            Some(&parent),
-            None,
-            true,
-            None,
-        )
-        .unwrap();
-        assert_eq!(kept.thinking_effort(), Some(ThinkingEffort::Low));
-
-        let reset = model_config_from_user_config_with_session_settings(
-            "openai",
-            "new-model",
-            Some(&parent),
-            None,
-            false,
-            None,
-        )
-        .unwrap();
-        assert_eq!(reset.thinking_effort(), Some(ThinkingEffort::Medium));
-
-        let explicit = model_config_from_user_config_with_session_settings(
-            "openai",
-            "new-model",
-            Some(&parent),
-            Some(HashMap::from([(
-                "thinking_effort".to_string(),
-                serde_json::json!("high"),
-            )])),
-            false,
-            None,
-        )
-        .unwrap();
-        assert_eq!(explicit.thinking_effort(), Some(ThinkingEffort::High));
-
-        let suffixed = model_config_from_user_config_with_session_settings(
-            "openai",
-            "o3-mini-high",
-            Some(&parent),
-            None,
-            false,
-            None,
-        )
-        .unwrap();
-        assert_eq!(suffixed.thinking_effort(), Some(ThinkingEffort::High));
+        let cases = [
+            (("new-model", None, true), Some(ThinkingEffort::Low)),
+            (("new-model", None, false), Some(ThinkingEffort::Medium)),
+            (
+                ("new-model", Some("high"), false),
+                Some(ThinkingEffort::High),
+            ),
+            (("o3-mini-high", None, false), Some(ThinkingEffort::High)),
+        ];
+        for ((model, effort, inherit), expected) in cases {
+            assert_eq!(resolved(model, &parent, effort, inherit), expected);
+        }
     }
 
     #[test]
     fn inherited_effort_beats_suffix_default_but_not_explicit_params() {
         let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", None::<&str>)]);
         let parent = ModelConfig::new("o3-mini").with_thinking_effort(ThinkingEffort::Low);
-        let inherited = model_config_from_user_config_with_session_settings(
-            "openai",
-            "o3-mini-high",
-            Some(&parent),
-            None,
-            true,
-            None,
-        )
-        .unwrap();
-        assert_eq!(inherited.thinking_effort(), Some(ThinkingEffort::Low));
-
-        let explicit = model_config_from_user_config_with_session_settings(
-            "openai",
-            "o3-mini-high",
-            Some(&parent),
-            Some(HashMap::from([(
-                "thinking_effort".to_string(),
-                serde_json::json!("medium"),
-            )])),
-            true,
-            None,
-        )
-        .unwrap();
-        assert_eq!(explicit.thinking_effort(), Some(ThinkingEffort::Medium));
+        let cases = [
+            (("o3-mini-high", None, true), Some(ThinkingEffort::Low)),
+            (
+                ("o3-mini-high", Some("medium"), true),
+                Some(ThinkingEffort::Medium),
+            ),
+        ];
+        for ((model, effort, inherit), expected) in cases {
+            assert_eq!(resolved(model, &parent, effort, inherit), expected);
+        }
     }
 }
 

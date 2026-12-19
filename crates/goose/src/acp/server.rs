@@ -3861,38 +3861,13 @@ print(\"hello, world\")
     #[test]
     fn model_selection_changes_for_provider_model_and_legacy_sessions() {
         use crate::agents::model_selection_changed;
-        assert!(model_selection_changed(
-            Some("a"),
-            "b",
-            Some("m"),
-            Some("m"),
-            Some("m"),
-            Some("m")
-        ));
-        assert!(model_selection_changed(
-            Some("a"),
-            "a",
-            Some("o3-mini-high"),
-            Some("o3-mini"),
-            Some("o3-mini"),
-            Some("o3-mini")
-        ));
-        assert!(!model_selection_changed(
-            Some("a"),
-            "a",
-            Some("m"),
-            Some("m"),
-            Some("m"),
-            Some("m")
-        ));
-        assert!(!model_selection_changed(
-            Some("a"),
-            "a",
-            None,
-            Some("m"),
-            Some("m"),
-            Some("m")
-        ));
+        let check = model_selection_changed;
+        let m = Some("m");
+        let o = Some("o3-mini");
+        assert!(check(Some("a"), "b", m, m, m, m));
+        assert!(check(Some("a"), "a", Some("o3-mini-high"), o, o, o));
+        assert!(!check(Some("a"), "a", m, m, m, m));
+        assert!(!check(Some("a"), "a", None, m, m, m));
     }
 
     #[test]

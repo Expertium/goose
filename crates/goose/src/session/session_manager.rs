@@ -801,8 +801,7 @@ impl SessionManager {
             .await
     }
 
-    /// Persists the model config and the selection stored in extension data in
-    /// one transaction, optionally changing the provider name as well.
+    /// Persists model config, provider and extension data in one transaction.
     pub async fn update_model_config_and_extension_data(
         &self,
         session_id: &str,
@@ -872,34 +871,16 @@ impl SessionManager {
             .transpose()?
             .unwrap_or_default();
         update_extension(&mut data);
-        let result = match provider_name {
-            Some(provider_name) => {
-                sqlx::query(AssertSqlSafe(
-                    "UPDATE sessions SET provider_name = ?, model_config_json = ?, extension_data = ?, updated_at = datetime('now') WHERE id = ?"
-                        .to_string(),
-                ))
-                .bind(provider_name)
-                .bind(serde_json::to_string(&model_config)?)
-                .bind(serde_json::to_string(&data)?)
-                .bind(session_id)
-                .execute(&mut *tx)
-                .await?
-            }
-            None => {
-                sqlx::query(AssertSqlSafe(
-                    "UPDATE sessions SET model_config_json = ?, extension_data = ?, updated_at = datetime('now') WHERE id = ?"
-                        .to_string(),
-                ))
-                .bind(serde_json::to_string(&model_config)?)
-                .bind(serde_json::to_string(&data)?)
-                .bind(session_id)
-                .execute(&mut *tx)
-                .await?
-            }
-        };
-        if result.rows_affected() == 0 {
-            return Err(anyhow::anyhow!("Session not found: {session_id}"));
-        }
+        sqlx::query(AssertSqlSafe(
+            "UPDATE sessions SET provider_name = COALESCE(?, provider_name), model_config_json = ?, extension_data = ?, updated_at = datetime('now') WHERE id = ?"
+                .to_string(),
+        ))
+        .bind(provider_name)
+        .bind(serde_json::to_string(&model_config)?)
+        .bind(serde_json::to_string(&data)?)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
