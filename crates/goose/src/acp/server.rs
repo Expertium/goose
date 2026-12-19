@@ -2460,17 +2460,27 @@ impl AcpConnection {
             .model_config_for_session(session_id)
             .await
             .internal_err_ctx("Failed to resolve model config")?;
+        let selection_changed = model_id != current_model_config.model_name;
         let model_config =
             crate::model_config::model_config_from_user_config_with_session_settings(
                 &provider_name,
                 model_id,
                 Some(&current_model_config),
                 None,
+                !selection_changed,
                 None,
             )
             .invalid_params_err_ctx("Invalid model config")?;
+        let selected_effort = (model_id != model_config.model_name)
+            .then(|| model_config.request_param::<String>("thinking_effort"))
+            .flatten();
         self.services
-            .switch_provider(session_id, &provider_name, model_config)
+            .switch_provider_with_effort(
+                session_id,
+                &provider_name,
+                model_config,
+                selected_effort.as_deref(),
+            )
             .await
             .internal_err_ctx("Failed to switch provider")?;
         Ok(())
@@ -2599,6 +2609,13 @@ impl AcpConnection {
             provider_name.to_string()
         };
         let is_changing_provider = resolved_provider_name != current_provider_name;
+        let selection_changed =
+            is_changing_provider || model_name.is_some_and(|name| name != current_model.as_str());
+        let mut selected_effort = request_params
+            .as_ref()
+            .and_then(|params| params.get("thinking_effort"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
         let default_model = if let Some(model_name) = model_name {
             model_name.to_string()
         } else if use_default_provider {
@@ -2621,13 +2638,22 @@ impl AcpConnection {
                 model,
                 Some(&current_model_config),
                 request_params,
+                !selection_changed,
                 context_limit,
             )
             .invalid_params_err_ctx("Invalid model config")?;
+        if selected_effort.is_none() && model != model_config.model_name {
+            selected_effort = model_config.request_param::<String>("thinking_effort");
+        }
 
         self.services.providers.release(session_id);
         self.services
-            .switch_provider(session_id, &resolved_provider_name, model_config)
+            .switch_provider_with_effort(
+                session_id,
+                &resolved_provider_name,
+                model_config,
+                selected_effort.as_deref(),
+            )
             .await
             .internal_err_ctx("Failed to switch provider")?;
         self.subscribe_thinking_effort_updates(session_id).await;

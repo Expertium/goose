@@ -478,7 +478,8 @@ fn current_thinking_effort_value(provider_name: &str, model_config: &ModelConfig
 
     let configured = model_config
         .thinking_effort()
-        .or_else(|| Config::global().get_goose_thinking_effort());
+        .or_else(|| Config::global().get_goose_thinking_effort())
+        .or(Some(ThinkingEffort::High));
     offers_native_effort_levels(provider_name)
         .then(|| model_config.closest_thinking_effort(provider_name, configured))
         .flatten()

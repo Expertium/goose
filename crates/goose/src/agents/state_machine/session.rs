@@ -8,6 +8,7 @@ use crate::agents::state_machine::tool_hooks::{fire_post_tool_hooks, fire_pre_to
 use crate::agents::state_machine::usage;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::AgentEvent;
+use crate::config::Config;
 use crate::conversation::message::{ActionRequiredData, Message, MessageContent};
 use crate::conversation::Conversation;
 use crate::hooks::HookManager;
@@ -34,14 +35,14 @@ impl MachineSession for Session {
         self.conversation.as_ref()
     }
     fn thinking_effort(&self) -> Option<oi_kit_providers::thinking::ThinkingEffort> {
-        self.conversation
+        let selected = super::effort::effort_selection(self);
+        let classifier = self.conversation.as_ref().and_then(current_turn_effort);
+        let default = self
+            .model_config
             .as_ref()
-            .and_then(current_turn_effort)
-            .or_else(|| {
-                self.model_config
-                    .as_ref()
-                    .and_then(|config| config.thinking_effort())
-            })
+            .and_then(|config| config.thinking_effort())
+            .or_else(|| Config::global().get_goose_thinking_effort());
+        super::effort::resolve_effort(selected.as_deref(), classifier, default)
     }
     fn reported_context_tokens(&self) -> Option<i64> {
         self.usage.total_tokens

@@ -168,13 +168,14 @@ impl Operation<Session, GooseEffect> for AutoEffortOperation {
 
     async fn run(
         &self,
-        _session: &Session,
+        session: &Session,
         conversation: &Conversation,
         emit: &Emitter,
     ) -> Result<OperationResult<GooseEffect>> {
         let messages = messages_since_kickoff(conversation)?;
         let kickoff = &messages[0];
-        if self.message_meta(kickoff, DECISION).is_some()
+        if super::effort::effort_selection(session).is_some()
+            || self.message_meta(kickoff, DECISION).is_some()
             || !matches!(
                 last_effective_role(messages)?,
                 EffectiveRole::User | EffectiveRole::Tool
