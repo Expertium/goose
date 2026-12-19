@@ -1786,7 +1786,6 @@ fn selection(session: &Session) -> Vec<ExtensionConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::extension_data::ExtensionState;
 
     #[tokio::test]
     async fn cli_resume_filters_tools_without_removing_saved_extensions() -> Result<()> {
