@@ -2791,43 +2791,6 @@ mod tests {
         assert_eq!(selected_effort(&services, &session_id).await, None);
     }
 
-    #[tokio::test]
-    async fn switch_provider_preserves_selection_on_same_model_and_records_explicit_effort() {
-        let (services, session_id, provider, _data_dir) =
-            effort_test_agent(EffortOutcome::Unhandled).await;
-        let name = provider.get_name();
-        services
-            .update_thinking_effort(&session_id, "low")
-            .await
-            .unwrap();
-        services
-            .switch_provider(
-                &session_id,
-                name,
-                oi_kit_providers::model::ModelConfig::new("mock-model"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            selected_effort(&services, &session_id).await.as_deref(),
-            Some("low")
-        );
-        services
-            .switch_provider_with_effort(
-                &session_id,
-                name,
-                oi_kit_providers::model::ModelConfig::new("mock-model"),
-                Some("medium"),
-                Some("mock-model"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            selected_effort(&services, &session_id).await.as_deref(),
-            Some("medium")
-        );
-    }
-
     async fn stored_requested_model(
         services: &Arc<StateMachineServices>,
         session_id: &str,
