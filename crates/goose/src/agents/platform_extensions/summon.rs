@@ -70,15 +70,14 @@ fn validate_turn_thinking_effort(
     model_config: &oi_kit_providers::model::ModelConfig,
     support: &ThinkingEffortSupport,
 ) -> Result<(), String> {
-    let levels = model_config.thinking_effort_levels(provider_name);
+    if matches!(support, ThinkingEffortSupport::Options(_)) {
+        return Err("Turn-scoped effort is unsupported for stateful provider options".into());
+    }
     let offered = match support {
-        ThinkingEffortSupport::Options(capability) => capability.values.iter().any(|option| {
-            option.value == effort.to_string()
-                || (effort == ThinkingEffort::Max && option.value.eq_ignore_ascii_case("xhigh"))
-        }),
+        ThinkingEffortSupport::Unsupported => false,
         _ => {
-            levels
-                .as_ref()
+            model_config
+                .thinking_effort_levels(provider_name)
                 .is_some_and(|levels| levels.contains(&effort))
                 || crate::agents::services::available_auto_efforts(
                     provider_name,
@@ -88,12 +87,9 @@ fn validate_turn_thinking_effort(
                 .contains(&effort)
         }
     };
-    offered.then_some(()).ok_or_else(|| {
-        format!(
-            "Thinking effort '{}' is not supported by the current provider",
-            effort
-        )
-    })
+    offered
+        .then_some(())
+        .ok_or_else(|| format!("Thinking effort '{effort}' is not supported by this provider"))
 }
 
 fn parse_thinking_effort(value: &str) -> Result<ThinkingEffort, String> {
@@ -103,7 +99,7 @@ fn parse_thinking_effort(value: &str) -> Result<ThinkingEffort, String> {
         "high" => Ok(ThinkingEffort::High),
         "max" => Ok(ThinkingEffort::Max),
         other => Err(format!(
-            "Invalid thinking_effort '{other}'; expected one of: low, medium, high, max"
+            "Invalid thinking_effort '{other}'; use low/medium/high/max"
         )),
     }
 }
@@ -1072,10 +1068,7 @@ impl SummonClient {
             .await
             .map_err(|e| format!("Failed to load session: {}", e))?;
         if has_manual_thinking_effort(&session) {
-            return Err(
-                "A user-selected thinking effort is active; the agent cannot override it"
-                    .to_string(),
-            );
+            return Err("A user-selected thinking effort is active".to_string());
         }
         let provider = self
             .context
@@ -1106,10 +1099,11 @@ impl SummonClient {
             .await
             .map_err(|error| format!("Failed to set thinking effort: {}", error))?;
 
-        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+        let message = format!(
             "Thinking effort set to {} for the rest of this turn.",
             effort
-        ))]))
+        );
+        Ok(CallToolResult::success(vec![ContentBlock::text(message)]))
     }
 
     async fn handle_delegate(
@@ -2026,33 +2020,24 @@ mod tests {
         let session = create_session(&manager, &temp_dir, SessionType::User, None)
             .await
             .unwrap();
+        let config = oi_kit_providers::model::ModelConfig::new("o3");
         manager
             .update(&session.id)
             .provider_name("openai")
-            .model_config(oi_kit_providers::model::ModelConfig::new("o3"))
+            .model_config(config)
             .apply()
             .await
             .unwrap();
-        manager
-            .add_message(
-                &session.id,
-                &Message::user()
-                    .with_text("Solve a hard problem")
-                    .with_id("kickoff-1"),
-            )
-            .await
-            .unwrap();
+        let kickoff = Message::user()
+            .with_text("Solve a hard problem")
+            .with_id("kickoff-1");
+        manager.add_message(&session.id, &kickoff).await.unwrap();
 
         let context = create_test_context_with_session_manager(manager.clone());
         let client = SummonClient::new(context).unwrap();
-        let args = |effort: &str| {
-            Some(
-                serde_json::json!({"effort": effort})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            )
-        };
+        fn args(effort: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+            serde_json::json!({"effort": effort}).as_object().cloned()
+        }
         let result = client
             .handle_set_thinking_effort(&session.id, args("high"))
             .await
@@ -2060,20 +2045,19 @@ mod tests {
         let content = format!("{:?}", result.content);
         assert!(content.contains("high"), "unexpected: {result:?}");
         let updated = manager.get_session(&session.id, true).await.unwrap();
-        let config = updated.model_config.as_ref().unwrap();
-        assert!(config.thinking_effort().is_none());
+        assert!(updated
+            .model_config
+            .as_ref()
+            .unwrap()
+            .thinking_effort()
+            .is_none());
         let marker = AgentTurnThinkingEffort::from_extension_data(&updated.extension_data).unwrap();
         assert_eq!(marker.effort, ThinkingEffort::High);
         assert_eq!(marker.kickoff_message_id, "kickoff-1");
         assert!(AgentThinkingEffort::from_extension_data(&updated.extension_data).is_none());
 
-        manager
-            .add_message(
-                &session.id,
-                &Message::user().with_text("Next turn").with_id("kickoff-2"),
-            )
-            .await
-            .unwrap();
+        let next = Message::user().with_text("Next turn").with_id("kickoff-2");
+        manager.add_message(&session.id, &next).await.unwrap();
         let next_turn = manager.get_session(&session.id, true).await.unwrap();
         assert!(crate::agents::state_machine::turn_thinking_effort(&next_turn).is_none());
         let error = client
@@ -3457,7 +3441,7 @@ You review code."#;
         let kimi = oi_kit_providers::model::ModelConfig::new("kimi-k3");
         assert!(check(ThinkingEffort::High, "kimi", &kimi, &Support::Unspecified).is_ok());
         assert!(check(ThinkingEffort::Medium, "kimi", &kimi, &Support::Unspecified).is_err());
-        assert!(check(ThinkingEffort::High, "mock", &config, &high).is_ok());
-        assert!(check(ThinkingEffort::Max, "mock", &config, &high).is_err());
+        assert!(check(ThinkingEffort::High, "kimi", &kimi, &Support::Unsupported).is_err());
+        assert!(check(ThinkingEffort::High, "mock", &config, &high).is_err());
     }
 }

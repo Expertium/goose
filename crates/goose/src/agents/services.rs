@@ -282,7 +282,7 @@ pub(crate) async fn switch_provider_with(
     session_manager: &SessionManager,
     session_id: &str,
     provider_name: &str,
-    mut model_config: oi_kit_providers::model::ModelConfig,
+    model_config: oi_kit_providers::model::ModelConfig,
     manual_thinking_effort: Option<&str>,
 ) -> Result<()> {
     let mut session = session_manager.get_session(session_id, false).await?;
@@ -299,17 +299,7 @@ pub(crate) async fn switch_provider_with(
     let previous_effort = previous_model_config
         .as_ref()
         .and_then(|config| config.request_param::<Value>("thinking_effort"));
-    let has_persisted_effort = model_config
-        .request_param::<Value>("thinking_effort")
-        .is_some();
-    if selection_changed
-        && manual_thinking_effort.is_none()
-        && model_config.request_param::<Value>("thinking_effort") == previous_effort
-    {
-        if let Some(params) = model_config.request_params.as_mut() {
-            params.remove("thinking_effort");
-        }
-    }
+    let incoming_effort = model_config.request_param::<Value>("thinking_effort");
     let registry_entry = crate::providers::get_from_registry(provider_name)
         .await
         .ok();
@@ -356,7 +346,10 @@ pub(crate) async fn switch_provider_with(
             .update_extension_data(session_id, |data| {
                 if let Some(effort) = manual_thinking_effort {
                     store_manual_thinking_effort(data, effort)?;
-                } else if selection_changed || !has_persisted_effort {
+                } else if selection_changed
+                    || incoming_effort.is_none()
+                    || incoming_effort != previous_effort
+                {
                     clear_manual_thinking_effort(data);
                 }
                 Ok(())
@@ -1768,6 +1761,7 @@ fn selection(session: &Session) -> Vec<ExtensionConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oi_kit_agent::machine::MachineSession;
 
     #[tokio::test]
     async fn cli_resume_filters_tools_without_removing_saved_extensions() -> Result<()> {
@@ -2562,6 +2556,10 @@ mod tests {
             .request_param::<String>("thinking_effort")
     }
 
+    async fn effort_is(services: &Arc<StateMachineServices>, id: &str, effort: &str) -> bool {
+        persisted_thinking_effort(services, id).await.as_deref() == Some(effort)
+    }
+
     #[tokio::test]
     async fn update_provider_applies_the_model_selection() {
         let (_agent, _session_id, provider, _data_dir) =
@@ -2777,37 +2775,33 @@ mod tests {
     #[tokio::test]
     async fn switching_model_clears_manual_thinking_effort_markers() {
         let (services, session_id, provider, _data_dir) =
-            effort_test_agent(EffortOutcome::Applied).await;
-        let updated = services.update_thinking_effort(&session_id, "max");
-        updated.await.unwrap();
+            effort_test_agent(EffortOutcome::Unhandled).await;
+        services
+            .update_thinking_effort(&session_id, "max")
+            .await
+            .unwrap();
         let inherited = oi_kit_providers::model::ModelConfig::new("other-model")
             .with_merged_request_params([("thinking_effort".into(), Value::from("max"))].into());
         services
             .switch_provider(&session_id, provider.get_name(), inherited)
             .await
             .unwrap();
-        assert!(persisted_thinking_effort(&services, &session_id)
-            .await
-            .is_none());
+        assert!(effort_is(&services, &session_id, "max").await);
         let explicit = oi_kit_providers::model::ModelConfig::new("third-model")
             .with_merged_request_params([("thinking_effort".into(), Value::from("high"))].into());
         services
             .switch_provider(&session_id, provider.get_name(), explicit)
             .await
             .unwrap();
-        assert_eq!(
-            persisted_thinking_effort(&services, &session_id)
-                .await
-                .as_deref(),
-            Some("high")
-        );
+        assert!(effort_is(&services, &session_id, "high").await);
         services
             .update_thinking_effort(&session_id, "max")
             .await
             .unwrap();
-        let same = oi_kit_providers::model::ModelConfig::new("third-model");
+        let lower = oi_kit_providers::model::ModelConfig::new("third-model")
+            .with_merged_request_params([("thinking_effort".into(), Value::from("low"))].into());
         services
-            .switch_provider(&session_id, provider.get_name(), same)
+            .switch_provider(&session_id, provider.get_name(), lower)
             .await
             .unwrap();
         let session = services
@@ -2815,8 +2809,9 @@ mod tests {
             .get_session(&session_id, true)
             .await
             .unwrap();
-        assert!(!crate::agents::state_machine::has_manual_thinking_effort(
-            &session
+        assert!(matches!(
+            session.thinking_effort(),
+            Some(ThinkingEffort::Low)
         ));
     }
 
@@ -2831,7 +2826,6 @@ mod tests {
             .update_thinking_effort(&session_id, "high")
             .await
             .unwrap_err();
-
         assert!(err
             .to_string()
             .contains("Failed to persist thinking effort to session"));

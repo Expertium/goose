@@ -815,11 +815,10 @@ impl SessionManager {
         self.storage
             .update_json_column(session_id, "extension_data", |data: &mut ExtensionData| {
                 let mut candidate: ExtensionData = data.clone();
-                let result = update(&mut candidate);
-                if result.is_ok() {
+                outcome = Some(update(&mut candidate));
+                if outcome.as_ref().is_some_and(|result| result.is_ok()) {
                     *data = candidate;
                 }
-                outcome = Some(result);
             })
             .await?;
         outcome.expect("extension data update closure did not run")

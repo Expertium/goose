@@ -2460,7 +2460,7 @@ impl AcpConnection {
             .model_config_for_session(session_id)
             .await
             .internal_err_ctx("Failed to resolve model config")?;
-        let model_config =
+        let mut model_config =
             crate::model_config::model_config_from_user_config_with_session_settings(
                 &provider_name,
                 model_id,
@@ -2469,6 +2469,11 @@ impl AcpConnection {
                 None,
             )
             .invalid_params_err_ctx("Invalid model config")?;
+        if model_config.model_name == model_id {
+            if let Some(params) = model_config.request_params.as_mut() {
+                params.remove("thinking_effort");
+            }
+        }
         self.services
             .switch_provider(session_id, &provider_name, model_config)
             .await
@@ -2615,7 +2620,10 @@ impl AcpConnection {
             current_model
         };
         let model = model_name.unwrap_or(&default_model);
-        let model_config =
+        let explicit_effort = request_params
+            .as_ref()
+            .is_some_and(|params| params.contains_key("thinking_effort"));
+        let mut model_config =
             crate::model_config::model_config_from_user_config_with_session_settings(
                 &resolved_provider_name,
                 model,
@@ -2624,6 +2632,11 @@ impl AcpConnection {
                 context_limit,
             )
             .invalid_params_err_ctx("Invalid model config")?;
+        if !explicit_effort {
+            if let Some(params) = model_config.request_params.as_mut() {
+                params.remove("thinking_effort");
+            }
+        }
 
         self.services.providers.release(session_id);
         self.services

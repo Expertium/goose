@@ -374,12 +374,12 @@ mod tests {
         (temp_dir, session)
     }
 
-    async fn run_auto_effort(
-        session: &Session,
-    ) -> (
+    type AutoEffortRun = (
         OperationResult<crate::agents::state_machine::GooseEffect>,
         usize,
-    ) {
+    );
+
+    async fn run_auto_effort(session: &Session) -> AutoEffortRun {
         let provider = Arc::new(CountingDecisionProvider::default());
         let operation = AutoEffortOperation::new(
             provider.clone(),
@@ -405,7 +405,6 @@ mod tests {
                 .with_text("system info and private logs")
                 .with_visibility(false, true),
         ];
-
         assert_eq!(classification_request(&messages), "/doctor");
     }
 
@@ -419,7 +418,6 @@ mod tests {
                 .with_text("extension content containing a credential")
                 .with_visibility(false, true),
         ];
-
         assert_eq!(
             classification_request(&messages),
             "/prompt private-context topic=rust"
@@ -464,10 +462,8 @@ mod tests {
     ) -> (tempfile::TempDir, Session) {
         let mut model_config = ModelConfig::new("model");
         if let Some(effort) = configured {
-            model_config.request_params = Some(HashMap::from([(
-                "thinking_effort".to_string(),
-                serde_json::json!(effort),
-            )]));
+            model_config.request_params =
+                Some(HashMap::from([("thinking_effort".into(), effort.into())]));
         }
         auto_session(
             |data| {
