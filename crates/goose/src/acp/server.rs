@@ -2455,12 +2455,14 @@ impl AcpConnection {
             .await
             .internal_err_ctx("Failed to get provider")?;
         let provider_name = current_provider.get_name().to_string();
-        let current_model_config = self
+        let mut current_model_config = self
             .services
             .model_config_for_session(session_id)
             .await
             .internal_err_ctx("Failed to resolve model config")?;
-        let mut model_config =
+        let selection_changed = model_id != current_model_config.model_name;
+        strip_inherited_effort(&mut current_model_config, selection_changed);
+        let model_config =
             crate::model_config::model_config_from_user_config_with_session_settings(
                 &provider_name,
                 model_id,
@@ -2469,11 +2471,6 @@ impl AcpConnection {
                 None,
             )
             .invalid_params_err_ctx("Invalid model config")?;
-        if model_config.model_name == model_id {
-            if let Some(params) = model_config.request_params.as_mut() {
-                params.remove("thinking_effort");
-            }
-        }
         self.services
             .switch_provider(session_id, &provider_name, model_config)
             .await
@@ -2589,7 +2586,7 @@ impl AcpConnection {
             .await
             .internal_err_ctx("Failed to get provider")?;
         let current_provider_name = current_provider.get_name();
-        let current_model_config = self
+        let mut current_model_config = self
             .services
             .model_config_for_session(session_id)
             .await
@@ -2620,10 +2617,9 @@ impl AcpConnection {
             current_model
         };
         let model = model_name.unwrap_or(&default_model);
-        let explicit_effort = request_params
-            .as_ref()
-            .is_some_and(|params| params.contains_key("thinking_effort"));
-        let mut model_config =
+        let selection_changed = is_changing_provider || model != current_model_config.model_name;
+        strip_inherited_effort(&mut current_model_config, selection_changed);
+        let model_config =
             crate::model_config::model_config_from_user_config_with_session_settings(
                 &resolved_provider_name,
                 model,
@@ -2632,11 +2628,6 @@ impl AcpConnection {
                 context_limit,
             )
             .invalid_params_err_ctx("Invalid model config")?;
-        if !explicit_effort {
-            if let Some(params) = model_config.request_params.as_mut() {
-                params.remove("thinking_effort");
-            }
-        }
 
         self.services.providers.release(session_id);
         self.services
@@ -2674,6 +2665,15 @@ impl AcpConnection {
 
         info!(session_id = %session_id, "ACP session closed");
         Ok(CloseSessionResponse::new())
+    }
+}
+
+fn strip_inherited_effort(config: &mut oi_kit_providers::model::ModelConfig, changed: bool) {
+    if changed {
+        config
+            .request_params
+            .get_or_insert_with(Default::default)
+            .remove("thinking_effort");
     }
 }
 
@@ -2765,7 +2765,7 @@ mod tests {
     };
     use oi_kit_providers::conversation::token_usage::Usage as TokenUsage;
     use oi_kit_providers::thinking::{
-        ThinkingEffortCapability, ThinkingEffortOption, ThinkingEffortSupport,
+        ThinkingEffort, ThinkingEffortCapability, ThinkingEffortOption, ThinkingEffortSupport,
     };
     use std::io::Write;
     use std::path::PathBuf;
@@ -4116,5 +4116,31 @@ print(\"hello, world\")
         )
         .await;
         wait_for(observer, sessions[1].id.clone(), serde_json::Value::Null).await;
+    }
+    #[test]
+    fn selection_model_config_resets_only_inherited_thinking_effort() {
+        let _env = env_lock::lock_env([("GOOSE_THINKING_EFFORT", Some("medium"))]);
+        let current = oi_kit_providers::model::ModelConfig::new("o3-mini")
+            .with_thinking_effort(ThinkingEffort::High);
+        let build = |args: (&str, &str, Option<HashMap<String, serde_json::Value>>, bool)| {
+            let (provider, model, params, changed) = args;
+            let mut previous = current.clone();
+            strip_inherited_effort(&mut previous, changed);
+            crate::model_config::model_config_from_user_config_with_session_settings(
+                provider,
+                model,
+                Some(&previous),
+                params,
+                None,
+            )
+            .unwrap()
+            .thinking_effort()
+        };
+        assert!(build(("openai", "o3-mini", None, false)) == Some(ThinkingEffort::High));
+        assert!(build(("openai", "o3", None, true)) == Some(ThinkingEffort::Medium));
+        assert!(build(("anthropic", "o3-mini", None, true)) == Some(ThinkingEffort::Medium));
+        assert!(build(("openai", "o3-mini-high", None, true)) == Some(ThinkingEffort::High));
+        let explicit = HashMap::from([("thinking_effort".to_string(), serde_json::json!("low"))]);
+        assert!(build(("openai", "o3", Some(explicit), true)) == Some(ThinkingEffort::Low));
     }
 }

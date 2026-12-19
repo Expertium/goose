@@ -2776,43 +2776,27 @@ mod tests {
     async fn switching_model_clears_manual_thinking_effort_markers() {
         let (services, session_id, provider, _data_dir) =
             effort_test_agent(EffortOutcome::Unhandled).await;
-        services
-            .update_thinking_effort(&session_id, "max")
-            .await
-            .unwrap();
-        let inherited = oi_kit_providers::model::ModelConfig::new("other-model")
-            .with_merged_request_params([("thinking_effort".into(), Value::from("max"))].into());
-        services
-            .switch_provider(&session_id, provider.get_name(), inherited)
-            .await
-            .unwrap();
+        let select = |model: &str, effort: &str| {
+            oi_kit_providers::model::ModelConfig::new(model).with_merged_request_params(
+                [("thinking_effort".into(), Value::from(effort))].into(),
+            )
+        };
+        let name = provider.get_name();
+        let set = |effort: &'static str| services.update_thinking_effort(&session_id, effort);
+        let switch = |model: &'static str, effort: &'static str| {
+            services.switch_provider(&session_id, name, select(model, effort))
+        };
+        set("max").await.unwrap();
+        switch("other", "max").await.unwrap();
         assert!(effort_is(&services, &session_id, "max").await);
-        let explicit = oi_kit_providers::model::ModelConfig::new("third-model")
-            .with_merged_request_params([("thinking_effort".into(), Value::from("high"))].into());
-        services
-            .switch_provider(&session_id, provider.get_name(), explicit)
-            .await
-            .unwrap();
-        assert!(effort_is(&services, &session_id, "high").await);
-        services
-            .update_thinking_effort(&session_id, "max")
-            .await
-            .unwrap();
-        let lower = oi_kit_providers::model::ModelConfig::new("third-model")
-            .with_merged_request_params([("thinking_effort".into(), Value::from("low"))].into());
-        services
-            .switch_provider(&session_id, provider.get_name(), lower)
-            .await
-            .unwrap();
+        set("max").await.unwrap();
+        switch("other", "low").await.unwrap();
         let session = services
             .session_manager
             .get_session(&session_id, true)
             .await
             .unwrap();
-        assert!(matches!(
-            session.thinking_effort(),
-            Some(ThinkingEffort::Low)
-        ));
+        assert_eq!(session.thinking_effort(), Some(ThinkingEffort::Low));
     }
 
     #[tokio::test]

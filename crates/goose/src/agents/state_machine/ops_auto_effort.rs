@@ -43,12 +43,8 @@ pub(super) fn manual_thinking_effort(session: &Session) -> Option<ThinkingEffort
 pub(crate) fn has_manual_thinking_effort(session: &Session) -> bool {
     manual_thinking_effort(session).is_some()
         || AgentRawThinkingEffort::from_extension_data(&session.extension_data).is_some()
-        || session
-            .model_config
-            .as_ref()
-            .and_then(|config| config.request_params.as_ref())
-            .and_then(|params| params.get("thinking_effort"))
-            .is_some()
+        || crate::agents::provider_manager::model_config_for(session)
+            .is_ok_and(|config| config.request_param::<String>("thinking_effort").is_some())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -405,6 +401,7 @@ mod tests {
                 .with_text("system info and private logs")
                 .with_visibility(false, true),
         ];
+
         assert_eq!(classification_request(&messages), "/doctor");
     }
 
@@ -418,6 +415,7 @@ mod tests {
                 .with_text("extension content containing a credential")
                 .with_visibility(false, true),
         ];
+
         assert_eq!(
             classification_request(&messages),
             "/prompt private-context topic=rust"
@@ -439,11 +437,10 @@ mod tests {
         );
         let (_dir, session) = auto_session(
             |data| {
-                AgentThinkingEffort {
+                let marker = AgentThinkingEffort {
                     effort: ThinkingEffort::Max,
-                }
-                .to_extension_data(data)
-                .unwrap()
+                };
+                marker.to_extension_data(data).unwrap()
             },
             None,
             kickoff,
@@ -460,11 +457,12 @@ mod tests {
         marker: Option<&str>,
         configured: Option<&str>,
     ) -> (tempfile::TempDir, Session) {
-        let mut model_config = ModelConfig::new("model");
-        if let Some(effort) = configured {
-            model_config.request_params =
-                Some(HashMap::from([("thinking_effort".into(), effort.into())]));
-        }
+        let model_config = configured.map(|effort| {
+            ModelConfig::new("model").with_merged_request_params(HashMap::from([(
+                "thinking_effort".into(),
+                effort.into(),
+            )]))
+        });
         auto_session(
             |data| {
                 if let Some(value) = marker {
@@ -475,20 +473,23 @@ mod tests {
                     .unwrap();
                 }
             },
-            Some(model_config),
+            model_config,
             Message::user().with_text("hard problem"),
         )
         .await
     }
 
     #[tokio::test]
-    async fn raw_thinking_effort_marker_skips_auto_classification() {
-        let (_dir, session) = manual_effort_session(Some("xhigh"), Some("xhigh")).await;
-        let (result, calls) = run_auto_effort(&session).await;
-        assert!(matches!(result, OperationResult::NotApplicable));
-        assert_eq!(calls, 0);
-        assert_eq!(session.thinking_effort(), Some(ThinkingEffort::Max));
+    async fn raw_and_configured_effort_skip_auto_classification() {
+        for (marker, configured) in [(Some("xhigh"), Some("xhigh")), (None, Some("max"))] {
+            let (_dir, session) = manual_effort_session(marker, configured).await;
+            let (result, calls) = run_auto_effort(&session).await;
+            assert!(matches!(result, OperationResult::NotApplicable));
+            assert_eq!(calls, 0);
+            assert_eq!(session.thinking_effort(), Some(ThinkingEffort::Max));
+        }
     }
+
     #[derive(Default)]
     struct CountingDecisionProvider {
         calls: AtomicUsize,
@@ -506,11 +507,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn configured_thinking_effort_skips_auto_classification() {
-        let (_dir, session) = manual_effort_session(None, Some("max")).await;
+    #[serial_test::serial]
+    async fn configured_global_effort_skips_auto_classification_without_session_config() {
+        let _env = env_lock::lock_env([
+            ("GOOSE_PROVIDER", Some("openai")),
+            ("GOOSE_MODEL", Some("o3")),
+            ("GOOSE_THINKING_EFFORT", Some("high")),
+        ]);
+        let (_dir, session) =
+            auto_session(|_| {}, None, Message::user().with_text("hard problem")).await;
         let (result, calls) = run_auto_effort(&session).await;
         assert!(matches!(result, OperationResult::NotApplicable));
         assert_eq!(calls, 0);
-        assert_eq!(session.thinking_effort(), Some(ThinkingEffort::Max));
+        assert!(super::has_manual_thinking_effort(&session));
     }
 }

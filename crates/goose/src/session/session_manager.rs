@@ -821,7 +821,7 @@ impl SessionManager {
                 }
             })
             .await?;
-        outcome.expect("extension data update closure did not run")
+        outcome.ok_or_else(|| anyhow::anyhow!("extension update did not run"))?
     }
 
     /// Reads, changes and writes the selection in one transaction, so

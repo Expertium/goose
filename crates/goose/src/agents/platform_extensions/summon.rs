@@ -2012,6 +2012,7 @@ mod tests {
         let _env = env_lock::lock_env([
             ("OPENAI_API_KEY", Some("test-key")),
             ("GOOSE_MODEL", Some("o3")),
+            ("GOOSE_THINKING_EFFORT", Some("maybe")),
         ]);
         let temp_dir = TempDir::new().unwrap();
         let manager = Arc::new(crate::session::SessionManager::new(
@@ -2021,8 +2022,8 @@ mod tests {
             .await
             .unwrap();
         let config = oi_kit_providers::model::ModelConfig::new("o3");
-        manager
-            .update(&session.id)
+        let update = manager.update(&session.id);
+        update
             .provider_name("openai")
             .model_config(config)
             .apply()
@@ -2042,15 +2043,10 @@ mod tests {
             .handle_set_thinking_effort(&session.id, args("high"))
             .await
             .unwrap();
-        let content = format!("{:?}", result.content);
-        assert!(content.contains("high"), "unexpected: {result:?}");
+        assert!(format!("{:?}", result.content).contains("high"));
         let updated = manager.get_session(&session.id, true).await.unwrap();
-        assert!(updated
-            .model_config
-            .as_ref()
-            .unwrap()
-            .thinking_effort()
-            .is_none());
+        let updated_config = updated.model_config.as_ref().unwrap();
+        assert!(updated_config.thinking_effort().is_none());
         let marker = AgentTurnThinkingEffort::from_extension_data(&updated.extension_data).unwrap();
         assert_eq!(marker.effort, ThinkingEffort::High);
         assert_eq!(marker.kickoff_message_id, "kickoff-1");
@@ -2065,12 +2061,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("Invalid thinking_effort"), "{error}");
-        manager
-            .update(&session.id)
-            .clear_model_config()
-            .apply()
-            .await
-            .unwrap();
+        let update = manager.update(&session.id);
+        update.clear_model_config().apply().await.unwrap();
         client
             .handle_set_thinking_effort(&session.id, args("high"))
             .await
@@ -2867,11 +2859,8 @@ You review code."#;
 
         let result = client.list_tools("test").await.unwrap();
         let names: Vec<_> = result.iter().map(|t| t.name.as_ref()).collect();
-        assert!(
-            names.contains(&"load")
-                && names.contains(&"delegate")
-                && names.contains(&"set_thinking_effort")
-        );
+        assert!(names.contains(&"load") && names.contains(&"delegate"));
+        assert!(names.contains(&"set_thinking_effort"));
 
         let ctx = ToolCallContext::new("test".to_string(), None, None);
         let result = client
