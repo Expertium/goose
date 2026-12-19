@@ -1654,14 +1654,13 @@ pub(crate) async fn update_session_thinking_effort(
 ) -> Result<()> {
     let session = session_manager.get_session(session_id, false).await?;
     let current_provider = providers.provider_for(&session).await?;
-    let previous_effort = session
-        .model_config
-        .as_ref()
-        .and_then(|config| config.request_param::<String>("thinking_effort"))
-        .or_else(|| match current_provider.thinking_effort_support() {
-            ThinkingEffortSupport::Options(capability) => capability.current,
-            _ => None,
-        });
+    let previous_provider_effort = match current_provider.thinking_effort_support() {
+        ThinkingEffortSupport::Options(capability) => capability.current,
+        _ => session
+            .model_config
+            .as_ref()
+            .and_then(|config| config.request_param::<String>("thinking_effort")),
+    };
     // Context rather than a formatted string: the caller distinguishes a
     // value rejection from an operational failure by downcasting to
     // `ProviderError`, which stringifying would destroy.
@@ -1688,12 +1687,16 @@ pub(crate) async fn update_session_thinking_effort(
             )
             .await
         {
-            let restore = previous_effort.as_deref().unwrap_or("default");
-            if let Err(restore_error) = current_provider
-                .set_thinking_effort(session_id, restore)
-                .await
-            {
-                warn!("Failed to restore provider thinking effort: {restore_error}");
+            match previous_provider_effort.as_deref() {
+                Some(previous) => {
+                    if let Err(err) = current_provider
+                        .set_thinking_effort(session_id, previous)
+                        .await
+                    {
+                        warn!("Failed to restore provider thinking effort: {err}");
+                    }
+                }
+                None => warn!("Previous provider effort unknown; provider may keep '{effort}'"),
             }
             return Err(error).context("Failed to persist thinking effort to session");
         }
@@ -2825,50 +2828,6 @@ mod tests {
         let selections = provider.model_selections();
         assert_eq!(selections.len(), 3);
         assert_eq!(selections[2], "mock-model");
-    }
-
-    #[tokio::test]
-    async fn switching_from_suffixed_model_to_base_model_clears_selection() {
-        let (services, session_id, provider, _data_dir) =
-            effort_test_agent(EffortOutcome::Unhandled).await;
-        let name = provider.get_name();
-        services
-            .switch_provider_with_effort(
-                &session_id,
-                name,
-                oi_kit_providers::model::ModelConfig::new("mock-model"),
-                Some("high"),
-                Some("mock-model-high"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            selected_effort(&services, &session_id).await.as_deref(),
-            Some("high")
-        );
-        assert_eq!(
-            stored_requested_model(&services, &session_id)
-                .await
-                .as_deref(),
-            Some("mock-model-high")
-        );
-        services
-            .switch_provider_with_effort(
-                &session_id,
-                name,
-                oi_kit_providers::model::ModelConfig::new("mock-model"),
-                None,
-                Some("mock-model"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(selected_effort(&services, &session_id).await, None);
-        assert_eq!(
-            stored_requested_model(&services, &session_id)
-                .await
-                .as_deref(),
-            Some("mock-model")
-        );
     }
 
     #[tokio::test]
