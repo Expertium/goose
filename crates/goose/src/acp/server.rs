@@ -2466,10 +2466,15 @@ impl AcpConnection {
             .get_session(session_id, false)
             .await
             .internal_err_ctx("Failed to read session")?;
-        let previous_requested_model = crate::agents::state_machine::requested_model(&session);
-        let selection_changed = previous_requested_model
-            .as_deref()
-            .is_none_or(|previous| model_selection_changed(false, model_id, previous));
+        let stored_requested_model = crate::agents::state_machine::requested_model(&session);
+        let selection_changed = crate::agents::model_selection_changed(
+            session.provider_name.as_deref(),
+            &provider_name,
+            stored_requested_model.as_deref(),
+            Some(current_model_config.model_name.as_str()),
+            Some(model_id),
+            None,
+        );
         let model_config =
             crate::model_config::model_config_from_user_config_with_session_settings(
                 &provider_name,
@@ -2645,10 +2650,14 @@ impl AcpConnection {
             previous_model_name.clone()
         };
         let model = model_name.unwrap_or(&default_model);
-        let explicit_model_selection = model_name.is_some() || use_default_provider;
-        let selection_changed =
-            model_selection_changed(is_changing_provider, model, &previous_model_name)
-                || (explicit_model_selection && previous_requested_model.is_none());
+        let selection_changed = crate::agents::model_selection_changed(
+            session.provider_name.as_deref(),
+            &resolved_provider_name,
+            previous_requested_model.as_deref(),
+            Some(current_model.as_str()),
+            Some(model),
+            Some(model),
+        );
         let mut selected_effort = request_params
             .as_ref()
             .and_then(|params| params.get("thinking_effort"))
@@ -2788,14 +2797,6 @@ pub async fn run(builtins: Vec<String>, enable_scheduler: bool) -> Result<()> {
     );
     let connection = server.create_connection().await?;
     serve(connection, incoming, outgoing).await
-}
-
-fn model_selection_changed(
-    provider_changed: bool,
-    requested_model: &str,
-    previous_requested_model: &str,
-) -> bool {
-    provider_changed || requested_model != previous_requested_model
 }
 
 #[cfg(test)]
@@ -3858,22 +3859,40 @@ print(\"hello, world\")
     }
 
     #[test]
-    fn changing_provider_counts_as_a_model_selection_change_for_the_same_model() {
+    fn model_selection_changes_for_provider_model_and_legacy_sessions() {
+        use crate::agents::model_selection_changed;
         assert!(model_selection_changed(
-            true,
-            "shared-model",
-            "shared-model"
+            Some("a"),
+            "b",
+            Some("m"),
+            Some("m"),
+            Some("m"),
+            Some("m")
         ));
-    }
-
-    #[test]
-    fn switching_from_a_suffixed_model_to_its_base_counts_as_a_selection_change() {
-        assert!(model_selection_changed(false, "o3-mini", "o3-mini-high"));
-    }
-
-    #[test]
-    fn keeping_provider_and_requested_model_preserves_the_selection() {
-        assert!(!model_selection_changed(false, "o3-mini", "o3-mini"));
+        assert!(model_selection_changed(
+            Some("a"),
+            "a",
+            Some("o3-mini-high"),
+            Some("o3-mini"),
+            Some("o3-mini"),
+            Some("o3-mini")
+        ));
+        assert!(!model_selection_changed(
+            Some("a"),
+            "a",
+            Some("m"),
+            Some("m"),
+            Some("m"),
+            Some("m")
+        ));
+        assert!(!model_selection_changed(
+            Some("a"),
+            "a",
+            None,
+            Some("m"),
+            Some("m"),
+            Some("m")
+        ));
     }
 
     #[test]

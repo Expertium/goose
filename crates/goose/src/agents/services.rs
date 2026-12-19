@@ -1536,6 +1536,28 @@ impl StateMachineServices {
     }
 }
 
+pub(crate) fn model_selection_changed(
+    current_provider: Option<&str>,
+    target_provider: &str,
+    stored_requested_model: Option<&str>,
+    current_model_name: Option<&str>,
+    requested_model: Option<&str>,
+    target_model_name: Option<&str>,
+) -> bool {
+    if current_provider != Some(target_provider) {
+        return true;
+    }
+    match requested_model {
+        Some(requested) => {
+            let previous = stored_requested_model
+                .or(current_model_name)
+                .unwrap_or_default();
+            requested != previous
+        }
+        None => current_model_name.is_some_and(|name| Some(name) != target_model_name),
+    }
+}
+
 pub(crate) async fn switch_provider_with_effort_for(
     providers: &Arc<ProviderManager>,
     session_manager: &Arc<SessionManager>,
@@ -1549,27 +1571,24 @@ pub(crate) async fn switch_provider_with_effort_for(
     let previous_session = session.clone();
     let stored_requested_model = crate::agents::state_machine::requested_model(&session);
     let stored_selection = super::state_machine::effort_selection(&session);
-    let previous_model = stored_requested_model
-        .clone()
-        .or_else(|| session.model_config.as_ref().map(|c| c.model_name.clone()))
-        .unwrap_or_default();
-    let provider_changed = session.provider_name.as_deref() != Some(provider_name);
-    let (requested_model_name, selection_changed) = match requested_model {
-        Some(raw) => (raw.to_string(), provider_changed || previous_model != raw),
-        None => {
-            let stored_model_changed = session
-                .model_config
-                .as_ref()
-                .is_some_and(|c| c.model_name != model_config.model_name);
-            let requested_model_name = match (stored_requested_model, stored_model_changed) {
-                (Some(stored), false) => stored,
-                _ => model_config.model_name.clone(),
-            };
-            (
-                requested_model_name,
-                provider_changed || stored_model_changed,
-            )
+    let stored_model_name = session
+        .model_config
+        .as_ref()
+        .map(|config| config.model_name.clone());
+    let selection_changed = model_selection_changed(
+        session.provider_name.as_deref(),
+        provider_name,
+        stored_requested_model.as_deref(),
+        stored_model_name.as_deref(),
+        requested_model,
+        Some(model_config.model_name.as_str()),
+    );
+    let requested_model_name = match requested_model {
+        Some(raw) => raw.to_string(),
+        None if !selection_changed => {
+            stored_requested_model.unwrap_or_else(|| model_config.model_name.clone())
         }
+        None => model_config.model_name.clone(),
     };
     let next_selection = if let Some(effort) = selected_effort {
         Some(effort.to_string())
@@ -1671,18 +1690,12 @@ pub(crate) async fn update_session_thinking_effort(
     let model_config = crate::agents::provider_manager::model_config_for(&session)?;
 
     if provider_handled {
-        let updated_model_config = model_config
-            .clone()
-            .with_merged_request_params(HashMap::from([(
-                "thinking_effort".to_string(),
-                Value::String(effort.to_string()),
-            )]));
         let update_extension = crate::agents::state_machine::effort_selection_updater(effort)?;
         if let Err(error) = session_manager
-            .update_model_config_and_extension_data(
+            .update_thinking_effort_and_extension_data(
                 session_id,
-                None,
-                &updated_model_config,
+                effort,
+                &model_config,
                 update_extension,
             )
             .await
@@ -2428,6 +2441,7 @@ mod tests {
         applies_effort: bool,
         rejects_effort: bool,
         delete_session_on_effort: Option<Arc<SessionManager>>,
+        switch_model_on_effort: Option<Arc<SessionManager>>,
         delete_session_on_apply: Option<(Arc<SessionManager>, String)>,
         effort_calls: std::sync::Mutex<Vec<String>>,
         model_selections: std::sync::Mutex<Vec<String>>,
@@ -2439,6 +2453,7 @@ mod tests {
                 applies_effort: matches!(outcome, EffortOutcome::Applied),
                 rejects_effort: matches!(outcome, EffortOutcome::Rejected),
                 delete_session_on_effort: None,
+                switch_model_on_effort: None,
                 delete_session_on_apply: None,
                 effort_calls: std::sync::Mutex::new(Vec::new()),
                 model_selections: std::sync::Mutex::new(Vec::new()),
@@ -2447,6 +2462,11 @@ mod tests {
 
         fn with_delete_session_on_effort(mut self, session_manager: Arc<SessionManager>) -> Self {
             self.delete_session_on_effort = Some(session_manager);
+            self
+        }
+
+        fn with_switch_model_on_effort(mut self, session_manager: Arc<SessionManager>) -> Self {
+            self.switch_model_on_effort = Some(session_manager);
             self
         }
 
@@ -2510,6 +2530,16 @@ mod tests {
             if let Some(session_manager) = &self.delete_session_on_effort {
                 session_manager
                     .delete_session(session_id)
+                    .await
+                    .map_err(|error| ProviderError::RequestFailed(error.to_string()))?;
+            }
+            if let Some(session_manager) = &self.switch_model_on_effort {
+                session_manager
+                    .update(session_id)
+                    .model_config(oi_kit_providers::model::ModelConfig::new(
+                        "concurrent-model",
+                    ))
+                    .apply()
                     .await
                     .map_err(|error| ProviderError::RequestFailed(error.to_string()))?;
             }
@@ -2904,6 +2934,35 @@ mod tests {
             provider.effort_calls(),
             vec!["medium".to_string(), "default".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_model_switch_is_preserved_by_effort_persistence() {
+        let (services, session, _data_dir) = tracing_test_agent_and_session().await;
+        let provider = Arc::new(
+            EffortProvider::new(EffortOutcome::Applied)
+                .with_switch_model_on_effort(services.session_manager.clone()),
+        );
+        services
+            .update_provider(
+                provider,
+                oi_kit_providers::model::ModelConfig::new("mock-model"),
+                &session.id,
+            )
+            .await
+            .unwrap();
+        services
+            .update_thinking_effort(&session.id, "medium")
+            .await
+            .unwrap();
+        let updated = services
+            .session_manager
+            .get_session(&session.id, false)
+            .await
+            .unwrap();
+        let config = updated.model_config.unwrap();
+        assert_eq!(config.model_name, "concurrent-model");
+        assert_eq!(config.thinking_effort(), Some(ThinkingEffort::Medium));
     }
 
     const ALWAYS_BLOCK_SCRIPT: &str = r#"#!/bin/sh

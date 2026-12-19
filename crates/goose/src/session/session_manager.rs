@@ -810,22 +810,68 @@ impl SessionManager {
         model_config: &ModelConfig,
         update_extension: impl FnOnce(&mut ExtensionData),
     ) -> Result<()> {
+        self.update_session_model_and_extension(
+            session_id,
+            provider_name,
+            model_config,
+            |config| *config = model_config.clone(),
+            update_extension,
+        )
+        .await
+    }
+
+    /// Merges only the `thinking_effort` request param into the model config
+    /// currently stored on the row, and updates extension data in one transaction.
+    pub async fn update_thinking_effort_and_extension_data(
+        &self,
+        session_id: &str,
+        effort: &str,
+        fallback_model_config: &ModelConfig,
+        update_extension: impl FnOnce(&mut ExtensionData),
+    ) -> Result<()> {
+        self.update_session_model_and_extension(
+            session_id,
+            None,
+            fallback_model_config,
+            |config| {
+                *config = config.clone().with_merged_request_params(HashMap::from([(
+                    "thinking_effort".to_string(),
+                    serde_json::Value::String(effort.to_string()),
+                )]));
+            },
+            update_extension,
+        )
+        .await
+    }
+
+    async fn update_session_model_and_extension(
+        &self,
+        session_id: &str,
+        provider_name: Option<&str>,
+        fallback_model_config: &ModelConfig,
+        update_model_config: impl FnOnce(&mut ModelConfig),
+        update_extension: impl FnOnce(&mut ExtensionData),
+    ) -> Result<()> {
         let pool = self.storage.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let extension_json: Option<String> = sqlx::query_scalar(AssertSqlSafe(
-            "SELECT extension_data FROM sessions WHERE id = ?".to_string(),
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(AssertSqlSafe(
+            "SELECT model_config_json, extension_data FROM sessions WHERE id = ?".to_string(),
         ))
         .bind(session_id)
         .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Session not found: {session_id}"))?;
+        .await?;
+        let (model_json, extension_json) =
+            row.ok_or_else(|| anyhow::anyhow!("Session not found: {session_id}"))?;
+        let mut model_config: ModelConfig = match model_json.as_deref() {
+            Some(json) => serde_json::from_str(json)?,
+            None => fallback_model_config.clone(),
+        };
+        update_model_config(&mut model_config);
         let mut data: ExtensionData = extension_json
             .map(|json| serde_json::from_str(&json))
             .transpose()?
             .unwrap_or_default();
         update_extension(&mut data);
-        let config_json = serde_json::to_string(model_config)?;
-        let extension_json = serde_json::to_string(&data)?;
         let result = match provider_name {
             Some(provider_name) => {
                 sqlx::query(AssertSqlSafe(
@@ -833,8 +879,8 @@ impl SessionManager {
                         .to_string(),
                 ))
                 .bind(provider_name)
-                .bind(config_json)
-                .bind(extension_json)
+                .bind(serde_json::to_string(&model_config)?)
+                .bind(serde_json::to_string(&data)?)
                 .bind(session_id)
                 .execute(&mut *tx)
                 .await?
@@ -844,8 +890,8 @@ impl SessionManager {
                     "UPDATE sessions SET model_config_json = ?, extension_data = ?, updated_at = datetime('now') WHERE id = ?"
                         .to_string(),
                 ))
-                .bind(config_json)
-                .bind(extension_json)
+                .bind(serde_json::to_string(&model_config)?)
+                .bind(serde_json::to_string(&data)?)
                 .bind(session_id)
                 .execute(&mut *tx)
                 .await?
