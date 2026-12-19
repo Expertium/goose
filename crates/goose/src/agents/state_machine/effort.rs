@@ -1,7 +1,9 @@
 use oi_kit_providers::thinking::ThinkingEffort;
 use serde::{Deserialize, Serialize};
 
-use crate::session::extension_data::{ExtensionData, ExtensionState};
+#[cfg(test)]
+use crate::session::extension_data::ExtensionData;
+use crate::session::extension_data::ExtensionState;
 use crate::session::{Session, SessionManager};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
