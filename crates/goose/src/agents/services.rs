@@ -2461,7 +2461,6 @@ mod tests {
             self.delete_session_on_apply = Some((session_manager, session_id.to_string()));
             self
         }
-
         fn effort_calls(&self) -> Vec<String> {
             self.effort_calls.lock().unwrap().clone()
         }

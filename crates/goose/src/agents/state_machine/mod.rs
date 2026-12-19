@@ -39,6 +39,7 @@ mod tests;
 pub use effects::GooseEffect;
 #[cfg(test)]
 pub(crate) use effort::EffortSelection;
+#[allow(unused_imports)]
 pub(crate) use effort::{
     effort_selection, effort_selection_updater, model_selection_updater, requested_model,
     store_requested_model,
