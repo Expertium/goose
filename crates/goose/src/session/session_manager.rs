@@ -494,6 +494,14 @@ impl SessionManager {
         self.storage.get_session(id, include_messages).await
     }
 
+    pub async fn get_recent_messages(
+        &self,
+        id: &str,
+        limit: usize,
+    ) -> Result<(Vec<Message>, bool)> {
+        self.storage.get_recent_messages(id, limit).await
+    }
+
     pub fn update(&self, id: &str) -> SessionUpdateBuilder<'_> {
         SessionUpdateBuilder::new(self, id.to_string())
     }
@@ -1082,6 +1090,30 @@ async fn insert_usage_ledger_row(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+type StoredMessageRow = (String, String, i64, Option<String>, Option<String>);
+
+fn parse_stored_messages(rows: Vec<StoredMessageRow>) -> Result<Vec<Message>> {
+    let mut messages = Vec::with_capacity(rows.len());
+    for (role_str, content_json, created_timestamp, metadata_json, message_id) in rows {
+        let role = match role_str.as_str() {
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            _ => continue,
+        };
+        let content = serde_json::from_str(&content_json)?;
+        let metadata = metadata_json
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        let mut message = Message::new(role, created_timestamp, content);
+        message.metadata = metadata;
+        if let Some(id) = message_id {
+            message = message.with_id(id);
+        }
+        messages.push(message);
+    }
+    Ok(messages)
 }
 
 impl SessionStorage {
@@ -2194,30 +2226,26 @@ impl SessionStorage {
             .fetch_all(pool)
             .await?;
 
-        let mut messages = Vec::new();
-        for (role_str, content_json, created_timestamp, metadata_json, message_id) in
-            rows.into_iter()
-        {
-            let role = match role_str.as_str() {
-                "user" => Role::User,
-                "assistant" => Role::Assistant,
-                _ => continue,
-            };
+        Ok(Conversation::new_unvalidated(parse_stored_messages(rows)?))
+    }
 
-            let content = serde_json::from_str(&content_json)?;
-            let metadata = metadata_json
-                .and_then(|json| serde_json::from_str(&json).ok())
-                .unwrap_or_default();
-
-            let mut message = Message::new(role, created_timestamp, content);
-            message.metadata = metadata;
-            if let Some(id) = message_id {
-                message = message.with_id(id);
-            }
-            messages.push(message);
-        }
-
-        Ok(Conversation::new_unvalidated(messages))
+    async fn get_recent_messages(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<Message>, bool)> {
+        let pool = self.pool().await?;
+        let mut rows =
+            sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>)>(
+                "SELECT role, content_json, created_timestamp, metadata_json, message_id FROM messages WHERE session_id = ? ORDER BY created_timestamp DESC, id DESC LIMIT ?",
+            )
+            .bind(session_id)
+            .bind(limit as i64)
+            .fetch_all(pool)
+            .await?;
+        let exhausted = rows.len() < limit;
+        rows.reverse();
+        Ok((parse_stored_messages(rows)?, exhausted))
     }
 
     async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {

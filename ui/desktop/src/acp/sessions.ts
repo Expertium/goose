@@ -54,7 +54,10 @@ export interface LoadSessionMeta {
   userRecipeValues?: Record<string, string> | null;
   extensionResults?: ExtensionLoadResult[] | null;
   workingDir?: string;
+  replaySkipped?: number;
 }
+
+export const SESSION_LOAD_REPLAY_TAIL = 400;
 
 export interface AcpLoadSessionResult {
   sessionInfo: SessionInfo;
@@ -71,6 +74,7 @@ function parseSessionResponseMeta(rawMeta: unknown): LoadSessionMeta {
     userRecipeValues: meta.userRecipeValues,
     extensionResults: meta.extensionResults,
     workingDir: typeof meta.workingDir === 'string' ? meta.workingDir : undefined,
+    replaySkipped: typeof meta.replaySkipped === 'number' ? meta.replaySkipped : undefined,
   };
 }
 
@@ -223,6 +227,7 @@ async function loadAcpSession(sessionId: string): Promise<AcpLoadSessionResult> 
     sessionId,
     cwd: initialSessionInfo.cwd,
     mcpServers: [],
+    _meta: { replayTail: SESSION_LOAD_REPLAY_TAIL },
   });
   // Loading can populate missing provider/model metadata.
   const sessionInfoResponse = await client.goose.sessionInfo_unstable({ sessionId });

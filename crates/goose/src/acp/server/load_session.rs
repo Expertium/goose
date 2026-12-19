@@ -91,6 +91,20 @@ fn build_replayed_tool_call(
 /// nearest turn boundary (a visible user message that is not a tool response),
 /// so tool request/response pairs are never separated. Returns 0 (full
 /// replay) when the history is short enough or no boundary exists.
+fn tail_window_is_complete(messages: &[Message], tail: usize, exhausted: bool) -> bool {
+    if exhausted {
+        return true;
+    }
+    let visible: Vec<&Message> = messages
+        .iter()
+        .filter(|message| message.is_user_visible())
+        .collect();
+    visible.len() > tail
+        && visible[..=visible.len() - tail]
+            .iter()
+            .any(|message| message.role == Role::User && !message.is_tool_response())
+}
+
 fn replay_start_index(messages: &[Message], tail: usize) -> usize {
     if tail == 0 || messages.len() <= tail {
         return 0;
@@ -375,6 +389,26 @@ impl AcpConnection {
         Ok(())
     }
 
+    async fn load_recent_messages_for_tail(
+        &self,
+        session_id: &str,
+        tail: usize,
+    ) -> Result<Vec<Message>, agent_client_protocol::Error> {
+        let mut limit = tail.saturating_mul(4).saturating_add(64);
+        loop {
+            let (messages, exhausted) = self
+                .services
+                .session_manager
+                .get_recent_messages(session_id, limit)
+                .await
+                .internal_err_ctx("Failed to load recent session messages")?;
+            if tail_window_is_complete(&messages, tail, exhausted) {
+                return Ok(messages);
+            }
+            limit = limit.saturating_mul(2);
+        }
+    }
+
     pub(super) async fn handle_load_session(
         self: &Arc<Self>,
         cx: &ConnectionTo<Client>,
@@ -383,11 +417,13 @@ impl AcpConnection {
         debug!(?args, "load session request");
 
         let session_id_str = args.session_id.0.to_string();
+        let replay_tail = replay_tail_from_meta(args.meta.as_ref()).filter(|&tail| tail > 0);
+        let include_messages = replay_tail.is_none();
 
         let mut session = self
             .services
             .session_manager
-            .get_session(&session_id_str, true)
+            .get_session(&session_id_str, include_messages)
             .await
             .map_err(|_| {
                 agent_client_protocol::Error::resource_not_found(Some(session_id_str.clone()))
@@ -398,16 +434,25 @@ impl AcpConnection {
         validate_absolute_cwd(&cwd)?;
 
         session = self
-            .prepare_session_for_activation(session, cwd, args.mcp_servers, true)
+            .prepare_session_for_activation(session, cwd, args.mcp_servers, include_messages)
             .await?;
 
+        let mut skipped_before_window = 0;
+        if let Some(tail) = replay_tail {
+            let messages = self
+                .load_recent_messages_for_tail(&session_id_str, tail)
+                .await?;
+            let visible_in_window = messages.iter().filter(|m| m.is_user_visible()).count();
+            skipped_before_window = session.message_count.saturating_sub(visible_in_window);
+            session.conversation = Some(Conversation::new_unvalidated(messages));
+        }
         let replayed_from = replay_conversation_to_client(
             cx,
             &session,
             self.supports_goose_custom_notifications(),
             self.requests_tool_call_label_enrichment(),
-            replay_tail_from_meta(args.meta.as_ref()),
-        )?;
+            replay_tail,
+        )? + skipped_before_window;
         let pending_confirmations = session
             .conversation
             .as_ref()
@@ -827,5 +872,24 @@ mod tests {
 
         let no_kickoff = Conversation::new_unvalidated([approval("orphan")]);
         assert_eq!(pending_tool_confirmations(&no_kickoff).len(), 1);
+    }
+
+    #[test]
+    fn tail_window_waits_for_a_turn_boundary_with_enough_history() {
+        let assistant_only = vec![
+            Message::assistant().with_text("a1"),
+            Message::assistant().with_text("a2"),
+        ];
+        assert!(!tail_window_is_complete(&assistant_only, 1, false));
+        assert!(tail_window_is_complete(&assistant_only, 1, true));
+
+        let messages = vec![
+            Message::user().with_text("q1"),
+            Message::assistant().with_text("a1"),
+            Message::user().with_text("q2"),
+            Message::assistant().with_text("a2"),
+        ];
+        assert!(!tail_window_is_complete(&messages, 4, false));
+        assert!(tail_window_is_complete(&messages, 3, false));
     }
 }

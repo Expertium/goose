@@ -6,6 +6,7 @@ import {
   acpListSessions,
   acpLoadSession,
   acpNewSession,
+  SESSION_LOAD_REPLAY_TAIL,
   sessionInfoToSession,
 } from '../sessions';
 
@@ -117,6 +118,7 @@ describe('ACP sessions', () => {
       sessionId: 'session-1',
       cwd: '/tmp',
       mcpServers: [],
+      _meta: { replayTail: SESSION_LOAD_REPLAY_TAIL },
     });
     expect(client.goose.sessionInfo_unstable).toHaveBeenCalledTimes(2);
     expect(result.sessionInfo).toBe(loadedSessionInfo);
