@@ -147,20 +147,21 @@ impl AcpConnection {
         {
             get_from_registry(provider).await.invalid_params_err()?;
         }
-        let (provider, model_config) =
+        let (provider, model_config, requested_model) =
             resolve_provider_and_model_config(config, requested_provider, recipe_settings)
                 .await
                 .internal_err_ctx("Failed to resolve provider and model")?;
 
         let goose_extensions = meta_goose_extensions(args.meta.as_ref())?;
         let recipe_extensions = rendered.as_ref().and_then(|r| r.extensions.as_deref());
-        let extension_data = self.build_enabled_extensions_data(
+        let mut extension_data = self.build_enabled_extensions_data(
             config,
             session,
             args.mcp_servers,
             goose_extensions,
             recipe_extensions,
         )?;
+        crate::agents::state_machine::store_requested_model(&mut extension_data, &requested_model)?;
 
         self.apply_initial_session_config(
             &session.id,

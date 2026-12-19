@@ -2479,7 +2479,7 @@ impl AcpConnection {
                 None,
             )
             .invalid_params_err_ctx("Invalid model config")?;
-        let selected_effort = (model_id != model_config.model_name)
+        let selected_effort = (selection_changed && model_id != model_config.model_name)
             .then(|| model_config.request_param::<String>("thinking_effort"))
             .flatten();
         self.services
@@ -2618,6 +2618,14 @@ impl AcpConnection {
             provider_name.to_string()
         };
         let is_changing_provider = resolved_provider_name != current_provider_name;
+        let session = self
+            .services
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .internal_err_ctx("Failed to read session")?;
+        let previous_requested_model = crate::agents::state_machine::requested_model(&session)
+            .unwrap_or_else(|| current_model.clone());
         let default_model = if let Some(model_name) = model_name {
             model_name.to_string()
         } else if use_default_provider {
@@ -2631,17 +2639,9 @@ impl AcpConnection {
                 .map(|entry| entry.metadata().default_model.clone())
                 .unwrap_or(ACP_CURRENT_MODEL.to_string())
         } else {
-            current_model.clone()
+            previous_requested_model.clone()
         };
         let model = model_name.unwrap_or(&default_model);
-        let session = self
-            .services
-            .session_manager
-            .get_session(session_id, false)
-            .await
-            .internal_err_ctx("Failed to read session")?;
-        let previous_requested_model = crate::agents::state_machine::requested_model(&session)
-            .unwrap_or_else(|| current_model.clone());
         let selection_changed =
             model_selection_changed(is_changing_provider, model, &previous_requested_model);
         let mut selected_effort = request_params
@@ -2659,7 +2659,7 @@ impl AcpConnection {
                 context_limit,
             )
             .invalid_params_err_ctx("Invalid model config")?;
-        if selected_effort.is_none() && model != model_config.model_name {
+        if selected_effort.is_none() && selection_changed && model != model_config.model_name {
             selected_effort = model_config.request_param::<String>("thinking_effort");
         }
 

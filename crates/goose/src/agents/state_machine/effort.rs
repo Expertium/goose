@@ -1,9 +1,7 @@
 use oi_kit_providers::thinking::ThinkingEffort;
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-use crate::session::extension_data::ExtensionData;
-use crate::session::extension_data::ExtensionState;
+use crate::session::extension_data::{ExtensionData, ExtensionState};
 use crate::session::{Session, SessionManager};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +16,13 @@ impl ExtensionState for RequestedModel {
 
 pub(crate) fn requested_model(session: &Session) -> Option<String> {
     RequestedModel::from_extension_data(&session.extension_data).map(|model| model.value)
+}
+
+pub(crate) fn store_requested_model(data: &mut ExtensionData, value: &str) -> anyhow::Result<()> {
+    RequestedModel {
+        value: value.to_string(),
+    }
+    .to_extension_data(data)
 }
 
 pub(crate) async fn persist_effort_selection(
@@ -192,5 +197,15 @@ mod tests {
         );
         clear_selection(&mut data);
         assert!(EffortSelection::from_extension_data(&data).is_none());
+    }
+
+    #[test]
+    fn requested_model_state_round_trips() {
+        let mut data = ExtensionData::default();
+        store_requested_model(&mut data, "o3-mini-high").unwrap();
+        assert_eq!(
+            RequestedModel::from_extension_data(&data).map(|model| model.value),
+            Some("o3-mini-high".to_string())
+        );
     }
 }

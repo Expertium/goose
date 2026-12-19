@@ -24,7 +24,7 @@ pub async fn resolve_provider_and_model_config(
     config: &Config,
     requested_provider: Option<String>,
     recipe_settings: Option<&Settings>,
-) -> Result<(String, ModelConfig)> {
+) -> Result<(String, ModelConfig, String)> {
     let recipe_model = recipe_settings.and_then(|s| s.goose_model.clone());
     let explicit_provider = recipe_settings
         .and_then(|s| s.goose_provider.clone())
@@ -56,7 +56,7 @@ pub async fn resolve_provider_and_model_config(
     if let Some(temperature) = recipe_settings.and_then(|s| s.temperature) {
         model_config = model_config.with_temperature(Some(temperature));
     }
-    Ok((provider, model_config))
+    Ok((provider, model_config, model))
 }
 
 pub fn model_config_from_user_config_with_session_settings(
@@ -77,7 +77,16 @@ pub fn model_config_from_user_config_with_session_settings(
         }
         config
     });
-    let model = materialize_model_config_inner(model, provider_name, false)?
+    let mut model = materialize_model_config_inner(model, provider_name, false)?;
+    let previous_has_effort = previous
+        .and_then(|config| config.request_param::<String>("thinking_effort"))
+        .is_some();
+    if inherit_thinking_effort && previous_has_effort {
+        if let Some(params) = model.request_params.as_mut() {
+            params.remove("thinking_effort");
+        }
+    }
+    let model = model
         .with_inherited_session_settings_from(inherited.as_ref(), request_params)
         .with_default_thinking_effort(config.get_goose_thinking_effort());
 
@@ -652,6 +661,36 @@ mod thinking_effort_inheritance_tests {
         )
         .unwrap();
         assert_eq!(suffixed.thinking_effort(), Some(ThinkingEffort::High));
+    }
+
+    #[test]
+    fn inherited_effort_beats_suffix_default_but_not_explicit_params() {
+        let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", None::<&str>)]);
+        let parent = ModelConfig::new("o3-mini").with_thinking_effort(ThinkingEffort::Low);
+        let inherited = model_config_from_user_config_with_session_settings(
+            "openai",
+            "o3-mini-high",
+            Some(&parent),
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(inherited.thinking_effort(), Some(ThinkingEffort::Low));
+
+        let explicit = model_config_from_user_config_with_session_settings(
+            "openai",
+            "o3-mini-high",
+            Some(&parent),
+            Some(HashMap::from([(
+                "thinking_effort".to_string(),
+                serde_json::json!("medium"),
+            )])),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(explicit.thinking_effort(), Some(ThinkingEffort::Medium));
     }
 }
 
