@@ -801,17 +801,64 @@ impl SessionManager {
             .await
     }
 
-    pub async fn clear_extension_state(
+    pub async fn update_extension_data(
         &self,
         session_id: &str,
-        extension_name: &str,
-        version: &str,
+        update: impl FnOnce(&mut ExtensionData),
     ) -> Result<()> {
-        let key = format!("{extension_name}.{version}");
         self.storage
-            .update_json_column(session_id, "extension_data", |data: &mut ExtensionData| {
-                data.extension_states.remove(&key);
-            })
+            .update_json_column(session_id, "extension_data", update)
+            .await
+    }
+
+    pub async fn restore_thinking_effort(
+        &self,
+        session_id: &str,
+        previous_effort: Option<&str>,
+        applied_effort: &str,
+    ) -> Result<()> {
+        let previous_effort = previous_effort.map(str::to_string);
+        let applied_effort = applied_effort.to_string();
+        self.storage
+            .update_json_column(
+                session_id,
+                "model_config",
+                |value: &mut serde_json::Value| {
+                    let Some(object) = value.as_object_mut() else {
+                        return;
+                    };
+                    let params = match object
+                        .get_mut("request_params")
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        Some(params) => params,
+                        None if previous_effort.is_some() => {
+                            object.insert("request_params".to_string(), serde_json::json!({}));
+                            object
+                                .get_mut("request_params")
+                                .and_then(|v| v.as_object_mut())
+                                .expect("request_params was just inserted as an object")
+                        }
+                        None => return,
+                    };
+                    match previous_effort {
+                        Some(effort) => {
+                            params.insert(
+                                "thinking_effort".to_string(),
+                                serde_json::Value::String(effort),
+                            );
+                        }
+                        None => {
+                            let matches_applied =
+                                params.get("thinking_effort").and_then(|v| v.as_str())
+                                    == Some(applied_effort.as_str());
+                            if matches_applied {
+                                params.remove("thinking_effort");
+                            }
+                        }
+                    }
+                },
+            )
             .await
     }
 

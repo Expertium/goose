@@ -41,11 +41,21 @@ impl MachineSession for Session {
             .model_config
             .as_ref()
             .and_then(|config| config.request_param::<String>("thinking_effort"));
+        let supports_reasoning_effort = self.model_config.as_ref().is_some_and(|config| {
+            crate::acp::response_builder::is_reasoning_model_for_provider(
+                config,
+                self.provider_name.as_deref().unwrap_or("goose"),
+            )
+        });
+        let default = super::effort::default_effort(
+            Config::global().get_goose_thinking_effort(),
+            supports_reasoning_effort,
+        );
         super::effort::resolve_effort(
             selected.as_deref(),
             classifier,
             model_effort.as_deref(),
-            Config::global().get_goose_thinking_effort(),
+            default,
         )
     }
     fn reported_context_tokens(&self) -> Option<i64> {

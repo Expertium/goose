@@ -439,13 +439,7 @@ async fn auto_effort_is_scoped_to_each_turn_and_reused_across_inferences() -> Re
         Some(ThinkingEffort::Low)
     );
 
-    let mut data = result.session.extension_data.clone();
-    super::store_effort_selection(&mut data, "medium")?;
-    pipeline
-        .session_manager
-        .update(&pipeline.session_id)
-        .extension_data(data)
-        .apply()
+    super::persist_effort_selection(&pipeline.session_manager, &pipeline.session_id, "medium")
         .await?;
     api.on("after selection").reply("selected");
     pipeline.run(["after selection"]).await?;
