@@ -37,6 +37,13 @@ struct NewSessionMetaFields {
     tags: Vec<(String, String)>,
 }
 
+fn initial_effort_selection(requested_model: &str, model_config: &ModelConfig) -> Option<String> {
+    if requested_model == model_config.model_name {
+        return None;
+    }
+    model_config.request_param::<String>("thinking_effort")
+}
+
 impl AcpConnection {
     pub(super) async fn handle_new_session(
         &self,
@@ -162,6 +169,10 @@ impl AcpConnection {
             recipe_extensions,
         )?;
         crate::agents::state_machine::store_requested_model(&mut extension_data, &requested_model)?;
+        if let Some(effort) = initial_effort_selection(&requested_model, &model_config) {
+            let apply_effort = crate::agents::state_machine::effort_selection_updater(&effort)?;
+            apply_effort(&mut extension_data);
+        }
 
         self.apply_initial_session_config(
             &session.id,
@@ -366,5 +377,18 @@ mod tests {
             session_type_from_meta(Some(&meta)).unwrap(),
             SessionType::User
         );
+    }
+    #[test]
+    fn initial_model_suffix_persists_effort_selection() {
+        let config: ModelConfig = serde_json::from_value(json!({
+            "model_name": "o3-mini", "toolshim": false,
+            "request_params": { "thinking_effort": "high" }
+        }))
+        .unwrap();
+        assert_eq!(
+            initial_effort_selection("o3-mini-high", &config).as_deref(),
+            Some("high")
+        );
+        assert_eq!(initial_effort_selection("o3-mini", &config), None);
     }
 }

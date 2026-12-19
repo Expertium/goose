@@ -610,7 +610,6 @@ mod daybreak_tests {
 #[cfg(test)]
 mod thinking_effort_inheritance_tests {
     use super::*;
-
     fn resolved(
         model: &str,
         parent: &ModelConfig,
@@ -631,7 +630,6 @@ mod thinking_effort_inheritance_tests {
         .unwrap()
         .thinking_effort()
     }
-
     #[test]
     fn inherit_flag_drops_only_inherited_effort() {
         let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", Some("medium"))]);
@@ -649,7 +647,6 @@ mod thinking_effort_inheritance_tests {
             assert_eq!(resolved(model, &parent, effort, inherit), expected);
         }
     }
-
     #[test]
     fn inherited_effort_beats_suffix_default_but_not_explicit_params() {
         let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", None::<&str>)]);
@@ -666,7 +663,6 @@ mod thinking_effort_inheritance_tests {
         }
     }
 }
-
 #[cfg(test)]
 mod catalog_output_limit_tests {
     use super::*;

@@ -3869,7 +3869,6 @@ print(\"hello, world\")
         assert!(!check(Some("a"), "a", m, m, m, m));
         assert!(!check(Some("a"), "a", None, m, m, m));
     }
-
     #[test]
     fn thinking_effort_error_maps_a_rejected_value_to_invalid_params() {
         let error = thinking_effort_error(

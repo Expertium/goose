@@ -813,12 +813,12 @@ impl SessionManager {
             session_id,
             provider_name,
             model_config,
+            true,
             |config| *config = model_config.clone(),
             update_extension,
         )
         .await
     }
-
     /// Merges only the `thinking_effort` request param into the model config
     /// currently stored on the row, and updates extension data in one transaction.
     pub async fn update_thinking_effort_and_extension_data(
@@ -832,6 +832,7 @@ impl SessionManager {
             session_id,
             None,
             fallback_model_config,
+            false,
             |config| {
                 *config = config.clone().with_merged_request_params(HashMap::from([(
                     "thinking_effort".to_string(),
@@ -842,28 +843,39 @@ impl SessionManager {
         )
         .await
     }
-
     async fn update_session_model_and_extension(
         &self,
         session_id: &str,
         provider_name: Option<&str>,
         fallback_model_config: &ModelConfig,
+        replace_model_config: bool,
         update_model_config: impl FnOnce(&mut ModelConfig),
         update_extension: impl FnOnce(&mut ExtensionData),
     ) -> Result<()> {
         let pool = self.storage.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(AssertSqlSafe(
-            "SELECT model_config_json, extension_data FROM sessions WHERE id = ?".to_string(),
-        ))
-        .bind(session_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let (model_json, extension_json) =
+        let row: Option<(Option<String>, Option<String>, Option<String>)> =
+            sqlx::query_as(AssertSqlSafe(
+                "SELECT provider_name, model_config_json, extension_data FROM sessions WHERE id = ?"
+                    .to_string(),
+            ))
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let (stored_provider, model_json, extension_json) =
             row.ok_or_else(|| anyhow::anyhow!("Session not found: {session_id}"))?;
-        let mut model_config: ModelConfig = match model_json.as_deref() {
-            Some(json) => serde_json::from_str(json)?,
-            None => fallback_model_config.clone(),
+        let mut model_config: ModelConfig = if replace_model_config {
+            fallback_model_config.clone()
+        } else {
+            model_json
+                .as_deref()
+                .and_then(|json| {
+                    deserialize_session_model_config(
+                        stored_provider.as_deref().or(provider_name),
+                        json,
+                    )
+                })
+                .unwrap_or_else(|| fallback_model_config.clone())
         };
         update_model_config(&mut model_config);
         let mut data: ExtensionData = extension_json
@@ -884,7 +896,6 @@ impl SessionManager {
         tx.commit().await?;
         Ok(())
     }
-
     /// Reads, changes and writes the selection in one transaction, so
     /// concurrent changes from other connections are not lost.
     pub async fn update_enabled_extensions<R>(
@@ -3310,6 +3321,28 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn update_thinking_effort_recovers_from_corrupt_model_config() {
+        let temp_dir = TempDir::new().unwrap();
+        let manager = SessionManager::new(temp_dir.path().to_path_buf());
+        let id = create_session_for_list(&manager, "/tmp/corrupt-config", false).await;
+        let pool = manager.storage.pool().await.unwrap();
+        let corrupt =
+            sqlx::query("UPDATE sessions SET model_config_json = 'not-json' WHERE id = ?");
+        corrupt.bind(&id).execute(pool).await.unwrap();
+        let fallback = ModelConfig::new("fallback-model");
+        let update =
+            manager.update_thinking_effort_and_extension_data(&id, "high", &fallback, |_| {});
+        update.await.unwrap();
+        let query = sqlx::query_scalar("SELECT model_config_json FROM sessions WHERE id = ?");
+        let json: String = query.bind(&id).fetch_one(pool).await.unwrap();
+        let config: ModelConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(config.model_name, "fallback-model");
+        assert_eq!(
+            config.thinking_effort(),
+            Some(oi_kit_providers::thinking::ThinkingEffort::High)
+        );
+    }
     #[test]
     fn azure_session_model_config_preserves_suffixed_deployment_id() {
         let json = serde_json::to_string(&ModelConfig {

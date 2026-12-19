@@ -1556,7 +1556,6 @@ pub(crate) fn model_selection_changed(
         None => current_model_name.is_some_and(|name| Some(name) != target_model_name),
     }
 }
-
 pub(crate) async fn switch_provider_with_effort_for(
     providers: &Arc<ProviderManager>,
     session_manager: &Arc<SessionManager>,
@@ -1569,7 +1568,6 @@ pub(crate) async fn switch_provider_with_effort_for(
     let mut session = session_manager.get_session(session_id, false).await?;
     let previous_session = session.clone();
     let stored_requested_model = crate::agents::state_machine::requested_model(&session);
-    let stored_selection = super::state_machine::effort_selection(&session);
     let stored_model_name = session
         .model_config
         .as_ref()
@@ -1589,13 +1587,7 @@ pub(crate) async fn switch_provider_with_effort_for(
         }
         None => model_config.model_name.clone(),
     };
-    let next_selection = if let Some(effort) = selected_effort {
-        Some(effort.to_string())
-    } else if selection_changed {
-        None
-    } else {
-        stored_selection
-    };
+    let next_selection = selected_effort.map(str::to_string);
     let registry_entry = crate::providers::get_from_registry(provider_name)
         .await
         .ok();
@@ -1605,14 +1597,12 @@ pub(crate) async fn switch_provider_with_effort_for(
     } else {
         model_config
     };
-
     session.provider_name = Some(provider_name.to_string());
     session.model_config = Some(model_config.clone());
     let provider = providers
         .provider_for(&session)
         .await
         .map_err(|error| provider_creation_error(error, "Could not create provider"))?;
-
     let model_config = normalize_legacy_provider_thinking_effort(
         model_config,
         &provider.thinking_effort_support(),
@@ -1623,7 +1613,6 @@ pub(crate) async fn switch_provider_with_effort_for(
             .unwrap_or_else(|_| model_config.clone()),
         None => model_config.clone(),
     };
-
     // Tell self-managed providers early; failures are retried at stream time.
     if let Err(e) = provider
         .apply_model_selection(&effective_model_config)
@@ -1635,6 +1624,7 @@ pub(crate) async fn switch_provider_with_effort_for(
         crate::agents::provider_manager::model_config_for(&previous_session).ok();
     let update_extension = crate::agents::state_machine::model_selection_updater(
         next_selection.as_deref(),
+        selected_effort.is_none() && !selection_changed,
         &requested_model_name,
     )?;
     if let Err(error) = session_manager
@@ -1660,7 +1650,6 @@ pub(crate) async fn switch_provider_with_effort_for(
     }
     Ok(())
 }
-
 pub(crate) async fn update_session_thinking_effort(
     providers: &Arc<ProviderManager>,
     session_manager: &Arc<SessionManager>,
@@ -1684,7 +1673,6 @@ pub(crate) async fn update_session_thinking_effort(
         .await
         .context("Provider rejected thinking effort update")?;
     let model_config = crate::agents::provider_manager::model_config_for(&session)?;
-
     if provider_handled {
         let update_extension = crate::agents::state_machine::effort_selection_updater(effort)?;
         if let Err(error) = session_manager
@@ -1711,7 +1699,6 @@ pub(crate) async fn update_session_thinking_effort(
         }
         return Ok(());
     }
-
     let parsed = effort.parse::<ThinkingEffort>().map_err(|_| {
         anyhow::Error::new(ProviderError::InvalidValue(format!(
             "Invalid thinking effort: {effort}"
@@ -1729,7 +1716,6 @@ pub(crate) async fn update_session_thinking_effort(
     )
     .await
 }
-
 /// Ends a turn however its stream stops (finished, failed, cancelled or dropped): frees
 /// the session and trims what went over the limit while every session was busy.
 struct TurnEnd {
@@ -2445,6 +2431,7 @@ mod tests {
         model_selections: std::sync::Mutex<Vec<String>>,
     }
 
+    #[allow(dead_code)]
     impl EffortProvider {
         fn new(outcome: EffortOutcome) -> Self {
             Self {
@@ -2462,12 +2449,10 @@ mod tests {
             self.delete_session_on_effort = Some(session_manager);
             self
         }
-
         fn with_switch_model_on_effort(mut self, session_manager: Arc<SessionManager>) -> Self {
             self.switch_model_on_effort = Some(session_manager);
             self
         }
-
         fn with_delete_session_on_apply(
             mut self,
             session_manager: Arc<SessionManager>,
@@ -2804,43 +2789,45 @@ mod tests {
             .is_none());
     }
 
+    type TestConfig = oi_kit_providers::model::ModelConfig;
     async fn session_effort_state(
         services: &Arc<StateMachineServices>,
         session_id: &str,
     ) -> (Option<String>, Option<String>) {
         let manager = &services.session_manager;
-        let session = manager.get_session(session_id, false).await.unwrap();
+        let get = manager.get_session(session_id, false);
+        let session = get.await.unwrap();
         (
             crate::agents::state_machine::effort_selection(&session),
             crate::agents::state_machine::requested_model(&session),
         )
     }
-
+    async fn configure_provider(
+        services: &Arc<StateMachineServices>,
+        provider: Arc<EffortProvider>,
+        session_id: &str,
+    ) {
+        let config = TestConfig::new("mock-model");
+        let update = services.update_provider(provider, config, session_id);
+        update.await.unwrap();
+    }
     #[tokio::test]
     async fn failed_model_selection_persistence_restores_provider_selection() {
         let (services, session, _data_dir) = tracing_test_agent_and_session().await;
-        let provider = Arc::new(
-            EffortProvider::new(EffortOutcome::Unhandled)
-                .with_delete_session_on_apply(services.session_manager.clone(), &session.id),
+        let mut provider = EffortProvider::new(EffortOutcome::Unhandled);
+        provider.delete_session_on_apply =
+            Some((services.session_manager.clone(), session.id.clone()));
+        let provider = Arc::new(provider);
+        configure_provider(&services, provider.clone(), &session.id).await;
+        let config = TestConfig::new("other-model");
+        let switch = services.switch_provider_with_effort(
+            &session.id,
+            "test-effort",
+            config,
+            None,
+            Some("other-model"),
         );
-        services
-            .update_provider(
-                provider.clone(),
-                oi_kit_providers::model::ModelConfig::new("mock-model"),
-                &session.id,
-            )
-            .await
-            .unwrap();
-        services
-            .switch_provider_with_effort(
-                &session.id,
-                provider.get_name(),
-                oi_kit_providers::model::ModelConfig::new("other-model"),
-                None,
-                Some("other-model"),
-            )
-            .await
-            .unwrap_err();
+        assert!(switch.await.is_err());
         let selections = provider.model_selections();
         assert_eq!(selections.len(), 3);
         assert_eq!(selections[2], "mock-model");
@@ -2850,94 +2837,58 @@ mod tests {
         let (services, session_id, provider, _data_dir) =
             effort_test_agent(EffortOutcome::Unhandled).await;
         let name = provider.get_name();
-        services
-            .switch_provider_with_effort(
-                &session_id,
-                name,
-                oi_kit_providers::model::ModelConfig::new("mock-model"),
-                Some("high"),
-                Some("mock-model-high"),
-            )
-            .await
-            .unwrap();
-        services
-            .switch_provider(
-                &session_id,
-                name,
-                oi_kit_providers::model::ModelConfig::new("mock-model"),
-            )
-            .await
-            .unwrap();
-        let (effort, model) = session_effort_state(&services, &session_id).await;
+        let config = TestConfig::new("mock-model");
+        let switch = services.switch_provider_with_effort(
+            &session_id,
+            name,
+            config,
+            Some("high"),
+            Some("mock-model-high"),
+        );
+        switch.await.unwrap();
+        let same = TestConfig::new("mock-model");
+        let switch = services.switch_provider(&session_id, name, same);
+        switch.await.unwrap();
+        let (effort, requested) = session_effort_state(&services, &session_id).await;
         assert_eq!(effort.as_deref(), Some("high"));
-        assert_eq!(model.as_deref(), Some("mock-model-high"));
-        services
-            .switch_provider(
-                &session_id,
-                name,
-                oi_kit_providers::model::ModelConfig::new("other-model"),
-            )
-            .await
-            .unwrap();
-        let (effort, model) = session_effort_state(&services, &session_id).await;
+        assert_eq!(requested.as_deref(), Some("mock-model-high"));
+        let other = TestConfig::new("other-model");
+        let switch = services.switch_provider(&session_id, name, other);
+        switch.await.unwrap();
+        let (effort, requested) = session_effort_state(&services, &session_id).await;
         assert_eq!(effort, None);
-        assert_eq!(model.as_deref(), Some("other-model"));
+        assert_eq!(requested.as_deref(), Some("other-model"));
     }
-
     #[tokio::test]
     async fn failed_effort_persistence_restores_provider_effort() {
         let (services, session, _data_dir) = tracing_test_agent_and_session().await;
-        let provider = Arc::new(
-            EffortProvider::new(EffortOutcome::Applied)
-                .with_delete_session_on_effort(services.session_manager.clone()),
-        );
-        services
-            .update_provider(
-                provider.clone(),
-                oi_kit_providers::model::ModelConfig::new("mock-model"),
-                &session.id,
-            )
-            .await
-            .unwrap();
-        assert!(services
-            .update_thinking_effort(&session.id, "medium")
-            .await
-            .is_err());
-        assert_eq!(
-            provider.effort_calls(),
-            vec!["medium".to_string(), "default".to_string()]
-        );
+        let mut provider = EffortProvider::new(EffortOutcome::Applied);
+        provider.delete_session_on_effort = Some(services.session_manager.clone());
+        let provider = Arc::new(provider);
+        configure_provider(&services, provider.clone(), &session.id).await;
+        let update = services.update_thinking_effort(&session.id, "medium");
+        assert!(update.await.is_err());
+        assert_eq!(provider.effort_calls(), ["medium", "default"]);
     }
-
     #[tokio::test]
     async fn concurrent_model_switch_is_preserved_by_effort_persistence() {
         let (services, session, _data_dir) = tracing_test_agent_and_session().await;
-        let provider = Arc::new(
-            EffortProvider::new(EffortOutcome::Applied)
-                .with_switch_model_on_effort(services.session_manager.clone()),
-        );
-        services
-            .update_provider(
-                provider,
-                oi_kit_providers::model::ModelConfig::new("mock-model"),
-                &session.id,
-            )
-            .await
-            .unwrap();
-        services
-            .update_thinking_effort(&session.id, "medium")
-            .await
-            .unwrap();
-        let updated = services
-            .session_manager
+        let mut provider = EffortProvider::new(EffortOutcome::Applied);
+        provider.switch_model_on_effort = Some(services.session_manager.clone());
+        let provider = Arc::new(provider);
+        configure_provider(&services, provider, &session.id).await;
+        let update = services.update_thinking_effort(&session.id, "medium");
+        update.await.unwrap();
+        let manager = &services.session_manager;
+        let config = manager
             .get_session(&session.id, false)
             .await
+            .unwrap()
+            .model_config
             .unwrap();
-        let config = updated.model_config.unwrap();
         assert_eq!(config.model_name, "concurrent-model");
         assert_eq!(config.thinking_effort(), Some(ThinkingEffort::Medium));
     }
-
     const ALWAYS_BLOCK_SCRIPT: &str = r#"#!/bin/sh
 echo blocked >> "$PLUGIN_ROOT/hook.log"
 echo "always block" >&2
