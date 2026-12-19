@@ -1404,54 +1404,28 @@ impl StateMachineServices {
         provider_name: &str,
         model_config: oi_kit_providers::model::ModelConfig,
     ) -> Result<()> {
-        let mut session = self.session_manager.get_session(session_id, false).await?;
-        let registry_entry = crate::providers::get_from_registry(provider_name)
+        self.switch_provider_with_effort(session_id, provider_name, model_config, None, None)
             .await
-            .ok();
-        let model_config = if registry_entry.is_some() {
-            crate::model_config::materialize_model_config(provider_name, model_config.clone())
-                .unwrap_or(model_config)
-        } else {
-            model_config
-        };
+    }
 
-        session.provider_name = Some(provider_name.to_string());
-        session.model_config = Some(model_config.clone());
-        let provider = self
-            .providers
-            .provider_for(&session)
-            .await
-            .map_err(|error| provider_creation_error(error, "Could not create provider"))?;
-
-        let model_config = normalize_legacy_provider_thinking_effort(
+    pub async fn switch_provider_with_effort(
+        &self,
+        session_id: &str,
+        provider_name: &str,
+        model_config: oi_kit_providers::model::ModelConfig,
+        selected_effort: Option<&str>,
+        requested_model: Option<&str>,
+    ) -> Result<()> {
+        switch_provider_with_effort_for(
+            &self.providers,
+            &self.session_manager,
+            session_id,
+            provider_name,
             model_config,
-            &provider.thinking_effort_support(),
-        );
-        let effective_model_config = match registry_entry {
-            Some(entry) => entry
-                .normalize_model_config(model_config.clone())
-                .unwrap_or_else(|_| model_config.clone()),
-            None => model_config.clone(),
-        };
-
-        // A provider that manages its own model has to be told about the
-        // selection before the next config snapshot is built. Failures are not
-        // fatal here: the selection is re-applied at stream time.
-        if let Err(e) = provider
-            .apply_model_selection(&effective_model_config)
-            .await
-        {
-            warn!("Failed to apply model selection to provider: {e}");
-        }
-
-        self.session_manager
-            .clone()
-            .update(session_id)
-            .provider_name(provider_name)
-            .model_config(model_config)
-            .apply()
-            .await
-            .context("Failed to persist provider config to session")
+            selected_effort,
+            requested_model,
+        )
+        .await
     }
 
     pub async fn update_goose_mode(&self, mode: GooseMode, session_id: &str) -> Result<()> {
@@ -1474,44 +1448,8 @@ impl StateMachineServices {
     /// provider that manages effort through a harness has its own vocabulary,
     /// which is not always a `ThinkingEffort` member.
     pub async fn update_thinking_effort(&self, session_id: &str, effort: &str) -> Result<()> {
-        let current_provider = self.provider(session_id).await?;
-        // Context rather than a formatted string: the caller distinguishes a
-        // value rejection from an operational failure by downcasting to
-        // `ProviderError`, which stringifying would destroy.
-        let provider_handled = current_provider
-            .set_thinking_effort(session_id, effort)
+        update_session_thinking_effort(&self.providers, &self.session_manager, session_id, effort)
             .await
-            .context("Provider rejected thinking effort update")?;
-
-        let model_config = self.model_config_for_session(session_id).await?;
-
-        if provider_handled {
-            let model_config = model_config.with_merged_request_params(HashMap::from([(
-                "thinking_effort".to_string(),
-                Value::String(effort.to_string()),
-            )]));
-            return self
-                .session_manager
-                .clone()
-                .update(session_id)
-                .model_config(model_config)
-                .apply()
-                .await
-                .context("Failed to persist thinking effort to session");
-        }
-
-        let effort = effort.parse::<ThinkingEffort>().map_err(|_| {
-            anyhow::Error::new(ProviderError::InvalidValue(format!(
-                "Invalid thinking effort: {effort}"
-            )))
-        })?;
-        let provider_name = current_provider.get_name().to_string();
-        self.switch_provider(
-            session_id,
-            &provider_name,
-            model_config.with_thinking_effort(effort),
-        )
-        .await
     }
 
     /// Points the session at its stored provider, falling back to the global
@@ -1596,6 +1534,158 @@ impl StateMachineServices {
             })?;
         Ok(true)
     }
+}
+
+pub(crate) async fn switch_provider_with_effort_for(
+    providers: &Arc<ProviderManager>,
+    session_manager: &Arc<SessionManager>,
+    session_id: &str,
+    provider_name: &str,
+    model_config: oi_kit_providers::model::ModelConfig,
+    selected_effort: Option<&str>,
+    requested_model: Option<&str>,
+) -> Result<()> {
+    let mut session = session_manager.get_session(session_id, false).await?;
+    let previous_model = crate::agents::state_machine::requested_model(&session)
+        .or_else(|| session.model_config.as_ref().map(|c| c.model_name.clone()))
+        .unwrap_or_default();
+    let requested_model_name = requested_model
+        .map(str::to_string)
+        .unwrap_or_else(|| model_config.model_name.clone());
+    let selection_changed = session.provider_name.as_deref() != Some(provider_name)
+        || previous_model != requested_model_name;
+    let registry_entry = crate::providers::get_from_registry(provider_name)
+        .await
+        .ok();
+    let model_config = if registry_entry.is_some() {
+        crate::model_config::materialize_model_config(provider_name, model_config.clone())
+            .unwrap_or(model_config)
+    } else {
+        model_config
+    };
+
+    session.provider_name = Some(provider_name.to_string());
+    session.model_config = Some(model_config.clone());
+    let provider = providers
+        .provider_for(&session)
+        .await
+        .map_err(|error| provider_creation_error(error, "Could not create provider"))?;
+
+    let model_config = normalize_legacy_provider_thinking_effort(
+        model_config,
+        &provider.thinking_effort_support(),
+    );
+    let effective_model_config = match registry_entry {
+        Some(entry) => entry
+            .normalize_model_config(model_config.clone())
+            .unwrap_or_else(|_| model_config.clone()),
+        None => model_config.clone(),
+    };
+
+    // A provider that manages its own model has to be told about the
+    // selection before the next config snapshot is built. Failures are not
+    // fatal here: the selection is re-applied at stream time.
+    if let Err(e) = provider
+        .apply_model_selection(&effective_model_config)
+        .await
+    {
+        warn!("Failed to apply model selection to provider: {e}");
+    }
+
+    session_manager
+        .clone()
+        .update(session_id)
+        .provider_name(provider_name)
+        .model_config(model_config)
+        .apply()
+        .await
+        .context("Failed to persist provider config to session")?;
+
+    if let Some(effort) = selected_effort {
+        crate::agents::state_machine::persist_effort_selection(session_manager, session_id, effort)
+            .await?;
+    } else if selection_changed {
+        crate::agents::state_machine::clear_persisted_effort_selection(session_manager, session_id)
+            .await?;
+    }
+    crate::agents::state_machine::persist_requested_model(
+        session_manager,
+        session_id,
+        &requested_model_name,
+    )
+    .await
+}
+
+pub(crate) async fn update_session_thinking_effort(
+    providers: &Arc<ProviderManager>,
+    session_manager: &Arc<SessionManager>,
+    session_id: &str,
+    effort: &str,
+) -> Result<()> {
+    let session = session_manager.get_session(session_id, false).await?;
+    let current_provider = providers.provider_for(&session).await?;
+    // Context rather than a formatted string: the caller distinguishes a
+    // value rejection from an operational failure by downcasting to
+    // `ProviderError`, which stringifying would destroy.
+    let provider_handled = current_provider
+        .set_thinking_effort(session_id, effort)
+        .await
+        .context("Provider rejected thinking effort update")?;
+    let model_config = crate::agents::provider_manager::model_config_for(&session)?;
+
+    if provider_handled {
+        let previous_effort = session
+            .model_config
+            .as_ref()
+            .and_then(|config| config.request_param::<String>("thinking_effort"));
+        let model_config = model_config.with_merged_request_params(HashMap::from([(
+            "thinking_effort".to_string(),
+            Value::String(effort.to_string()),
+        )]));
+        let persisted = session_manager
+            .clone()
+            .update(session_id)
+            .model_config(model_config)
+            .apply()
+            .await;
+        let persisted = match persisted {
+            Ok(()) => {
+                crate::agents::state_machine::persist_effort_selection(
+                    session_manager,
+                    session_id,
+                    effort,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = persisted {
+            if let Some(previous) = previous_effort {
+                let _ = current_provider
+                    .set_thinking_effort(session_id, &previous)
+                    .await;
+            }
+            return Err(error).context("Failed to persist thinking effort to session");
+        }
+        return Ok(());
+    }
+
+    let parsed = effort.parse::<ThinkingEffort>().map_err(|_| {
+        anyhow::Error::new(ProviderError::InvalidValue(format!(
+            "Invalid thinking effort: {effort}"
+        )))
+    })?;
+    let provider_name = current_provider.get_name().to_string();
+    switch_provider_with_effort_for(
+        providers,
+        session_manager,
+        session_id,
+        &provider_name,
+        model_config.with_thinking_effort(parsed),
+        Some(effort),
+        None,
+    )
+    .await
 }
 
 /// Ends a turn however its stream stops (finished, failed, cancelled or dropped): frees
@@ -2623,6 +2713,189 @@ mod tests {
         assert!(persisted_thinking_effort(&services, &session_id)
             .await
             .is_none());
+    }
+
+    async fn selected_effort(
+        services: &Arc<StateMachineServices>,
+        session_id: &str,
+    ) -> Option<String> {
+        let session = services
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .unwrap();
+        crate::agents::state_machine::effort_selection(&session)
+    }
+
+    #[tokio::test]
+    async fn update_thinking_effort_records_session_selection_and_model_switch_clears_it() {
+        let (services, session_id, provider, _data_dir) =
+            effort_test_agent(EffortOutcome::Applied).await;
+
+        services
+            .update_thinking_effort(&session_id, "xhigh")
+            .await
+            .unwrap();
+        assert_eq!(
+            selected_effort(&services, &session_id).await.as_deref(),
+            Some("xhigh")
+        );
+
+        services
+            .switch_provider(
+                &session_id,
+                provider.get_name(),
+                oi_kit_providers::model::ModelConfig::new("other-model"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(selected_effort(&services, &session_id).await, None);
+    }
+
+    #[tokio::test]
+    async fn switch_provider_preserves_selection_on_same_model_and_records_explicit_effort() {
+        let (services, session_id, provider, _data_dir) =
+            effort_test_agent(EffortOutcome::Unhandled).await;
+        let name = provider.get_name();
+        services
+            .update_thinking_effort(&session_id, "low")
+            .await
+            .unwrap();
+        services
+            .switch_provider(
+                &session_id,
+                name,
+                oi_kit_providers::model::ModelConfig::new("mock-model"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            selected_effort(&services, &session_id).await.as_deref(),
+            Some("low")
+        );
+        services
+            .switch_provider_with_effort(
+                &session_id,
+                name,
+                oi_kit_providers::model::ModelConfig::new("mock-model"),
+                Some("medium"),
+                Some("mock-model"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            selected_effort(&services, &session_id).await.as_deref(),
+            Some("medium")
+        );
+    }
+
+    async fn stored_requested_model(
+        services: &Arc<StateMachineServices>,
+        session_id: &str,
+    ) -> Option<String> {
+        let session = services
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .unwrap();
+        crate::agents::state_machine::requested_model(&session)
+    }
+
+    #[tokio::test]
+    async fn switching_from_suffixed_model_to_base_model_clears_selection() {
+        let (services, session_id, provider, _data_dir) =
+            effort_test_agent(EffortOutcome::Unhandled).await;
+        let name = provider.get_name();
+        services
+            .switch_provider_with_effort(
+                &session_id,
+                name,
+                oi_kit_providers::model::ModelConfig::new("mock-model"),
+                Some("high"),
+                Some("mock-model-high"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            selected_effort(&services, &session_id).await.as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            stored_requested_model(&services, &session_id)
+                .await
+                .as_deref(),
+            Some("mock-model-high")
+        );
+
+        services
+            .switch_provider_with_effort(
+                &session_id,
+                name,
+                oi_kit_providers::model::ModelConfig::new("mock-model"),
+                None,
+                Some("mock-model"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(selected_effort(&services, &session_id).await, None);
+        assert_eq!(
+            stored_requested_model(&services, &session_id)
+                .await
+                .as_deref(),
+            Some("mock-model")
+        );
+    }
+
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    struct UnrelatedState {
+        value: String,
+    }
+
+    impl crate::session::extension_data::ExtensionState for UnrelatedState {
+        const EXTENSION_NAME: &'static str = "unrelated_test_state";
+        const VERSION: &'static str = "v1";
+    }
+
+    #[tokio::test]
+    async fn effort_persistence_leaves_other_extension_state_untouched() {
+        let (services, session_id, _provider, _data_dir) =
+            effort_test_agent(EffortOutcome::Applied).await;
+        services
+            .session_manager
+            .set_extension_state(
+                &session_id,
+                &UnrelatedState {
+                    value: "keep".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+        services
+            .update_thinking_effort(&session_id, "medium")
+            .await
+            .unwrap();
+        services
+            .switch_provider(
+                &session_id,
+                "test-effort",
+                oi_kit_providers::model::ModelConfig::new("other-model"),
+            )
+            .await
+            .unwrap();
+
+        let session = services
+            .session_manager
+            .get_session(&session_id, false)
+            .await
+            .unwrap();
+        let unrelated =
+            <UnrelatedState as crate::session::extension_data::ExtensionState>::from_extension_data(
+                &session.extension_data,
+            )
+            .expect("unrelated extension state must survive effort updates");
+        assert_eq!(unrelated.value, "keep");
+        assert_eq!(selected_effort(&services, &session_id).await, None);
     }
 
     const ALWAYS_BLOCK_SCRIPT: &str = r#"#!/bin/sh

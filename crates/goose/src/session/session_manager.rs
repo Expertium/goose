@@ -801,6 +801,20 @@ impl SessionManager {
             .await
     }
 
+    pub async fn clear_extension_state(
+        &self,
+        session_id: &str,
+        extension_name: &str,
+        version: &str,
+    ) -> Result<()> {
+        let key = format!("{extension_name}.{version}");
+        self.storage
+            .update_json_column(session_id, "extension_data", |data: &mut ExtensionData| {
+                data.extension_states.remove(&key);
+            })
+            .await
+    }
+
     /// Reads, changes and writes the selection in one transaction, so
     /// concurrent changes from other connections are not lost.
     pub async fn update_enabled_extensions<R>(

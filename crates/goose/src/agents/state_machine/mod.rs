@@ -6,6 +6,7 @@
 //! configuration is part of `Agent::reply`, not the state-machine protocol.
 
 mod effects;
+mod effort;
 mod inference_preparation;
 mod ops_auto_effort;
 mod ops_context_relevance;
@@ -36,6 +37,14 @@ mod usage;
 mod tests;
 
 pub use effects::GooseEffect;
+#[cfg(test)]
+pub(crate) use effort::effort_selection;
+#[cfg(test)]
+pub(crate) use effort::store_selection as store_effort_selection;
+pub(crate) use effort::{
+    clear_persisted_effort_selection, persist_effort_selection, persist_requested_model,
+    requested_model,
+};
 pub use oi_kit_agent::command::Command;
 pub(super) use oi_kit_agent::final_output::FinalOutputOperation;
 pub use oi_kit_agent::machine::{
