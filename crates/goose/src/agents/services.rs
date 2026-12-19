@@ -305,11 +305,19 @@ pub(crate) async fn switch_provider_with(
             .as_ref()
             .map(|config| config.model_name.as_str())
             != Some(model_config.model_name.as_str());
-    let had_recorded_effort = previous_model_config
+    let previous_effort = previous_model_config
         .as_ref()
         .and_then(|config| config.request_params.as_ref())
-        .is_some_and(|params| params.contains_key("thinking_effort"));
-    if selection_changed && manual_thinking_effort.is_none() && had_recorded_effort {
+        .and_then(|params| params.get("thinking_effort"))
+        .cloned();
+    if selection_changed
+        && manual_thinking_effort.is_none()
+        && model_config
+            .request_params
+            .as_ref()
+            .and_then(|params| params.get("thinking_effort"))
+            == previous_effort.as_ref()
+    {
         if let Some(params) = model_config.request_params.as_mut() {
             params.remove("thinking_effort");
         }
@@ -401,7 +409,6 @@ pub(crate) async fn apply_thinking_effort(
 ) -> Result<()> {
     let session = session_manager.get_session(session_id, false).await?;
     let model_config = crate::agents::provider_manager::model_config_for(&session)?;
-    let parsed_effort = effort.parse::<ThinkingEffort>().ok();
     let previous_effort =
         provider_current_thinking_effort(current_provider.as_ref()).or_else(|| {
             model_config
@@ -459,7 +466,7 @@ pub(crate) async fn apply_thinking_effort(
         return Ok(());
     }
 
-    let selected_effort = parsed_effort.ok_or_else(|| {
+    let selected_effort = effort.parse::<ThinkingEffort>().map_err(|_| {
         anyhow::Error::new(ProviderError::InvalidValue(format!(
             "Invalid thinking effort: {effort}"
         )))
@@ -2705,28 +2712,10 @@ mod tests {
 
     #[tokio::test]
     async fn update_thinking_effort_persists_the_raw_value_when_the_provider_applies_it() {
-        use crate::session::ExtensionState;
-
         let (services, session_id, provider, _data_dir) =
             effort_test_agent(EffortOutcome::Applied).await;
-        let mut extension_data = services
-            .session_manager
-            .get_session(&session_id, false)
-            .await
-            .unwrap()
-            .extension_data;
-        AgentThinkingEffort {
-            effort: ThinkingEffort::Max,
-        }
-        .to_extension_data(&mut extension_data)
-        .unwrap();
-        services
-            .session_manager
-            .update(&session_id)
-            .extension_data(extension_data)
-            .apply()
-            .await
-            .unwrap();
+        let first = services.update_thinking_effort(&session_id, "max");
+        first.await.unwrap();
 
         services
             .update_thinking_effort(&session_id, "xhigh")
@@ -2746,13 +2735,9 @@ mod tests {
             })
         );
 
-        assert_eq!(provider.effort_calls(), ["xhigh"]);
-        assert_eq!(
-            persisted_thinking_effort(&services, &session_id)
-                .await
-                .as_deref(),
-            Some("xhigh")
-        );
+        assert_eq!(provider.effort_calls(), ["max", "xhigh"]);
+        let persisted = persisted_thinking_effort(&services, &session_id).await;
+        assert_eq!(persisted.as_deref(), Some("xhigh"));
     }
 
     #[tokio::test]
@@ -2769,9 +2754,20 @@ mod tests {
         let updated = sm.get_session(&session_id, false).await.unwrap();
         assert!(AgentThinkingEffort::from_extension_data(&updated.extension_data).is_none());
         assert!(AgentRawThinkingEffort::from_extension_data(&updated.extension_data).is_none());
-        assert!(persisted_thinking_effort(&services, &session_id)
+        let persisted = persisted_thinking_effort(&services, &session_id).await;
+        assert!(persisted.is_none());
+        let explicit = oi_kit_providers::model::ModelConfig::new("third-model")
+            .with_merged_request_params([("thinking_effort".into(), Value::from("high"))].into());
+        services
+            .switch_provider(&session_id, provider.get_name(), explicit)
             .await
-            .is_none());
+            .unwrap();
+        assert_eq!(
+            persisted_thinking_effort(&services, &session_id)
+                .await
+                .as_deref(),
+            Some("high")
+        );
     }
 
     #[tokio::test]
