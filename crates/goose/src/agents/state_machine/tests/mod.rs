@@ -439,6 +439,26 @@ async fn auto_effort_is_scoped_to_each_turn_and_reused_across_inferences() -> Re
         Some(ThinkingEffort::Low)
     );
 
+    let mut data = result.session.extension_data.clone();
+    super::store_effort_selection(&mut data, "medium")?;
+    pipeline
+        .session_manager
+        .update(&pipeline.session_id)
+        .extension_data(data)
+        .apply()
+        .await?;
+    api.on("after selection").reply("selected");
+    pipeline.run(["after selection"]).await?;
+    let requests = jev
+        .received_requests()
+        .await
+        .expect("requests should be recorded");
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        pipeline.recorded_efforts().last(),
+        Some(&Some(ThinkingEffort::Medium))
+    );
+
     Ok(())
 }
 
