@@ -439,7 +439,14 @@ async fn auto_effort_is_scoped_to_each_turn_and_reused_across_inferences() -> Re
         Some(ThinkingEffort::Low)
     );
 
-    super::persist_effort_selection(&pipeline.session_manager, &pipeline.session_id, "medium")
+    pipeline
+        .session_manager
+        .set_extension_state(
+            &pipeline.session_id,
+            &super::EffortSelection {
+                value: "medium".to_string(),
+            },
+        )
         .await?;
     api.on("after selection").reply("selected");
     pipeline.run(["after selection"]).await?;

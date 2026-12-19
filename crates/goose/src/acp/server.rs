@@ -2466,9 +2466,12 @@ impl AcpConnection {
             .get_session(session_id, false)
             .await
             .internal_err_ctx("Failed to read session")?;
-        let previous_requested_model = crate::agents::state_machine::requested_model(&session)
-            .unwrap_or_else(|| current_model_config.model_name.clone());
-        let selection_changed = model_selection_changed(false, model_id, &previous_requested_model);
+        let previous_requested_model = crate::agents::state_machine::requested_model(&session);
+        let selection_changed = previous_requested_model
+            .as_deref()
+            .map_or(true, |previous| {
+                model_selection_changed(false, model_id, previous)
+            });
         let model_config =
             crate::model_config::model_config_from_user_config_with_session_settings(
                 &provider_name,
@@ -2624,7 +2627,9 @@ impl AcpConnection {
             .get_session(session_id, false)
             .await
             .internal_err_ctx("Failed to read session")?;
-        let previous_requested_model = crate::agents::state_machine::requested_model(&session)
+        let previous_requested_model = crate::agents::state_machine::requested_model(&session);
+        let previous_model_name = previous_requested_model
+            .clone()
             .unwrap_or_else(|| current_model.clone());
         let default_model = if let Some(model_name) = model_name {
             model_name.to_string()
@@ -2639,11 +2644,13 @@ impl AcpConnection {
                 .map(|entry| entry.metadata().default_model.clone())
                 .unwrap_or(ACP_CURRENT_MODEL.to_string())
         } else {
-            previous_requested_model.clone()
+            previous_model_name.clone()
         };
         let model = model_name.unwrap_or(&default_model);
+        let explicit_model_selection = model_name.is_some() || use_default_provider;
         let selection_changed =
-            model_selection_changed(is_changing_provider, model, &previous_requested_model);
+            model_selection_changed(is_changing_provider, model, &previous_model_name)
+                || (explicit_model_selection && previous_requested_model.is_none());
         let mut selected_effort = request_params
             .as_ref()
             .and_then(|params| params.get("thinking_effort"))

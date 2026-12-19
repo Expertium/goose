@@ -2,7 +2,7 @@ use oi_kit_providers::thinking::ThinkingEffort;
 use serde::{Deserialize, Serialize};
 
 use crate::session::extension_data::{ExtensionData, ExtensionState};
-use crate::session::{Session, SessionManager};
+use crate::session::Session;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RequestedModel {
@@ -25,27 +25,26 @@ pub(crate) fn store_requested_model(data: &mut ExtensionData, value: &str) -> an
     .to_extension_data(data)
 }
 
-pub(crate) async fn persist_effort_selection(
-    session_manager: &SessionManager,
-    session_id: &str,
+pub(crate) fn effort_selection_updater(
     value: &str,
-) -> anyhow::Result<()> {
-    session_manager
-        .set_extension_state(
-            session_id,
-            &EffortSelection {
-                value: value.to_string(),
-            },
-        )
-        .await
+) -> anyhow::Result<impl FnOnce(&mut ExtensionData)> {
+    let value = EffortSelection {
+        value: value.to_string(),
+    }
+    .to_value()?;
+    Ok(move |data: &mut ExtensionData| {
+        data.set_extension_state(
+            EffortSelection::EXTENSION_NAME,
+            EffortSelection::VERSION,
+            value,
+        );
+    })
 }
 
-pub(crate) async fn persist_model_selection(
-    session_manager: &SessionManager,
-    session_id: &str,
+pub(crate) fn model_selection_updater(
     selected_effort: Option<&str>,
     requested_model: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<impl FnOnce(&mut ExtensionData)> {
     let selection_value = selected_effort
         .map(|value| {
             EffortSelection {
@@ -63,24 +62,22 @@ pub(crate) async fn persist_model_selection(
         EffortSelection::EXTENSION_NAME,
         EffortSelection::VERSION
     );
-    session_manager
-        .update_extension_data(session_id, move |data| {
-            if let Some(value) = selection_value {
-                data.set_extension_state(
-                    EffortSelection::EXTENSION_NAME,
-                    EffortSelection::VERSION,
-                    value,
-                );
-            } else {
-                data.extension_states.remove(&selection_key);
-            }
+    Ok(move |data: &mut ExtensionData| {
+        if let Some(value) = selection_value {
             data.set_extension_state(
-                RequestedModel::EXTENSION_NAME,
-                RequestedModel::VERSION,
-                requested_value,
+                EffortSelection::EXTENSION_NAME,
+                EffortSelection::VERSION,
+                value,
             );
-        })
-        .await
+        } else {
+            data.extension_states.remove(&selection_key);
+        }
+        data.set_extension_state(
+            RequestedModel::EXTENSION_NAME,
+            RequestedModel::VERSION,
+            requested_value,
+        );
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
