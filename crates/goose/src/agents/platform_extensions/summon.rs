@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use goose_acp_types::custom_requests::{SourceEntry, SourceType};
 use oi_kit_agent::final_output::FinalOutputTool;
 use oi_kit_agent::mcp::client::Error;
-use oi_kit_providers::thinking::ThinkingEffort;
+use oi_kit_providers::thinking::{ThinkingEffort, ThinkingEffortSupport};
 use rmcp::model::{
     CallToolResult, ContentBlock, Implementation, InitializeResult, JsonObject, MetaObject,
     ServerCapabilities, Tool,
@@ -63,6 +63,30 @@ pub struct DelegateParams {
 }
 
 const DEFAULT_RESUME_INSTRUCTIONS: &str = "Continue the task from where you left off.";
+
+fn validate_turn_thinking_effort(
+    effort: ThinkingEffort,
+    support: &ThinkingEffortSupport,
+) -> Result<(), String> {
+    match support {
+        ThinkingEffortSupport::Unspecified => Ok(()),
+        ThinkingEffortSupport::Unsupported => {
+            Err("The current provider does not support thinking effort".to_string())
+        }
+        ThinkingEffortSupport::Options(capability) => {
+            let offered = capability.values.iter().any(|option| {
+                option.value.eq_ignore_ascii_case(&effort.to_string())
+                    || (effort == ThinkingEffort::Max && option.value.eq_ignore_ascii_case("xhigh"))
+            });
+            offered.then_some(()).ok_or_else(|| {
+                format!(
+                    "Thinking effort '{}' is not supported by the current provider",
+                    effort
+                )
+            })
+        }
+    }
+}
 
 fn parse_thinking_effort(value: &str) -> Result<ThinkingEffort, String> {
     match value {
@@ -1039,11 +1063,20 @@ impl SummonClient {
             .get_session(session_id, true)
             .await
             .map_err(|e| format!("Failed to load session: {}", e))?;
-        if has_manual_thinking_effort(&session) {
+        let legacy_effort = session
+            .model_config
+            .as_ref()
+            .and_then(|config| config.request_params.as_ref())
+            .and_then(|params| params.get("thinking_effort"))
+            .is_some();
+        if has_manual_thinking_effort(&session) || legacy_effort {
             return Err(
                 "A user-selected thinking effort is active; the agent cannot override it"
                     .to_string(),
             );
+        }
+        if let Ok(provider) = self.context.provider_for_session(session_id).await {
+            validate_turn_thinking_effort(effort, &provider.thinking_effort_support())?;
         }
         let kickoff_message_id = session
             .conversation
@@ -2002,16 +2035,16 @@ mod tests {
         let context = create_test_context_with_session_manager(manager.clone());
         let client = SummonClient::new(context).unwrap();
 
-        let result = client
-            .handle_set_thinking_effort(
-                &session.id,
-                Some(
-                    serde_json::json!({"effort": "max"})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                ),
+        let args = |effort: &str| {
+            Some(
+                serde_json::json!({"effort": effort})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
             )
+        };
+        let result = client
+            .handle_set_thinking_effort(&session.id, args("max"))
             .await
             .unwrap();
         let text = result
@@ -2025,16 +2058,12 @@ mod tests {
         assert!(text.contains("max"), "unexpected tool result: {text}");
 
         let updated = manager.get_session(&session.id, true).await.unwrap();
-        assert_eq!(
-            updated
-                .model_config
-                .as_ref()
-                .unwrap()
-                .request_params
-                .as_ref()
-                .and_then(|params| params.get("thinking_effort")),
-            None
-        );
+        assert!(updated
+            .model_config
+            .as_ref()
+            .unwrap()
+            .thinking_effort()
+            .is_none());
         assert_eq!(
             AgentTurnThinkingEffort::from_extension_data(&updated.extension_data),
             Some(AgentTurnThinkingEffort {
@@ -2052,21 +2081,29 @@ mod tests {
             .await
             .unwrap();
         let next_turn = manager.get_session(&session.id, true).await.unwrap();
-        assert_eq!(
-            crate::agents::state_machine::turn_thinking_effort(&next_turn),
-            None
-        );
+        assert!(crate::agents::state_machine::turn_thinking_effort(&next_turn).is_none());
 
-        let error = client
-            .handle_set_thinking_effort(
-                &session.id,
-                Some(
-                    serde_json::json!({"effort": "extreme"})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
+        manager
+            .update(&session.id)
+            .model_config(
+                oi_kit_providers::model::ModelConfig::new("mock-model").with_merged_request_params(
+                    std::collections::HashMap::from([(
+                        "thinking_effort".to_string(),
+                        serde_json::json!("default"),
+                    )]),
                 ),
             )
+            .apply()
+            .await
+            .unwrap();
+        let legacy_error = client
+            .handle_set_thinking_effort(&session.id, args("low"))
+            .await
+            .unwrap_err();
+        assert!(legacy_error.contains("user-selected thinking effort"));
+
+        let error = client
+            .handle_set_thinking_effort(&session.id, args("extreme"))
             .await
             .unwrap_err();
         assert!(error.contains("Invalid thinking_effort"), "{error}");
@@ -3407,5 +3444,25 @@ You review code."#;
         assert!(error
             .to_string()
             .contains("No model configured for provider 'lmstudio'"));
+    }
+
+    #[test]
+    fn validate_turn_thinking_effort_checks_capability_values() {
+        assert!(validate_turn_thinking_effort(
+            ThinkingEffort::Max,
+            &ThinkingEffortSupport::Unsupported
+        )
+        .is_err());
+        let capability =
+            ThinkingEffortSupport::Options(oi_kit_providers::thinking::ThinkingEffortCapability {
+                option_id: "effort".to_string(),
+                values: vec![oi_kit_providers::thinking::ThinkingEffortOption {
+                    value: "high".to_string(),
+                    label: "High".to_string(),
+                }],
+                current: Some("high".to_string()),
+            });
+        assert!(validate_turn_thinking_effort(ThinkingEffort::High, &capability).is_ok());
+        assert!(validate_turn_thinking_effort(ThinkingEffort::Max, &capability).is_err());
     }
 }

@@ -15,7 +15,9 @@ use crate::session::{Session, SessionManager};
 use oi_kit_agent::machine::{EffectHandler, EffectUsage, MachineSession, SessionLoader};
 use oi_kit_agent::operation::{ConversationEffect, Emitter, MachineEffect, RunStatus};
 
-use super::ops_auto_effort::{current_turn_effort, manual_thinking_effort, turn_thinking_effort};
+use super::ops_auto_effort::{
+    current_turn_effort, has_manual_thinking_effort, manual_thinking_effort, turn_thinking_effort,
+};
 
 fn contains_tool_confirmation_request(message: &Message) -> bool {
     message.content.iter().any(|content| {
@@ -34,8 +36,10 @@ impl MachineSession for Session {
         self.conversation.as_ref()
     }
     fn thinking_effort(&self) -> Option<oi_kit_providers::thinking::ThinkingEffort> {
-        manual_thinking_effort(self)
-            .or_else(|| turn_thinking_effort(self))
+        if has_manual_thinking_effort(self) {
+            return manual_thinking_effort(self);
+        }
+        turn_thinking_effort(self)
             .or_else(|| self.conversation.as_ref().and_then(current_turn_effort))
             .or_else(|| {
                 self.model_config
