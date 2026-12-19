@@ -93,6 +93,18 @@ pub(crate) fn turn_thinking_effort(session: &Session) -> Option<ThinkingEffort> 
         .map(|selected| selected.effort)
 }
 
+pub(crate) fn store_raw_thinking_effort(
+    extension_data: &mut ExtensionData,
+    effort: &str,
+) -> Result<()> {
+    AgentThinkingEffort::clear_from(extension_data);
+    AgentTurnThinkingEffort::clear_from(extension_data);
+    AgentRawThinkingEffort {
+        value: effort.to_string(),
+    }
+    .to_extension_data(extension_data)
+}
+
 pub(crate) fn store_manual_thinking_effort(
     extension_data: &mut ExtensionData,
     effort: &str,
@@ -102,16 +114,10 @@ pub(crate) fn store_manual_thinking_effort(
         Ok(selected) => {
             AgentThinkingEffort { effort: selected }.to_extension_data(extension_data)?;
             AgentRawThinkingEffort::clear_from(extension_data);
+            Ok(())
         }
-        Err(_) => {
-            AgentThinkingEffort::clear_from(extension_data);
-            AgentRawThinkingEffort {
-                value: effort.to_string(),
-            }
-            .to_extension_data(extension_data)?;
-        }
+        Err(_) => store_raw_thinking_effort(extension_data, effort),
     }
-    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

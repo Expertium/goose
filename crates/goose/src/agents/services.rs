@@ -22,8 +22,9 @@ use crate::agents::session_runtime::{Attachment, SessionRuntime};
 use crate::agents::state_machine::{
     has_unapplied_tool_confirmation_response, pending_tool_confirmations,
     persist_tool_confirmation_decision, run_goose, store_manual_thinking_effort,
-    AgentRawThinkingEffort, AgentThinkingEffort, AgentTurnThinkingEffort, AutoEffortOperation,
-    Emitter, GooseEffect, Operation, StateMachine, DEFAULT_BLOCK_CAP,
+    store_raw_thinking_effort, AgentRawThinkingEffort, AgentThinkingEffort,
+    AgentTurnThinkingEffort, AutoEffortOperation, Emitter, GooseEffect, Operation, StateMachine,
+    DEFAULT_BLOCK_CAP,
 };
 use crate::agents::state_machine_builder::{build_state_machine, StateMachineConfig};
 use crate::agents::subagent_handler::ForegroundSubagentRunner;
@@ -290,7 +291,7 @@ pub(crate) async fn switch_provider_with(
     session_manager: &SessionManager,
     session_id: &str,
     provider_name: &str,
-    model_config: oi_kit_providers::model::ModelConfig,
+    mut model_config: oi_kit_providers::model::ModelConfig,
     manual_thinking_effort: Option<&str>,
 ) -> Result<()> {
     let mut session = session_manager.get_session(session_id, false).await?;
@@ -304,6 +305,11 @@ pub(crate) async fn switch_provider_with(
             .as_ref()
             .map(|config| config.model_name.as_str())
             != Some(model_config.model_name.as_str());
+    if selection_changed && manual_thinking_effort.is_none() {
+        if let Some(params) = model_config.request_params.as_mut() {
+            params.remove("thinking_effort");
+        }
+    }
     let registry_entry = crate::providers::get_from_registry(provider_name)
         .await
         .ok();
@@ -392,9 +398,6 @@ pub(crate) async fn apply_thinking_effort(
     let session = session_manager.get_session(session_id, false).await?;
     let model_config = crate::agents::provider_manager::model_config_for(&session)?;
     let parsed_effort = effort.parse::<ThinkingEffort>().ok();
-    let effective_effort = parsed_effort
-        .map(|selected| selected.to_string())
-        .unwrap_or_else(|| effort.to_string());
     let previous_effort =
         provider_current_thinking_effort(current_provider.as_ref()).or_else(|| {
             model_config
@@ -405,15 +408,17 @@ pub(crate) async fn apply_thinking_effort(
                 .map(str::to_string)
         });
     let provider_handled = current_provider
-        .set_thinking_effort(session_id, &effective_effort)
+        .set_thinking_effort(session_id, effort)
         .await
         .context("Provider rejected thinking effort update")?;
 
     if provider_handled {
-        let updated_config = model_config.with_merged_request_params(HashMap::from([(
-            "thinking_effort".to_string(),
-            Value::String(effective_effort.clone()),
-        )]));
+        let updated_config = model_config
+            .clone()
+            .with_merged_request_params(HashMap::from([(
+                "thinking_effort".to_string(),
+                Value::String(effort.to_string()),
+            )]));
         let persisted = async {
             session_manager
                 .update(session_id)
@@ -421,25 +426,28 @@ pub(crate) async fn apply_thinking_effort(
                 .apply()
                 .await?;
             session_manager
-                .update_extension_data(session_id, |data| {
-                    store_manual_thinking_effort(data, &effective_effort)
-                })
+                .update_extension_data(session_id, |data| store_raw_thinking_effort(data, effort))
                 .await
         }
         .await;
         if let Err(error) = persisted {
-            if let Some(previous_effort) = previous_effort {
-                if let Err(restore_error) = current_provider
-                    .set_thinking_effort(session_id, &previous_effort)
-                    .await
-                {
-                    warn!(
-                        "Failed to restore previous provider thinking effort after persistence error: {restore_error}"
-                    );
+            let restore_config = session_manager
+                .update(session_id)
+                .model_config(model_config.clone())
+                .apply()
+                .await;
+            let restore_provider: Result<()> = async {
+                if let Some(previous_effort) = &previous_effort {
+                    current_provider
+                        .set_thinking_effort(session_id, previous_effort)
+                        .await?;
                 }
-            } else {
+                Ok(())
+            }
+            .await;
+            if let Err(restore_error) = restore_config.and(restore_provider) {
                 warn!(
-                    "Failed to restore previous provider thinking effort after persistence error: no previous effort was recorded"
+                    "Failed to restore previous thinking effort after persistence error: {restore_error}"
                 );
             }
             return Err(error).context("Failed to persist thinking effort to session");
@@ -447,7 +455,7 @@ pub(crate) async fn apply_thinking_effort(
         return Ok(());
     }
 
-    let effort = parsed_effort.ok_or_else(|| {
+    let selected_effort = parsed_effort.ok_or_else(|| {
         anyhow::Error::new(ProviderError::InvalidValue(format!(
             "Invalid thinking effort: {effort}"
         )))
@@ -458,8 +466,8 @@ pub(crate) async fn apply_thinking_effort(
         session_manager,
         session_id,
         &provider_name,
-        model_config.with_thinking_effort(effort),
-        Some(&effective_effort),
+        model_config.with_thinking_effort(selected_effort),
+        Some(effort),
     )
     .await
 }
@@ -2717,7 +2725,7 @@ mod tests {
             .unwrap();
 
         services
-            .update_thinking_effort(&session_id, "default")
+            .update_thinking_effort(&session_id, "xhigh")
             .await
             .unwrap();
 
@@ -2730,16 +2738,16 @@ mod tests {
         assert_eq!(
             AgentRawThinkingEffort::from_extension_data(&updated.extension_data),
             Some(AgentRawThinkingEffort {
-                value: "default".to_string(),
+                value: "xhigh".to_string(),
             })
         );
 
-        assert_eq!(provider.effort_calls(), ["default"]);
+        assert_eq!(provider.effort_calls(), ["xhigh"]);
         assert_eq!(
             persisted_thinking_effort(&services, &session_id)
                 .await
                 .as_deref(),
-            Some("default")
+            Some("xhigh")
         );
     }
 
@@ -2747,24 +2755,17 @@ mod tests {
     async fn switching_model_clears_manual_thinking_effort_markers() {
         let (services, session_id, provider, _data_dir) =
             effort_test_agent(EffortOutcome::Applied).await;
-        services
-            .update_thinking_effort(&session_id, "max")
-            .await
-            .unwrap();
-        services
-            .switch_provider(
-                &session_id,
-                provider.get_name(),
-                oi_kit_providers::model::ModelConfig::new("other-model"),
-            )
-            .await
-            .unwrap();
-
-        let updated = services
-            .session_manager
-            .get_session(&session_id, false)
-            .await
-            .unwrap();
+        let update = services.update_thinking_effort(&session_id, "max");
+        update.await.unwrap();
+        let mut new_config = oi_kit_providers::model::ModelConfig::new("other-model");
+        new_config.request_params = Some(HashMap::from([(
+            "thinking_effort".to_string(),
+            Value::String("high".to_string()),
+        )]));
+        let switch = services.switch_provider(&session_id, provider.get_name(), new_config);
+        switch.await.unwrap();
+        let sm = &services.session_manager;
+        let updated = sm.get_session(&session_id, false).await.unwrap();
         assert!(AgentThinkingEffort::from_extension_data(&updated.extension_data).is_none());
         assert!(AgentRawThinkingEffort::from_extension_data(&updated.extension_data).is_none());
         assert!(persisted_thinking_effort(&services, &session_id)
