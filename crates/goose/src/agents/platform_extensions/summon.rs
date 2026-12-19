@@ -831,33 +831,7 @@ impl SummonClient {
             .provider_for(&session)
             .await
             .map_err(|e| e.to_string())?;
-        let support = provider.thinking_effort_support();
-        let offered = match &support {
-            ThinkingEffortSupport::Options(capability) => capability
-                .values
-                .iter()
-                .any(|option| option.value == effort),
-            ThinkingEffortSupport::Unsupported => false,
-            ThinkingEffortSupport::Unspecified => {
-                let model_config = crate::agents::provider_manager::model_config_for(&session)
-                    .map_err(|e| e.to_string())?;
-                let parsed: ThinkingEffort = effort.parse()?;
-                model_config
-                    .thinking_effort_levels(provider.get_name())
-                    .is_some_and(|levels| levels.contains(&parsed))
-                    || crate::agents::services::available_auto_efforts(
-                        provider.get_name(),
-                        &model_config,
-                        support,
-                    )
-                    .contains(&parsed)
-            }
-        };
-        if !offered {
-            return Err(format!(
-                "Thinking effort '{effort}' is not supported by this provider"
-            ));
-        }
+        validate_requested_effort_support(&provider.thinking_effort_support(), &effort)?;
         crate::agents::services::update_session_thinking_effort(
             &self.context.providers,
             &self.context.session_manager,
@@ -1739,6 +1713,34 @@ impl PlatformExtension for SummonClient {
         let sources = self.get_sources(session_id, working_dir).await;
         let instructions = build_subagent_instructions(&sources);
         (!instructions.is_empty()).then_some(instructions)
+    }
+}
+
+fn validate_requested_effort_support(
+    support: &ThinkingEffortSupport,
+    effort: &str,
+) -> Result<(), String> {
+    match support {
+        ThinkingEffortSupport::Options(capability) => {
+            if capability
+                .values
+                .iter()
+                .any(|option| option.value == effort)
+            {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Thinking effort '{effort}' is not supported by this provider"
+                ))
+            }
+        }
+        ThinkingEffortSupport::Unsupported => Err(format!(
+            "Thinking effort '{effort}' is not supported by this provider"
+        )),
+        ThinkingEffortSupport::Unspecified => effort
+            .parse::<ThinkingEffort>()
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
     }
 }
 
@@ -2780,6 +2782,18 @@ You review code."#;
             .await
             .unwrap_err();
         assert!(err.contains("must be low, medium, high, or max"), "{err}");
+    }
+
+    #[test]
+    fn test_set_thinking_effort_validation_accepts_unspecified_provider() {
+        assert!(
+            validate_requested_effort_support(&ThinkingEffortSupport::Unspecified, "medium")
+                .is_ok()
+        );
+        assert!(
+            validate_requested_effort_support(&ThinkingEffortSupport::Unsupported, "medium")
+                .is_err()
+        );
     }
 
     #[tokio::test]
