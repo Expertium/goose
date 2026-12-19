@@ -305,7 +305,11 @@ pub(crate) async fn switch_provider_with(
             .as_ref()
             .map(|config| config.model_name.as_str())
             != Some(model_config.model_name.as_str());
-    if selection_changed && manual_thinking_effort.is_none() {
+    let had_recorded_effort = previous_model_config
+        .as_ref()
+        .and_then(|config| config.request_params.as_ref())
+        .is_some_and(|params| params.contains_key("thinking_effort"));
+    if selection_changed && manual_thinking_effort.is_none() && had_recorded_effort {
         if let Some(params) = model_config.request_params.as_mut() {
             params.remove("thinking_effort");
         }
@@ -2757,11 +2761,8 @@ mod tests {
             effort_test_agent(EffortOutcome::Applied).await;
         let update = services.update_thinking_effort(&session_id, "max");
         update.await.unwrap();
-        let mut new_config = oi_kit_providers::model::ModelConfig::new("other-model");
-        new_config.request_params = Some(HashMap::from([(
-            "thinking_effort".to_string(),
-            Value::String("high".to_string()),
-        )]));
+        let new_config = oi_kit_providers::model::ModelConfig::new("other-model")
+            .with_merged_request_params([("thinking_effort".into(), Value::from("max"))].into());
         let switch = services.switch_provider(&session_id, provider.get_name(), new_config);
         switch.await.unwrap();
         let sm = &services.session_manager;
