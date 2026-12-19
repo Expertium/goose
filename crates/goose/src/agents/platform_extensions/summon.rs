@@ -1082,7 +1082,7 @@ impl SummonClient {
             .ok_or_else(|| "Session has no model configuration".to_string())?;
         validate_turn_thinking_effort(
             effort,
-            &provider.get_name(),
+            provider.get_name(),
             &model_config,
             &provider.thinking_effort_support(),
         )?;
