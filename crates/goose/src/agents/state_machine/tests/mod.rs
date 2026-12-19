@@ -459,7 +459,6 @@ async fn auto_effort_is_scoped_to_each_turn_and_reused_across_inferences() -> Re
         pipeline.recorded_efforts().last(),
         Some(&Some(ThinkingEffort::Medium))
     );
-
     Ok(())
 }
 

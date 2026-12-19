@@ -43,7 +43,6 @@ fn initial_effort_selection(requested_model: &str, model_config: &ModelConfig) -
     }
     model_config.request_param::<String>("thinking_effort")
 }
-
 impl AcpConnection {
     pub(super) async fn handle_new_session(
         &self,

@@ -879,8 +879,7 @@ impl SessionManager {
         };
         update_model_config(&mut model_config);
         let mut data: ExtensionData = extension_json
-            .map(|json| serde_json::from_str(&json))
-            .transpose()?
+            .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
         update_extension(&mut data);
         sqlx::query(AssertSqlSafe(
@@ -3327,21 +3326,24 @@ mod tests {
         let manager = SessionManager::new(temp_dir.path().to_path_buf());
         let id = create_session_for_list(&manager, "/tmp/corrupt-config", false).await;
         let pool = manager.storage.pool().await.unwrap();
-        let corrupt =
-            sqlx::query("UPDATE sessions SET model_config_json = 'not-json' WHERE id = ?");
+        let sql = "UPDATE sessions SET model_config_json='x', extension_data='x' WHERE id=?";
+        let corrupt = sqlx::query(sql);
         corrupt.bind(&id).execute(pool).await.unwrap();
         let fallback = ModelConfig::new("fallback-model");
         let update =
             manager.update_thinking_effort_and_extension_data(&id, "high", &fallback, |_| {});
         update.await.unwrap();
-        let query = sqlx::query_scalar("SELECT model_config_json FROM sessions WHERE id = ?");
-        let json: String = query.bind(&id).fetch_one(pool).await.unwrap();
-        let config: ModelConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(config.model_name, "fallback-model");
-        assert_eq!(
-            config.thinking_effort(),
-            Some(oi_kit_providers::thinking::ThinkingEffort::High)
+        let query = sqlx::query_as::<_, (String, String)>(
+            "SELECT model_config_json, extension_data FROM sessions WHERE id = ?",
         );
+        let (model_json, extension_json): (String, String) =
+            query.bind(&id).fetch_one(pool).await.unwrap();
+        let config: ModelConfig = serde_json::from_str(&model_json).unwrap();
+        let data: ExtensionData = serde_json::from_str(&extension_json).unwrap();
+        assert_eq!(config.model_name, "fallback-model");
+        let expected = Some(oi_kit_providers::thinking::ThinkingEffort::High);
+        assert_eq!(config.thinking_effort(), expected);
+        assert!(serde_json::to_string(&data).is_ok());
     }
     #[test]
     fn azure_session_model_config_preserves_suffixed_deployment_id() {
