@@ -2469,9 +2469,7 @@ impl AcpConnection {
         let previous_requested_model = crate::agents::state_machine::requested_model(&session);
         let selection_changed = previous_requested_model
             .as_deref()
-            .map_or(true, |previous| {
-                model_selection_changed(false, model_id, previous)
-            });
+            .is_none_or(|previous| model_selection_changed(false, model_id, previous));
         let model_config =
             crate::model_config::model_config_from_user_config_with_session_settings(
                 &provider_name,
