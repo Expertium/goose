@@ -1404,7 +1404,7 @@ impl StateMachineServices {
         provider_name: &str,
         model_config: oi_kit_providers::model::ModelConfig,
     ) -> Result<()> {
-        self.switch_provider_with_effort(session_id, provider_name, model_config, None)
+        self.switch_provider_with_effort(session_id, provider_name, model_config, None, None)
             .await
     }
 
@@ -1414,6 +1414,7 @@ impl StateMachineServices {
         provider_name: &str,
         model_config: oi_kit_providers::model::ModelConfig,
         selected_effort: Option<&str>,
+        requested_model: Option<&str>,
     ) -> Result<()> {
         switch_provider_with_effort_for(
             &self.providers,
@@ -1422,6 +1423,7 @@ impl StateMachineServices {
             provider_name,
             model_config,
             selected_effort,
+            requested_model,
         )
         .await
     }
@@ -1541,17 +1543,17 @@ pub(crate) async fn switch_provider_with_effort_for(
     provider_name: &str,
     model_config: oi_kit_providers::model::ModelConfig,
     selected_effort: Option<&str>,
+    requested_model: Option<&str>,
 ) -> Result<()> {
     let mut session = session_manager.get_session(session_id, false).await?;
+    let previous_model = crate::agents::state_machine::requested_model(&session)
+        .or_else(|| session.model_config.as_ref().map(|c| c.model_name.clone()))
+        .unwrap_or_default();
+    let requested_model_name = requested_model
+        .map(str::to_string)
+        .unwrap_or_else(|| model_config.model_name.clone());
     let selection_changed = session.provider_name.as_deref() != Some(provider_name)
-        || session.model_config.as_ref().map(|c| c.model_name.as_str())
-            != Some(model_config.model_name.as_str());
-    let mut extension_data = session.extension_data.clone();
-    if let Some(effort) = selected_effort {
-        crate::agents::state_machine::store_effort_selection(&mut extension_data, effort)?;
-    } else if selection_changed {
-        crate::agents::state_machine::clear_effort_selection(&mut extension_data);
-    }
+        || previous_model != requested_model_name;
     let registry_entry = crate::providers::get_from_registry(provider_name)
         .await
         .ok();
@@ -1595,10 +1597,23 @@ pub(crate) async fn switch_provider_with_effort_for(
         .update(session_id)
         .provider_name(provider_name)
         .model_config(model_config)
-        .extension_data(extension_data)
         .apply()
         .await
-        .context("Failed to persist provider config to session")
+        .context("Failed to persist provider config to session")?;
+
+    if let Some(effort) = selected_effort {
+        crate::agents::state_machine::persist_effort_selection(session_manager, session_id, effort)
+            .await?;
+    } else if selection_changed {
+        crate::agents::state_machine::clear_persisted_effort_selection(session_manager, session_id)
+            .await?;
+    }
+    crate::agents::state_machine::persist_requested_model(
+        session_manager,
+        session_id,
+        &requested_model_name,
+    )
+    .await
 }
 
 pub(crate) async fn update_session_thinking_effort(
@@ -1623,8 +1638,6 @@ pub(crate) async fn update_session_thinking_effort(
             .model_config
             .as_ref()
             .and_then(|config| config.request_param::<String>("thinking_effort"));
-        let mut extension_data = session.extension_data;
-        crate::agents::state_machine::store_effort_selection(&mut extension_data, effort)?;
         let model_config = model_config.with_merged_request_params(HashMap::from([(
             "thinking_effort".to_string(),
             Value::String(effort.to_string()),
@@ -1633,9 +1646,19 @@ pub(crate) async fn update_session_thinking_effort(
             .clone()
             .update(session_id)
             .model_config(model_config)
-            .extension_data(extension_data)
             .apply()
             .await;
+        let persisted = match persisted {
+            Ok(()) => {
+                crate::agents::state_machine::persist_effort_selection(
+                    session_manager,
+                    session_id,
+                    effort,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         if let Err(error) = persisted {
             if let Some(previous) = previous_effort {
                 let _ = current_provider
@@ -1660,6 +1683,7 @@ pub(crate) async fn update_session_thinking_effort(
         &provider_name,
         model_config.with_thinking_effort(parsed),
         Some(effort),
+        None,
     )
     .await
 }
@@ -2755,6 +2779,7 @@ mod tests {
                 name,
                 oi_kit_providers::model::ModelConfig::new("mock-model"),
                 Some("medium"),
+                Some("mock-model"),
             )
             .await
             .unwrap();
@@ -2762,6 +2787,115 @@ mod tests {
             selected_effort(&services, &session_id).await.as_deref(),
             Some("medium")
         );
+    }
+
+    async fn stored_requested_model(
+        services: &Arc<StateMachineServices>,
+        session_id: &str,
+    ) -> Option<String> {
+        let session = services
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .unwrap();
+        crate::agents::state_machine::requested_model(&session)
+    }
+
+    #[tokio::test]
+    async fn switching_from_suffixed_model_to_base_model_clears_selection() {
+        let (services, session_id, provider, _data_dir) =
+            effort_test_agent(EffortOutcome::Unhandled).await;
+        let name = provider.get_name();
+        services
+            .switch_provider_with_effort(
+                &session_id,
+                name,
+                oi_kit_providers::model::ModelConfig::new("mock-model"),
+                Some("high"),
+                Some("mock-model-high"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            selected_effort(&services, &session_id).await.as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            stored_requested_model(&services, &session_id)
+                .await
+                .as_deref(),
+            Some("mock-model-high")
+        );
+
+        services
+            .switch_provider_with_effort(
+                &session_id,
+                name,
+                oi_kit_providers::model::ModelConfig::new("mock-model"),
+                None,
+                Some("mock-model"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(selected_effort(&services, &session_id).await, None);
+        assert_eq!(
+            stored_requested_model(&services, &session_id)
+                .await
+                .as_deref(),
+            Some("mock-model")
+        );
+    }
+
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    struct UnrelatedState {
+        value: String,
+    }
+
+    impl crate::session::extension_data::ExtensionState for UnrelatedState {
+        const EXTENSION_NAME: &'static str = "unrelated_test_state";
+        const VERSION: &'static str = "v1";
+    }
+
+    #[tokio::test]
+    async fn effort_persistence_leaves_other_extension_state_untouched() {
+        let (services, session_id, _provider, _data_dir) =
+            effort_test_agent(EffortOutcome::Applied).await;
+        services
+            .session_manager
+            .set_extension_state(
+                &session_id,
+                &UnrelatedState {
+                    value: "keep".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+        services
+            .update_thinking_effort(&session_id, "medium")
+            .await
+            .unwrap();
+        services
+            .switch_provider(
+                &session_id,
+                "test-effort",
+                oi_kit_providers::model::ModelConfig::new("other-model"),
+            )
+            .await
+            .unwrap();
+
+        let session = services
+            .session_manager
+            .get_session(&session_id, false)
+            .await
+            .unwrap();
+        let unrelated =
+            <UnrelatedState as crate::session::extension_data::ExtensionState>::from_extension_data(
+                &session.extension_data,
+            )
+            .expect("unrelated extension state must survive effort updates");
+        assert_eq!(unrelated.value, "keep");
+        assert_eq!(selected_effort(&services, &session_id).await, None);
     }
 
     const ALWAYS_BLOCK_SCRIPT: &str = r#"#!/bin/sh

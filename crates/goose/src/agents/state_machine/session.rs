@@ -37,12 +37,16 @@ impl MachineSession for Session {
     fn thinking_effort(&self) -> Option<oi_kit_providers::thinking::ThinkingEffort> {
         let selected = super::effort::effort_selection(self);
         let classifier = self.conversation.as_ref().and_then(current_turn_effort);
-        let default = self
+        let model_effort = self
             .model_config
             .as_ref()
-            .and_then(|config| config.thinking_effort())
-            .or_else(|| Config::global().get_goose_thinking_effort());
-        super::effort::resolve_effort(selected.as_deref(), classifier, default)
+            .and_then(|config| config.request_param::<String>("thinking_effort"));
+        super::effort::resolve_effort(
+            selected.as_deref(),
+            classifier,
+            model_effort.as_deref(),
+            Config::global().get_goose_thinking_effort(),
+        )
     }
     fn reported_context_tokens(&self) -> Option<i64> {
         self.usage.total_tokens

@@ -2460,7 +2460,15 @@ impl AcpConnection {
             .model_config_for_session(session_id)
             .await
             .internal_err_ctx("Failed to resolve model config")?;
-        let selection_changed = model_id != current_model_config.model_name;
+        let session = self
+            .services
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .internal_err_ctx("Failed to read session")?;
+        let previous_requested_model = crate::agents::state_machine::requested_model(&session)
+            .unwrap_or_else(|| current_model_config.model_name.clone());
+        let selection_changed = model_selection_changed(false, model_id, &previous_requested_model);
         let model_config =
             crate::model_config::model_config_from_user_config_with_session_settings(
                 &provider_name,
@@ -2480,6 +2488,7 @@ impl AcpConnection {
                 &provider_name,
                 model_config,
                 selected_effort.as_deref(),
+                Some(model_id),
             )
             .await
             .internal_err_ctx("Failed to switch provider")?;
@@ -2609,13 +2618,6 @@ impl AcpConnection {
             provider_name.to_string()
         };
         let is_changing_provider = resolved_provider_name != current_provider_name;
-        let selection_changed =
-            is_changing_provider || model_name.is_some_and(|name| name != current_model.as_str());
-        let mut selected_effort = request_params
-            .as_ref()
-            .and_then(|params| params.get("thinking_effort"))
-            .and_then(|value| value.as_str())
-            .map(str::to_string);
         let default_model = if let Some(model_name) = model_name {
             model_name.to_string()
         } else if use_default_provider {
@@ -2629,9 +2631,24 @@ impl AcpConnection {
                 .map(|entry| entry.metadata().default_model.clone())
                 .unwrap_or(ACP_CURRENT_MODEL.to_string())
         } else {
-            current_model
+            current_model.clone()
         };
         let model = model_name.unwrap_or(&default_model);
+        let session = self
+            .services
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .internal_err_ctx("Failed to read session")?;
+        let previous_requested_model = crate::agents::state_machine::requested_model(&session)
+            .unwrap_or_else(|| current_model.clone());
+        let selection_changed =
+            model_selection_changed(is_changing_provider, model, &previous_requested_model);
+        let mut selected_effort = request_params
+            .as_ref()
+            .and_then(|params| params.get("thinking_effort"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
         let model_config =
             crate::model_config::model_config_from_user_config_with_session_settings(
                 &resolved_provider_name,
@@ -2653,6 +2670,7 @@ impl AcpConnection {
                 &resolved_provider_name,
                 model_config,
                 selected_effort.as_deref(),
+                Some(model),
             )
             .await
             .internal_err_ctx("Failed to switch provider")?;
@@ -2765,6 +2783,14 @@ pub async fn run(builtins: Vec<String>, enable_scheduler: bool) -> Result<()> {
     );
     let connection = server.create_connection().await?;
     serve(connection, incoming, outgoing).await
+}
+
+fn model_selection_changed(
+    provider_changed: bool,
+    requested_model: &str,
+    previous_requested_model: &str,
+) -> bool {
+    provider_changed || requested_model != previous_requested_model
 }
 
 #[cfg(test)]
@@ -3824,6 +3850,25 @@ print(\"hello, world\")
         assert!(goose_client_capabilities
             .and_then(|goose| goose.tool_call_label_enrichment)
             .unwrap_or(false));
+    }
+
+    #[test]
+    fn changing_provider_counts_as_a_model_selection_change_for_the_same_model() {
+        assert!(model_selection_changed(
+            true,
+            "shared-model",
+            "shared-model"
+        ));
+    }
+
+    #[test]
+    fn switching_from_a_suffixed_model_to_its_base_counts_as_a_selection_change() {
+        assert!(model_selection_changed(false, "o3-mini", "o3-mini-high"));
+    }
+
+    #[test]
+    fn keeping_provider_and_requested_model_preserves_the_selection() {
+        assert!(!model_selection_changed(false, "o3-mini", "o3-mini"));
     }
 
     #[test]

@@ -39,8 +39,11 @@ mod tests;
 pub use effects::GooseEffect;
 #[cfg(test)]
 pub(crate) use effort::effort_selection;
+#[cfg(test)]
+pub(crate) use effort::store_selection as store_effort_selection;
 pub(crate) use effort::{
-    clear_selection as clear_effort_selection, store_selection as store_effort_selection,
+    clear_persisted_effort_selection, persist_effort_selection, persist_requested_model,
+    requested_model,
 };
 pub use oi_kit_agent::command::Command;
 pub(super) use oi_kit_agent::final_output::FinalOutputOperation;
