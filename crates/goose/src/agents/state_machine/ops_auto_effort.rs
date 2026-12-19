@@ -45,6 +45,12 @@ pub(super) fn manual_thinking_effort(session: &Session) -> Option<ThinkingEffort
 pub(crate) fn has_manual_thinking_effort(session: &Session) -> bool {
     manual_thinking_effort(session).is_some()
         || AgentRawThinkingEffort::from_extension_data(&session.extension_data).is_some()
+        || session
+            .model_config
+            .as_ref()
+            .and_then(|config| config.request_params.as_ref())
+            .and_then(|params| params.get("thinking_effort"))
+            .is_some()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -466,31 +472,41 @@ mod tests {
         assert_eq!(session.thinking_effort(), Some(ThinkingEffort::Max));
     }
 
-    #[tokio::test]
-    async fn raw_thinking_effort_marker_skips_auto_classification() {
+    async fn manual_effort_session(
+        marker: Option<&str>,
+        configured: Option<&str>,
+    ) -> (tempfile::TempDir, Session) {
         let mut model_config = ModelConfig::new("model");
-        model_config.request_params = Some(HashMap::from([(
-            "thinking_effort".to_string(),
-            serde_json::json!("xhigh"),
-        )]));
-        let (_dir, session) = auto_session(
+        if let Some(effort) = configured {
+            model_config.request_params = Some(HashMap::from([(
+                "thinking_effort".to_string(),
+                serde_json::json!(effort),
+            )]));
+        }
+        auto_session(
             |data| {
-                AgentRawThinkingEffort {
-                    value: "xhigh".to_string(),
+                if let Some(value) = marker {
+                    AgentRawThinkingEffort {
+                        value: value.to_string(),
+                    }
+                    .to_extension_data(data)
+                    .unwrap();
                 }
-                .to_extension_data(data)
-                .unwrap()
             },
             Some(model_config),
             Message::user().with_text("hard problem"),
         )
-        .await;
+        .await
+    }
+
+    #[tokio::test]
+    async fn raw_thinking_effort_marker_skips_auto_classification() {
+        let (_dir, session) = manual_effort_session(Some("xhigh"), Some("xhigh")).await;
         let (result, calls) = run_auto_effort(&session).await;
         assert!(matches!(result, OperationResult::NotApplicable));
         assert_eq!(calls, 0);
         assert_eq!(session.thinking_effort(), Some(ThinkingEffort::Max));
     }
-
     #[derive(Default)]
     struct CountingDecisionProvider {
         calls: AtomicUsize,
@@ -521,21 +537,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_selected_effort_skips_auto_classification() {
-        let (_dir, session) = auto_session(
-            |data| {
-                AgentThinkingEffort {
-                    effort: ThinkingEffort::Max,
-                }
-                .to_extension_data(data)
-                .unwrap()
-            },
-            None,
-            Message::user().with_text("hard problem"),
-        )
-        .await;
+    async fn configured_thinking_effort_skips_auto_classification() {
+        let (_dir, session) = manual_effort_session(None, Some("max")).await;
         let (result, calls) = run_auto_effort(&session).await;
         assert!(matches!(result, OperationResult::NotApplicable));
         assert_eq!(calls, 0);
+        assert_eq!(session.thinking_effort(), Some(ThinkingEffort::Max));
     }
 }

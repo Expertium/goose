@@ -66,26 +66,28 @@ const DEFAULT_RESUME_INSTRUCTIONS: &str = "Continue the task from where you left
 
 fn validate_turn_thinking_effort(
     effort: ThinkingEffort,
+    provider_name: &str,
+    model_config: &oi_kit_providers::model::ModelConfig,
     support: &ThinkingEffortSupport,
 ) -> Result<(), String> {
-    match support {
-        ThinkingEffortSupport::Unspecified => Ok(()),
-        ThinkingEffortSupport::Unsupported => {
-            Err("The current provider does not support thinking effort".to_string())
-        }
-        ThinkingEffortSupport::Options(capability) => {
-            let offered = capability.values.iter().any(|option| {
-                option.value.eq_ignore_ascii_case(&effort.to_string())
-                    || (effort == ThinkingEffort::Max && option.value.eq_ignore_ascii_case("xhigh"))
-            });
-            offered.then_some(()).ok_or_else(|| {
-                format!(
-                    "Thinking effort '{}' is not supported by the current provider",
-                    effort
-                )
-            })
-        }
-    }
+    let offered = match support {
+        ThinkingEffortSupport::Options(capability) => capability.values.iter().any(|option| {
+            option.value == effort.to_string()
+                || (effort == ThinkingEffort::Max && option.value.eq_ignore_ascii_case("xhigh"))
+        }),
+        _ => crate::agents::services::available_auto_efforts(
+            provider_name,
+            model_config,
+            support.clone(),
+        )
+        .contains(&effort),
+    };
+    offered.then_some(()).ok_or_else(|| {
+        format!(
+            "Thinking effort '{}' is not supported by the current provider",
+            effort
+        )
+    })
 }
 
 fn parse_thinking_effort(value: &str) -> Result<ThinkingEffort, String> {
@@ -1063,21 +1065,27 @@ impl SummonClient {
             .get_session(session_id, true)
             .await
             .map_err(|e| format!("Failed to load session: {}", e))?;
-        let legacy_effort = session
-            .model_config
-            .as_ref()
-            .and_then(|config| config.request_params.as_ref())
-            .and_then(|params| params.get("thinking_effort"))
-            .is_some();
-        if has_manual_thinking_effort(&session) || legacy_effort {
+        if has_manual_thinking_effort(&session) {
             return Err(
                 "A user-selected thinking effort is active; the agent cannot override it"
                     .to_string(),
             );
         }
-        if let Ok(provider) = self.context.provider_for_session(session_id).await {
-            validate_turn_thinking_effort(effort, &provider.thinking_effort_support())?;
-        }
+        let provider = self
+            .context
+            .provider_for_session(session_id)
+            .await
+            .map_err(|error| format!("Failed to resolve provider for thinking effort: {error}"))?;
+        let model_config = session
+            .model_config
+            .clone()
+            .ok_or_else(|| "Session has no model configuration".to_string())?;
+        validate_turn_thinking_effort(
+            effort,
+            &provider.get_name(),
+            &model_config,
+            &provider.thinking_effort_support(),
+        )?;
         let kickoff_message_id = session
             .conversation
             .as_ref()
@@ -2002,6 +2010,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn set_thinking_effort_updates_session_and_current_turn() {
+        let _env = env_lock::lock_env([("OPENAI_API_KEY", Some("test-key"))]);
         let temp_dir = TempDir::new().unwrap();
         let manager = Arc::new(crate::session::SessionManager::new(
             temp_dir.path().to_path_buf(),
@@ -2017,8 +2026,8 @@ mod tests {
             .unwrap();
         manager
             .update(&session.id)
-            .provider_name("test-effort")
-            .model_config(oi_kit_providers::model::ModelConfig::new("mock-model"))
+            .provider_name("openai")
+            .model_config(oi_kit_providers::model::ModelConfig::new("o3"))
             .apply()
             .await
             .unwrap();
@@ -2034,7 +2043,6 @@ mod tests {
 
         let context = create_test_context_with_session_manager(manager.clone());
         let client = SummonClient::new(context).unwrap();
-
         let args = |effort: &str| {
             Some(
                 serde_json::json!({"effort": effort})
@@ -2044,33 +2052,19 @@ mod tests {
             )
         };
         let result = client
-            .handle_set_thinking_effort(&session.id, args("max"))
+            .handle_set_thinking_effort(&session.id, args("high"))
             .await
             .unwrap();
-        let text = result
-            .content
-            .into_iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text(text) => Some(text.text),
-                _ => None,
-            })
-            .collect::<String>();
-        assert!(text.contains("max"), "unexpected tool result: {text}");
-
-        let updated = manager.get_session(&session.id, true).await.unwrap();
-        assert!(updated
-            .model_config
-            .as_ref()
-            .unwrap()
-            .thinking_effort()
-            .is_none());
-        assert_eq!(
-            AgentTurnThinkingEffort::from_extension_data(&updated.extension_data),
-            Some(AgentTurnThinkingEffort {
-                effort: oi_kit_providers::thinking::ThinkingEffort::Max,
-                kickoff_message_id: "kickoff-1".to_string(),
-            })
+        assert!(
+            format!("{:?}", result.content).contains("high"),
+            "unexpected tool result: {result:?}"
         );
+        let updated = manager.get_session(&session.id, true).await.unwrap();
+        let config = updated.model_config.as_ref().unwrap();
+        assert!(config.thinking_effort().is_none());
+        let marker = AgentTurnThinkingEffort::from_extension_data(&updated.extension_data).unwrap();
+        assert_eq!(marker.effort, ThinkingEffort::High);
+        assert_eq!(marker.kickoff_message_id, "kickoff-1");
         assert!(AgentThinkingEffort::from_extension_data(&updated.extension_data).is_none());
 
         manager
@@ -2082,26 +2076,6 @@ mod tests {
             .unwrap();
         let next_turn = manager.get_session(&session.id, true).await.unwrap();
         assert!(crate::agents::state_machine::turn_thinking_effort(&next_turn).is_none());
-
-        manager
-            .update(&session.id)
-            .model_config(
-                oi_kit_providers::model::ModelConfig::new("mock-model").with_merged_request_params(
-                    std::collections::HashMap::from([(
-                        "thinking_effort".to_string(),
-                        serde_json::json!("default"),
-                    )]),
-                ),
-            )
-            .apply()
-            .await
-            .unwrap();
-        let legacy_error = client
-            .handle_set_thinking_effort(&session.id, args("low"))
-            .await
-            .unwrap_err();
-        assert!(legacy_error.contains("user-selected thinking effort"));
-
         let error = client
             .handle_set_thinking_effort(&session.id, args("extreme"))
             .await
@@ -3448,21 +3422,29 @@ You review code."#;
 
     #[test]
     fn validate_turn_thinking_effort_checks_capability_values() {
-        assert!(validate_turn_thinking_effort(
-            ThinkingEffort::Max,
-            &ThinkingEffortSupport::Unsupported
+        use oi_kit_providers::thinking::{
+            ThinkingEffortCapability as Capability, ThinkingEffortOption as Option,
+            ThinkingEffortSupport as Support,
+        };
+        let config = oi_kit_providers::model::ModelConfig::new("model");
+        let high = Support::Options(Capability {
+            option_id: "effort".into(),
+            values: vec![Option {
+                value: "high".into(),
+                label: "High".into(),
+            }],
+            current: Some("high".into()),
+        });
+        let check = validate_turn_thinking_effort;
+        assert!(check(ThinkingEffort::Max, "mock", &config, &Support::Unsupported).is_err());
+        assert!(check(
+            ThinkingEffort::High,
+            "ollama",
+            &config,
+            &Support::Unspecified
         )
         .is_err());
-        let capability =
-            ThinkingEffortSupport::Options(oi_kit_providers::thinking::ThinkingEffortCapability {
-                option_id: "effort".to_string(),
-                values: vec![oi_kit_providers::thinking::ThinkingEffortOption {
-                    value: "high".to_string(),
-                    label: "High".to_string(),
-                }],
-                current: Some("high".to_string()),
-            });
-        assert!(validate_turn_thinking_effort(ThinkingEffort::High, &capability).is_ok());
-        assert!(validate_turn_thinking_effort(ThinkingEffort::Max, &capability).is_err());
+        assert!(check(ThinkingEffort::High, "mock", &config, &high).is_ok());
+        assert!(check(ThinkingEffort::Max, "mock", &config, &high).is_err());
     }
 }

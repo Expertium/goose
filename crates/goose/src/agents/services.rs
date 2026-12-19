@@ -67,7 +67,7 @@ const AUTO_EFFORTS: [ThinkingEffort; 5] = [
     ThinkingEffort::Max,
 ];
 
-pub(super) fn available_auto_efforts(
+pub(crate) fn available_auto_efforts(
     provider_name: &str,
     model_config: &oi_kit_providers::model::ModelConfig,
     support: ThinkingEffortSupport,
@@ -381,12 +381,14 @@ pub(crate) async fn switch_provider_with(
     if let Err(error) = update_result {
         let restore_session = async {
             let mut restore = session_manager.update(session_id);
-            if let Some(name) = &previous_provider_name {
-                restore = restore.provider_name(name);
-            }
-            if let Some(config) = &previous_model_config {
-                restore = restore.model_config(config.clone());
-            }
+            restore = match &previous_provider_name {
+                Some(name) => restore.provider_name(name),
+                None => restore.clear_provider_name(),
+            };
+            restore = match &previous_model_config {
+                Some(config) => restore.model_config(config.clone()),
+                None => restore.clear_model_config(),
+            };
             restore.apply().await
         }
         .await;
@@ -2796,10 +2798,8 @@ mod tests {
     async fn switching_model_clears_manual_thinking_effort_markers() {
         let (services, session_id, provider, _data_dir) =
             effort_test_agent(EffortOutcome::Applied).await;
-        services
-            .update_thinking_effort(&session_id, "max")
-            .await
-            .unwrap();
+        let updated = services.update_thinking_effort(&session_id, "max");
+        updated.await.unwrap();
         let inherited = oi_kit_providers::model::ModelConfig::new("other-model")
             .with_merged_request_params([("thinking_effort".into(), Value::from("max"))].into());
         services

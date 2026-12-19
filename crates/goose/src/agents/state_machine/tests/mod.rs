@@ -334,8 +334,7 @@ async fn auto_effort_is_scoped_to_each_turn_and_reused_across_inferences() -> Re
     let pipeline = pipeline
         .with_model_config(
             ModelConfig::new(oi_kit_providers::openai::OPEN_AI_DEFAULT_MODEL)
-                .with_canonical_limits("openai")
-                .with_thinking_effort(ThinkingEffort::Low),
+                .with_canonical_limits("openai"),
         )
         .await
         .record_model_configs()
@@ -393,7 +392,7 @@ async fn auto_effort_is_scoped_to_each_turn_and_reused_across_inferences() -> Re
             Some(ThinkingEffort::High),
             Some(ThinkingEffort::High),
             Some(ThinkingEffort::Off),
-            Some(ThinkingEffort::Low),
+            Some(ThinkingEffort::High),
         ]
     );
 
@@ -436,7 +435,7 @@ async fn auto_effort_is_scoped_to_each_turn_and_reused_across_inferences() -> Re
             .model_config
             .as_ref()
             .and_then(|config| config.thinking_effort()),
-        Some(ThinkingEffort::Low)
+        None
     );
 
     Ok(())
