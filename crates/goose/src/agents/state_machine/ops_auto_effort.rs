@@ -344,6 +344,7 @@ mod tests {
     use crate::conversation::message::Message;
     use crate::session::extension_data::{ExtensionData, ExtensionState};
     use crate::session::{Session, SessionManager, SessionType};
+    use oi_kit_agent::machine::MachineSession;
     use oi_kit_providers::model::ModelConfig;
     use oi_kit_providers::thinking::ThinkingEffort;
 
@@ -435,8 +436,6 @@ mod tests {
 
     #[tokio::test]
     async fn agent_selected_effort_overrides_an_auto_decision() {
-        use oi_kit_agent::machine::MachineSession;
-
         let mut kickoff = Message::user().with_text("hard problem").with_id("kickoff");
         kickoff.metadata.set_operation_note(
             OPERATION,
@@ -472,12 +471,12 @@ mod tests {
         let mut model_config = ModelConfig::new("model");
         model_config.request_params = Some(HashMap::from([(
             "thinking_effort".to_string(),
-            serde_json::json!("default"),
+            serde_json::json!("xhigh"),
         )]));
         let (_dir, session) = auto_session(
             |data| {
                 AgentRawThinkingEffort {
-                    value: "default".to_string(),
+                    value: "xhigh".to_string(),
                 }
                 .to_extension_data(data)
                 .unwrap()
@@ -489,6 +488,7 @@ mod tests {
         let (result, calls) = run_auto_effort(&session).await;
         assert!(matches!(result, OperationResult::NotApplicable));
         assert_eq!(calls, 0);
+        assert_eq!(session.thinking_effort(), Some(ThinkingEffort::Max));
     }
 
     #[derive(Default)]

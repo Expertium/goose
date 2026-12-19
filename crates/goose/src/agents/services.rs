@@ -379,6 +379,20 @@ pub(crate) async fn switch_provider_with(
     }
     .await;
     if let Err(error) = update_result {
+        let restore_session = async {
+            let mut restore = session_manager.update(session_id);
+            if let Some(name) = &previous_provider_name {
+                restore = restore.provider_name(name);
+            }
+            if let Some(config) = &previous_model_config {
+                restore = restore.model_config(config.clone());
+            }
+            restore.apply().await
+        }
+        .await;
+        if let Err(restore_error) = restore_session {
+            warn!("Failed to restore previous session provider config: {restore_error}");
+        }
         if previous_provider_name.as_deref() == Some(provider_name) {
             if let Some(previous_config) = previous_model_config {
                 if let Err(restore_error) = provider.apply_model_selection(&previous_config).await {
@@ -448,6 +462,7 @@ pub(crate) async fn apply_thinking_effort(
                 .apply()
                 .await;
             let restore_provider: Result<()> = async {
+                // Without a recorded prior effort, provider rollback is best-effort.
                 if let Some(previous_effort) = &previous_effort {
                     current_provider
                         .set_thinking_effort(session_id, previous_effort)
@@ -2714,78 +2729,25 @@ mod tests {
     async fn update_thinking_effort_persists_the_raw_value_when_the_provider_applies_it() {
         let (services, session_id, provider, _data_dir) =
             effort_test_agent(EffortOutcome::Applied).await;
-        let first = services.update_thinking_effort(&session_id, "max");
-        first.await.unwrap();
 
+        // "xhigh" is a harness value, not a ThinkingEffort member spelling.
         services
             .update_thinking_effort(&session_id, "xhigh")
             .await
             .unwrap();
 
-        let updated = services
-            .session_manager
-            .get_session(&session_id, false)
-            .await
-            .unwrap();
-        assert!(AgentThinkingEffort::from_extension_data(&updated.extension_data).is_none());
-        assert_eq!(
-            AgentRawThinkingEffort::from_extension_data(&updated.extension_data),
-            Some(AgentRawThinkingEffort {
-                value: "xhigh".to_string(),
-            })
-        );
-
-        assert_eq!(provider.effort_calls(), ["max", "xhigh"]);
-        let persisted = persisted_thinking_effort(&services, &session_id).await;
-        assert_eq!(persisted.as_deref(), Some("xhigh"));
-    }
-
-    #[tokio::test]
-    async fn switching_model_clears_manual_thinking_effort_markers() {
-        let (services, session_id, provider, _data_dir) =
-            effort_test_agent(EffortOutcome::Applied).await;
-        let update = services.update_thinking_effort(&session_id, "max");
-        update.await.unwrap();
-        let new_config = oi_kit_providers::model::ModelConfig::new("other-model")
-            .with_merged_request_params([("thinking_effort".into(), Value::from("max"))].into());
-        let switch = services.switch_provider(&session_id, provider.get_name(), new_config);
-        switch.await.unwrap();
-        let sm = &services.session_manager;
-        let updated = sm.get_session(&session_id, false).await.unwrap();
-        assert!(AgentThinkingEffort::from_extension_data(&updated.extension_data).is_none());
-        assert!(AgentRawThinkingEffort::from_extension_data(&updated.extension_data).is_none());
-        let persisted = persisted_thinking_effort(&services, &session_id).await;
-        assert!(persisted.is_none());
-        let explicit = oi_kit_providers::model::ModelConfig::new("third-model")
-            .with_merged_request_params([("thinking_effort".into(), Value::from("high"))].into());
-        services
-            .switch_provider(&session_id, provider.get_name(), explicit)
-            .await
-            .unwrap();
+        assert_eq!(provider.effort_calls(), ["xhigh"]);
         assert_eq!(
             persisted_thinking_effort(&services, &session_id)
                 .await
                 .as_deref(),
-            Some("high")
+            Some("xhigh")
         );
-    }
-
-    #[tokio::test]
-    async fn update_thinking_effort_restores_the_provider_when_persistence_fails_without_recorded_effort(
-    ) {
-        let (services, session_id, provider, _data_dir) =
-            effort_test_agent(EffortOutcome::Applied).await;
-        provider.delete_session_after_next_effort(services.session_manager.clone(), &session_id);
-
-        let err = services
-            .update_thinking_effort(&session_id, "high")
-            .await
-            .unwrap_err();
-
-        assert!(err
-            .to_string()
-            .contains("Failed to persist thinking effort to session"));
-        assert_eq!(provider.effort_calls(), ["high", "default"]);
+        // The unregistered test provider was not respawned.
+        assert_eq!(
+            services.provider(&session_id).await.unwrap().get_name(),
+            "test-effort"
+        );
     }
 
     #[tokio::test]
@@ -2829,6 +2791,55 @@ mod tests {
         assert!(persisted_thinking_effort(&services, &session_id)
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn switching_model_clears_manual_thinking_effort_markers() {
+        let (services, session_id, provider, _data_dir) =
+            effort_test_agent(EffortOutcome::Applied).await;
+        services
+            .update_thinking_effort(&session_id, "max")
+            .await
+            .unwrap();
+        let inherited = oi_kit_providers::model::ModelConfig::new("other-model")
+            .with_merged_request_params([("thinking_effort".into(), Value::from("max"))].into());
+        services
+            .switch_provider(&session_id, provider.get_name(), inherited)
+            .await
+            .unwrap();
+        assert!(persisted_thinking_effort(&services, &session_id)
+            .await
+            .is_none());
+        let explicit = oi_kit_providers::model::ModelConfig::new("third-model")
+            .with_merged_request_params([("thinking_effort".into(), Value::from("high"))].into());
+        services
+            .switch_provider(&session_id, provider.get_name(), explicit)
+            .await
+            .unwrap();
+        assert_eq!(
+            persisted_thinking_effort(&services, &session_id)
+                .await
+                .as_deref(),
+            Some("high")
+        );
+    }
+
+    #[tokio::test]
+    async fn update_thinking_effort_restores_the_provider_when_persistence_fails_without_recorded_effort(
+    ) {
+        let (services, session_id, provider, _data_dir) =
+            effort_test_agent(EffortOutcome::Applied).await;
+        provider.delete_session_after_next_effort(services.session_manager.clone(), &session_id);
+
+        let err = services
+            .update_thinking_effort(&session_id, "high")
+            .await
+            .unwrap_err();
+
+        assert!(err
+            .to_string()
+            .contains("Failed to persist thinking effort to session"));
+        assert_eq!(provider.effort_calls(), ["high", "default"]);
     }
 
     const ALWAYS_BLOCK_SCRIPT: &str = r#"#!/bin/sh

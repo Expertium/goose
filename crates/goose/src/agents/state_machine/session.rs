@@ -37,7 +37,11 @@ impl MachineSession for Session {
     }
     fn thinking_effort(&self) -> Option<oi_kit_providers::thinking::ThinkingEffort> {
         if has_manual_thinking_effort(self) {
-            return manual_thinking_effort(self);
+            return manual_thinking_effort(self).or_else(|| {
+                self.model_config
+                    .as_ref()
+                    .and_then(|config| config.thinking_effort())
+            });
         }
         turn_thinking_effort(self)
             .or_else(|| self.conversation.as_ref().and_then(current_turn_effort))
