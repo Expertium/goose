@@ -152,7 +152,8 @@ pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>
             PlatformExtensionDef {
                 name: summon::EXTENSION_NAME,
                 display_name: "Summon",
-                description: "Load knowledge and delegate tasks to subagents",
+                description:
+                    "Load knowledge, adjust thinking effort, and delegate tasks to subagents",
                 default_enabled: true,
                 unprefixed_tools: true,
                 hidden: false,
