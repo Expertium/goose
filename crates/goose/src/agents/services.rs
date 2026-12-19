@@ -20,11 +20,10 @@ use crate::agents::platform_extensions::{PlatformExtensionContext, PlatformExten
 use crate::agents::provider_manager::{provider_name_for, ProviderManager};
 use crate::agents::session_runtime::{Attachment, SessionRuntime};
 use crate::agents::state_machine::{
-    has_unapplied_tool_confirmation_response, pending_tool_confirmations,
-    persist_tool_confirmation_decision, run_goose, store_manual_thinking_effort,
-    store_raw_thinking_effort, AgentRawThinkingEffort, AgentThinkingEffort,
-    AgentTurnThinkingEffort, AutoEffortOperation, Emitter, GooseEffect, Operation, StateMachine,
-    DEFAULT_BLOCK_CAP,
+    clear_manual_thinking_effort, has_unapplied_tool_confirmation_response,
+    pending_tool_confirmations, persist_tool_confirmation_decision, run_goose,
+    store_manual_thinking_effort, store_raw_thinking_effort, AutoEffortOperation, Emitter,
+    GooseEffect, Operation, StateMachine, DEFAULT_BLOCK_CAP,
 };
 use crate::agents::state_machine_builder::{build_state_machine, StateMachineConfig};
 use crate::agents::subagent_handler::ForegroundSubagentRunner;
@@ -278,14 +277,6 @@ fn normalize_legacy_provider_thinking_effort(
     model_config.with_default_thinking_effort(Config::global().get_goose_thinking_effort())
 }
 
-pub(crate) async fn model_config_for_session_with(
-    session_manager: &SessionManager,
-    session_id: &str,
-) -> Result<oi_kit_providers::model::ModelConfig> {
-    let session = session_manager.get_session(session_id, false).await?;
-    crate::agents::provider_manager::model_config_for(&session)
-}
-
 pub(crate) async fn switch_provider_with(
     providers: &ProviderManager,
     session_manager: &SessionManager,
@@ -307,16 +298,13 @@ pub(crate) async fn switch_provider_with(
             != Some(model_config.model_name.as_str());
     let previous_effort = previous_model_config
         .as_ref()
-        .and_then(|config| config.request_params.as_ref())
-        .and_then(|params| params.get("thinking_effort"))
-        .cloned();
+        .and_then(|config| config.request_param::<Value>("thinking_effort"));
+    let has_persisted_effort = model_config
+        .request_param::<Value>("thinking_effort")
+        .is_some();
     if selection_changed
         && manual_thinking_effort.is_none()
-        && model_config
-            .request_params
-            .as_ref()
-            .and_then(|params| params.get("thinking_effort"))
-            == previous_effort.as_ref()
+        && model_config.request_param::<Value>("thinking_effort") == previous_effort
     {
         if let Some(params) = model_config.request_params.as_mut() {
             params.remove("thinking_effort");
@@ -368,10 +356,8 @@ pub(crate) async fn switch_provider_with(
             .update_extension_data(session_id, |data| {
                 if let Some(effort) = manual_thinking_effort {
                     store_manual_thinking_effort(data, effort)?;
-                } else if selection_changed {
-                    AgentThinkingEffort::clear_from(data);
-                    AgentRawThinkingEffort::clear_from(data);
-                    AgentTurnThinkingEffort::clear_from(data);
+                } else if selection_changed || !has_persisted_effort {
+                    clear_manual_thinking_effort(data);
                 }
                 Ok(())
             })
@@ -425,15 +411,8 @@ pub(crate) async fn apply_thinking_effort(
 ) -> Result<()> {
     let session = session_manager.get_session(session_id, false).await?;
     let model_config = crate::agents::provider_manager::model_config_for(&session)?;
-    let previous_effort =
-        provider_current_thinking_effort(current_provider.as_ref()).or_else(|| {
-            model_config
-                .request_params
-                .as_ref()
-                .and_then(|params| params.get("thinking_effort"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        });
+    let previous_effort = provider_current_thinking_effort(current_provider.as_ref())
+        .or_else(|| model_config.request_param::<String>("thinking_effort"));
     let provider_handled = current_provider
         .set_thinking_effort(session_id, effort)
         .await
@@ -1040,7 +1019,8 @@ impl StateMachineServices {
         &self,
         session_id: &str,
     ) -> Result<oi_kit_providers::model::ModelConfig> {
-        model_config_for_session_with(&self.session_manager, session_id).await
+        let session = self.session_manager.get_session(session_id, false).await?;
+        crate::agents::provider_manager::model_config_for(&session)
     }
 
     pub(crate) async fn effective_model_config_for_session(
@@ -2821,6 +2801,23 @@ mod tests {
                 .as_deref(),
             Some("high")
         );
+        services
+            .update_thinking_effort(&session_id, "max")
+            .await
+            .unwrap();
+        let same = oi_kit_providers::model::ModelConfig::new("third-model");
+        services
+            .switch_provider(&session_id, provider.get_name(), same)
+            .await
+            .unwrap();
+        let session = services
+            .session_manager
+            .get_session(&session_id, true)
+            .await
+            .unwrap();
+        assert!(!crate::agents::state_machine::has_manual_thinking_effort(
+            &session
+        ));
     }
 
     #[tokio::test]

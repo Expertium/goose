@@ -61,8 +61,9 @@ pub(super) use oi_kit_agent::skills::SkillOperation;
 pub(super) use ops_auto_effort::AutoEffortOperation;
 #[allow(unused_imports)]
 pub(crate) use ops_auto_effort::{
-    has_manual_thinking_effort, store_manual_thinking_effort, store_raw_thinking_effort,
-    turn_thinking_effort, AgentRawThinkingEffort, AgentThinkingEffort, AgentTurnThinkingEffort,
+    clear_manual_thinking_effort, has_manual_thinking_effort, store_manual_thinking_effort,
+    store_raw_thinking_effort, turn_thinking_effort, AgentRawThinkingEffort, AgentThinkingEffort,
+    AgentTurnThinkingEffort,
 };
 pub(super) use ops_context_relevance::{ContextRelevanceOperation, UnavailableDecisions};
 pub(super) use ops_doctor::DoctorOperation;

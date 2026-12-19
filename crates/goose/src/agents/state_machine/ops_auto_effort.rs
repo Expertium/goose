@@ -30,11 +30,9 @@ impl ExtensionState for AgentThinkingEffort {
     const VERSION: &'static str = "v0";
 }
 
-impl AgentThinkingEffort {
-    pub(crate) fn clear_from(extension_data: &mut ExtensionData) -> bool {
-        let key = format!("{}.{}", Self::EXTENSION_NAME, Self::VERSION);
-        extension_data.extension_states.remove(&key).is_some()
-    }
+fn clear_state<S: ExtensionState>(data: &mut ExtensionData) -> bool {
+    let key = format!("{}.{}", S::EXTENSION_NAME, S::VERSION);
+    data.extension_states.remove(&key).is_some()
 }
 
 pub(super) fn manual_thinking_effort(session: &Session) -> Option<ThinkingEffort> {
@@ -63,13 +61,6 @@ impl ExtensionState for AgentRawThinkingEffort {
     const VERSION: &'static str = "v0";
 }
 
-impl AgentRawThinkingEffort {
-    pub(crate) fn clear_from(extension_data: &mut ExtensionData) -> bool {
-        let key = format!("{}.{}", Self::EXTENSION_NAME, Self::VERSION);
-        extension_data.extension_states.remove(&key).is_some()
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct AgentTurnThinkingEffort {
     pub effort: ThinkingEffort,
@@ -81,11 +72,10 @@ impl ExtensionState for AgentTurnThinkingEffort {
     const VERSION: &'static str = "v0";
 }
 
-impl AgentTurnThinkingEffort {
-    pub(crate) fn clear_from(extension_data: &mut ExtensionData) -> bool {
-        let key = format!("{}.{}", Self::EXTENSION_NAME, Self::VERSION);
-        extension_data.extension_states.remove(&key).is_some()
-    }
+pub(crate) fn clear_manual_thinking_effort(data: &mut ExtensionData) {
+    clear_state::<AgentThinkingEffort>(data);
+    clear_state::<AgentRawThinkingEffort>(data);
+    clear_state::<AgentTurnThinkingEffort>(data);
 }
 
 pub(crate) fn turn_thinking_effort(session: &Session) -> Option<ThinkingEffort> {
@@ -103,8 +93,8 @@ pub(crate) fn store_raw_thinking_effort(
     extension_data: &mut ExtensionData,
     effort: &str,
 ) -> Result<()> {
-    AgentThinkingEffort::clear_from(extension_data);
-    AgentTurnThinkingEffort::clear_from(extension_data);
+    clear_state::<AgentThinkingEffort>(extension_data);
+    clear_state::<AgentTurnThinkingEffort>(extension_data);
     AgentRawThinkingEffort {
         value: effort.to_string(),
     }
@@ -115,11 +105,11 @@ pub(crate) fn store_manual_thinking_effort(
     extension_data: &mut ExtensionData,
     effort: &str,
 ) -> Result<()> {
-    AgentTurnThinkingEffort::clear_from(extension_data);
+    clear_state::<AgentTurnThinkingEffort>(extension_data);
     match effort.parse::<ThinkingEffort>() {
         Ok(selected) => {
             AgentThinkingEffort { effort: selected }.to_extension_data(extension_data)?;
-            AgentRawThinkingEffort::clear_from(extension_data);
+            clear_state::<AgentRawThinkingEffort>(extension_data);
             Ok(())
         }
         Err(_) => store_raw_thinking_effort(extension_data, effort),
@@ -351,6 +341,8 @@ mod tests {
     use crate::session::extension_data::{ExtensionData, ExtensionState};
     use crate::session::{Session, SessionManager, SessionType};
     use oi_kit_agent::machine::MachineSession;
+    use oi_kit_providers::decision::{DecisionProvider, DecisionRequest, DecisionResponse};
+    use oi_kit_providers::errors::ProviderError;
     use oi_kit_providers::model::ModelConfig;
     use oi_kit_providers::thinking::ThinkingEffort;
 
@@ -360,24 +352,20 @@ mod tests {
         kickoff: Message,
     ) -> (tempfile::TempDir, Session) {
         let temp_dir = tempfile::tempdir().unwrap();
-        let manager = SessionManager::new(temp_dir.path().to_path_buf());
+        let path = temp_dir.path().to_path_buf();
+        let manager = SessionManager::new(path.clone());
         let created = manager
-            .create_session(
-                temp_dir.path().to_path_buf(),
-                "Effort".to_string(),
-                SessionType::User,
-                GooseMode::Auto,
-            )
+            .create_session(path, "Effort".into(), SessionType::User, GooseMode::Auto)
             .await
             .unwrap();
         manager.add_message(&created.id, &kickoff).await.unwrap();
-        let mut extension_data = manager
+        let mut data = manager
             .get_session(&created.id, true)
             .await
             .unwrap()
             .extension_data;
-        extension(&mut extension_data);
-        let mut update = manager.update(&created.id).extension_data(extension_data);
+        extension(&mut data);
+        let mut update = manager.update(&created.id).extension_data(data);
         if let Some(config) = model_config {
             update = update.model_config(config);
         }
@@ -396,11 +384,7 @@ mod tests {
         let operation = AutoEffortOperation::new(
             provider.clone(),
             "model".to_string(),
-            vec![
-                ThinkingEffort::Low,
-                ThinkingEffort::Medium,
-                ThinkingEffort::High,
-            ],
+            vec![ThinkingEffort::Low],
         );
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let emit = Emitter::new(tx, tokio_util::sync::CancellationToken::new());
@@ -421,6 +405,7 @@ mod tests {
                 .with_text("system info and private logs")
                 .with_visibility(false, true),
         ];
+
         assert_eq!(classification_request(&messages), "/doctor");
     }
 
@@ -434,6 +419,7 @@ mod tests {
                 .with_text("extension content containing a credential")
                 .with_visibility(false, true),
         ];
+
         assert_eq!(
             classification_request(&messages),
             "/prompt private-context topic=rust"
@@ -487,7 +473,7 @@ mod tests {
             |data| {
                 if let Some(value) = marker {
                     AgentRawThinkingEffort {
-                        value: value.to_string(),
+                        value: value.into(),
                     }
                     .to_extension_data(data)
                     .unwrap();
@@ -513,26 +499,13 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl oi_kit_providers::decision::DecisionProvider for CountingDecisionProvider {
+    impl DecisionProvider for CountingDecisionProvider {
         async fn create_decision(
             &self,
-            _request: &oi_kit_providers::decision::DecisionRequest,
-        ) -> Result<
-            oi_kit_providers::decision::DecisionResponse,
-            oi_kit_providers::errors::ProviderError,
-        > {
+            _: &DecisionRequest,
+        ) -> Result<DecisionResponse, ProviderError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(oi_kit_providers::decision::DecisionResponse {
-                model: "test".to_string(),
-                answers: HashMap::new(),
-                usage: oi_kit_providers::decision::DecisionUsage {
-                    input_tokens: None,
-                    output_tokens: None,
-                    cost: None,
-                },
-                id: None,
-                provider: None,
-            })
+            Ok(serde_json::from_value(serde_json::json!({"model": "test", "usage": {}})).unwrap())
         }
     }
 

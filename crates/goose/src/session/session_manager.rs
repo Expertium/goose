@@ -813,8 +813,13 @@ impl SessionManager {
     ) -> Result<T> {
         let mut outcome = None;
         self.storage
-            .update_json_column(session_id, "extension_data", |data| {
-                outcome = Some(update(data));
+            .update_json_column(session_id, "extension_data", |data: &mut ExtensionData| {
+                let mut candidate: ExtensionData = data.clone();
+                let result = update(&mut candidate);
+                if result.is_ok() {
+                    *data = candidate;
+                }
+                outcome = Some(result);
             })
             .await?;
         outcome.expect("extension data update closure did not run")
@@ -6168,5 +6173,24 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn update_extension_data_rolls_back_failed_updates() {
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let id = new_session(&sm).await;
+        let failed: Result<()> = sm
+            .update_extension_data(&id, |data| {
+                data.set_extension_state("test", "1", serde_json::json!({"partial": true}));
+                Err(anyhow::anyhow!("fail"))
+            })
+            .await;
+        assert!(failed.is_err());
+        let stored = sm.get_session(&id, false).await.unwrap();
+        assert!(stored
+            .extension_data
+            .get_extension_state("test", "1")
+            .is_none());
     }
 }

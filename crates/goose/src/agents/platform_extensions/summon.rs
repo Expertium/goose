@@ -70,17 +70,23 @@ fn validate_turn_thinking_effort(
     model_config: &oi_kit_providers::model::ModelConfig,
     support: &ThinkingEffortSupport,
 ) -> Result<(), String> {
+    let levels = model_config.thinking_effort_levels(provider_name);
     let offered = match support {
         ThinkingEffortSupport::Options(capability) => capability.values.iter().any(|option| {
             option.value == effort.to_string()
                 || (effort == ThinkingEffort::Max && option.value.eq_ignore_ascii_case("xhigh"))
         }),
-        _ => crate::agents::services::available_auto_efforts(
-            provider_name,
-            model_config,
-            support.clone(),
-        )
-        .contains(&effort),
+        _ => {
+            levels
+                .as_ref()
+                .is_some_and(|levels| levels.contains(&effort))
+                || crate::agents::services::available_auto_efforts(
+                    provider_name,
+                    model_config,
+                    support.clone(),
+                )
+                .contains(&effort)
+        }
     };
     offered.then_some(()).ok_or_else(|| {
         format!(
@@ -1076,10 +1082,8 @@ impl SummonClient {
             .provider_for_session(session_id)
             .await
             .map_err(|error| format!("Failed to resolve provider for thinking effort: {error}"))?;
-        let model_config = session
-            .model_config
-            .clone()
-            .ok_or_else(|| "Session has no model configuration".to_string())?;
+        let model_config = crate::agents::provider_manager::model_config_for(&session)
+            .map_err(|error| format!("Failed to resolve model configuration: {error}"))?;
         validate_turn_thinking_effort(
             effort,
             provider.get_name(),
@@ -1237,6 +1241,7 @@ impl SummonClient {
         EnabledExtensionsState::new(subagent_config.extensions)
             .to_extension_data(&mut extension_data)
             .map_err(|e| format!("Failed to save delegate extensions: {e}"))?;
+
         let child = self
             .create_subagent_session(
                 &subagent_config.working_dir,
@@ -2010,18 +2015,15 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn set_thinking_effort_updates_session_and_current_turn() {
-        let _env = env_lock::lock_env([("OPENAI_API_KEY", Some("test-key"))]);
+        let _env = env_lock::lock_env([
+            ("OPENAI_API_KEY", Some("test-key")),
+            ("GOOSE_MODEL", Some("o3")),
+        ]);
         let temp_dir = TempDir::new().unwrap();
         let manager = Arc::new(crate::session::SessionManager::new(
             temp_dir.path().to_path_buf(),
         ));
-        let session = manager
-            .create_session(
-                temp_dir.path().to_path_buf(),
-                "Thinking".to_string(),
-                SessionType::User,
-                GooseMode::Auto,
-            )
+        let session = create_session(&manager, &temp_dir, SessionType::User, None)
             .await
             .unwrap();
         manager
@@ -2055,10 +2057,8 @@ mod tests {
             .handle_set_thinking_effort(&session.id, args("high"))
             .await
             .unwrap();
-        assert!(
-            format!("{:?}", result.content).contains("high"),
-            "unexpected tool result: {result:?}"
-        );
+        let content = format!("{:?}", result.content);
+        assert!(content.contains("high"), "unexpected: {result:?}");
         let updated = manager.get_session(&session.id, true).await.unwrap();
         let config = updated.model_config.as_ref().unwrap();
         assert!(config.thinking_effort().is_none());
@@ -2081,6 +2081,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("Invalid thinking_effort"), "{error}");
+        manager
+            .update(&session.id)
+            .clear_model_config()
+            .apply()
+            .await
+            .unwrap();
+        client
+            .handle_set_thinking_effort(&session.id, args("high"))
+            .await
+            .unwrap();
     }
 
     async fn create_session(
@@ -3444,6 +3454,9 @@ You review code."#;
             &Support::Unspecified
         )
         .is_err());
+        let kimi = oi_kit_providers::model::ModelConfig::new("kimi-k3");
+        assert!(check(ThinkingEffort::High, "kimi", &kimi, &Support::Unspecified).is_ok());
+        assert!(check(ThinkingEffort::Medium, "kimi", &kimi, &Support::Unspecified).is_err());
         assert!(check(ThinkingEffort::High, "mock", &config, &high).is_ok());
         assert!(check(ThinkingEffort::Max, "mock", &config, &high).is_err());
     }
