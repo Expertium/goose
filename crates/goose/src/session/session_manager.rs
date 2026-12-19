@@ -498,8 +498,9 @@ impl SessionManager {
         &self,
         id: &str,
         limit: usize,
+        offset: usize,
     ) -> Result<(Vec<Message>, bool)> {
-        self.storage.get_recent_messages(id, limit).await
+        self.storage.get_recent_messages(id, limit, offset).await
     }
 
     pub fn update(&self, id: &str) -> SessionUpdateBuilder<'_> {
@@ -2233,14 +2234,16 @@ impl SessionStorage {
         &self,
         session_id: &str,
         limit: usize,
+        offset: usize,
     ) -> Result<(Vec<Message>, bool)> {
         let pool = self.pool().await?;
         let mut rows =
             sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>)>(
-                "SELECT role, content_json, created_timestamp, metadata_json, message_id FROM messages WHERE session_id = ? ORDER BY created_timestamp DESC, id DESC LIMIT ?",
+                "SELECT role, content_json, created_timestamp, metadata_json, message_id FROM messages WHERE session_id = ? ORDER BY created_timestamp DESC, id DESC LIMIT ? OFFSET ?",
             )
             .bind(session_id)
             .bind(limit as i64)
+            .bind(offset as i64)
             .fetch_all(pool)
             .await?;
         let exhausted = rows.len() < limit;

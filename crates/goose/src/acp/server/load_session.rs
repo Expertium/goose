@@ -22,9 +22,12 @@ fn replay_audience_annotations(audience: &[Role]) -> Annotations {
 }
 
 fn messages_for_acp_replay(conversation: &Conversation) -> Vec<Message> {
+    messages_for_acp_replay_messages(conversation.messages())
+}
+
+fn messages_for_acp_replay_messages(messages: &[Message]) -> Vec<Message> {
     let mut output_limit = OutputTokenLimitTracker::default();
-    conversation
-        .messages()
+    messages
         .iter()
         .filter_map(|message| {
             let limit = output_limit.observe(message);
@@ -91,18 +94,12 @@ fn build_replayed_tool_call(
 /// nearest turn boundary (a visible user message that is not a tool response),
 /// so tool request/response pairs are never separated. Returns 0 (full
 /// replay) when the history is short enough or no boundary exists.
-fn tail_window_is_complete(messages: &[Message], tail: usize, exhausted: bool) -> bool {
-    if exhausted {
-        return true;
-    }
-    let visible: Vec<&Message> = messages
-        .iter()
-        .filter(|message| message.is_user_visible())
-        .collect();
-    visible.len() > tail
-        && visible[..=visible.len() - tail]
-            .iter()
-            .any(|message| message.role == Role::User && !message.is_tool_response())
+fn tail_window_is_complete(replay: &[Message], tail: usize, exhausted: bool) -> bool {
+    exhausted
+        || (replay.len() > tail
+            && replay[..=replay.len() - tail]
+                .iter()
+                .any(|message| message.role == Role::User && !message.is_tool_response()))
 }
 
 fn replay_start_index(messages: &[Message], tail: usize) -> usize {
@@ -395,14 +392,21 @@ impl AcpConnection {
         tail: usize,
     ) -> Result<Vec<Message>, agent_client_protocol::Error> {
         let mut limit = tail.saturating_mul(4).saturating_add(64);
+        let mut offset = 0;
+        let mut messages = Vec::new();
         loop {
-            let (messages, exhausted) = self
+            let (older, exhausted) = self
                 .services
                 .session_manager
-                .get_recent_messages(session_id, limit)
+                .get_recent_messages(session_id, limit, offset)
                 .await
                 .internal_err_ctx("Failed to load recent session messages")?;
-            if tail_window_is_complete(&messages, tail, exhausted) {
+            offset += older.len();
+            let mut combined = older;
+            combined.extend(messages);
+            messages = combined;
+            let replay = messages_for_acp_replay_messages(&messages);
+            if tail_window_is_complete(&replay, tail, exhausted) {
                 return Ok(messages);
             }
             limit = limit.saturating_mul(2);
@@ -437,13 +441,10 @@ impl AcpConnection {
             .prepare_session_for_activation(session, cwd, args.mcp_servers, include_messages)
             .await?;
 
-        let mut skipped_before_window = 0;
         if let Some(tail) = replay_tail {
             let messages = self
                 .load_recent_messages_for_tail(&session_id_str, tail)
                 .await?;
-            let visible_in_window = messages.iter().filter(|m| m.is_user_visible()).count();
-            skipped_before_window = session.message_count.saturating_sub(visible_in_window);
             session.conversation = Some(Conversation::new_unvalidated(messages));
         }
         let replayed_from = replay_conversation_to_client(
@@ -452,7 +453,7 @@ impl AcpConnection {
             self.supports_goose_custom_notifications(),
             self.requests_tool_call_label_enrichment(),
             replay_tail,
-        )? + skipped_before_window;
+        )?;
         let pending_confirmations = session
             .conversation
             .as_ref()
@@ -891,5 +892,19 @@ mod tests {
         ];
         assert!(!tail_window_is_complete(&messages, 4, false));
         assert!(tail_window_is_complete(&messages, 3, false));
+        use rmcp::model::{Annotations as McpAnnotations, TextContent as McpTextContent};
+        let hidden =
+            Message::user().with_content(crate::conversation::message::MessageContentBlock::Text(
+                McpTextContent::new("hidden").with_annotations(
+                    McpAnnotations::default().with_audience(vec![rmcp::model::Role::Assistant]),
+                ),
+            ));
+        let raw = vec![
+            Message::assistant().with_text("a1"),
+            hidden,
+            Message::assistant().with_text("a2"),
+        ];
+        let filtered = messages_for_acp_replay_messages(&raw);
+        assert!(!tail_window_is_complete(&filtered, 1, false));
     }
 }

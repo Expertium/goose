@@ -6,6 +6,7 @@ import {
   acpListSessions,
   acpLoadSession,
   acpNewSession,
+  parseLoadMeta,
   SESSION_LOAD_REPLAY_TAIL,
   sessionInfoToSession,
 } from '../sessions';
@@ -223,5 +224,10 @@ describe('ACP sessions', () => {
       providerId: 'anthropic',
       modelId: 'claude-sonnet-4-5',
     });
+  });
+
+  it('parses replaySkipped from normalized or legacy response meta', () => {
+    expect(parseLoadMeta({ meta: { replaySkipped: 12 } } as never).replaySkipped).toBe(12);
+    expect(parseLoadMeta({ _meta: { replaySkipped: 5 }, meta: { replaySkipped: 12 } } as never).replaySkipped).toBe(5);
   });
 });

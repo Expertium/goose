@@ -79,7 +79,8 @@ function parseSessionResponseMeta(rawMeta: unknown): LoadSessionMeta {
 }
 
 export function parseLoadMeta(response: LoadSessionResponse): LoadSessionMeta {
-  return parseSessionResponseMeta(response._meta);
+  const legacy = (response as LoadSessionResponse & { meta?: Record<string, unknown> }).meta;
+  return parseSessionResponseMeta({ ...(legacy ?? {}), ...((response._meta ?? {}) as object) });
 }
 
 function sessionInfoMeta(s: SessionInfo): GooseSessionInfoMeta {
