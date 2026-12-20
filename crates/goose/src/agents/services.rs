@@ -960,6 +960,19 @@ impl StateMachineServices {
         .await
     }
 
+    /// Turn settings for a report or preview, using the configured knobs when
+    /// no explicit settings were injected (as in tests).
+    pub(super) fn tool_call_placeholder_settings(
+        &self,
+        provider: &dyn Provider,
+        model_config: &oi_kit_providers::model::ModelConfig,
+    ) -> Option<crate::agents::tool_call_placeholders::ToolCallPlaceholderSettings> {
+        match &self.turn_settings {
+            Some(settings) => settings.tool_call_placeholders.clone(),
+            None => TurnSettings::from_config(provider, model_config).tool_call_placeholders,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn create_state_machine_with_lease(
         self: &Arc<Self>,

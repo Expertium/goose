@@ -10,6 +10,10 @@ pub use goose_acp_types::custom_requests::{
 };
 
 use crate::agents::extension_manager::get_tool_owner;
+use crate::agents::tool_call_placeholders::{
+    advance_tool_call_placeholders, apply_tool_call_placeholders, is_near_compaction,
+    ToolCallPlaceholderSettings, ToolCallPlaceholderState,
+};
 use crate::agents::{PromptManager, SessionConfig, StateMachineServices};
 use crate::conversation::message::{Message, MessageContent};
 use crate::conversation::{
@@ -19,6 +23,7 @@ use crate::providers::toolshim::{
     convert_tool_messages_to_text, format_tool_info, modify_system_prompt_for_tool_json,
     toolshim_system_prompt_appendix,
 };
+use crate::session::extension_data::ExtensionState;
 use crate::token_counter::{TokenCounter, TOKENS_PER_MESSAGE};
 
 const MAX_PREVIEW_CHARS: usize = 2_000;
@@ -180,18 +185,35 @@ impl StateMachineServices {
         // The prompt that will follow is unknown, but the turn-context event
         // appended after it is not.
         messages.extend(turn_context);
+        let mut request_message_list = merge_consecutive_messages_for_request(messages.clone());
+        if let Some(settings) =
+            self.tool_call_placeholder_settings(provider.as_ref(), &model_config)
+        {
+            let placeholder_state =
+                ToolCallPlaceholderState::from_extension_data(&session.extension_data)
+                    .unwrap_or_default();
+            apply_placeholders_for_next_request(
+                &mut messages,
+                &mut request_message_list,
+                placeholder_state,
+                &settings,
+                &tools,
+                token_counter,
+                session.usage.total_tokens,
+                context_limit,
+            );
+        }
         let messages = Conversation::new_unvalidated(messages);
-        let request_messages = merge_consecutive_messages_for_request(messages.messages().clone());
         let (request_tools, request_messages, counted_messages) = if toolshim {
             (
                 Vec::new(),
-                convert_tool_messages_to_text(&request_messages),
+                convert_tool_messages_to_text(&request_message_list),
                 convert_tool_messages_to_text(messages.messages()),
             )
         } else {
             (
                 tools.clone(),
-                Conversation::new_unvalidated(request_messages),
+                Conversation::new_unvalidated(request_message_list),
                 messages.clone(),
             )
         };
@@ -253,14 +275,117 @@ impl StateMachineServices {
             }
         }
 
+        // The provider-reported usage is what the compact indicator shows and
+        // what auto-compaction compares against the threshold. Scale the local
+        // breakdown to that total so the detailed dialog agrees with both.
+        let total_tokens = match session.usage.total_tokens.filter(|&tokens| tokens > 0) {
+            Some(tokens) if request_tokens > 0 => tokens as u64,
+            _ => request_tokens,
+        };
+        rescale_segments(&mut segments, total_tokens);
+
         Ok(ContextReportResponse {
             model,
-            total_tokens: request_tokens,
+            total_tokens,
             segments,
             provider_manages_context: false,
             auto_compaction_pending,
         })
     }
+}
+
+/// Reflect the tool-call placeholder pass that `prepare_provider_messages` runs
+/// before the next request is sent, without persisting the simulated advance.
+#[allow(clippy::too_many_arguments)]
+fn apply_placeholders_for_next_request(
+    messages: &mut [Message],
+    request_messages: &mut [Message],
+    state: ToolCallPlaceholderState,
+    settings: &ToolCallPlaceholderSettings,
+    tools: &[Tool],
+    token_counter: &TokenCounter,
+    reported_tokens: Option<i64>,
+    context_limit: usize,
+) -> ToolCallPlaceholderState {
+    let mut state = state;
+    let compaction_threshold = crate::context_mgmt::auto_compact_threshold(context_limit);
+    if !is_near_compaction(reported_tokens, context_limit, compaction_threshold) {
+        if let Some(next) =
+            advance_tool_call_placeholders(&state, request_messages, tools, settings, token_counter)
+        {
+            state = next;
+        }
+    }
+    apply_tool_call_placeholders(request_messages, &state);
+    apply_tool_call_placeholders(messages, &state);
+    state
+}
+
+/// Scale every segment (and its parts) proportionally so the segments sum to
+/// `total`, using the largest-remainder method for an exact, stable split.
+fn rescale_segments(segments: &mut [ContextSegment], total: u64) {
+    let current: u64 = segments.iter().map(|segment| segment.token_count).sum();
+    if current == 0 || current == total {
+        return;
+    }
+    let weights: Vec<u64> = segments.iter().map(|segment| segment.token_count).collect();
+    for (segment, scaled) in segments
+        .iter_mut()
+        .zip(allocate_proportionally(&weights, total))
+    {
+        let old_tokens = segment.token_count;
+        segment.token_count = scaled;
+        if segment.parts.is_empty() || old_tokens == 0 || scaled == 0 {
+            continue;
+        }
+        let part_weights: Vec<u64> = segment.parts.iter().map(|part| part.token_count).collect();
+        let part_total: u64 = part_weights.iter().sum();
+        let part_target =
+            ((part_total as f64 * scaled as f64 / old_tokens as f64).round() as u64).min(scaled);
+        for (part, tokens) in segment
+            .parts
+            .iter_mut()
+            .zip(allocate_proportionally(&part_weights, part_target))
+        {
+            part.token_count = tokens;
+        }
+    }
+}
+
+/// Split `total` across `weights` in proportion to each weight.
+fn allocate_proportionally(weights: &[u64], total: u64) -> Vec<u64> {
+    let weight_sum: u64 = weights.iter().sum();
+    if weight_sum == 0 {
+        return vec![0; weights.len()];
+    }
+    let mut allocations = Vec::with_capacity(weights.len());
+    let mut remainders = Vec::with_capacity(weights.len());
+    let mut assigned = 0u64;
+    for (index, &weight) in weights.iter().enumerate() {
+        let exact = weight as f64 * total as f64 / weight_sum as f64;
+        let floor = exact.floor() as u64;
+        assigned += floor;
+        allocations.push(floor);
+        remainders.push((index, exact - floor as f64));
+    }
+    remainders.sort_by(|left, right| {
+        right
+            .1
+            .partial_cmp(&left.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut leftover = total.saturating_sub(assigned);
+    for (index, _) in remainders {
+        if leftover == 0 {
+            break;
+        }
+        if weights[index] == 0 {
+            continue;
+        }
+        allocations[index] += 1;
+        leftover -= 1;
+    }
+    allocations
 }
 
 fn extra_descriptor(key: &str) -> (ContextCategory, String, Option<String>) {
@@ -786,5 +911,92 @@ Finish the regression test
             messages[2].content.as_slice(),
             [MessageContent::Text(text)] if text.text == "interrupted before a reply"
         ));
+    }
+
+    #[tokio::test]
+    async fn next_request_report_applies_tool_call_placeholders_without_persisting() {
+        let token_counter = TokenCounter::new().await.unwrap();
+        let big = "lorem ipsum dolor sit amet ".repeat(2000);
+        let mut messages = vec![
+            Message::user().with_text("run it"),
+            Message::assistant().with_tool_request(
+                "call_1",
+                Ok(rmcp::model::CallToolRequestParams::new("read_file")
+                    .with_arguments(rmcp::object!({"path": "/a.txt", "extra": big}))),
+            ),
+            Message::user().with_tool_response(
+                "call_1",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text(big.clone()),
+                ])),
+            ),
+            Message::assistant().with_text("done"),
+        ];
+        let mut request_messages = merge_consecutive_messages_for_request(messages.clone());
+        let before: u64 = message_segments(&messages, &messages, &token_counter)
+            .iter()
+            .map(|segment| segment.token_count)
+            .sum();
+
+        let state = apply_placeholders_for_next_request(
+            &mut messages,
+            &mut request_messages,
+            ToolCallPlaceholderState::default(),
+            &ToolCallPlaceholderSettings {
+                keep: 0,
+                min_ratio: 0.0,
+            },
+            &[test_tool("read_file", None)],
+            &token_counter,
+            None,
+            1_000_000,
+        );
+
+        assert!(!state.placeholders.is_empty());
+        let after: u64 = message_segments(&messages, &messages, &token_counter)
+            .iter()
+            .map(|segment| segment.token_count)
+            .sum();
+        assert!(
+            after < before / 2,
+            "placeholders should shrink {before} -> {after}"
+        );
+        assert!(!message_text(&messages[1]).contains("lorem ipsum"));
+        assert!(message_text(&messages[2]).contains("Tool call and result omitted"));
+        assert!(message_text(&request_messages[2]).contains("Tool call and result omitted"));
+    }
+
+    #[tokio::test]
+    async fn report_segments_rescale_to_reported_usage() {
+        let token_counter = TokenCounter::new().await.unwrap();
+        let messages = vec![Message::user().with_text("hello world ".repeat(200))];
+        let mut segments = message_segments(&messages, &messages, &token_counter);
+        let raw: u64 = segments.iter().map(|segment| segment.token_count).sum();
+
+        rescale_segments(&mut segments, 221_000);
+
+        assert!(raw < 221_000);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|segment| segment.token_count)
+                .sum::<u64>(),
+            221_000
+        );
+        for segment in &segments {
+            assert!(part_total(segment) <= segment.token_count);
+        }
+    }
+
+    #[test]
+    fn proportional_allocation_sums_to_the_target() {
+        let allocation = allocate_proportionally(&[3, 1, 0, 6], 10);
+        assert_eq!(allocation.iter().sum::<u64>(), 10);
+        assert_eq!(allocation[2], 0);
+        assert_eq!(allocate_proportionally(&[0, 0], 10), vec![0, 0]);
+        assert_eq!(
+            allocate_proportionally(&[1, 1, 1], 2).iter().sum::<u64>(),
+            2
+        );
     }
 }
