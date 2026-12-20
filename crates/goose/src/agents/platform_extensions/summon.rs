@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use goose_acp_types::custom_requests::{SourceEntry, SourceType};
 use oi_kit_agent::final_output::FinalOutputTool;
 use oi_kit_agent::mcp::client::Error;
+use oi_kit_providers::thinking::{ThinkingEffort, ThinkingEffortSupport};
 use rmcp::model::{
     CallToolResult, ContentBlock, Implementation, InitializeResult, JsonObject, MetaObject,
     ServerCapabilities, Tool,
@@ -68,6 +69,12 @@ struct LoadParams {
     source: Option<String>,
     #[serde(default)]
     args: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetEffortParams {
+    effort: String,
 }
 
 struct SubagentConfig {
@@ -490,6 +497,27 @@ impl SummonClient {
         )
     }
 
+    fn create_set_thinking_effort_tool(&self) -> Tool {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "effort": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high", "max"],
+                    "description": "Thinking effort for this session. Use high for hard problems, medium for simple ones, and low for routine computer use."
+                }
+            },
+            "required": ["effort"],
+            "additionalProperties": false
+        });
+
+        Tool::new(
+            "set_thinking_effort",
+            "Change the thinking effort for this session. The choice persists for all future turns until you or the user changes it.".to_string(),
+            schema.as_object().unwrap().clone(),
+        )
+    }
+
     fn create_delegate_tool(&self) -> Tool {
         let schema = serde_json::json!({
             "type": "object",
@@ -776,6 +804,45 @@ impl SummonClient {
         self.handle_load_discovery(session_id, working_dir)
             .await
             .map(CallToolResult::success)
+    }
+
+    async fn handle_set_thinking_effort(
+        &self,
+        session_id: &str,
+        arguments: Option<JsonObject>,
+    ) -> Result<CallToolResult, String> {
+        let params: SetEffortParams =
+            serde_json::from_value(Value::Object(arguments.unwrap_or_default())).map_err(|e| {
+                format!("Invalid arguments: {e}. `effort` must be low, medium, high, or max.")
+            })?;
+        let effort = match params.effort.as_str() {
+            "low" | "medium" | "high" | "max" => params.effort,
+            _ => return Err("`effort` must be low, medium, high, or max.".to_string()),
+        };
+        let session = self
+            .context
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        let provider = self
+            .context
+            .providers
+            .provider_for(&session)
+            .await
+            .map_err(|e| e.to_string())?;
+        validate_requested_effort_support(&provider.thinking_effort_support(), &effort)?;
+        crate::agents::services::update_session_thinking_effort(
+            &self.context.providers,
+            &self.context.session_manager,
+            session_id,
+            &effort,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "Thinking effort set to {effort} for this session."
+        ))]))
     }
 
     async fn handle_load_discovery(
@@ -1581,7 +1648,10 @@ impl PlatformExtension for SummonClient {
             .map(|s| s.session_type == SessionType::SubAgent)
             .unwrap_or(false);
 
-        let mut tools = vec![self.create_load_tool()];
+        let mut tools = vec![
+            self.create_load_tool(),
+            self.create_set_thinking_effort_tool(),
+        ];
 
         if !is_subagent {
             tools.push(self.create_delegate_tool());
@@ -1607,6 +1677,15 @@ impl PlatformExtension for SummonClient {
                     error
                 ))])),
             },
+            "set_thinking_effort" => {
+                match self.handle_set_thinking_effort(session_id, arguments).await {
+                    Ok(result) => Ok(result),
+                    Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "Error: {}",
+                        error
+                    ))])),
+                }
+            }
             "delegate" => {
                 match self
                     .handle_delegate(session_id, &working_dir, arguments)
@@ -1634,6 +1713,28 @@ impl PlatformExtension for SummonClient {
         let sources = self.get_sources(session_id, working_dir).await;
         let instructions = build_subagent_instructions(&sources);
         (!instructions.is_empty()).then_some(instructions)
+    }
+}
+
+fn validate_requested_effort_support(
+    support: &ThinkingEffortSupport,
+    effort: &str,
+) -> Result<(), String> {
+    match support {
+        ThinkingEffortSupport::Options(capability) => {
+            crate::acp::map_effort_value(capability, effort)
+                .map(|_| ())
+                .ok_or_else(|| {
+                    format!("Thinking effort '{effort}' is not supported by this provider")
+                })
+        }
+        ThinkingEffortSupport::Unsupported => Err(format!(
+            "Thinking effort '{effort}' is not supported by this provider"
+        )),
+        ThinkingEffortSupport::Unspecified => effort
+            .parse::<ThinkingEffort>()
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
     }
 }
 
@@ -2656,6 +2757,7 @@ You review code."#;
         let result = client.list_tools("test").await.unwrap();
         let names: Vec<_> = result.iter().map(|t| t.name.as_ref()).collect();
         assert!(names.contains(&"load") && names.contains(&"delegate"));
+        assert!(names.contains(&"set_thinking_effort"));
 
         let ctx = ToolCallContext::new("test".to_string(), None, None);
         let result = client
@@ -2663,6 +2765,46 @@ You review code."#;
             .await
             .unwrap();
         assert!(result.is_error.unwrap_or(false));
+    }
+
+    #[test]
+    fn test_set_thinking_effort_validation_accepts_max_alias_for_xhigh() {
+        let capability = oi_kit_providers::thinking::ThinkingEffortCapability {
+            option_id: "effort".to_string(),
+            values: vec![oi_kit_providers::thinking::ThinkingEffortOption {
+                value: "xhigh".to_string(),
+                label: "xhigh".to_string(),
+            }],
+            current: None,
+        };
+        assert!(validate_requested_effort_support(
+            &ThinkingEffortSupport::Options(capability),
+            "max"
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_set_thinking_effort_rejects_unknown_effort() {
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let args = serde_json::json!({"effort": "ultra"});
+        let err = client
+            .handle_set_thinking_effort("test", args.as_object().cloned())
+            .await
+            .unwrap_err();
+        assert!(err.contains("must be low, medium, high, or max"), "{err}");
+    }
+
+    #[test]
+    fn test_set_thinking_effort_validation_accepts_unspecified_provider() {
+        assert!(
+            validate_requested_effort_support(&ThinkingEffortSupport::Unspecified, "medium")
+                .is_ok()
+        );
+        assert!(
+            validate_requested_effort_support(&ThinkingEffortSupport::Unsupported, "medium")
+                .is_err()
+        );
     }
 
     #[tokio::test]
