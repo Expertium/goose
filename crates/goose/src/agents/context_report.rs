@@ -18,6 +18,7 @@ use crate::agents::{PromptManager, SessionConfig, StateMachineServices};
 use crate::conversation::message::{Message, MessageContent};
 use crate::conversation::{
     effective_role, fix_conversation, merge_consecutive_messages_for_request, Conversation,
+    EffectiveRole,
 };
 use crate::providers::toolshim::{
     convert_tool_messages_to_text, format_tool_info, modify_system_prompt_for_tool_json,
@@ -278,8 +279,11 @@ impl StateMachineServices {
         // The provider-reported usage is what the compact indicator shows and
         // what auto-compaction compares against the threshold. Scale the local
         // breakdown to that total so the detailed dialog agrees with both.
+        let unreported_tool_tokens = unreported_tool_tokens(&persisted, token_counter);
         let total_tokens = match session.usage.total_tokens.filter(|&tokens| tokens > 0) {
-            Some(tokens) if request_tokens > 0 => tokens as u64,
+            Some(tokens) if request_tokens > 0 => {
+                (tokens as u64).saturating_add(unreported_tool_tokens)
+            }
             _ => request_tokens,
         };
         rescale_segments(&mut segments, total_tokens);
@@ -294,7 +298,26 @@ impl StateMachineServices {
     }
 }
 
-/// Reflect the tool-call placeholder pass that `prepare_provider_messages` runs
+/// Provider usage stops at the inference that requested tools; tool results
+/// appended since then are not counted until the next request, so report them now.
+fn unreported_tool_tokens(conversation: &Conversation, token_counter: &TokenCounter) -> u64 {
+    let messages = conversation.messages();
+    if !messages
+        .last()
+        .is_some_and(|message| effective_role(message) == EffectiveRole::Tool)
+    {
+        return 0;
+    }
+    let after_request = messages
+        .iter()
+        .rposition(Message::is_tool_call)
+        .map_or(0, |index| index + 1);
+    let trailing =
+        Conversation::new_unvalidated(messages[after_request..].to_vec()).agent_visible_messages();
+    token_counter.count_chat_tokens("", &trailing, &[]) as u64
+}
+
+/// Reflect the tool-call placeholder pass that `prepare_provider_messages` executes
 /// before the next request is sent, without persisting the simulated advance.
 #[allow(clippy::too_many_arguments)]
 fn apply_placeholders_for_next_request(
@@ -1031,5 +1054,32 @@ Finish the regression test
             allocate_proportionally(&[1, 1, 1], 2).iter().sum::<u64>(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn unreported_tool_tokens_counts_results_after_the_last_request() {
+        let token_counter = TokenCounter::new().await.unwrap();
+        let tool_output = "tool output ".repeat(100);
+        let messages = vec![
+            Message::user().with_text("run"),
+            Message::assistant().with_tool_request(
+                "call_1",
+                Ok(rmcp::model::CallToolRequestParams::new("read_file")),
+            ),
+            Message::user().with_tool_response(
+                "call_1",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text(tool_output),
+                ])),
+            ),
+        ];
+        let trailing = Conversation::new_unvalidated(messages.clone());
+        let tokens = unreported_tool_tokens(&trailing, &token_counter);
+        assert!(tokens > 50, "expected trailing tool tokens, got {tokens}");
+
+        let mut answered_messages = messages;
+        answered_messages.push(Message::assistant().with_text("done"));
+        let answered = Conversation::new_unvalidated(answered_messages);
+        assert_eq!(unreported_tool_tokens(&answered, &token_counter), 0);
     }
 }
