@@ -202,13 +202,17 @@ describe('acpChatSessionStore', () => {
 
     const snapshot = acpChatSessionActions.finishSessionLoad(
       currentSessionId,
-      session(currentSessionId)
+      session(currentSessionId),
+      true,
+      true
     );
 
     expect(snapshot.session?.id).toBe(currentSessionId);
     expect(snapshot.messages).toEqual([initialMessage]);
     expect(snapshot.chatState).toBe(ChatState.Idle);
     expect(snapshot.sessionLoadError).toBeUndefined();
+    expect(snapshot.hasEarlier).toBe(true);
+    expect(snapshot.fullHistory).toBe(true);
   });
 
   it('keeps multiple session snapshots isolated', () => {

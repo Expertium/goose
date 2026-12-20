@@ -54,7 +54,10 @@ export interface LoadSessionMeta {
   userRecipeValues?: Record<string, string> | null;
   extensionResults?: ExtensionLoadResult[] | null;
   workingDir?: string;
+  hasEarlier?: boolean;
 }
+
+export const SESSION_LOAD_REPLAY_TAIL = 400;
 
 export interface AcpLoadSessionResult {
   sessionInfo: SessionInfo;
@@ -66,16 +69,25 @@ const inFlightSessionLoads = new Map<string, Promise<AcpLoadSessionResult>>();
 
 function parseSessionResponseMeta(rawMeta: unknown): LoadSessionMeta {
   const meta = (rawMeta ?? {}) as LoadSessionMeta;
+  const legacyReplaySkipped = (meta as { replaySkipped?: unknown }).replaySkipped;
+  const hasEarlier =
+    typeof meta.hasEarlier === 'boolean'
+      ? meta.hasEarlier
+      : typeof legacyReplaySkipped === 'number' && legacyReplaySkipped > 0
+        ? true
+        : undefined;
   return {
     recipe: meta.recipe,
     userRecipeValues: meta.userRecipeValues,
     extensionResults: meta.extensionResults,
     workingDir: typeof meta.workingDir === 'string' ? meta.workingDir : undefined,
+    hasEarlier,
   };
 }
 
 export function parseLoadMeta(response: LoadSessionResponse): LoadSessionMeta {
-  return parseSessionResponseMeta(response._meta);
+  const legacy = (response as LoadSessionResponse & { meta?: Record<string, unknown> }).meta;
+  return parseSessionResponseMeta({ ...(legacy ?? {}), ...((response._meta ?? {}) as object) });
 }
 
 function sessionInfoMeta(s: SessionInfo): GooseSessionInfoMeta {
@@ -194,28 +206,40 @@ export async function acpGetSessionListItem(sessionId: string): Promise<SessionL
   return sessionInfoToListItem(response.session);
 }
 
-export async function acpLoadSession(sessionId: string): Promise<AcpLoadSessionResult> {
-  const pendingLoad = inFlightSessionLoads.get(sessionId);
+export interface AcpLoadSessionOptions {
+  fullHistory?: boolean;
+}
+
+export async function acpLoadSession(
+  sessionId: string,
+  options: AcpLoadSessionOptions = {}
+): Promise<AcpLoadSessionResult> {
+  const fullHistory = options.fullHistory === true;
+  const key = fullHistory ? `${sessionId}:full` : sessionId;
+  const pendingLoad = inFlightSessionLoads.get(key);
   if (pendingLoad) {
     return pendingLoad;
   }
 
-  const loadPromise = loadAcpSession(sessionId);
-  inFlightSessionLoads.set(sessionId, loadPromise);
+  const loadPromise = loadAcpSession(sessionId, fullHistory);
+  inFlightSessionLoads.set(key, loadPromise);
   try {
     return await loadPromise;
   } finally {
-    if (inFlightSessionLoads.get(sessionId) === loadPromise) {
-      inFlightSessionLoads.delete(sessionId);
+    if (inFlightSessionLoads.get(key) === loadPromise) {
+      inFlightSessionLoads.delete(key);
     }
   }
 }
 
 export function isAcpSessionLoadInFlight(sessionId: string): boolean {
-  return inFlightSessionLoads.has(sessionId);
+  return inFlightSessionLoads.has(sessionId) || inFlightSessionLoads.has(`${sessionId}:full`);
 }
 
-async function loadAcpSession(sessionId: string): Promise<AcpLoadSessionResult> {
+async function loadAcpSession(
+  sessionId: string,
+  fullHistory?: boolean
+): Promise<AcpLoadSessionResult> {
   const client = await getAcpClient();
   const initialSessionInfoResponse = await client.goose.sessionInfo_unstable({ sessionId });
   const initialSessionInfo = initialSessionInfoResponse.session;
@@ -223,6 +247,7 @@ async function loadAcpSession(sessionId: string): Promise<AcpLoadSessionResult> 
     sessionId,
     cwd: initialSessionInfo.cwd,
     mcpServers: [],
+    ...(fullHistory ? {} : { _meta: { replayTail: SESSION_LOAD_REPLAY_TAIL } }),
   });
   // Loading can populate missing provider/model metadata.
   const sessionInfoResponse = await client.goose.sessionInfo_unstable({ sessionId });

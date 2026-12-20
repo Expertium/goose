@@ -494,6 +494,19 @@ impl SessionManager {
         self.storage.get_session(id, include_messages).await
     }
 
+    pub async fn get_recent_messages(
+        &self,
+        id: &str,
+        limit: usize,
+        before: Option<(i64, i64)>,
+    ) -> Result<(Vec<Message>, bool, Option<(i64, i64)>)> {
+        self.storage.get_recent_messages(id, limit, before).await
+    }
+
+    pub async fn get_latest_inference_message(&self, id: &str) -> Result<Option<Message>> {
+        self.storage.get_latest_inference_message(id).await
+    }
+
     pub fn update(&self, id: &str) -> SessionUpdateBuilder<'_> {
         SessionUpdateBuilder::new(self, id.to_string())
     }
@@ -1176,6 +1189,30 @@ async fn insert_usage_ledger_row(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+type StoredMessageRow = (String, String, i64, Option<String>, Option<String>);
+
+fn parse_stored_messages(rows: Vec<StoredMessageRow>) -> Result<Vec<Message>> {
+    let mut messages = Vec::with_capacity(rows.len());
+    for (role_str, content_json, created_timestamp, metadata_json, message_id) in rows {
+        let role = match role_str.as_str() {
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            _ => continue,
+        };
+        let content = serde_json::from_str(&content_json)?;
+        let metadata = metadata_json
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        let mut message = Message::new(role, created_timestamp, content);
+        message.metadata = metadata;
+        if let Some(id) = message_id {
+            message = message.with_id(id);
+        }
+        messages.push(message);
+    }
+    Ok(messages)
 }
 
 impl SessionStorage {
@@ -2051,7 +2088,7 @@ impl SessionStorage {
             session.conversation = Some(conv);
         } else {
             let sql = format!(
-                "SELECT COUNT(*) FILTER (WHERE {}), MAX({}) FROM messages WHERE session_id = ?",
+                "                SELECT COUNT(*) FILTER (WHERE {}), MAX({}) FROM messages WHERE session_id = ?",
                 user_visible_message_sql("metadata_json"),
                 normalized_message_timestamp_sql("created_timestamp")
             );
@@ -2288,30 +2325,83 @@ impl SessionStorage {
             .fetch_all(pool)
             .await?;
 
-        let mut messages = Vec::new();
-        for (role_str, content_json, created_timestamp, metadata_json, message_id) in
-            rows.into_iter()
-        {
-            let role = match role_str.as_str() {
-                "user" => Role::User,
-                "assistant" => Role::Assistant,
-                _ => continue,
-            };
+        Ok(Conversation::new_unvalidated(parse_stored_messages(rows)?))
+    }
 
-            let content = serde_json::from_str(&content_json)?;
-            let metadata = metadata_json
-                .and_then(|json| serde_json::from_str(&json).ok())
-                .unwrap_or_default();
-
-            let mut message = Message::new(role, created_timestamp, content);
-            message.metadata = metadata;
-            if let Some(id) = message_id {
-                message = message.with_id(id);
-            }
-            messages.push(message);
+    async fn get_recent_messages(
+        &self,
+        session_id: &str,
+        limit: usize,
+        before: Option<(i64, i64)>,
+    ) -> Result<(Vec<Message>, bool, Option<(i64, i64)>)> {
+        if limit == 0 {
+            return Ok((Vec::new(), true, None));
         }
+        let pool = self.pool().await?;
+        let before_ts = before.map(|(timestamp, _)| timestamp);
+        let before_id = before.map(|(_, id)| id);
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
+        let mut rows = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                i64,
+                Option<String>,
+                Option<String>,
+                i64,
+            ),
+        >(
+            "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') AND (? IS NULL OR created_timestamp < ? OR (created_timestamp = ? AND id < ?)) ORDER BY created_timestamp DESC, id DESC LIMIT ?",
+        )
+        .bind(session_id)
+        .bind(before_ts)
+        .bind(before_ts)
+        .bind(before_ts)
+        .bind(before_id)
+        .bind(sql_limit)
+        .fetch_all(pool)
+        .await?;
+        let exhausted = rows.len() <= limit;
+        rows.truncate(limit);
+        let cursor = rows.last().map(|row| (row.2, row.5));
+        rows.reverse();
+        let rows = rows
+            .into_iter()
+            .map(|(role, content, created, metadata, id, _)| (role, content, created, metadata, id))
+            .collect();
+        Ok((parse_stored_messages(rows)?, exhausted, cursor))
+    }
 
-        Ok(Conversation::new_unvalidated(messages))
+    async fn get_latest_inference_message(&self, session_id: &str) -> Result<Option<Message>> {
+        let pool = self.pool().await?;
+        let mut offset = 0_i64;
+        loop {
+            let rows = sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>, i64)>(
+                "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') AND json_valid(metadata_json) AND json_type(metadata_json, '$.inference') = 'object' ORDER BY created_timestamp DESC, id DESC LIMIT 64 OFFSET ?",
+            )
+            .bind(session_id)
+            .bind(offset)
+            .fetch_all(pool)
+            .await?;
+            if rows.is_empty() {
+                return Ok(None);
+            }
+            offset += rows.len() as i64;
+            let parsed = parse_stored_messages(
+                rows.into_iter()
+                    .map(|(role, content, created, metadata, id, _)| {
+                        (role, content, created, metadata, id)
+                    })
+                    .collect(),
+            )?;
+            if let Some(message) = parsed
+                .into_iter()
+                .find(|message| message.metadata.inference.is_some())
+            {
+                return Ok(Some(message));
+            }
+        }
     }
 
     async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {
@@ -6269,5 +6359,135 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn test_get_recent_messages_keyset_pagination_skips_roles_and_inserts() {
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let id = new_session(&sm).await;
+        let pool = sm.storage().pool().await.unwrap();
+        let content = serde_json::to_string(&Message::user().with_text("message").content).unwrap();
+        for (message_id, role, created) in [
+            ("m0", "user", 0),
+            ("m1", "system", 1),
+            ("m2", "assistant", 2),
+            ("m3", "user", 3),
+        ] {
+            let insert = sqlx::query(
+                "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp) VALUES (?, ?, ?, ?, ?)",
+            );
+            insert
+                .bind(message_id)
+                .bind(&id)
+                .bind(role)
+                .bind(&content)
+                .bind(created)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        let (first, exhausted, cursor) = sm.get_recent_messages(&id, 2, None).await.unwrap();
+        assert!(!exhausted);
+        let ids = |messages: &[Message]| {
+            messages
+                .iter()
+                .map(|message| message.id.clone().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&first), ["m2", "m3"]);
+        sqlx::query(
+            "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp) VALUES ('m4', ?, 'user', ?, 10)",
+        )
+        .bind(&id)
+        .bind(&content)
+        .execute(pool)
+        .await
+        .unwrap();
+        let (second, exhausted, _) = sm.get_recent_messages(&id, 2, cursor).await.unwrap();
+        assert!(exhausted);
+        assert_eq!(ids(&second), ["m0"]);
+        let (exact, exact_exhausted, _) = sm.get_recent_messages(&id, 4, None).await.unwrap();
+        assert!(exact_exhausted);
+        assert_eq!(ids(&exact), ["m0", "m2", "m3", "m4"]);
+    }
+
+    #[tokio::test]
+    async fn test_get_latest_inference_message_ignores_newer_non_inference_messages() {
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let id = new_session(&sm).await;
+        let pool = sm.storage().pool().await.unwrap();
+        let content = serde_json::to_string(&Message::assistant().content).unwrap();
+        let metadata = |sid: Option<&str>| {
+            let mut message = Message::assistant();
+            if let Some(sid) = sid {
+                message = message.with_inference(crate::conversation::message::InferenceMetadata {
+                    provider: "p".to_string(),
+                    requested_model: "m".to_string(),
+                    resolved_model: None,
+                    provider_session_id: Some(sid.to_string()),
+                });
+            }
+            serde_json::to_string(&message.metadata).unwrap()
+        };
+        for (message_id, role, created, sid) in [
+            ("m1", "assistant", 1, Some("s1")),
+            ("m2", "assistant", 2, Some("s2")),
+            ("m3", "assistant", 3, None),
+            ("m4", "system", 4, Some("s4")),
+        ] {
+            let insert = sqlx::query(
+                "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
+            );
+            insert
+                .bind(message_id)
+                .bind(&id)
+                .bind(role)
+                .bind(&content)
+                .bind(created)
+                .bind(metadata(sid))
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind("m5")
+        .bind(&id)
+        .bind("assistant")
+        .bind(&content)
+        .bind(5)
+        .bind("{not json")
+        .execute(pool)
+        .await
+        .unwrap();
+        for (message_id, created, metadata_json) in [
+            ("m6", 6, r#"{"inference":"bad"}"#),
+            (
+                "m7",
+                7,
+                r#"{"inference":{"provider":5,"requestedModel":"x"}}"#,
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(message_id)
+            .bind(&id)
+            .bind("assistant")
+            .bind(&content)
+            .bind(created)
+            .bind(metadata_json)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let latest = sm.get_latest_inference_message(&id).await.unwrap().unwrap();
+        let inference = latest.metadata.inference.unwrap();
+        assert_eq!(inference.provider_session_id.as_deref(), Some("s2"));
+        let (empty, exhausted, cursor) = sm.get_recent_messages(&id, 0, None).await.unwrap();
+        assert!(empty.is_empty() && exhausted && cursor.is_none());
     }
 }

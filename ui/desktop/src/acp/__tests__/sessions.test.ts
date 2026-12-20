@@ -6,6 +6,8 @@ import {
   acpListSessions,
   acpLoadSession,
   acpNewSession,
+  parseLoadMeta,
+  SESSION_LOAD_REPLAY_TAIL,
   sessionInfoToSession,
 } from '../sessions';
 
@@ -117,6 +119,7 @@ describe('ACP sessions', () => {
       sessionId: 'session-1',
       cwd: '/tmp',
       mcpServers: [],
+      _meta: { replayTail: SESSION_LOAD_REPLAY_TAIL },
     });
     expect(client.goose.sessionInfo_unstable).toHaveBeenCalledTimes(2);
     expect(result.sessionInfo).toBe(loadedSessionInfo);
@@ -124,6 +127,80 @@ describe('ACP sessions', () => {
     expect(sessionInfoToSession(result.sessionInfo).model_config?.model_name).toBe(
       'claude-sonnet-4-5'
     );
+  });
+
+  it('omits replayTail when full history is requested', async () => {
+    const client = {
+      connection: {
+        agent: { request: vi.fn().mockResolvedValue({ _meta: { hasEarlier: true } }) },
+      },
+      goose: { sessionInfo_unstable: vi.fn().mockResolvedValue({ session: sessionInfo() }) },
+    };
+    vi.mocked(getAcpClient).mockResolvedValue(
+      client as unknown as Awaited<ReturnType<typeof getAcpClient>>
+    );
+
+    const result = await acpLoadSession('session-1', { fullHistory: true });
+
+    expect(client.connection.agent.request).toHaveBeenCalledWith(methods.agent.session.load, {
+      sessionId: 'session-1',
+      cwd: '/tmp',
+      mcpServers: [],
+    });
+    expect(result.meta.hasEarlier).toBe(true);
+  });
+
+  it('shares one in-flight load per session', async () => {
+    let resolveRequest!: (value: unknown) => void;
+    const pendingRequest = new Promise((resolve) => {
+      resolveRequest = resolve;
+    });
+    const client = newSessionClient();
+    const request = client.connection.agent.request.mockReturnValueOnce(pendingRequest);
+
+    const firstLoad = acpLoadSession('session-1');
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    const secondLoad = acpLoadSession('session-1');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(request).toHaveBeenCalledTimes(1);
+
+    resolveRequest({ _meta: { hasEarlier: true } });
+    const [first, second] = await Promise.all([firstLoad, secondLoad]);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(first.meta.hasEarlier).toBe(true);
+    expect(second.meta.hasEarlier).toBe(true);
+  });
+
+  it('does not coalesce bounded and full-history loads', async () => {
+    let resolveBounded!: (value: unknown) => void;
+    let resolveFull!: (value: unknown) => void;
+    const client = newSessionClient();
+    const request = client.connection.agent.request;
+    request
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveBounded = resolve;
+        })
+      )
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveFull = resolve;
+        })
+      );
+
+    const bounded = acpLoadSession('session-1');
+    const full = acpLoadSession('session-1', { fullHistory: true });
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    expect(request.mock.calls[0][1]).toMatchObject({
+      _meta: { replayTail: SESSION_LOAD_REPLAY_TAIL },
+    });
+    expect(request.mock.calls[1][1]).not.toHaveProperty('_meta');
+
+    resolveBounded({ _meta: { hasEarlier: true } });
+    resolveFull({ _meta: { hasEarlier: false } });
+    const [boundedResult, fullResult] = await Promise.all([bounded, full]);
+    expect(boundedResult.meta.hasEarlier).toBe(true);
+    expect(fullResult.meta.hasEarlier).toBe(false);
   });
 
   it('sends an explicitly empty extension set as an empty list', async () => {
@@ -221,5 +298,15 @@ describe('ACP sessions', () => {
       providerId: 'anthropic',
       modelId: 'claude-sonnet-4-5',
     });
+  });
+
+  it('parses hasEarlier from normalized or legacy response meta', () => {
+    expect(parseLoadMeta({ meta: { hasEarlier: true } } as never).hasEarlier).toBe(true);
+    expect(
+      parseLoadMeta({ _meta: { hasEarlier: false }, meta: { hasEarlier: true } } as never)
+        .hasEarlier
+    ).toBe(false);
+    expect(parseLoadMeta({ meta: { replaySkipped: 12 } } as never).hasEarlier).toBe(true);
+    expect(parseLoadMeta({ _meta: { replaySkipped: 0 } } as never).hasEarlier).toBeUndefined();
   });
 });

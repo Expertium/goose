@@ -77,6 +77,7 @@ export function useChatSession({
   const progressMessage = acpSnapshot?.progressMessage;
   const sessionLoadError = acpSnapshot?.sessionLoadError;
   const sessionRefreshError = acpSnapshot?.sessionRefreshError;
+  const hasEarlier = acpSnapshot?.hasEarlier ?? false;
   const tokenState = acpSnapshot?.tokenState ?? initialTokenState;
   const queueProcessingBlocked = acpSnapshot?.pendingCancelPromptAttemptId != null;
   const hasActiveRun = acpSnapshot?.activeRunId != null;
@@ -162,6 +163,17 @@ export function useChatSession({
 
   const retrySessionLoad = useCallback(
     () => acpChatSessionController.loadSession(sessionId, { onSessionLoaded }),
+    [sessionId, onSessionLoaded]
+  );
+
+  const loadFullHistory = useCallback(
+    () =>
+      acpChatSessionController.loadSession(sessionId, {
+        onSessionLoaded,
+        force: true,
+        background: true,
+        fullHistory: true,
+      }),
     [sessionId, onSessionLoaded]
   );
 
@@ -496,6 +508,8 @@ export function useChatSession({
     stopStreaming,
     retrySessionLoad,
     refreshSession,
+    hasEarlier,
+    loadFullHistory,
     tokenState,
     notifications: notificationsMap,
     pauseQueueOnStop: false,

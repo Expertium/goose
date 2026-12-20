@@ -41,6 +41,8 @@ export interface AcpLoadSessionOptions {
   force?: boolean;
   /** Keep a failed refresh from replacing an already visible chat. */
   background?: boolean;
+  /** Ask for the complete transcript instead of the bounded replay tail. */
+  fullHistory?: boolean;
 }
 
 export interface AcpSnapshotOptions {
@@ -137,11 +139,31 @@ async function createSession(
   return session;
 }
 
+const sessionLoadQueues = new Map<string, Promise<void>>();
+
+async function enqueueSessionLoad(
+  sessionId: string,
+  options: AcpLoadSessionOptions = {}
+): Promise<void> {
+  const previous = sessionLoadQueues.get(sessionId) ?? Promise.resolve();
+  const current = previous
+    .catch(() => undefined)
+    .then(() => loadSessionFromServer(sessionId, options));
+  sessionLoadQueues.set(sessionId, current);
+  try {
+    await current;
+  } finally {
+    if (sessionLoadQueues.get(sessionId) === current) {
+      sessionLoadQueues.delete(sessionId);
+    }
+  }
+}
+
 async function loadSession(sessionId: string, options: AcpLoadSessionOptions = {}): Promise<void> {
   // A cached snapshot is only good for the moment it was taken: another client
   // (the phone bridge, another window) may have added to the transcript since.
   // `force` is how the chat view asks for the transcript as it is now.
-  if (!options.force) {
+  if (!options.force && !options.fullHistory) {
     const cached = acpChatSessionStore.getSnapshot(sessionId);
     if (cached?.session && !cached.sessionLoadError) {
       window.dispatchEvent(
@@ -152,11 +174,11 @@ async function loadSession(sessionId: string, options: AcpLoadSessionOptions = {
     }
   }
 
-  await loadSessionFromServer(sessionId, options);
+  await enqueueSessionLoad(sessionId, options);
 }
 
 async function restoreSession(sessionId: string): Promise<void> {
-  await loadSessionFromServer(sessionId, { background: true });
+  await enqueueSessionLoad(sessionId, { background: true });
 }
 
 async function loadSessionFromServer(
@@ -168,13 +190,23 @@ async function loadSessionFromServer(
   }
 
   try {
-    const { sessionInfo, meta } = await acpLoadSession(sessionId);
+    const fullHistory =
+      options.fullHistory === true ||
+      acpChatSessionStore.getSnapshot(sessionId)?.fullHistory === true;
+    const { sessionInfo, meta } = fullHistory
+      ? await acpLoadSession(sessionId, { fullHistory: true })
+      : await acpLoadSession(sessionId);
 
     showExtensionLoadResults(meta.extensionResults);
     window.dispatchEvent(
       new CustomEvent(AppEvents.SESSION_EXTENSIONS_LOADED, { detail: { sessionId } })
     );
-    acpChatSessionActions.finishSessionLoad(sessionId, sessionInfoToSession(sessionInfo, meta));
+    acpChatSessionActions.finishSessionLoad(
+      sessionId,
+      sessionInfoToSession(sessionInfo, meta),
+      meta.hasEarlier ?? false,
+      fullHistory
+    );
     options.onSessionLoaded?.();
   } catch (error) {
     console.error('Failed to load ACP session:', error);

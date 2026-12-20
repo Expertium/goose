@@ -90,7 +90,7 @@ function loadedSession(): Session {
   } as Session;
 }
 
-function mockLoadResult() {
+function mockLoadResult(hasEarlier = false) {
   return {
     sessionInfo: {
       sessionId: SESSION_ID,
@@ -99,7 +99,7 @@ function mockLoadResult() {
       updatedAt: '2026-01-01T00:00:00Z',
     },
     response: {},
-    meta: {},
+    meta: hasEarlier ? { hasEarlier: true } : {},
   } as Awaited<ReturnType<typeof acpLoadSession>>;
 }
 
@@ -162,8 +162,85 @@ describe('acpChatSessionController.loadSession', () => {
     expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
     expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
       SESSION_ID,
-      loadedSession()
+      loadedSession(),
+      false,
+      false
     );
+  });
+
+  it('persists full-history mode for later reloads', async () => {
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    vi.mocked(acpLoadSession).mockResolvedValueOnce(mockLoadResult(true));
+    await acpChatSessionController.loadSession(SESSION_ID, { force: true, fullHistory: true });
+    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID, { fullHistory: true });
+    expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
+      SESSION_ID,
+      loadedSession(),
+      true,
+      true
+    );
+
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+      fullHistory: true,
+    });
+    await acpChatSessionController.loadSession(SESSION_ID, { force: true });
+    expect(acpLoadSession).toHaveBeenLastCalledWith(SESSION_ID, { fullHistory: true });
+    expect(acpChatSessionActions.finishSessionLoad).toHaveBeenLastCalledWith(
+      SESSION_ID,
+      loadedSession(),
+      false,
+      true
+    );
+  });
+
+  it('bypasses a cached snapshot when full history is requested', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+      fullHistory: false,
+    });
+    vi.mocked(acpLoadSession).mockResolvedValueOnce(mockLoadResult(true));
+
+    await acpChatSessionController.loadSession(SESSION_ID, { fullHistory: true });
+
+    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID, { fullHistory: true });
+    expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
+      SESSION_ID,
+      loadedSession(),
+      true,
+      true
+    );
+  });
+
+  it('queues a full-history load behind an in-flight load', async () => {
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    let resolveFirst!: (result: ReturnType<typeof mockLoadResult>) => void;
+    vi.mocked(acpLoadSession).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        })
+    );
+
+    const first = acpChatSessionController.loadSession(SESSION_ID, { force: true });
+    await vi.waitFor(() => expect(acpLoadSession).toHaveBeenCalledTimes(1));
+    const second = acpChatSessionController.loadSession(SESSION_ID, {
+      force: true,
+      fullHistory: true,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(acpLoadSession).toHaveBeenCalledTimes(1);
+
+    resolveFirst(mockLoadResult(true));
+    await Promise.all([first, second]);
+    expect(acpLoadSession).toHaveBeenNthCalledWith(1, SESSION_ID);
+    expect(acpLoadSession).toHaveBeenNthCalledWith(2, SESSION_ID, { fullHistory: true });
+    expect(
+      vi.mocked(acpChatSessionActions.startSessionLoad).mock.invocationCallOrder[1]
+    ).toBeLessThan(vi.mocked(acpLoadSession).mock.invocationCallOrder[1]);
   });
 
   it('does not reset replay state when joining an in-flight session load', async () => {
@@ -175,7 +252,9 @@ describe('acpChatSessionController.loadSession', () => {
     expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
     expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
       SESSION_ID,
-      loadedSession()
+      loadedSession(),
+      false,
+      false
     );
   });
 
@@ -236,7 +315,28 @@ describe('acpChatSessionController.loadSession', () => {
     expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
     expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
       SESSION_ID,
-      loadedSession()
+      loadedSession(),
+      false,
+      false
+    );
+  });
+
+  it('restores persisted full-history mode', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+      fullHistory: true,
+    });
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+
+    await acpChatSessionController.restoreSession(SESSION_ID);
+
+    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID, { fullHistory: true });
+    expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
+      SESSION_ID,
+      loadedSession(),
+      false,
+      true
     );
   });
 });
