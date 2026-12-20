@@ -94,6 +94,14 @@ fn build_replayed_tool_call(
 /// nearest turn boundary (a visible user message that is not a tool response),
 /// so tool request/response pairs are never separated. Returns 0 (full
 /// replay) when the history is short enough or no boundary exists.
+fn replay_skipped_count(total_visible: usize, window: &[Message], replayed_from: usize) -> usize {
+    let window_visible = window
+        .iter()
+        .filter(|message| message.is_user_visible())
+        .count();
+    total_visible.saturating_sub(window_visible) + replayed_from
+}
+
 fn tail_window_is_complete(replay: &[Message], tail: usize, exhausted: bool) -> bool {
     exhausted
         || (replay.len() > tail
@@ -392,16 +400,15 @@ impl AcpConnection {
         tail: usize,
     ) -> Result<Vec<Message>, agent_client_protocol::Error> {
         let mut limit = tail.saturating_mul(4).saturating_add(64);
-        let mut offset = 0;
+        let mut before = None;
         let mut messages = Vec::new();
         loop {
-            let (older, exhausted) = self
+            let (older, exhausted, cursor) = self
                 .services
                 .session_manager
-                .get_recent_messages(session_id, limit, offset)
+                .get_recent_messages(session_id, limit, before)
                 .await
                 .internal_err_ctx("Failed to load recent session messages")?;
-            offset += older.len();
             let mut combined = older;
             combined.extend(messages);
             messages = combined;
@@ -409,6 +416,7 @@ impl AcpConnection {
             if tail_window_is_complete(&replay, tail, exhausted) {
                 return Ok(messages);
             }
+            before = cursor;
             limit = limit.saturating_mul(2);
         }
     }
@@ -454,6 +462,16 @@ impl AcpConnection {
             self.requests_tool_call_label_enrichment(),
             replay_tail,
         )?;
+        let replayed_from = if replay_tail.is_some() {
+            let window = session
+                .conversation
+                .as_ref()
+                .map(|conversation| conversation.messages().as_slice())
+                .unwrap_or(&[]);
+            replay_skipped_count(session.message_count, window, replayed_from)
+        } else {
+            replayed_from
+        };
         let pending_confirmations = session
             .conversation
             .as_ref()
@@ -873,6 +891,16 @@ mod tests {
 
         let no_kickoff = Conversation::new_unvalidated([approval("orphan")]);
         assert_eq!(pending_tool_confirmations(&no_kickoff).len(), 1);
+    }
+
+    #[test]
+    fn replay_skipped_count_includes_history_omitted_by_bounded_load() {
+        let window = [
+            Message::user().with_text("q"),
+            Message::assistant().with_text("a"),
+        ];
+        assert_eq!(replay_skipped_count(500, &window, 1), 499);
+        assert_eq!(replay_skipped_count(2, &window, 0), 0);
     }
 
     #[test]

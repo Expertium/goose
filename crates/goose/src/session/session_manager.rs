@@ -498,9 +498,9 @@ impl SessionManager {
         &self,
         id: &str,
         limit: usize,
-        offset: usize,
-    ) -> Result<(Vec<Message>, bool)> {
-        self.storage.get_recent_messages(id, limit, offset).await
+        before: Option<(i64, i64)>,
+    ) -> Result<(Vec<Message>, bool, Option<(i64, i64)>)> {
+        self.storage.get_recent_messages(id, limit, before).await
     }
 
     pub fn update(&self, id: &str) -> SessionUpdateBuilder<'_> {
@@ -2234,21 +2234,40 @@ impl SessionStorage {
         &self,
         session_id: &str,
         limit: usize,
-        offset: usize,
-    ) -> Result<(Vec<Message>, bool)> {
+        before: Option<(i64, i64)>,
+    ) -> Result<(Vec<Message>, bool, Option<(i64, i64)>)> {
         let pool = self.pool().await?;
-        let mut rows =
-            sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>)>(
-                "SELECT role, content_json, created_timestamp, metadata_json, message_id FROM messages WHERE session_id = ? ORDER BY created_timestamp DESC, id DESC LIMIT ? OFFSET ?",
-            )
-            .bind(session_id)
-            .bind(limit as i64)
-            .bind(offset as i64)
-            .fetch_all(pool)
-            .await?;
+        let before_ts = before.map(|(timestamp, _)| timestamp);
+        let before_id = before.map(|(_, id)| id);
+        let mut rows = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                i64,
+                Option<String>,
+                Option<String>,
+                i64,
+            ),
+        >(
+            "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') AND (? IS NULL OR created_timestamp < ? OR (created_timestamp = ? AND id < ?)) ORDER BY created_timestamp DESC, id DESC LIMIT ?",
+        )
+        .bind(session_id)
+        .bind(before_ts)
+        .bind(before_ts)
+        .bind(before_ts)
+        .bind(before_id)
+        .bind(limit as i64)
+        .fetch_all(pool)
+        .await?;
         let exhausted = rows.len() < limit;
+        let cursor = rows.last().map(|row| (row.2, row.5));
         rows.reverse();
-        Ok((parse_stored_messages(rows)?, exhausted))
+        let rows = rows
+            .into_iter()
+            .map(|(role, content, created, metadata, id, _)| (role, content, created, metadata, id))
+            .collect();
+        Ok((parse_stored_messages(rows)?, exhausted, cursor))
     }
 
     async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {
@@ -6180,5 +6199,53 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn test_get_recent_messages_keyset_pagination_skips_roles_and_inserts() {
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let id = new_session(&sm).await;
+        let pool = sm.storage().pool().await.unwrap();
+        let content = serde_json::to_string(&Message::user().with_text("message").content).unwrap();
+        for (message_id, role, created) in [
+            ("m0", "user", 0),
+            ("m1", "system", 1),
+            ("m2", "assistant", 2),
+            ("m3", "user", 3),
+        ] {
+            let insert = sqlx::query(
+                "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp) VALUES (?, ?, ?, ?, ?)",
+            );
+            insert
+                .bind(message_id)
+                .bind(&id)
+                .bind(role)
+                .bind(&content)
+                .bind(created)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        let (first, exhausted, cursor) = sm.get_recent_messages(&id, 2, None).await.unwrap();
+        assert!(!exhausted);
+        let ids = |messages: &[Message]| {
+            messages
+                .iter()
+                .map(|message| message.id.clone().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&first), ["m2", "m3"]);
+        sqlx::query(
+            "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp) VALUES ('m4', ?, 'user', ?, 10)",
+        )
+        .bind(&id)
+        .bind(&content)
+        .execute(pool)
+        .await
+        .unwrap();
+        let (second, exhausted, _) = sm.get_recent_messages(&id, 2, cursor).await.unwrap();
+        assert!(exhausted);
+        assert_eq!(ids(&second), ["m0"]);
     }
 }
