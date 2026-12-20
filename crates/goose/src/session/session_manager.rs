@@ -2246,7 +2246,7 @@ impl SessionStorage {
         let pool = self.pool().await?;
         let before_ts = before.map(|(timestamp, _)| timestamp);
         let before_id = before.map(|(_, id)| id);
-        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
         let mut rows = sqlx::query_as::<
             _,
             (
@@ -2268,7 +2268,8 @@ impl SessionStorage {
         .bind(sql_limit)
         .fetch_all(pool)
         .await?;
-        let exhausted = rows.len() < limit;
+        let exhausted = rows.len() <= limit;
+        rows.truncate(limit);
         let cursor = rows.last().map(|row| (row.2, row.5));
         rows.reverse();
         let rows = rows
@@ -6286,6 +6287,9 @@ mod tests {
         let (second, exhausted, _) = sm.get_recent_messages(&id, 2, cursor).await.unwrap();
         assert!(exhausted);
         assert_eq!(ids(&second), ["m0"]);
+        let (exact, exact_exhausted, _) = sm.get_recent_messages(&id, 4, None).await.unwrap();
+        assert!(exact_exhausted);
+        assert_eq!(ids(&exact), ["m0", "m2", "m3", "m4"]);
     }
 
     #[tokio::test]
