@@ -39,6 +39,17 @@ describe('chat search index', () => {
     expect(resolveChatMatch(matches, 0)).toEqual({ messageIndex: 2, localIndex: 0 });
   });
 
+  it('normalizes rendered markdown syntax to visible text', () => {
+    const doc = message('doc', [
+      text(
+        '**alpha** beta\n\n# gamma\n\n- delta\n\n> zeta\n\n| eta | theta |\n| --- | --- |\n| iota | kappa |\n\n$$lambda$$ mu and `**keep**`'
+      ),
+    ]);
+    const normalized = buildChatSearchIndex([doc]).texts[0];
+    expect(normalized).toBe('alpha betagammadeltazetaetathetaiotakappa mu and **keep**');
+    expect(normalized).not.toContain('lambda');
+  });
+
   it('includes rendered system notification text only', () => {
     expect(getChatSearchText(notification('Credits exhausted', 'creditsExhausted'))).toBe(
       'Credits exhausted'

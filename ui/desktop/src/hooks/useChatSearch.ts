@@ -47,6 +47,7 @@ export function useChatSearch({
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [currentOrdinal, setCurrentOrdinal] = useState(0);
   const scrolledKeyRef = useRef('');
+  const previousSessionRef = useRef(sessionId);
   const owner = useMemo(() => Symbol('chat-search'), []);
 
   const active = term.length > 0;
@@ -67,7 +68,7 @@ export function useChatSearch({
   const total = results?.total ?? 0;
   const effectiveOrdinal = total > 0 ? Math.min(currentOrdinal, total - 1) : 0;
   const currentMatch = useMemo(
-    () => resolveChatMatch(results, effectiveOrdinal),
+    () => (results ? resolveChatMatch(results, effectiveOrdinal) : null),
     [results, effectiveOrdinal]
   );
   const currentMessageIndex = currentMatch?.messageIndex ?? null;
@@ -99,7 +100,18 @@ export function useChatSearch({
 
   useLayoutEffect(() => {
     const container = containerRef.current;
-    if (!container || !isActiveSession) {
+    const sessionChanged = previousSessionRef.current !== sessionId;
+    if (sessionChanged) previousSessionRef.current = sessionId;
+    // Inactive sessions keep their query so the hidden search bar stays in sync, but release highlights.
+    if (!container || !isActiveSession || sessionChanged) {
+      clearChatSearchHighlights(owner);
+      scrolledKeyRef.current = '';
+      if (!container || sessionChanged) {
+        if (term) setTerm('');
+        if (caseSensitive) setCaseSensitive(false);
+        if (currentOrdinal !== 0) setCurrentOrdinal(0);
+        lastFocus.current = { sessionId, messageIndex: null, messageId: null };
+      }
       return;
     }
     if (!active || !results || currentMessageIndex == null || currentLocalIndex == null) {
@@ -132,6 +144,8 @@ export function useChatSearch({
     scrollKey,
     isActiveSession,
     owner,
+    sessionId,
+    currentOrdinal,
   ]);
 
   useEffect(() => {

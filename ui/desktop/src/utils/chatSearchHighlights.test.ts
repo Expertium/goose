@@ -32,7 +32,7 @@ describe('chatSearchHighlights', () => {
     const owner = Symbol('chat-search');
     const container = document.createElement('div');
     container.innerHTML = `
-      <div data-message-index="0"><div data-chat-search-text="">al<strong>pha</strong> alpha</div></div>
+      <div data-message-index="0"><div data-chat-search-text="">al<strong>pha</strong> alpha <span class="katex">alpha</span></div></div>
       <div data-message-index="1"><div data-chat-search-text="">Alpha</div></div>
     `;
 
@@ -67,7 +67,7 @@ describe('chatSearchHighlights', () => {
     expect(registry.get('chat-search-match')?.ranges[0].startOffset).toBe(0);
     expect(registry.get('chat-search-current')?.ranges[0].startOffset).toBe(1);
     expect(registry.get('chat-search-current')?.ranges[0].startContainer.textContent).toBe(
-      ' alpha'
+      ' alpha '
     );
   });
 });

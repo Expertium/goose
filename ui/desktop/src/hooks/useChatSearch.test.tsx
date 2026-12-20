@@ -19,12 +19,20 @@ const messages = [
   message('m2', 'assistant', 'Alpha', 3),
 ];
 
-function Harness({ items = messages }: { items?: Message[] }) {
+function Harness({
+  items = messages,
+  sessionId = 'session-1',
+  isActiveSession = true,
+}: {
+  items?: Message[];
+  sessionId?: string;
+  isActiveSession?: boolean;
+}) {
   const containerRef = useRef<HTMLDivElement>(null);
   const { searchViewProps, focusMessageIndex } = useChatSearch({
     messages: items,
-    sessionId: 'session-1',
-    isActiveSession: true,
+    sessionId,
+    isActiveSession,
     containerRef,
   });
   return (
@@ -41,13 +49,15 @@ function Harness({ items = messages }: { items?: Message[] }) {
       <button onClick={() => searchViewProps.onSearch('', false)}>clear</button>
       <button onClick={() => searchViewProps.onNavigate('next')}>next</button>
       <button onClick={() => searchViewProps.onNavigate('prev')}>prev</button>
-      <div ref={containerRef}>
-        {items.map((item, index) => (
-          <div key={item.id} data-message-index={index} data-chat-search-text="">
-            {item.content[0]?.type === 'text' ? item.content[0].text : ''}
-          </div>
-        ))}
-      </div>
+      {items.length > 0 && (
+        <div ref={containerRef}>
+          {items.map((item, index) => (
+            <div key={item.id} data-message-index={index} data-chat-search-text="">
+              {item.content[0]?.type === 'text' ? item.content[0].text : ''}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -91,5 +101,24 @@ describe('useChatSearch', () => {
 
     rerender(<Harness items={[message('pre', 'user', '', 0), ...messages]} />);
     expect(screen.getByTestId('focus').textContent).toBe('3');
+  });
+
+  it('resets search state when the conversation empties or the session changes', () => {
+    const { rerender } = render(<Harness />);
+    fireEvent.click(screen.getByText('sensitive'));
+    expect(screen.getByTestId('results').textContent).toBe('1/1');
+    rerender(<Harness items={[]} />);
+    expect(screen.getByTestId('results').textContent).toBe('none');
+    rerender(<Harness />);
+    fireEvent.click(screen.getByText('search'));
+    rerender(<Harness sessionId="session-2" />);
+    expect(screen.getByTestId('results').textContent).toBe('none');
+  });
+
+  it('keeps search state while the session is inactive', () => {
+    const { rerender } = render(<Harness />);
+    fireEvent.click(screen.getByText('search'));
+    rerender(<Harness isActiveSession={false} />);
+    expect(screen.getByTestId('results').textContent).toBe('1/3');
   });
 });
