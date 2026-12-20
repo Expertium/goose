@@ -167,8 +167,14 @@ describe('ACP sessions', () => {
     expect(request).toHaveBeenCalledTimes(1);
 
     resolveBounded({ _meta: { replaySkipped: 2 } });
-    await expect(boundedLoad).resolves.toMatchObject({ meta: { replaySkipped: 2 } });
-    await expect(fullLoad).resolves.toMatchObject({ meta: { replaySkipped: 0 } });
+    await expect(boundedLoad).resolves.toMatchObject({
+      meta: { replaySkipped: 2 },
+      fullHistory: false,
+    });
+    await expect(fullLoad).resolves.toMatchObject({
+      meta: { replaySkipped: 0 },
+      fullHistory: true,
+    });
     expect(request).toHaveBeenCalledTimes(2);
     expect(request.mock.calls[0][1]).toMatchObject({
       _meta: { replayTail: SESSION_LOAD_REPLAY_TAIL },

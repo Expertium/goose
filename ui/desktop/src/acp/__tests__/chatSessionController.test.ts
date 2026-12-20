@@ -90,7 +90,7 @@ function loadedSession(): Session {
   } as Session;
 }
 
-function mockLoadResult() {
+function mockLoadResult(fullHistory = false) {
   return {
     sessionInfo: {
       sessionId: SESSION_ID,
@@ -100,6 +100,7 @@ function mockLoadResult() {
     },
     response: {},
     meta: {},
+    fullHistory,
   } as Awaited<ReturnType<typeof acpLoadSession>>;
 }
 
@@ -170,6 +171,7 @@ describe('acpChatSessionController.loadSession', () => {
 
   it('loads full history when requested and reuses it on reload', async () => {
     vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    vi.mocked(acpLoadSession).mockResolvedValue(mockLoadResult(true));
     await acpChatSessionController.loadSession(SESSION_ID, { force: true, fullHistory: true });
     expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID, { fullHistory: true });
     expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
@@ -199,6 +201,21 @@ describe('acpChatSessionController.loadSession', () => {
       loadedSession(),
       0,
       false
+    );
+  });
+
+  it('adopts full history when a bounded load joins an in-flight full load', async () => {
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(true);
+    vi.mocked(acpLoadSession).mockResolvedValue(mockLoadResult(true));
+
+    await acpChatSessionController.loadSession(SESSION_ID);
+
+    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
+    expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
+      SESSION_ID,
+      loadedSession(),
+      0,
+      true
     );
   });
 

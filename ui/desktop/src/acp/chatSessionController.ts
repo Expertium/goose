@@ -173,7 +173,11 @@ async function loadSessionFromServer(
     options.fullHistory || acpChatSessionStore.getSnapshot(sessionId)?.fullHistory === true;
 
   try {
-    const { sessionInfo, meta } = fullHistory
+    const {
+      sessionInfo,
+      meta,
+      fullHistory: loadedFullHistory,
+    } = fullHistory
       ? await acpLoadSession(sessionId, { fullHistory: true })
       : await acpLoadSession(sessionId);
 
@@ -185,7 +189,7 @@ async function loadSessionFromServer(
       sessionId,
       sessionInfoToSession(sessionInfo, meta),
       meta.replaySkipped ?? 0,
-      fullHistory
+      loadedFullHistory
     );
     options.onSessionLoaded?.();
   } catch (error) {

@@ -99,16 +99,12 @@ const MAX_REPLAY_SCAN_MESSAGES: usize = MAX_REPLAY_TAIL * 2 + 64;
 
 fn replay_skipped_count(
     total_visible: usize,
-    replay_len: usize,
+    visible_in_window: usize,
     replayed_from: usize,
-    exhausted: bool,
 ) -> usize {
-    if exhausted {
-        // All rows were loaded, so non-replayable user-visible rows (for
-        // example thinking-only or empty messages) must not inflate the count.
-        return replayed_from;
-    }
-    total_visible.saturating_sub(replay_len) + replayed_from
+    total_visible
+        .saturating_sub(visible_in_window)
+        .saturating_add(replayed_from)
 }
 
 async fn load_recent_messages_for_tail(
@@ -116,7 +112,7 @@ async fn load_recent_messages_for_tail(
     session_id: &str,
     tail: usize,
     max_messages: usize,
-) -> Result<(Vec<Message>, bool), agent_client_protocol::Error> {
+) -> Result<Vec<Message>, agent_client_protocol::Error> {
     let mut limit = (tail.saturating_mul(4).saturating_add(64)).min(max_messages);
     let mut before = None;
     let mut messages = Vec::new();
@@ -130,13 +126,13 @@ async fn load_recent_messages_for_tail(
         messages = combined;
         let replay = messages_for_acp_replay_messages(&messages);
         if tail_window_is_complete(&replay, tail, exhausted) {
-            return Ok((messages, exhausted));
+            return Ok(messages);
         }
         if messages.len() >= max_messages {
-            return Ok((messages, false));
+            return Ok(messages);
         }
         let Some(cursor) = cursor else {
-            return Ok((messages, exhausted));
+            return Ok(messages);
         };
         before = Some(cursor);
         limit = limit
@@ -470,16 +466,14 @@ impl AcpConnection {
             .await?;
 
         let mut resume_conversation = None;
-        let mut replay_exhausted = false;
         if let Some(tail) = replay_tail {
-            let (messages, exhausted) = load_recent_messages_for_tail(
+            let messages = load_recent_messages_for_tail(
                 &self.services.session_manager,
                 &session_id_str,
                 tail,
                 MAX_REPLAY_SCAN_MESSAGES,
             )
             .await?;
-            replay_exhausted = exhausted;
             session.conversation = Some(Conversation::new_unvalidated(messages));
             let latest = self
                 .services
@@ -497,17 +491,18 @@ impl AcpConnection {
             replay_tail,
         )?;
         let replayed_from = if replay_tail.is_some() {
-            let replay_len = session
+            let visible_in_window = session
                 .conversation
                 .as_ref()
-                .map(|conversation| messages_for_acp_replay_messages(conversation.messages()).len())
+                .map(|conversation| {
+                    conversation
+                        .messages()
+                        .iter()
+                        .filter(|message| message.is_user_visible())
+                        .count()
+                })
                 .unwrap_or(0);
-            replay_skipped_count(
-                session.message_count,
-                replay_len,
-                replayed_from,
-                replay_exhausted,
-            )
+            replay_skipped_count(session.message_count, visible_in_window, replayed_from)
         } else {
             replayed_from
         };
@@ -971,20 +966,17 @@ mod tests {
         ];
         assert!(window[0].is_user_visible());
         assert!(messages_for_acp_replay_messages(&window[..1]).is_empty());
-        let replay_len = messages_for_acp_replay_messages(&window).len();
-        assert_eq!(replay_skipped_count(500, replay_len, 1, false), 499);
-        assert_eq!(replay_skipped_count(500, replay_len, 1, true), 1);
-        assert_eq!(replay_skipped_count(2, replay_len, 0, false), 0);
+        assert_eq!(replay_skipped_count(500, window.len(), 1), 498);
+        assert_eq!(replay_skipped_count(2, window.len(), 0), 0);
     }
 
     #[test]
-    fn replay_skipped_count_ignores_non_replayable_visible_rows_when_exhausted() {
+    fn replay_skipped_count_ignores_non_replayable_visible_rows() {
         let window = [Message::user().with_text("q"), Message::assistant()];
         assert!(window[1].is_user_visible());
-        let replay_len = messages_for_acp_replay_messages(&window).len();
-        assert_eq!(replay_len, 1);
-        assert_eq!(replay_skipped_count(2, replay_len, 0, false), 1);
-        assert_eq!(replay_skipped_count(2, replay_len, 0, true), 0);
+        assert_eq!(messages_for_acp_replay_messages(&window).len(), 1);
+        assert_eq!(replay_skipped_count(2, window.len(), 0), 0);
+        assert_eq!(replay_skipped_count(10, window.len(), 0), 8);
     }
 
     #[tokio::test]
@@ -1009,17 +1001,14 @@ mod tests {
             );
             manager.add_message(&session.id, &message).await.unwrap();
         }
-        let (messages, exhausted) = load_recent_messages_for_tail(&manager, &session.id, 2, 100)
+        let messages = load_recent_messages_for_tail(&manager, &session.id, 2, 100)
             .await
             .unwrap();
-        assert!(exhausted);
         assert_eq!(messages.len(), 73);
         assert_eq!(messages[0].role, Role::User);
-        let (bounded, bounded_exhausted) =
-            load_recent_messages_for_tail(&manager, &session.id, 1, 10)
-                .await
-                .unwrap();
-        assert!(!bounded_exhausted);
+        let bounded = load_recent_messages_for_tail(&manager, &session.id, 1, 10)
+            .await
+            .unwrap();
         assert_eq!(bounded.len(), 10);
     }
 

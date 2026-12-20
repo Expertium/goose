@@ -63,6 +63,7 @@ export interface AcpLoadSessionResult {
   sessionInfo: SessionInfo;
   response: LoadSessionResponse;
   meta: LoadSessionMeta;
+  fullHistory: boolean;
 }
 
 interface InFlightSessionLoad {
@@ -258,6 +259,7 @@ async function loadAcpSession(
     sessionInfo: sessionInfoResponse.session,
     response,
     meta: parseLoadMeta(response),
+    fullHistory: fullHistory === true,
   };
 }
 
