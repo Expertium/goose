@@ -1017,17 +1017,11 @@ function confirmedLocalSteerTextByMessageId(entry: StoreEntry): Map<string, stri
   return textByMessageId;
 }
 
-function isGooseReplayNotification(
+const isGooseReplayNotification = (
   notification: AcpReplayNotification
-): notification is GooseSessionNotification_unstable {
-  const sessionUpdate = (notification as { update?: { sessionUpdate?: string } }).update
-    ?.sessionUpdate;
-  return (
-    sessionUpdate === 'message_usage' ||
-    sessionUpdate === 'status_message' ||
-    sessionUpdate === 'live_voice_interaction_ended'
-  );
-}
+): notification is GooseSessionNotification_unstable =>
+  (notification as { update?: { sessionUpdate?: string } }).update?.sessionUpdate ===
+  'message_usage';
 
 function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
   return {

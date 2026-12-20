@@ -1285,6 +1285,15 @@ mod tests {
                 vec![MessageContent::text(text)],
             );
             message.id = Some(id.to_string());
+            if id == "a2" {
+                message.metadata.usage =
+                    Some(Box::new(crate::conversation::message::MessageUsage {
+                        input_tokens: Some(120),
+                        output_tokens: Some(30),
+                        total_tokens: Some(150),
+                        ..Default::default()
+                    }));
+            }
             manager.add_message(&session.id, &message).await.unwrap();
         }
         let cursor = manager
@@ -1302,6 +1311,16 @@ mod tests {
             .collect();
         assert_eq!(ids, ["u2", "a2"]);
         assert!(page.has_earlier);
+        let notifications = collect_replay_notifications(
+            &SessionId::new(session.id.clone()),
+            &page.messages,
+            false,
+        )
+        .unwrap();
+        assert!(notifications
+            .iter()
+            .any(|n| n["update"]["sessionUpdate"] == "message_usage"
+                && n["update"]["messageId"] == "a2"));
         let next = manager
             .get_message_cursor(&session.id, "u2")
             .await
@@ -1317,54 +1336,6 @@ mod tests {
             .collect();
         assert_eq!(ids, ["u1", "a1"]);
         assert!(!older.has_earlier);
-    }
-
-    #[tokio::test]
-    async fn earlier_page_replays_message_usage_notifications() {
-        let root = tempfile::tempdir().unwrap();
-        let manager = SessionManager::new(root.path().to_path_buf());
-        let session = manager
-            .create_session(
-                root.path().to_path_buf(),
-                "usage".to_string(),
-                SessionType::Acp,
-                GooseMode::Auto,
-            )
-            .await
-            .unwrap();
-        let mut answer = Message::assistant().with_id("a1").with_text("answer");
-        answer.metadata.usage = Some(Box::new(crate::conversation::message::MessageUsage {
-            input_tokens: Some(120),
-            output_tokens: Some(30),
-            total_tokens: Some(150),
-            ..Default::default()
-        }));
-        for message in [
-            Message::user().with_id("u1").with_text("question"),
-            answer,
-            Message::user().with_id("u2").with_text("next"),
-        ] {
-            manager.add_message(&session.id, &message).await.unwrap();
-        }
-        let cursor = manager
-            .get_message_cursor(&session.id, "u2")
-            .await
-            .unwrap()
-            .unwrap();
-        let page = load_earlier_replay_page(&manager, &session.id, cursor, 10)
-            .await
-            .unwrap();
-        let notifications = collect_replay_notifications(
-            &SessionId::new(session.id.clone()),
-            &page.messages,
-            false,
-        )
-        .unwrap();
-        let usage_notification = notifications
-            .iter()
-            .find(|notification| notification["update"]["sessionUpdate"] == "message_usage")
-            .expect("earlier page should replay the message usage notification");
-        assert_eq!(usage_notification["update"]["messageId"], "a1");
     }
 
     #[tokio::test]

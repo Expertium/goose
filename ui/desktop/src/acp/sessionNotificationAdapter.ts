@@ -71,18 +71,10 @@ export function createAcpSessionNotificationAdapter(
       return state.messages.map(cloneMessage);
     },
     prependMessages(earlierMessages) {
-      const seenIds = new Set(
-        state.messages
-          .map((message) => message.id)
-          .filter((id): id is string => typeof id === 'string' && id.length > 0)
-      );
+      const seenIds = new Set(state.messages.map((message) => message.id).filter(Boolean));
       const uniqueEarlier = earlierMessages.map(cloneMessage).filter((message) => {
-        if (typeof message.id !== 'string' || message.id.length === 0) {
-          return true;
-        }
-        if (seenIds.has(message.id)) {
-          return false;
-        }
+        if (!message.id) return true;
+        if (seenIds.has(message.id)) return false;
         seenIds.add(message.id);
         return true;
       });
