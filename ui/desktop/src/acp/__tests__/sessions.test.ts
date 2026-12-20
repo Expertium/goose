@@ -155,16 +155,25 @@ describe('ACP sessions', () => {
     const boundedRequest = new Promise((resolve) => {
       resolveBounded = resolve;
     });
+    const events: string[] = [];
     const client = newSessionClient();
     const request = client.connection.agent.request
-      .mockReturnValueOnce(boundedRequest)
-      .mockResolvedValueOnce({ _meta: { replaySkipped: 0 } });
+      .mockImplementationOnce(() => {
+        events.push('request-bounded');
+        return boundedRequest;
+      })
+      .mockImplementationOnce(() => {
+        events.push('request-full');
+        return Promise.resolve({ _meta: { replaySkipped: 0 } });
+      });
 
     const boundedLoad = acpLoadSession('session-1');
     await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
-    const fullLoad = acpLoadSession('session-1', { fullHistory: true });
+    const onStart = vi.fn(() => events.push('start-full'));
+    const fullLoad = acpLoadSession('session-1', { fullHistory: true, onStart });
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(request).toHaveBeenCalledTimes(1);
+    expect(onStart).not.toHaveBeenCalled();
 
     resolveBounded({ _meta: { replaySkipped: 2 } });
     await expect(boundedLoad).resolves.toMatchObject({
@@ -176,6 +185,7 @@ describe('ACP sessions', () => {
       fullHistory: true,
     });
     expect(request).toHaveBeenCalledTimes(2);
+    expect(events).toEqual(['request-bounded', 'start-full', 'request-full']);
     expect(request.mock.calls[0][1]).toMatchObject({
       _meta: { replayTail: SESSION_LOAD_REPLAY_TAIL },
     });

@@ -160,6 +160,27 @@ fn replay_start_index(messages: &[Message], tail: usize) -> usize {
         .unwrap_or(0)
 }
 
+fn visible_before_replay_start(messages: &[Message], skipped: usize) -> usize {
+    if skipped == 0 {
+        return 0;
+    }
+    let mut replayed = 0;
+    let mut visible = 0;
+    for message in messages {
+        if !message.is_user_visible() {
+            continue;
+        }
+        visible += 1;
+        if !message.user_visible_content().content.is_empty() {
+            if replayed == skipped {
+                return visible - 1;
+            }
+            replayed += 1;
+        }
+    }
+    visible
+}
+
 fn replay_tail_from_meta(meta: Option<&Meta>) -> Option<usize> {
     meta.and_then(|m| m.get("replayTail"))
         .and_then(|v| v.as_u64())
@@ -188,6 +209,11 @@ fn replay_conversation_to_client(
     let skipped = replay_tail
         .map(|tail| replay_start_index(&messages, tail))
         .unwrap_or(0);
+    let skipped_visible = session
+        .conversation
+        .as_ref()
+        .map(|conversation| visible_before_replay_start(conversation.messages(), skipped))
+        .unwrap_or(skipped);
     let messages = &messages[skipped..];
 
     let mut replay_tool_requests = HashMap::new();
@@ -286,7 +312,7 @@ fn replay_conversation_to_client(
         }
     }
 
-    Ok(skipped)
+    Ok(skipped_visible)
 }
 
 impl AcpConnection {
@@ -977,6 +1003,22 @@ mod tests {
         assert_eq!(messages_for_acp_replay_messages(&window).len(), 1);
         assert_eq!(replay_skipped_count(2, window.len(), 0), 0);
         assert_eq!(replay_skipped_count(10, window.len(), 0), 8);
+    }
+
+    #[test]
+    fn visible_before_replay_start_counts_raw_visible_rows() {
+        let messages = [
+            Message::user().with_text("u1"),
+            Message::assistant().with_text("a1"),
+            Message::user(),
+            Message::user().with_text("u2"),
+            Message::assistant().with_text("a2"),
+        ];
+        assert_eq!(messages_for_acp_replay_messages(&messages).len(), 4);
+        assert_eq!(visible_before_replay_start(&messages, 0), 0);
+        assert_eq!(visible_before_replay_start(&messages, 2), 3);
+        assert_eq!(visible_before_replay_start(&messages, 4), 5);
+        assert_eq!(replay_skipped_count(10, 5, 3), 8);
     }
 
     #[tokio::test]

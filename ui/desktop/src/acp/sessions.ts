@@ -207,6 +207,7 @@ export async function acpGetSessionListItem(sessionId: string): Promise<SessionL
 
 export interface AcpLoadSessionOptions {
   fullHistory?: boolean;
+  onStart?: () => void;
 }
 
 export async function acpLoadSession(
@@ -222,7 +223,12 @@ export async function acpLoadSession(
   // Serialize per session: a full-history load waits for an in-flight bounded
   // load to finish, while a bounded load reuses an in-flight full load.
   const loadPromise = pendingLoad
-    ? pendingLoad.promise.catch(() => undefined).then(() => loadAcpSession(sessionId, fullHistory))
+    ? pendingLoad.promise
+        .catch(() => undefined)
+        .then(() => {
+          options.onStart?.();
+          return loadAcpSession(sessionId, fullHistory);
+        })
     : loadAcpSession(sessionId, fullHistory);
   const entry: InFlightSessionLoad = { promise: loadPromise, fullHistory };
   inFlightSessionLoads.set(sessionId, entry);

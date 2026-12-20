@@ -178,7 +178,12 @@ async function loadSessionFromServer(
       meta,
       fullHistory: loadedFullHistory,
     } = fullHistory
-      ? await acpLoadSession(sessionId, { fullHistory: true })
+      ? await acpLoadSession(sessionId, {
+          fullHistory: true,
+          onStart: () => {
+            acpChatSessionActions.startSessionLoad(sessionId);
+          },
+        })
       : await acpLoadSession(sessionId);
 
     showExtensionLoadResults(meta.extensionResults);

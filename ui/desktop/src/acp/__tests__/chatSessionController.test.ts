@@ -173,7 +173,10 @@ describe('acpChatSessionController.loadSession', () => {
     vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
     vi.mocked(acpLoadSession).mockResolvedValue(mockLoadResult(true));
     await acpChatSessionController.loadSession(SESSION_ID, { force: true, fullHistory: true });
-    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID, { fullHistory: true });
+    expect(acpLoadSession).toHaveBeenCalledWith(
+      SESSION_ID,
+      expect.objectContaining({ fullHistory: true, onStart: expect.any(Function) })
+    );
     expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
       SESSION_ID,
       loadedSession(),
@@ -186,7 +189,10 @@ describe('acpChatSessionController.loadSession', () => {
       fullHistory: true,
     });
     await acpChatSessionController.loadSession(SESSION_ID, { force: true });
-    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID, { fullHistory: true });
+    expect(acpLoadSession).toHaveBeenCalledWith(
+      SESSION_ID,
+      expect.objectContaining({ fullHistory: true, onStart: expect.any(Function) })
+    );
   });
 
   it('does not reset replay state when joining an in-flight session load', async () => {
@@ -211,6 +217,24 @@ describe('acpChatSessionController.loadSession', () => {
     await acpChatSessionController.loadSession(SESSION_ID);
 
     expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
+    expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
+      SESSION_ID,
+      loadedSession(),
+      0,
+      true
+    );
+  });
+
+  it('resets replay state when a queued full-history load starts behind a bounded load', async () => {
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(true);
+    vi.mocked(acpLoadSession).mockImplementationOnce(async (_id, options) => {
+      options?.onStart?.();
+      return mockLoadResult(true);
+    });
+
+    await acpChatSessionController.loadSession(SESSION_ID, { fullHistory: true });
+
+    expect(acpChatSessionActions.startSessionLoad).toHaveBeenCalledWith(SESSION_ID);
     expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
       SESSION_ID,
       loadedSession(),
