@@ -971,7 +971,7 @@ impl AcpConnection {
             let session = self
                 .services
                 .session_manager
-                .get_session(session_id, false)
+                .get_session(session_id, true)
                 .await
                 .internal_err_ctx("Failed to refresh session for setup notifications")?;
             let current_provider = self
@@ -2093,12 +2093,11 @@ impl AcpConnection {
                 limit
             }
         };
-        let unreported_tool_tokens = match session.conversation.as_ref() {
-            Some(conversation) => {
-                crate::context_mgmt::estimate_unreported_trailing_tool_tokens(conversation).await
-            }
-            None => 0,
-        };
+        let unreported_tool_tokens = crate::context_mgmt::estimate_session_unreported_tool_tokens(
+            &self.services.session_manager,
+            session_id,
+        )
+        .await;
         let updates = build_usage_updates(&session, &totals, context_limit, unreported_tool_tokens);
         if self.supports_goose_custom_notifications() {
             cx.send_notification(updates.custom)?;

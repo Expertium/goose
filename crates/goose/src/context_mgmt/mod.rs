@@ -7,6 +7,7 @@ use crate::conversation::{effective_role, Conversation, EffectiveRole};
 use crate::providers::base::Provider;
 #[cfg(test)]
 use crate::providers::base::{stream_from_single_message, MessageStream};
+use crate::session::SessionManager;
 use crate::token_counter::{shared_token_counter, TokenCounter};
 use crate::{config::Config, token_counter::create_token_counter};
 use anyhow::Result;
@@ -133,6 +134,52 @@ pub(crate) async fn estimate_unreported_trailing_tool_tokens(conversation: &Conv
         return 0;
     };
     unreported_trailing_tool_tokens(conversation, &token_counter)
+}
+
+pub(crate) async fn estimate_session_unreported_tool_tokens(
+    session_manager: &SessionManager,
+    session_id: &str,
+) -> u64 {
+    const PAGE_SIZE: usize = 64;
+    let mut accumulated = Vec::new();
+    let mut before = None;
+    loop {
+        let Ok((chunk, exhausted, cursor)) = session_manager
+            .get_recent_messages(session_id, PAGE_SIZE, before)
+            .await
+        else {
+            return 0;
+        };
+        if chunk.is_empty() {
+            return 0;
+        }
+        let mut combined = chunk;
+        combined.append(&mut accumulated);
+        accumulated = combined;
+
+        if accumulated
+            .iter()
+            .any(|message| message.is_tool_call() && message.is_agent_visible())
+        {
+            let Ok(token_counter) = shared_token_counter().await else {
+                return 0;
+            };
+            return unreported_trailing_tool_tokens(
+                &Conversation::new_unvalidated(accumulated),
+                &token_counter,
+            );
+        }
+        let last_visible = accumulated
+            .iter()
+            .rev()
+            .find(|message| message.is_agent_visible());
+        if last_visible.is_none_or(|message| effective_role(message) != EffectiveRole::Tool)
+            || exhausted
+        {
+            return 0;
+        }
+        before = cursor;
+    }
 }
 
 /// Check if messages exceed the auto-compaction threshold

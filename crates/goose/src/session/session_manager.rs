@@ -6490,4 +6490,49 @@ mod tests {
         let (empty, exhausted, cursor) = sm.get_recent_messages(&id, 0, None).await.unwrap();
         assert!(empty.is_empty() && exhausted && cursor.is_none());
     }
+
+    #[tokio::test]
+    async fn test_recent_messages_include_unreported_trailing_tool_tokens() {
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let session = sm
+            .create_session(
+                PathBuf::from("/tmp/tool-usage"),
+                "Tools".to_string(),
+                SessionType::User,
+                GooseMode::default(),
+            )
+            .await
+            .unwrap();
+        let id = session.id;
+        sm.add_message(&id, &Message::user().with_text("run"))
+            .await
+            .unwrap();
+        sm.add_message(
+            &id,
+            &Message::assistant().with_tool_request(
+                "call_1",
+                Ok(rmcp::model::CallToolRequestParams::new("read_file")),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::context_mgmt::estimate_session_unreported_tool_tokens(&sm, &id).await,
+            0
+        );
+        sm.add_message(
+            &id,
+            &Message::user().with_tool_response(
+                "call_1",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("tool output ".repeat(100)),
+                ])),
+            ),
+        )
+        .await
+        .unwrap();
+        let tokens = crate::context_mgmt::estimate_session_unreported_tool_tokens(&sm, &id).await;
+        assert!(tokens > 50, "expected trailing tool tokens, got {tokens}");
+    }
 }
