@@ -69,12 +69,19 @@ const inFlightSessionLoads = new Map<string, Promise<AcpLoadSessionResult>>();
 
 function parseSessionResponseMeta(rawMeta: unknown): LoadSessionMeta {
   const meta = (rawMeta ?? {}) as LoadSessionMeta;
+  const legacyReplaySkipped = (meta as { replaySkipped?: unknown }).replaySkipped;
+  const hasEarlier =
+    typeof meta.hasEarlier === 'boolean'
+      ? meta.hasEarlier
+      : typeof legacyReplaySkipped === 'number' && legacyReplaySkipped > 0
+        ? true
+        : undefined;
   return {
     recipe: meta.recipe,
     userRecipeValues: meta.userRecipeValues,
     extensionResults: meta.extensionResults,
     workingDir: typeof meta.workingDir === 'string' ? meta.workingDir : undefined,
-    hasEarlier: typeof meta.hasEarlier === 'boolean' ? meta.hasEarlier : undefined,
+    hasEarlier,
   };
 }
 

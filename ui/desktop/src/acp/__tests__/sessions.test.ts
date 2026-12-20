@@ -306,5 +306,7 @@ describe('ACP sessions', () => {
       parseLoadMeta({ _meta: { hasEarlier: false }, meta: { hasEarlier: true } } as never)
         .hasEarlier
     ).toBe(false);
+    expect(parseLoadMeta({ meta: { replaySkipped: 12 } } as never).hasEarlier).toBe(true);
+    expect(parseLoadMeta({ _meta: { replaySkipped: 0 } } as never).hasEarlier).toBeUndefined();
   });
 });
