@@ -181,6 +181,7 @@ export default function BaseChat({
     messages,
     sessionId,
     containerRef: conversationRef,
+    isActiveSession,
   });
   const appendToChat = useCallback(
     (text: string) => handleSubmit({ msg: text, images: [] }),

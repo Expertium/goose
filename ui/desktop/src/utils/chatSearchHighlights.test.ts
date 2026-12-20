@@ -5,17 +5,20 @@ import {
   clearChatSearchHighlights,
 } from './chatSearchHighlights';
 
-class FakeHighlight {
-  ranges: ChatSearchRange[];
-  constructor(...ranges: ChatSearchRange[]) {
-    this.ranges = ranges;
-  }
-}
+type FakeHighlight = { ranges: ChatSearchRange[] };
 
 function installHighlightApi() {
   const registry = new Map<string, FakeHighlight>();
   vi.stubGlobal('CSS', { highlights: registry });
-  vi.stubGlobal('Highlight', FakeHighlight);
+  vi.stubGlobal(
+    'Highlight',
+    class {
+      ranges: ChatSearchRange[];
+      constructor(...ranges: ChatSearchRange[]) {
+        this.ranges = ranges;
+      }
+    }
+  );
   return registry;
 }
 
@@ -24,8 +27,9 @@ describe('chatSearchHighlights', () => {
     vi.unstubAllGlobals();
   });
 
-  it('highlights cross-node matches and separates the current match', () => {
+  it('highlights cross-node matches, separates the current match and respects ownership', () => {
     const registry = installHighlightApi();
+    const owner = Symbol('chat-search');
     const container = document.createElement('div');
     container.innerHTML = `
       <div data-message-index="0"><div data-chat-search-text="">al<strong>pha</strong> alpha</div></div>
@@ -33,39 +37,37 @@ describe('chatSearchHighlights', () => {
     `;
 
     applyChatSearchHighlights(container, {
+      owner,
       term: 'alpha',
       caseSensitive: false,
       currentMessageIndex: 1,
       currentLocalIndex: 0,
     });
 
-    const matches = registry.get('chat-search-match');
-    const current = registry.get('chat-search-current');
-    expect(matches?.ranges.map((range) => range.toString())).toEqual(['alpha', 'alpha']);
-    expect(current?.ranges.map((range) => range.toString())).toEqual(['Alpha']);
+    expect(registry.get('chat-search-match')?.ranges.map((range) => range.toString())).toEqual([
+      'alpha',
+      'alpha',
+    ]);
+    expect(registry.get('chat-search-current')?.ranges.map((range) => range.toString())).toEqual([
+      'Alpha',
+    ]);
 
-    clearChatSearchHighlights();
+    clearChatSearchHighlights(Symbol('other-session'));
+    expect(registry.size).toBe(2);
+    clearChatSearchHighlights(owner);
     expect(registry.size).toBe(0);
-  });
-
-  it('selects the occurrence from the current local index', () => {
-    const registry = installHighlightApi();
-    const container = document.createElement('div');
-    container.innerHTML = `
-      <div data-message-index="0"><div data-chat-search-text="">alpha beta alpha</div></div>
-    `;
 
     applyChatSearchHighlights(container, {
+      owner: Symbol('next-search'),
       term: 'alpha',
       caseSensitive: true,
       currentMessageIndex: 0,
       currentLocalIndex: 1,
     });
-
-    const matches = registry.get('chat-search-match');
-    const current = registry.get('chat-search-current');
-    expect(matches?.ranges).toHaveLength(1);
-    expect(matches?.ranges[0].startOffset).toBe(0);
-    expect(current?.ranges[0].startOffset).toBe(11);
+    expect(registry.get('chat-search-match')?.ranges[0].startOffset).toBe(0);
+    expect(registry.get('chat-search-current')?.ranges[0].startOffset).toBe(1);
+    expect(registry.get('chat-search-current')?.ranges[0].startContainer.textContent).toBe(
+      ' alpha'
+    );
   });
 });

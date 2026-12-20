@@ -8,18 +8,13 @@ import {
 } from './chatSearch';
 
 function message(id: string, content: MessageContent[], userVisible = true): Message {
-  return {
-    id,
-    role: 'assistant',
-    created: 1,
-    content,
-    metadata: { userVisible },
-  } as Message;
+  return { id, role: 'assistant', created: 1, content, metadata: { userVisible } } as Message;
 }
 
-function text(value: string): MessageContent {
-  return { type: 'text', text: value } as MessageContent;
-}
+const text = (value: string) => ({ type: 'text', text: value }) as MessageContent;
+
+const notification = (msg: string, notificationType: 'creditsExhausted' | 'progressMessage') =>
+  message('notice', [{ type: 'systemNotification', msg, notificationType } as MessageContent]);
 
 describe('chat search index', () => {
   it('extracts prose only and ignores hidden messages and tool output', () => {
@@ -38,24 +33,31 @@ describe('chat search index', () => {
     expect(getChatSearchText(assistant)).toBe('Needle in prose');
 
     const index = buildChatSearchIndex([hidden, toolResponse, assistant]);
-    const results = searchChatIndex(index, 'secret', false);
-    expect(results.total).toBe(0);
-
+    expect(searchChatIndex(index, 'secret', false).total).toBe(0);
     const matches = searchChatIndex(index, 'needle', false);
     expect(matches.total).toBe(1);
     expect(resolveChatMatch(matches, 0)).toEqual({ messageIndex: 2, localIndex: 0 });
   });
 
-  it('includes system notification text', () => {
-    const notification = message('notice', [
-      {
-        type: 'systemNotification',
-        msg: 'Credits exhausted',
-        notificationType: 'creditsExhausted',
-      } as MessageContent,
-    ]);
+  it('includes rendered system notification text only', () => {
+    expect(getChatSearchText(notification('Credits exhausted', 'creditsExhausted'))).toBe(
+      'Credits exhausted'
+    );
+    expect(getChatSearchText(notification('Not rendered', 'progressMessage'))).toBe('');
+  });
 
-    expect(getChatSearchText(notification)).toBe('Credits exhausted');
+  it('matches rendered text for markdown, fallback and agent messages', () => {
+    const link = message('link', [text('See [the guide](https://hidden.example) and `code`')]);
+    expect(getChatSearchText(link)).toBe('See the guide and code');
+
+    const fallback = message('fallback', [text('old partial text')]);
+    fallback.metadata.outputTokenLimitReached = true;
+    fallback.metadata.fallbackContent = true;
+    expect(getChatSearchText(fallback)).toBe('');
+
+    const agent = message('agent', [text('raw message')]);
+    agent.metadata.agentMessage = { fromSessionId: 's', fromTitle: 'Agent', body: 'received body' };
+    expect(getChatSearchText(agent)).toBe('received body');
   });
 
   it('counts matches per message and resolves ordinals across messages', () => {
@@ -71,9 +73,9 @@ describe('chat search index', () => {
     expect(resolveChatMatch(insensitive, 3)).toEqual({ messageIndex: 2, localIndex: 0 });
     expect(resolveChatMatch(insensitive, 4)).toEqual({ messageIndex: 2, localIndex: 1 });
     expect(resolveChatMatch(insensitive, 5)).toBeNull();
-
-    const sensitive = searchChatIndex(index, 'Alpha', true);
-    expect(sensitive.total).toBe(1);
-    expect(resolveChatMatch(sensitive, 0)).toEqual({ messageIndex: 2, localIndex: 0 });
+    expect(resolveChatMatch(searchChatIndex(index, 'Alpha', true), 0)).toEqual({
+      messageIndex: 2,
+      localIndex: 0,
+    });
   });
 });

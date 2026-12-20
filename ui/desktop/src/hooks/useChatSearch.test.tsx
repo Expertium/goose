@@ -4,35 +4,27 @@ import { describe, expect, it } from 'vitest';
 import type { Message } from '../types/message';
 import { useChatSearch } from './useChatSearch';
 
-const messages = [
-  {
-    id: 'm0',
-    role: 'user',
-    created: 1,
-    content: [{ type: 'text', text: 'alpha alpha' }],
+const message = (id: string, role: 'user' | 'assistant', text: string, created: number) =>
+  ({
+    id,
+    role,
+    created,
+    content: [{ type: 'text', text }],
     metadata: { userVisible: true },
-  },
-  {
-    id: 'm1',
-    role: 'assistant',
-    created: 2,
-    content: [{ type: 'text', text: 'nothing' }],
-    metadata: { userVisible: true },
-  },
-  {
-    id: 'm2',
-    role: 'assistant',
-    created: 3,
-    content: [{ type: 'text', text: 'Alpha' }],
-    metadata: { userVisible: true },
-  },
-] as Message[];
+  }) as Message;
 
-function Harness() {
+const messages = [
+  message('m0', 'user', 'alpha alpha', 1),
+  message('m1', 'assistant', 'nothing', 2),
+  message('m2', 'assistant', 'Alpha', 3),
+];
+
+function Harness({ items = messages }: { items?: Message[] }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const { searchViewProps, focusMessageIndex } = useChatSearch({
-    messages,
+    messages: items,
     sessionId: 'session-1',
+    isActiveSession: true,
     containerRef,
   });
   return (
@@ -50,9 +42,9 @@ function Harness() {
       <button onClick={() => searchViewProps.onNavigate('next')}>next</button>
       <button onClick={() => searchViewProps.onNavigate('prev')}>prev</button>
       <div ref={containerRef}>
-        {messages.map((message, index) => (
-          <div key={message.id} data-message-index={index} data-chat-search-text="">
-            {message.content[0]?.type === 'text' ? message.content[0].text : ''}
+        {items.map((item, index) => (
+          <div key={item.id} data-message-index={index} data-chat-search-text="">
+            {item.content[0]?.type === 'text' ? item.content[0].text : ''}
           </div>
         ))}
       </div>
@@ -87,15 +79,17 @@ describe('useChatSearch', () => {
     expect(screen.getByTestId('focus').textContent).toBe('2');
   });
 
-  it('honors case sensitivity and clears on empty search', () => {
-    render(<Harness />);
+  it('honors case sensitivity, retains focus and remaps it after a prepend', () => {
+    const { rerender } = render(<Harness />);
     fireEvent.click(screen.getByText('sensitive'));
     expect(screen.getByTestId('results').textContent).toBe('1/1');
     expect(screen.getByTestId('focus').textContent).toBe('2');
 
     fireEvent.click(screen.getByText('clear'));
     expect(screen.getByTestId('results').textContent).toBe('none');
-    // Keep the last match message rendered after closing search to avoid a viewport jump.
     expect(screen.getByTestId('focus').textContent).toBe('2');
+
+    rerender(<Harness items={[message('pre', 'user', '', 0), ...messages]} />);
+    expect(screen.getByTestId('focus').textContent).toBe('3');
   });
 });

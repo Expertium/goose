@@ -18,19 +18,38 @@ export interface ChatSearchMatch {
   localIndex: number;
 }
 
+function stripMarkdownHiddenSyntax(text: string): string {
+  return text
+    .replace(/^```[^\n]*$/gm, '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/<((?:https?|mailto):[^>]+)>/g, '$1');
+}
+
 export function getChatSearchText(message: Message): string {
   if (!message.metadata?.userVisible) {
     return '';
   }
 
-  const notification = message.content.find((content) => content.type === 'systemNotification');
-  if (notification?.type === 'systemNotification') {
-    return notification.msg;
+  const systemNotification = message.content.find(
+    (content) =>
+      content.type === 'systemNotification' &&
+      (content.notificationType === 'creditsExhausted' ||
+        content.notificationType === 'inlineMessage')
+  );
+  if (systemNotification?.type === 'systemNotification') {
+    return systemNotification.msg;
+  }
+  if (message.metadata.outputTokenLimitReached && message.metadata.fallbackContent) {
+    return '';
   }
 
   // Tool calls and results live outside the prose bubbles and can be huge. Search only the
   // prose that a match can actually jump to.
-  return getTextAndImageContent(message).textContent;
+  const textContent = getTextAndImageContent(message).textContent;
+  const text = message.metadata.agentMessage?.body ?? textContent;
+  return stripMarkdownHiddenSyntax(text);
 }
 
 export function buildChatSearchIndex(messages: readonly Message[]): ChatSearchIndex {

@@ -110,7 +110,6 @@ function MessageRowComponent({
         className={`message-row relative ${index === 0 ? 'mt-0' : 'mt-4'} assistant`}
         data-testid="message-container"
         data-message-index={index}
-        data-chat-search-text=""
       >
         {renderSystemNotification(notification)}
       </div>

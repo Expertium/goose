@@ -1,6 +1,7 @@
 const MATCH_HIGHLIGHT_NAME = 'chat-search-match';
 const CURRENT_HIGHLIGHT_NAME = 'chat-search-current';
 const MAX_HIGHLIGHT_RANGES = 2000;
+let highlightOwner: symbol | null = null;
 
 export type ChatSearchRange = ReturnType<typeof document.createRange>;
 
@@ -25,7 +26,11 @@ function getHighlightApi(): {
   return { registry: css.highlights, Highlight };
 }
 
-export function clearChatSearchHighlights(): void {
+export function clearChatSearchHighlights(owner?: symbol): void {
+  if (owner && highlightOwner !== owner) {
+    return;
+  }
+  highlightOwner = null;
   const api = getHighlightApi();
   if (!api) {
     return;
@@ -116,6 +121,7 @@ function getSearchScopes(messageElement: HTMLElement): HTMLElement[] {
 }
 
 export interface ChatSearchHighlightOptions {
+  owner: symbol;
   term: string;
   caseSensitive: boolean;
   currentMessageIndex: number;
@@ -129,11 +135,18 @@ export function applyChatSearchHighlights(
 ): ChatSearchRange | null {
   clearChatSearchHighlights();
   const api = getHighlightApi();
-  const { term, caseSensitive, currentMessageIndex, currentLocalIndex, hasMatchesForMessage } =
-    options;
+  const {
+    owner,
+    term,
+    caseSensitive,
+    currentMessageIndex,
+    currentLocalIndex,
+    hasMatchesForMessage,
+  } = options;
   if (!api || !term) {
     return null;
   }
+  highlightOwner = owner;
 
   const regex = new RegExp(escapeRegExp(term), caseSensitive ? 'g' : 'gi');
   const matchRanges: ChatSearchRange[] = [];
