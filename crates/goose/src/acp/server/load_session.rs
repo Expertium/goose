@@ -95,9 +95,41 @@ fn build_replayed_tool_call(
 /// so tool request/response pairs are never separated. Returns 0 (full
 /// replay) when the history is short enough or no boundary exists.
 const MAX_REPLAY_TAIL: usize = 2_000;
+const MAX_REPLAY_SCAN_MESSAGES: usize = MAX_REPLAY_TAIL * 2 + 64;
 
 fn replay_skipped_count(total_visible: usize, replay_len: usize, replayed_from: usize) -> usize {
     total_visible.saturating_sub(replay_len) + replayed_from
+}
+
+async fn load_recent_messages_for_tail(
+    session_manager: &SessionManager,
+    session_id: &str,
+    tail: usize,
+    max_messages: usize,
+) -> Result<Vec<Message>, agent_client_protocol::Error> {
+    let mut limit = (tail.saturating_mul(4).saturating_add(64)).min(max_messages);
+    let mut before = None;
+    let mut messages = Vec::new();
+    loop {
+        let (older, exhausted, cursor) = session_manager
+            .get_recent_messages(session_id, limit, before)
+            .await
+            .internal_err_ctx("Failed to load recent session messages")?;
+        let mut combined = older;
+        combined.extend(messages);
+        messages = combined;
+        let replay = messages_for_acp_replay_messages(&messages);
+        if tail_window_is_complete(&replay, tail, exhausted) || messages.len() >= max_messages {
+            return Ok(messages);
+        }
+        let Some(cursor) = cursor else {
+            return Ok(messages);
+        };
+        before = Some(cursor);
+        limit = limit
+            .saturating_mul(2)
+            .min(max_messages.saturating_sub(messages.len()));
+    }
 }
 
 fn tail_window_is_complete(replay: &[Message], tail: usize, exhausted: bool) -> bool {
@@ -396,33 +428,6 @@ impl AcpConnection {
         Ok(())
     }
 
-    async fn load_recent_messages_for_tail(
-        &self,
-        session_id: &str,
-        tail: usize,
-    ) -> Result<Vec<Message>, agent_client_protocol::Error> {
-        let mut limit = tail.saturating_mul(4).saturating_add(64);
-        let mut before = None;
-        let mut messages = Vec::new();
-        loop {
-            let (older, exhausted, cursor) = self
-                .services
-                .session_manager
-                .get_recent_messages(session_id, limit, before)
-                .await
-                .internal_err_ctx("Failed to load recent session messages")?;
-            let mut combined = older;
-            combined.extend(messages);
-            messages = combined;
-            let replay = messages_for_acp_replay_messages(&messages);
-            if tail_window_is_complete(&replay, tail, exhausted) {
-                return Ok(messages);
-            }
-            before = cursor;
-            limit = limit.saturating_mul(2);
-        }
-    }
-
     pub(super) async fn handle_load_session(
         self: &Arc<Self>,
         cx: &ConnectionTo<Client>,
@@ -453,9 +458,13 @@ impl AcpConnection {
 
         let mut resume_conversation = None;
         if let Some(tail) = replay_tail {
-            let messages = self
-                .load_recent_messages_for_tail(&session_id_str, tail)
-                .await?;
+            let messages = load_recent_messages_for_tail(
+                &self.services.session_manager,
+                &session_id_str,
+                tail,
+                MAX_REPLAY_SCAN_MESSAGES,
+            )
+            .await?;
             session.conversation = Some(Conversation::new_unvalidated(messages));
             let latest = self
                 .services
@@ -945,6 +954,39 @@ mod tests {
         let replay_len = messages_for_acp_replay_messages(&window).len();
         assert_eq!(replay_skipped_count(500, replay_len, 1), 499);
         assert_eq!(replay_skipped_count(2, replay_len, 0), 0);
+    }
+
+    #[tokio::test]
+    async fn tail_loader_pages_to_turn_boundary_and_stops_at_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(root.path().to_path_buf());
+        let session = manager
+            .create_session(
+                root.path().to_path_buf(),
+                "tail".to_string(),
+                SessionType::Acp,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        for i in 1..=73 {
+            let role = if i == 1 { Role::User } else { Role::Assistant };
+            let message = Message::new(
+                role,
+                1_700_000_000 + i,
+                vec![MessageContent::text(format!("m{i}"))],
+            );
+            manager.add_message(&session.id, &message).await.unwrap();
+        }
+        let messages = load_recent_messages_for_tail(&manager, &session.id, 2, 100)
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 73);
+        assert_eq!(messages[0].role, Role::User);
+        let bounded = load_recent_messages_for_tail(&manager, &session.id, 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(bounded.len(), 10);
     }
 
     #[test]

@@ -199,28 +199,39 @@ export async function acpGetSessionListItem(sessionId: string): Promise<SessionL
   return sessionInfoToListItem(response.session);
 }
 
-export async function acpLoadSession(sessionId: string): Promise<AcpLoadSessionResult> {
-  const pendingLoad = inFlightSessionLoads.get(sessionId);
+export interface AcpLoadSessionOptions {
+  fullHistory?: boolean;
+}
+
+export async function acpLoadSession(
+  sessionId: string,
+  options: AcpLoadSessionOptions = {}
+): Promise<AcpLoadSessionResult> {
+  const key = options.fullHistory ? `${sessionId}:full` : sessionId;
+  const pendingLoad = inFlightSessionLoads.get(key);
   if (pendingLoad) {
     return pendingLoad;
   }
 
-  const loadPromise = loadAcpSession(sessionId);
-  inFlightSessionLoads.set(sessionId, loadPromise);
+  const loadPromise = loadAcpSession(sessionId, options.fullHistory);
+  inFlightSessionLoads.set(key, loadPromise);
   try {
     return await loadPromise;
   } finally {
-    if (inFlightSessionLoads.get(sessionId) === loadPromise) {
-      inFlightSessionLoads.delete(sessionId);
+    if (inFlightSessionLoads.get(key) === loadPromise) {
+      inFlightSessionLoads.delete(key);
     }
   }
 }
 
 export function isAcpSessionLoadInFlight(sessionId: string): boolean {
-  return inFlightSessionLoads.has(sessionId);
+  return inFlightSessionLoads.has(sessionId) || inFlightSessionLoads.has(`${sessionId}:full`);
 }
 
-async function loadAcpSession(sessionId: string): Promise<AcpLoadSessionResult> {
+async function loadAcpSession(
+  sessionId: string,
+  fullHistory?: boolean
+): Promise<AcpLoadSessionResult> {
   const client = await getAcpClient();
   const initialSessionInfoResponse = await client.goose.sessionInfo_unstable({ sessionId });
   const initialSessionInfo = initialSessionInfoResponse.session;
@@ -228,7 +239,7 @@ async function loadAcpSession(sessionId: string): Promise<AcpLoadSessionResult> 
     sessionId,
     cwd: initialSessionInfo.cwd,
     mcpServers: [],
-    _meta: { replayTail: SESSION_LOAD_REPLAY_TAIL },
+    ...(fullHistory ? {} : { _meta: { replayTail: SESSION_LOAD_REPLAY_TAIL } }),
   });
   // Loading can populate missing provider/model metadata.
   const sessionInfoResponse = await client.goose.sessionInfo_unstable({ sessionId });

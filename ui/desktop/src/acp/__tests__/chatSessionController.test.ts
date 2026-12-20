@@ -162,8 +162,29 @@ describe('acpChatSessionController.loadSession', () => {
     expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
     expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
       SESSION_ID,
-      loadedSession()
+      loadedSession(),
+      0,
+      false
     );
+  });
+
+  it('loads full history when requested and reuses it on reload', async () => {
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    await acpChatSessionController.loadSession(SESSION_ID, { force: true, fullHistory: true });
+    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID, { fullHistory: true });
+    expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
+      SESSION_ID,
+      loadedSession(),
+      0,
+      true
+    );
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+      fullHistory: true,
+    });
+    await acpChatSessionController.loadSession(SESSION_ID, { force: true });
+    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID, { fullHistory: true });
   });
 
   it('does not reset replay state when joining an in-flight session load', async () => {
@@ -175,7 +196,9 @@ describe('acpChatSessionController.loadSession', () => {
     expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
     expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
       SESSION_ID,
-      loadedSession()
+      loadedSession(),
+      0,
+      false
     );
   });
 
@@ -236,7 +259,9 @@ describe('acpChatSessionController.loadSession', () => {
     expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
     expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
       SESSION_ID,
-      loadedSession()
+      loadedSession(),
+      0,
+      false
     );
   });
 });

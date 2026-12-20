@@ -61,6 +61,19 @@ const i18n = defineMessages({
     id: 'baseChat.reconnecting',
     defaultMessage: 'Connection lost. Reconnecting…',
   },
+  earlierMessagesHidden: {
+    id: 'baseChat.earlierMessagesHidden',
+    defaultMessage:
+      '{count, plural, one {# earlier message is} other {# earlier messages are}} hidden for faster loading.',
+  },
+  loadFullHistory: {
+    id: 'baseChat.loadFullHistory',
+    defaultMessage: 'Load full history',
+  },
+  loadingFullHistory: {
+    id: 'baseChat.loadingFullHistory',
+    defaultMessage: 'Loading…',
+  },
 });
 
 const isUserMessage = (message: Message) => message.role === 'user';
@@ -158,6 +171,8 @@ export default function BaseChat({
     stopStreaming,
     retrySessionLoad,
     refreshSession,
+    replaySkipped,
+    loadFullHistory,
     sessionLoadError,
     sessionRefreshError,
     tokenState,
@@ -175,6 +190,15 @@ export default function BaseChat({
     (text: string) => handleSubmit({ msg: text, images: [] }),
     [handleSubmit]
   );
+  const [loadingFullHistory, setLoadingFullHistory] = useState(false);
+  const handleLoadFullHistory = useCallback(async () => {
+    setLoadingFullHistory(true);
+    try {
+      await loadFullHistory();
+    } finally {
+      setLoadingFullHistory(false);
+    }
+  }, [loadFullHistory]);
 
   const sessionLoaded = session !== undefined;
   const isSubagentSession = session?.session_type === 'sub_agent';
@@ -495,6 +519,26 @@ export default function BaseChat({
             paddingX={6}
             paddingY={0}
           >
+            {replaySkipped > 0 && (
+              <div
+                role="status"
+                className="mb-4 flex items-center justify-between gap-2 rounded-md border border-border-primary bg-background-secondary px-3 py-2 text-sm text-text-secondary"
+              >
+                <span>
+                  {intl.formatMessage(i18n.earlierMessagesHidden, { count: replaySkipped })}
+                </span>
+                <Button
+                  variant="outline"
+                  disabled={loadingFullHistory || chatState !== ChatState.Idle}
+                  onClick={() => void handleLoadFullHistory()}
+                >
+                  {intl.formatMessage(
+                    loadingFullHistory ? i18n.loadingFullHistory : i18n.loadFullHistory
+                  )}
+                </Button>
+              </div>
+            )}
+
             {recipe?.title && (
               <div className="sticky top-0 z-10 bg-background-primary px-0 -mx-6 mb-6 pt-6">
                 <RecipeHeader title={recipe.title} />

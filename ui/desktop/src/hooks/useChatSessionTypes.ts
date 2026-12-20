@@ -25,6 +25,8 @@ export interface UseChatSessionResult {
   stopStreaming: () => void;
   retrySessionLoad: () => Promise<void>;
   refreshSession: () => Promise<void>;
+  replaySkipped: number;
+  loadFullHistory: () => Promise<void>;
   sessionLoadError?: string;
   sessionRefreshError?: string;
   tokenState: TokenState;

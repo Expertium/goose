@@ -25,6 +25,8 @@ export interface AcpChatSessionSnapshot {
   sessionLoadError: string | undefined;
   sessionRefreshError: string | undefined;
   replaying: boolean;
+  replaySkipped?: number;
+  fullHistory?: boolean;
   activePromptAttemptId: string | null;
   activeRunId: string | null;
   pendingCancelPromptAttemptId: string | null;
@@ -92,7 +94,12 @@ export interface AcpChatSessionActions {
 
   setSessionMetadata(sessionId: string, session: Session | undefined): AcpChatSessionSnapshot;
   startSessionLoad(sessionId: string): AcpChatSessionSnapshot;
-  finishSessionLoad(sessionId: string, session: Session): AcpChatSessionSnapshot;
+  finishSessionLoad(
+    sessionId: string,
+    session: Session,
+    replaySkipped?: number,
+    fullHistory?: boolean
+  ): AcpChatSessionSnapshot;
   failSessionLoad(sessionId: string, sessionLoadError: string): AcpChatSessionSnapshot;
   failSessionRefresh(sessionId: string, sessionRefreshError: string): AcpChatSessionSnapshot;
   setSessionLoadError(
@@ -209,6 +216,8 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       pendingLocalSteerMessages: new Map(),
       replayFallback: null,
       replaying: false,
+      replaySkipped: 0,
+      fullHistory: false,
       adapter: createAcpSessionNotificationAdapter(),
     };
     sessionsById.set(sessionId, entry);
@@ -268,9 +277,16 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     return notify(sessionId, entry);
   };
 
-  const finishSessionLoad: AcpChatSessionActions['finishSessionLoad'] = (sessionId, session) => {
+  const finishSessionLoad: AcpChatSessionActions['finishSessionLoad'] = (
+    sessionId,
+    session,
+    replaySkipped = 0,
+    fullHistory = false
+  ) => {
     const entry = getOrCreateEntry(sessionId);
     entry.replaying = false;
+    entry.replaySkipped = replaySkipped;
+    entry.fullHistory = fullHistory;
     entry.replayFallback = null;
     entry.session = session;
     entry.sessionLoadError = undefined;
@@ -952,6 +968,8 @@ function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
     sessionLoadError: entry.sessionLoadError,
     sessionRefreshError: entry.sessionRefreshError,
     replaying: entry.replaying,
+    replaySkipped: entry.replaySkipped ?? 0,
+    fullHistory: entry.fullHistory ?? false,
     activePromptAttemptId: entry.activePromptAttemptId,
     activeRunId: entry.activeRunId,
     pendingCancelPromptAttemptId: entry.pendingCancelPromptAttemptId,

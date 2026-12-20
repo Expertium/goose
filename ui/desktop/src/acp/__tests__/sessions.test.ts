@@ -129,6 +129,27 @@ describe('ACP sessions', () => {
     );
   });
 
+  it('omits replayTail when full history is requested', async () => {
+    const client = {
+      connection: {
+        agent: { request: vi.fn().mockResolvedValue({ _meta: { replaySkipped: 0 } }) },
+      },
+      goose: { sessionInfo_unstable: vi.fn().mockResolvedValue({ session: sessionInfo() }) },
+    };
+    vi.mocked(getAcpClient).mockResolvedValue(
+      client as unknown as Awaited<ReturnType<typeof getAcpClient>>
+    );
+
+    const result = await acpLoadSession('session-1', { fullHistory: true });
+
+    expect(client.connection.agent.request).toHaveBeenCalledWith(methods.agent.session.load, {
+      sessionId: 'session-1',
+      cwd: '/tmp',
+      mcpServers: [],
+    });
+    expect(result.meta.replaySkipped).toBe(0);
+  });
+
   it('sends an explicitly empty extension set as an empty list', async () => {
     const client = newSessionClient();
 
@@ -228,6 +249,9 @@ describe('ACP sessions', () => {
 
   it('parses replaySkipped from normalized or legacy response meta', () => {
     expect(parseLoadMeta({ meta: { replaySkipped: 12 } } as never).replaySkipped).toBe(12);
-    expect(parseLoadMeta({ _meta: { replaySkipped: 5 }, meta: { replaySkipped: 12 } } as never).replaySkipped).toBe(5);
+    expect(
+      parseLoadMeta({ _meta: { replaySkipped: 5 }, meta: { replaySkipped: 12 } } as never)
+        .replaySkipped
+    ).toBe(5);
   });
 });
