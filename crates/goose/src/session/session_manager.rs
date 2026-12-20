@@ -893,6 +893,13 @@ fn user_visible_message_sql(column: &str) -> String {
     format!("COALESCE(json_extract({column}, '$.userVisible'), 1) != 0")
 }
 
+fn replayable_message_sql(column: &str) -> String {
+    format!(
+        "({}) AND role IN ('user', 'assistant')",
+        user_visible_message_sql(column)
+    )
+}
+
 fn session_sort_at(session: &Session) -> DateTime<Utc> {
     session.last_message_at.unwrap_or(session.updated_at)
 }
@@ -1995,7 +2002,7 @@ impl SessionStorage {
         } else {
             let sql = format!(
                 "SELECT COUNT(*) FILTER (WHERE {}), MAX({}) FROM messages WHERE session_id = ?",
-                user_visible_message_sql("metadata_json"),
+                replayable_message_sql("metadata_json"),
                 normalized_message_timestamp_sql("created_timestamp")
             );
             let (count, last_message_timestamp): (i64, Option<i64>) =
@@ -2500,7 +2507,7 @@ impl SessionStorage {
         } else {
             format!(
                 "COUNT(m.id) FILTER (WHERE {})",
-                user_visible_message_sql("m.metadata_json")
+                replayable_message_sql("m.metadata_json")
             )
         };
         let sql = format!(
@@ -2595,7 +2602,7 @@ impl SessionStorage {
                 WHERE m.session_id IN ({})
                 GROUP BY m.session_id
                 "#,
-                user_visible_message_sql("m.metadata_json"),
+                replayable_message_sql("m.metadata_json"),
                 placeholders
             );
             let mut q = sqlx::query_as::<_, (String, i64)>(AssertSqlSafe(sql));
@@ -6270,6 +6277,7 @@ mod tests {
         let (second, exhausted, _) = sm.get_recent_messages(&id, 2, cursor).await.unwrap();
         assert!(exhausted);
         assert_eq!(ids(&second), ["m0"]);
+        assert_eq!(sm.get_session(&id, false).await.unwrap().message_count, 4);
     }
 
     #[tokio::test]

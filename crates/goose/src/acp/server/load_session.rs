@@ -164,14 +164,18 @@ fn visible_before_replay_start(messages: &[Message], skipped: usize) -> usize {
     if skipped == 0 {
         return 0;
     }
+    let mut output_limit = OutputTokenLimitTracker::default();
     let mut replayed = 0;
     let mut visible = 0;
     for message in messages {
+        let limit = output_limit.observe(message);
         if !message.is_user_visible() {
             continue;
         }
         visible += 1;
-        if !message.user_visible_content().content.is_empty() {
+        let mut message = message.user_visible_content();
+        populate_output_token_limit_content(&mut message, limit);
+        if !message.content.is_empty() {
             if replayed == skipped {
                 return visible - 1;
             }
@@ -1007,18 +1011,21 @@ mod tests {
 
     #[test]
     fn visible_before_replay_start_counts_raw_visible_rows() {
+        let mut marked = Message::assistant();
+        marked.metadata.output_token_limit_reached = true;
         let messages = [
             Message::user().with_text("u1"),
             Message::assistant().with_text("a1"),
+            marked,
             Message::user(),
             Message::user().with_text("u2"),
             Message::assistant().with_text("a2"),
         ];
-        assert_eq!(messages_for_acp_replay_messages(&messages).len(), 4);
+        assert_eq!(messages_for_acp_replay_messages(&messages).len(), 5);
         assert_eq!(visible_before_replay_start(&messages, 0), 0);
-        assert_eq!(visible_before_replay_start(&messages, 2), 3);
-        assert_eq!(visible_before_replay_start(&messages, 4), 5);
-        assert_eq!(replay_skipped_count(10, 5, 3), 8);
+        assert_eq!(visible_before_replay_start(&messages, 3), 4);
+        assert_eq!(visible_before_replay_start(&messages, 5), 6);
+        assert_eq!(replay_skipped_count(10, 6, 4), 8);
     }
 
     #[tokio::test]
