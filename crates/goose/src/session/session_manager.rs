@@ -2280,17 +2280,33 @@ impl SessionStorage {
 
     async fn get_latest_inference_message(&self, session_id: &str) -> Result<Option<Message>> {
         let pool = self.pool().await?;
-        let row = sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>, i64)>(
-            "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') AND json_valid(metadata_json) AND json_extract(metadata_json, '$.inference') IS NOT NULL ORDER BY created_timestamp DESC, id DESC LIMIT 1",
-        )
-        .bind(session_id)
-        .fetch_optional(pool)
-        .await?;
-        let rows = row
-            .map(|(role, content, created, metadata, id, _)| (role, content, created, metadata, id))
-            .into_iter()
-            .collect();
-        Ok(parse_stored_messages(rows)?.into_iter().next())
+        let mut offset = 0_i64;
+        loop {
+            let rows = sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>, i64)>(
+                "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') AND json_valid(metadata_json) AND json_type(metadata_json, '$.inference') = 'object' ORDER BY created_timestamp DESC, id DESC LIMIT 64 OFFSET ?",
+            )
+            .bind(session_id)
+            .bind(offset)
+            .fetch_all(pool)
+            .await?;
+            if rows.is_empty() {
+                return Ok(None);
+            }
+            offset += rows.len() as i64;
+            let parsed = parse_stored_messages(
+                rows.into_iter()
+                    .map(|(role, content, created, metadata, id, _)| {
+                        (role, content, created, metadata, id)
+                    })
+                    .collect(),
+            )?;
+            if let Some(message) = parsed
+                .into_iter()
+                .find(|message| message.metadata.inference.is_some())
+            {
+                return Ok(Some(message));
+            }
+        }
     }
 
     async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {
@@ -6323,6 +6339,27 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+        for (message_id, created, metadata_json) in [
+            ("m6", 6, r#"{"inference":"bad"}"#),
+            (
+                "m7",
+                7,
+                r#"{"inference":{"provider":5,"requestedModel":"x"}}"#,
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(message_id)
+            .bind(&id)
+            .bind("assistant")
+            .bind(&content)
+            .bind(created)
+            .bind(metadata_json)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
         let latest = sm.get_latest_inference_message(&id).await.unwrap().unwrap();
         let inference = latest.metadata.inference.unwrap();
         assert_eq!(inference.provider_session_id.as_deref(), Some("s2"));

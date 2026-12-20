@@ -163,7 +163,7 @@ async function loadSession(sessionId: string, options: AcpLoadSessionOptions = {
   // A cached snapshot is only good for the moment it was taken: another client
   // (the phone bridge, another window) may have added to the transcript since.
   // `force` is how the chat view asks for the transcript as it is now.
-  if (!options.force) {
+  if (!options.force && !options.fullHistory) {
     const cached = acpChatSessionStore.getSnapshot(sessionId);
     if (cached?.session && !cached.sessionLoadError) {
       window.dispatchEvent(

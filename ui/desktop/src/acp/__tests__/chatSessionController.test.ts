@@ -195,6 +195,25 @@ describe('acpChatSessionController.loadSession', () => {
     );
   });
 
+  it('bypasses a cached snapshot when full history is requested', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+      fullHistory: false,
+    });
+    vi.mocked(acpLoadSession).mockResolvedValueOnce(mockLoadResult(true));
+
+    await acpChatSessionController.loadSession(SESSION_ID, { fullHistory: true });
+
+    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID, { fullHistory: true });
+    expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
+      SESSION_ID,
+      loadedSession(),
+      true,
+      true
+    );
+  });
+
   it('queues a full-history load behind an in-flight load', async () => {
     vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
     let resolveFirst!: (result: ReturnType<typeof mockLoadResult>) => void;
