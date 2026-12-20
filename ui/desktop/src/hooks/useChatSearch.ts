@@ -17,7 +17,7 @@ import {
 import {
   applyChatSearchHighlights,
   clearChatSearchHighlights,
-  scrollToMessageElement,
+  scrollToChatSearchMatch,
 } from '../utils/chatSearchHighlights';
 
 interface UseChatSearchOptions {
@@ -40,6 +40,7 @@ export function useChatSearch({ messages, sessionId, containerRef }: UseChatSear
   const [term, setTerm] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [currentOrdinal, setCurrentOrdinal] = useState(0);
+  const scrolledKeyRef = useRef('');
 
   const active = term.length > 0;
   const lastFocus = useRef<{ sessionId: string; messageIndex: number | null }>({
@@ -83,7 +84,12 @@ export function useChatSearch({ messages, sessionId, containerRef }: UseChatSear
     [total]
   );
 
-  useEffect(() => {
+  const scrollKey =
+    active && currentMessageIndex != null && currentLocalIndex != null
+      ? `${sessionId}:${term}:${caseSensitive}:${currentMessageIndex}:${currentLocalIndex}`
+      : '';
+
+  useLayoutEffect(() => {
     const container = containerRef.current;
     if (
       !container ||
@@ -93,16 +99,21 @@ export function useChatSearch({ messages, sessionId, containerRef }: UseChatSear
       currentLocalIndex == null
     ) {
       clearChatSearchHighlights();
+      scrolledKeyRef.current = '';
       return;
     }
 
-    applyChatSearchHighlights(container, {
+    const range = applyChatSearchHighlights(container, {
       term,
       caseSensitive,
       currentMessageIndex,
       currentLocalIndex,
       hasMatchesForMessage: (messageIndex) => messageHasChatMatches(results, messageIndex),
     });
+    if (scrolledKeyRef.current !== scrollKey) {
+      scrolledKeyRef.current = scrollKey;
+      scrollToChatSearchMatch(container, currentMessageIndex, range);
+    }
   }, [
     containerRef,
     active,
@@ -112,6 +123,7 @@ export function useChatSearch({ messages, sessionId, containerRef }: UseChatSear
     currentMessageIndex,
     currentLocalIndex,
     messages,
+    scrollKey,
   ]);
 
   useEffect(() => {
@@ -119,14 +131,6 @@ export function useChatSearch({ messages, sessionId, containerRef }: UseChatSear
       clearChatSearchHighlights();
     };
   }, []);
-
-  useLayoutEffect(() => {
-    const container = containerRef.current;
-    if (!container || !active || currentMessageIndex == null) {
-      return;
-    }
-    scrollToMessageElement(container, currentMessageIndex);
-  }, [containerRef, active, caseSensitive, term, currentMessageIndex, currentLocalIndex]);
 
   const searchResults = useMemo(
     () =>

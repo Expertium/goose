@@ -2,7 +2,7 @@ const MATCH_HIGHLIGHT_NAME = 'chat-search-match';
 const CURRENT_HIGHLIGHT_NAME = 'chat-search-current';
 const MAX_HIGHLIGHT_RANGES = 2000;
 
-type HighlightRange = ReturnType<typeof document.createRange>;
+export type ChatSearchRange = ReturnType<typeof document.createRange>;
 
 interface HighlightRegistryLike {
   set(name: string, highlight: unknown): void;
@@ -10,7 +10,7 @@ interface HighlightRegistryLike {
 }
 
 interface HighlightConstructor {
-  new (...ranges: HighlightRange[]): unknown;
+  new (...ranges: ChatSearchRange[]): unknown;
 }
 
 function getHighlightApi(): {
@@ -81,7 +81,7 @@ function pointAt(
   return null;
 }
 
-function createRange(pieces: TextPiece[], start: number, end: number): HighlightRange | null {
+function createRange(pieces: TextPiece[], start: number, end: number): ChatSearchRange | null {
   const startPoint = pointAt(pieces, start, false);
   const endPoint = pointAt(pieces, end, true);
   if (!startPoint || !endPoint) {
@@ -111,19 +111,19 @@ export interface ChatSearchHighlightOptions {
 export function applyChatSearchHighlights(
   container: HTMLElement,
   options: ChatSearchHighlightOptions
-): void {
+): ChatSearchRange | null {
   clearChatSearchHighlights();
   const api = getHighlightApi();
   const { term, caseSensitive, currentMessageIndex, currentLocalIndex, hasMatchesForMessage } =
     options;
   if (!api || !term) {
-    return;
+    return null;
   }
 
   const regex = new RegExp(escapeRegExp(term), caseSensitive ? 'g' : 'gi');
-  const matchRanges: HighlightRange[] = [];
-  let currentRange: HighlightRange | null = null;
-  let fallbackCurrentRange: HighlightRange | null = null;
+  const matchRanges: ChatSearchRange[] = [];
+  let currentRange: ChatSearchRange | null = null;
+  let fallbackCurrentRange: ChatSearchRange | null = null;
 
   const messageElements = container.querySelectorAll<HTMLElement>('[data-message-index]');
   for (const messageElement of messageElements) {
@@ -170,10 +170,34 @@ export function applyChatSearchHighlights(
   if (activeRange) {
     api.registry.set(CURRENT_HIGHLIGHT_NAME, new api.Highlight(activeRange));
   }
+  return activeRange;
 }
 
-export function scrollToMessageElement(container: HTMLElement, messageIndex: number): void {
-  const element = container.querySelector<HTMLElement>(`[data-message-index="${messageIndex}"]`);
-  if (!element || typeof element.scrollIntoView !== 'function') return;
-  element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+export function scrollToChatSearchMatch(
+  container: HTMLElement,
+  messageIndex: number,
+  range: ChatSearchRange | null
+): void {
+  if (range && typeof range.getBoundingClientRect === 'function') {
+    const rect = range.getBoundingClientRect();
+    const viewport = container.closest<HTMLElement>('[data-radix-scroll-area-viewport]');
+    if (viewport && (rect.width > 0 || rect.height > 0)) {
+      const viewportRect = viewport.getBoundingClientRect();
+      const top =
+        viewport.scrollTop + rect.top - viewportRect.top - (viewportRect.height - rect.height) / 2;
+      viewport.scrollTo({ top, behavior: 'auto' });
+      return;
+    }
+    const element = range.startContainer.parentElement;
+    if (element && typeof element.scrollIntoView === 'function') {
+      element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+      return;
+    }
+  }
+  const messageElement = container.querySelector<HTMLElement>(
+    `[data-message-index="${messageIndex}"]`
+  );
+  if (messageElement && typeof messageElement.scrollIntoView === 'function') {
+    messageElement.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+  }
 }
