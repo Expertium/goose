@@ -827,8 +827,10 @@ pub(super) fn build_usage_updates(
     session: &Session,
     totals: &SessionUsageTotals,
     context_limit: usize,
+    unreported_tool_tokens: u64,
 ) -> UsageUpdates {
-    let used = session.usage.total_tokens.unwrap_or(0).max(0) as u64;
+    let used = (session.usage.total_tokens.unwrap_or(0).max(0) as u64)
+        .saturating_add(unreported_tool_tokens);
     let ctx_limit = context_limit as u64;
     let accumulated_input_tokens =
         to_nonnegative_u64(totals.accumulated_usage.input_tokens).unwrap_or(0);
@@ -2091,7 +2093,13 @@ impl AcpConnection {
                 limit
             }
         };
-        let updates = build_usage_updates(&session, &totals, context_limit);
+        let unreported_tool_tokens = match session.conversation.as_ref() {
+            Some(conversation) => {
+                crate::context_mgmt::estimate_unreported_trailing_tool_tokens(conversation).await
+            }
+            None => 0,
+        };
+        let updates = build_usage_updates(&session, &totals, context_limit, unreported_tool_tokens);
         if self.supports_goose_custom_notifications() {
             cx.send_notification(updates.custom)?;
         }
@@ -3728,7 +3736,7 @@ print(\"hello, world\")
             accumulated_usage: session.accumulated_usage,
             accumulated_cost: session.accumulated_cost,
         };
-        let updates = build_usage_updates(&session, &totals, 258_000);
+        let updates = build_usage_updates(&session, &totals, 258_000, 0);
         assert_eq!(updates.custom.session_id, "session-1");
         let usage = match updates.custom.update {
             GooseSessionUpdate::UsageUpdate(usage) => usage,
@@ -3738,6 +3746,9 @@ print(\"hello, world\")
         assert_eq!(usage.context_limit, 258_000);
         assert_eq!(updates.standard.used, 0);
         assert_eq!(updates.standard.size, 258_000);
+
+        let with_trailing = build_usage_updates(&session, &totals, 258_000, 40);
+        assert_eq!(with_trailing.standard.used, 40);
     }
 
     #[test]

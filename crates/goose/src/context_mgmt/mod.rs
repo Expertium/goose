@@ -3,10 +3,11 @@ pub use oi_kit_context_management::structured;
 use std::sync::Arc;
 
 use crate::conversation::message::{Message, MessageContent, MessageMetadata};
-use crate::conversation::Conversation;
+use crate::conversation::{effective_role, Conversation, EffectiveRole};
 use crate::providers::base::Provider;
 #[cfg(test)]
 use crate::providers::base::{stream_from_single_message, MessageStream};
+use crate::token_counter::{shared_token_counter, TokenCounter};
 use crate::{config::Config, token_counter::create_token_counter};
 use anyhow::Result;
 use indoc::indoc;
@@ -95,6 +96,45 @@ pub(crate) async fn count_context_tokens(messages: &[Message]) -> Result<i64> {
     Ok(total.try_into()?)
 }
 
+/// Tool results that follow the most recent tool-call request are not in the
+/// provider-reported usage yet. Auto-compaction counts them ahead of the next
+/// request, so the context indicator and report must too.
+pub(crate) fn unreported_trailing_tool_tokens(
+    conversation: &Conversation,
+    token_counter: &TokenCounter,
+) -> u64 {
+    let messages = conversation.agent_visible_messages();
+    if !messages
+        .last()
+        .is_some_and(|message| effective_role(message) == EffectiveRole::Tool)
+    {
+        return 0;
+    }
+    let after_request = messages
+        .iter()
+        .rposition(Message::is_tool_call)
+        .map_or(messages.len(), |index| index + 1);
+    let trailing = messages[after_request..].to_vec();
+    if trailing.is_empty() {
+        return 0;
+    }
+    token_counter.count_chat_tokens("", &trailing, &[]) as u64
+}
+
+pub(crate) async fn estimate_unreported_trailing_tool_tokens(conversation: &Conversation) -> u64 {
+    let messages = conversation.agent_visible_messages();
+    if !messages
+        .last()
+        .is_some_and(|message| effective_role(message) == EffectiveRole::Tool)
+    {
+        return 0;
+    }
+    let Ok(token_counter) = shared_token_counter().await else {
+        return 0;
+    };
+    unreported_trailing_tool_tokens(conversation, &token_counter)
+}
+
 /// Check if messages exceed the auto-compaction threshold
 pub async fn check_if_compaction_needed(
     provider: &dyn Provider,
@@ -117,7 +157,11 @@ pub async fn check_if_compaction_needed(
     let threshold = threshold_override.unwrap_or_else(|| auto_compact_threshold(context_limit));
 
     let (current_tokens, _token_source) = match session.usage.total_tokens {
-        Some(tokens) => (tokens as usize, "session metadata"),
+        Some(tokens) => {
+            let reported = tokens.max(0) as usize;
+            let unreported = estimate_unreported_trailing_tool_tokens(conversation).await as usize;
+            (reported.saturating_add(unreported), "session metadata")
+        }
         None => {
             let token_counter = create_token_counter()
                 .await

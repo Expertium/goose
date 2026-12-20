@@ -342,7 +342,8 @@ pub struct ContextReportRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ContextReportResponse {
     pub model: ContextReportModel,
-    /// Measured with goose's local tokenizer; always the sum of the segments.
+    /// Provider-reported usage plus trailing tool results not yet reported, or a
+    /// local estimate when usage is absent; always the sum of the segments.
     pub total_tokens: u64,
     /// Non-overlapping. Prompt and tool segments come in request order; the
     /// conversation follows grouped by message kind, with each part labelled
