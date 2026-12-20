@@ -2281,7 +2281,7 @@ impl SessionStorage {
     async fn get_latest_inference_message(&self, session_id: &str) -> Result<Option<Message>> {
         let pool = self.pool().await?;
         let row = sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>, i64)>(
-            "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') AND json_extract(metadata_json, '$.inference') IS NOT NULL ORDER BY created_timestamp DESC, id DESC LIMIT 1",
+            "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') AND json_valid(metadata_json) AND json_extract(metadata_json, '$.inference') IS NOT NULL ORDER BY created_timestamp DESC, id DESC LIMIT 1",
         )
         .bind(session_id)
         .fetch_optional(pool)
@@ -6311,6 +6311,18 @@ mod tests {
                 .await
                 .unwrap();
         }
+        sqlx::query(
+            "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind("m5")
+        .bind(&id)
+        .bind("assistant")
+        .bind(&content)
+        .bind(5)
+        .bind("{not json")
+        .execute(pool)
+        .await
+        .unwrap();
         let latest = sm.get_latest_inference_message(&id).await.unwrap().unwrap();
         let inference = latest.metadata.inference.unwrap();
         assert_eq!(inference.provider_session_id.as_deref(), Some("s2"));

@@ -101,12 +101,18 @@ fn has_earlier_history(exhausted: bool, replayed_from: usize) -> bool {
     !exhausted || replayed_from > 0
 }
 
+struct TailWindow {
+    messages: Vec<Message>,
+    exhausted: bool,
+    capped: bool,
+}
+
 async fn load_recent_messages_for_tail(
     session_manager: &SessionManager,
     session_id: &str,
     tail: usize,
     max_messages: usize,
-) -> Result<(Vec<Message>, bool), agent_client_protocol::Error> {
+) -> Result<TailWindow, agent_client_protocol::Error> {
     let mut limit = (tail.saturating_mul(4).saturating_add(64)).min(max_messages);
     let mut before = None;
     let mut messages = Vec::new();
@@ -120,22 +126,58 @@ async fn load_recent_messages_for_tail(
         messages = combined;
         let replay = messages_for_acp_replay_messages(&messages);
         if tail_window_is_complete(&replay, tail, exhausted) {
-            return Ok((messages, exhausted));
+            return Ok(TailWindow {
+                messages,
+                exhausted,
+                capped: false,
+            });
         }
         if messages.len() >= max_messages {
             // The scan cap was reached without a turn boundary. Replaying from the
             // middle of a turn could orphan tool responses, so leave the window empty
             // and let the client use full history instead.
-            return Ok((Vec::new(), false));
+            return Ok(TailWindow {
+                messages: Vec::new(),
+                exhausted: false,
+                capped: true,
+            });
         }
         let Some(cursor) = cursor else {
-            return Ok((messages, exhausted));
+            return Ok(TailWindow {
+                messages,
+                exhausted,
+                capped: false,
+            });
         };
         before = Some(cursor);
         limit = limit
             .saturating_mul(2)
             .min(max_messages.saturating_sub(messages.len()));
     }
+}
+
+async fn confirmation_state(
+    session_manager: &SessionManager,
+    session_id: &str,
+    session: &Session,
+    capped: bool,
+) -> Result<(Vec<ToolConfirmationRequest>, bool), agent_client_protocol::Error> {
+    let full_session;
+    let conversation = if capped {
+        full_session = session_manager
+            .get_session(session_id, true)
+            .await
+            .internal_err_ctx("Failed to load session conversation for pending confirmations")?;
+        full_session.conversation.as_ref()
+    } else {
+        session.conversation.as_ref()
+    };
+    let pending = conversation
+        .map(pending_tool_confirmations)
+        .unwrap_or_default();
+    let awaiting =
+        !pending.is_empty() || conversation.is_some_and(has_unapplied_tool_confirmation_response);
+    Ok((pending, awaiting))
 }
 
 fn tail_window_is_complete(replay: &[Message], tail: usize, exhausted: bool) -> bool {
@@ -464,16 +506,18 @@ impl AcpConnection {
 
         let mut resume_conversation = None;
         let mut replay_exhausted = true;
+        let mut tail_capped = false;
         if let Some(tail) = replay_tail {
-            let (messages, exhausted) = load_recent_messages_for_tail(
+            let window = load_recent_messages_for_tail(
                 &self.services.session_manager,
                 &session_id_str,
                 tail,
                 MAX_REPLAY_SCAN_MESSAGES,
             )
             .await?;
-            replay_exhausted = exhausted;
-            session.conversation = Some(Conversation::new_unvalidated(messages));
+            replay_exhausted = window.exhausted;
+            tail_capped = window.capped;
+            session.conversation = Some(Conversation::new_unvalidated(window.messages));
             let latest = self
                 .services
                 .session_manager
@@ -491,16 +535,13 @@ impl AcpConnection {
         )?;
         let has_earlier =
             replay_tail.is_some() && has_earlier_history(replay_exhausted, replayed_from);
-        let pending_confirmations = session
-            .conversation
-            .as_ref()
-            .map(pending_tool_confirmations)
-            .unwrap_or_default();
-        let awaiting_confirmation = !pending_confirmations.is_empty()
-            || session
-                .conversation
-                .as_ref()
-                .is_some_and(has_unapplied_tool_confirmation_response);
+        let (pending_confirmations, awaiting_confirmation) = confirmation_state(
+            &self.services.session_manager,
+            &session_id_str,
+            &session,
+            tail_capped,
+        )
+        .await?;
         let extension_results = self.prepare_acp_session(cx, &session).await?;
         self.register_acp_session(session_id_str.clone()).await;
         let provider = self
@@ -969,18 +1010,67 @@ mod tests {
             );
             manager.add_message(&session.id, &message).await.unwrap();
         }
-        let (messages, exhausted) = load_recent_messages_for_tail(&manager, &session.id, 2, 100)
+        let full = load_recent_messages_for_tail(&manager, &session.id, 2, 100)
             .await
             .unwrap();
-        assert_eq!(messages.len(), 73);
-        assert_eq!(messages[0].role, Role::User);
-        assert!(exhausted);
-        let (bounded, bounded_exhausted) =
-            load_recent_messages_for_tail(&manager, &session.id, 1, 10)
+        assert_eq!(full.messages.len(), 73);
+        assert_eq!(full.messages[0].role, Role::User);
+        assert!(full.exhausted);
+        assert!(!full.capped);
+        let bounded = load_recent_messages_for_tail(&manager, &session.id, 1, 10)
+            .await
+            .unwrap();
+        assert!(bounded.messages.is_empty());
+        assert!(!bounded.exhausted);
+        assert!(bounded.capped);
+    }
+
+    #[tokio::test]
+    async fn capped_tail_keeps_pending_confirmation_detection() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(root.path().to_path_buf());
+        let session = manager
+            .create_session(
+                root.path().to_path_buf(),
+                "capped".to_string(),
+                SessionType::Acp,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        manager
+            .add_message(&session.id, &Message::user().with_text("go"))
+            .await
+            .unwrap();
+        let approval = Message::assistant().with_action_required(
+            "pending",
+            "tool".to_string(),
+            Default::default(),
+            None,
+        );
+        manager.add_message(&session.id, &approval).await.unwrap();
+        for i in 1..=15 {
+            manager
+                .add_message(
+                    &session.id,
+                    &Message::assistant().with_text(format!("a{i}")),
+                )
                 .await
                 .unwrap();
-        assert!(bounded.is_empty());
-        assert!(!bounded_exhausted);
+        }
+        let window = load_recent_messages_for_tail(&manager, &session.id, 1, 10)
+            .await
+            .unwrap();
+        assert!(window.capped);
+        let mut limited = manager.get_session(&session.id, false).await.unwrap();
+        limited.conversation = Some(Conversation::new_unvalidated(window.messages));
+        let (pending, awaiting) =
+            confirmation_state(&manager, &session.id, &limited, window.capped)
+                .await
+                .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "pending");
+        assert!(awaiting);
     }
 
     #[test]
