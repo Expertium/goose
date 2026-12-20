@@ -24,7 +24,7 @@ pub async fn resolve_provider_and_model_config(
     config: &Config,
     requested_provider: Option<String>,
     recipe_settings: Option<&Settings>,
-) -> Result<(String, ModelConfig)> {
+) -> Result<(String, ModelConfig, String)> {
     let recipe_model = recipe_settings.and_then(|s| s.goose_model.clone());
     let explicit_provider = recipe_settings
         .and_then(|s| s.goose_provider.clone())
@@ -56,7 +56,7 @@ pub async fn resolve_provider_and_model_config(
     if let Some(temperature) = recipe_settings.and_then(|s| s.temperature) {
         model_config = model_config.with_temperature(Some(temperature));
     }
-    Ok((provider, model_config))
+    Ok((provider, model_config, model))
 }
 
 pub fn model_config_from_user_config_with_session_settings(
@@ -64,12 +64,28 @@ pub fn model_config_from_user_config_with_session_settings(
     model_name: impl AsRef<str>,
     previous: Option<&ModelConfig>,
     request_params: Option<HashMap<String, Value>>,
+    inherit_thinking_effort: bool,
     _context_limit: Option<usize>,
 ) -> Result<ModelConfig> {
     let config = Config::global();
     let model = base_model_config_from_user_config(provider_name, model_name.as_ref())?;
-    let model = materialize_model_config_inner(model, provider_name, false)?
-        .with_inherited_session_settings_from(previous, request_params)
+    let previous_has_effort =
+        previous.is_some_and(|config| config.request_param::<String>("thinking_effort").is_some());
+    let mut inherited = previous.cloned();
+    if !inherit_thinking_effort {
+        let params = inherited.as_mut().and_then(|c| c.request_params.as_mut());
+        if let Some(params) = params {
+            params.remove("thinking_effort");
+        }
+    }
+    let mut model = materialize_model_config_inner(model, provider_name, false)?;
+    if inherit_thinking_effort && previous_has_effort {
+        if let Some(params) = model.request_params.as_mut() {
+            params.remove("thinking_effort");
+        }
+    }
+    let model = model
+        .with_inherited_session_settings_from(inherited.as_ref(), request_params)
         .with_default_thinking_effort(config.get_goose_thinking_effort());
 
     Ok(apply_canonical_limits(provider_name, model))
@@ -580,6 +596,7 @@ mod daybreak_tests {
                 model_name,
                 Some(&parent),
                 None,
+                true,
                 None,
             )
             .unwrap();
@@ -588,6 +605,50 @@ mod daybreak_tests {
     }
 }
 
+#[cfg(test)]
+mod thinking_effort_inheritance_tests {
+    use super::*;
+    fn resolved(m: &str, p: &ModelConfig, e: Option<&str>, i: bool) -> Option<ThinkingEffort> {
+        let params = e.map(|value| {
+            HashMap::from([("thinking_effort".to_string(), serde_json::json!(value))])
+        });
+        model_config_from_user_config_with_session_settings("openai", m, Some(p), params, i, None)
+            .unwrap()
+            .thinking_effort()
+    }
+    #[test]
+    fn inherit_flag_drops_only_inherited_effort() {
+        let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", Some("medium"))]);
+        let parent = ModelConfig::new("old-model").with_thinking_effort(ThinkingEffort::Low);
+        let cases = [
+            (("new-model", None, true), Some(ThinkingEffort::Low)),
+            (("new-model", None, false), Some(ThinkingEffort::Medium)),
+            (
+                ("new-model", Some("high"), false),
+                Some(ThinkingEffort::High),
+            ),
+            (("o3-mini-high", None, false), Some(ThinkingEffort::High)),
+        ];
+        for ((model, effort, inherit), expected) in cases {
+            assert_eq!(resolved(model, &parent, effort, inherit), expected);
+        }
+    }
+    #[test]
+    fn inherited_effort_beats_suffix_default_but_not_explicit_params() {
+        let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", None::<&str>)]);
+        let parent = ModelConfig::new("o3-mini").with_thinking_effort(ThinkingEffort::Low);
+        let cases = [
+            (("o3-mini-high", None, true), Some(ThinkingEffort::Low)),
+            (
+                ("o3-mini-high", Some("medium"), true),
+                Some(ThinkingEffort::Medium),
+            ),
+        ];
+        for ((model, effort, inherit), expected) in cases {
+            assert_eq!(resolved(model, &parent, effort, inherit), expected);
+        }
+    }
+}
 #[cfg(test)]
 mod catalog_output_limit_tests {
     use super::*;

@@ -439,6 +439,26 @@ async fn auto_effort_is_scoped_to_each_turn_and_reused_across_inferences() -> Re
         Some(ThinkingEffort::Low)
     );
 
+    pipeline
+        .session_manager
+        .set_extension_state(
+            &pipeline.session_id,
+            &super::EffortSelection {
+                value: "medium".to_string(),
+            },
+        )
+        .await?;
+    api.on("after selection").reply("selected");
+    pipeline.run(["after selection"]).await?;
+    let requests = jev
+        .received_requests()
+        .await
+        .expect("requests should be recorded");
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        pipeline.recorded_efforts().last(),
+        Some(&Some(ThinkingEffort::Medium))
+    );
     Ok(())
 }
 

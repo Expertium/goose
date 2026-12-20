@@ -426,7 +426,10 @@ fn capability_thinking_effort_value(
 // would also switch the OpenAI wire format into its reasoning-model shape. Only
 // providers that send every effort consult it, so the menu never offers an
 // effort the request would drop.
-fn is_reasoning_model_for_provider(model_config: &ModelConfig, provider_name: &str) -> bool {
+pub(crate) fn is_reasoning_model_for_provider(
+    model_config: &ModelConfig,
+    provider_name: &str,
+) -> bool {
     model_config
         .reasoning
         .or_else(|| {
@@ -478,7 +481,8 @@ fn current_thinking_effort_value(provider_name: &str, model_config: &ModelConfig
 
     let configured = model_config
         .thinking_effort()
-        .or_else(|| Config::global().get_goose_thinking_effort());
+        .or_else(|| Config::global().get_goose_thinking_effort())
+        .or(Some(ThinkingEffort::High));
     offers_native_effort_levels(provider_name)
         .then(|| model_config.closest_thinking_effort(provider_name, configured))
         .flatten()

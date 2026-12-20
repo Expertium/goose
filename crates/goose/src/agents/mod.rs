@@ -46,6 +46,7 @@ pub use oi_kit_agent::mcp::{
 pub use prompt_manager::PromptManager;
 #[cfg(feature = "scheduler")]
 pub use schedule_tool::ScheduleTool;
+pub(crate) use services::model_selection_changed;
 pub use services::{GoosePlatform, StateMachineServices, StateMachineServicesConfig, TurnSettings};
 pub use session_runtime::{Attachment, SessionRuntime};
 pub use subagent_handler::SUBAGENT_TOOL_REQUEST_TYPE;

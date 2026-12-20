@@ -2460,17 +2460,42 @@ impl AcpConnection {
             .model_config_for_session(session_id)
             .await
             .internal_err_ctx("Failed to resolve model config")?;
+        let session = self
+            .services
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .internal_err_ctx("Failed to read session")?;
+        let stored_requested_model = crate::agents::state_machine::requested_model(&session);
+        let selection_changed = crate::agents::model_selection_changed(
+            session.provider_name.as_deref(),
+            &provider_name,
+            stored_requested_model.as_deref(),
+            Some(current_model_config.model_name.as_str()),
+            Some(model_id),
+            None,
+        );
         let model_config =
             crate::model_config::model_config_from_user_config_with_session_settings(
                 &provider_name,
                 model_id,
                 Some(&current_model_config),
                 None,
+                !selection_changed,
                 None,
             )
             .invalid_params_err_ctx("Invalid model config")?;
+        let selected_effort = (selection_changed && model_id != model_config.model_name)
+            .then(|| model_config.request_param::<String>("thinking_effort"))
+            .flatten();
         self.services
-            .switch_provider(session_id, &provider_name, model_config)
+            .switch_provider_with_effort(
+                session_id,
+                &provider_name,
+                model_config,
+                selected_effort.as_deref(),
+                Some(model_id),
+            )
             .await
             .internal_err_ctx("Failed to switch provider")?;
         Ok(())
@@ -2599,6 +2624,16 @@ impl AcpConnection {
             provider_name.to_string()
         };
         let is_changing_provider = resolved_provider_name != current_provider_name;
+        let session = self
+            .services
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .internal_err_ctx("Failed to read session")?;
+        let previous_requested_model = crate::agents::state_machine::requested_model(&session);
+        let previous_model_name = previous_requested_model
+            .clone()
+            .unwrap_or_else(|| current_model.clone());
         let default_model = if let Some(model_name) = model_name {
             model_name.to_string()
         } else if use_default_provider {
@@ -2612,22 +2647,45 @@ impl AcpConnection {
                 .map(|entry| entry.metadata().default_model.clone())
                 .unwrap_or(ACP_CURRENT_MODEL.to_string())
         } else {
-            current_model
+            previous_model_name.clone()
         };
         let model = model_name.unwrap_or(&default_model);
+        let selection_changed = crate::agents::model_selection_changed(
+            Some(current_provider_name),
+            &resolved_provider_name,
+            previous_requested_model.as_deref(),
+            Some(current_model.as_str()),
+            Some(model),
+            Some(model),
+        );
+        let mut selected_effort = request_params
+            .as_ref()
+            .and_then(|params| params.get("thinking_effort"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
         let model_config =
             crate::model_config::model_config_from_user_config_with_session_settings(
                 &resolved_provider_name,
                 model,
                 Some(&current_model_config),
                 request_params,
+                !selection_changed,
                 context_limit,
             )
             .invalid_params_err_ctx("Invalid model config")?;
+        if selected_effort.is_none() && selection_changed && model != model_config.model_name {
+            selected_effort = model_config.request_param::<String>("thinking_effort");
+        }
 
         self.services.providers.release(session_id);
         self.services
-            .switch_provider(session_id, &resolved_provider_name, model_config)
+            .switch_provider_with_effort(
+                session_id,
+                &resolved_provider_name,
+                model_config,
+                selected_effort.as_deref(),
+                Some(model),
+            )
             .await
             .internal_err_ctx("Failed to switch provider")?;
         self.subscribe_thinking_effort_updates(session_id).await;
@@ -3800,6 +3858,19 @@ print(\"hello, world\")
             .unwrap_or(false));
     }
 
+    #[test]
+    fn model_selection_changes_for_provider_model_and_legacy_sessions() {
+        use crate::agents::model_selection_changed;
+        let check = model_selection_changed;
+        let m = Some("m");
+        let o = Some("o3-mini");
+        assert!(check(Some("a"), "b", m, m, m, m));
+        assert!(check(Some("a"), "a", Some("o3-mini-high"), o, o, o));
+        assert!(!check(Some("a"), "a", m, m, m, m));
+        assert!(!check(Some("a"), "a", None, m, m, m));
+        assert!(!check(None, "a", o, o, o, o));
+        assert!(!check(None, "a", None, m, None, m));
+    }
     #[test]
     fn thinking_effort_error_maps_a_rejected_value_to_invalid_params() {
         let error = thinking_effort_error(

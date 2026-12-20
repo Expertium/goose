@@ -1505,6 +1505,7 @@ impl SummonClient {
                 &model,
                 parent,
                 None,
+                true,
                 None,
             )?;
             if let Some(parent) = parent {

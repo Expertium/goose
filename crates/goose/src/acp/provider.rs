@@ -2317,9 +2317,10 @@ pub(super) fn resolve_effort_value(
         .request_param::<String>(THINKING_EFFORT_PARAM)
         .and_then(|value| map_effort_value(capability, &value))
         .or_else(|| {
-            Config::global()
+            let default = Config::global()
                 .get_goose_thinking_effort()
-                .and_then(|effort| map_effort_value(capability, &effort.to_string()))
+                .unwrap_or(oi_kit_providers::thinking::ThinkingEffort::High);
+            map_effort_value(capability, &default.to_string())
         })
 }
 
@@ -3922,18 +3923,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_effort_if_changed_skips_session_without_a_persisted_value() {
-        let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", Some("medium"))]);
+    async fn apply_effort_if_changed_defaults_to_high_without_a_persisted_value() {
+        let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", None::<&str>)]);
         let (tx, mut rx) = mpsc::channel(1);
         let provider =
             test_provider_with_effort(tx, Some(effort_capability(&["default", "high"], "default")));
-
-        provider
-            .apply_effort_if_changed(&ModelConfig::new(ACP_CURRENT_MODEL))
-            .await
-            .unwrap();
-
-        assert!(rx.try_recv().is_err());
+        let handle = tokio::spawn(async move {
+            provider
+                .apply_effort_if_changed(&ModelConfig::new(ACP_CURRENT_MODEL))
+                .await
+                .unwrap()
+        });
+        assert_eq!(
+            expect_set_config_option(&mut rx).await,
+            ("effort".to_string(), "high".to_string())
+        );
+        handle.await.unwrap();
     }
 
     fn test_acp_config(
