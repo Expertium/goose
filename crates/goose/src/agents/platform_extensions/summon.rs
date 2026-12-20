@@ -1722,17 +1722,11 @@ fn validate_requested_effort_support(
 ) -> Result<(), String> {
     match support {
         ThinkingEffortSupport::Options(capability) => {
-            if capability
-                .values
-                .iter()
-                .any(|option| option.value == effort)
-            {
-                Ok(())
-            } else {
-                Err(format!(
-                    "Thinking effort '{effort}' is not supported by this provider"
-                ))
-            }
+            crate::acp::map_effort_value(capability, effort)
+                .map(|_| ())
+                .ok_or_else(|| {
+                    format!("Thinking effort '{effort}' is not supported by this provider")
+                })
         }
         ThinkingEffortSupport::Unsupported => Err(format!(
             "Thinking effort '{effort}' is not supported by this provider"
@@ -2771,6 +2765,23 @@ You review code."#;
             .await
             .unwrap();
         assert!(result.is_error.unwrap_or(false));
+    }
+
+    #[test]
+    fn test_set_thinking_effort_validation_accepts_max_alias_for_xhigh() {
+        let capability = oi_kit_providers::thinking::ThinkingEffortCapability {
+            option_id: "effort".to_string(),
+            values: vec![oi_kit_providers::thinking::ThinkingEffortOption {
+                value: "xhigh".to_string(),
+                label: "xhigh".to_string(),
+            }],
+            current: None,
+        };
+        assert!(validate_requested_effort_support(
+            &ThinkingEffortSupport::Options(capability),
+            "max"
+        )
+        .is_ok());
     }
 
     #[tokio::test]
