@@ -1738,16 +1738,44 @@ fn validate_requested_effort_support(
         }
         ThinkingEffortSupport::Unsupported => Err(unsupported()),
         ThinkingEffortSupport::Unspecified => {
-            let supports_effort = model_config.reasoning.unwrap_or_else(|| {
-                model_config.is_reasoning_model()
-                    || model_config.thinking_effort_levels(provider_name).is_some()
-            });
-            if supports_effort {
+            if unspecified_supports_thinking_effort(provider_name, model_config) {
                 Ok(())
             } else {
                 Err(unsupported())
             }
         }
+    }
+}
+
+fn unspecified_supports_thinking_effort(
+    provider_name: &str,
+    model_config: &oi_kit_providers::model::ModelConfig,
+) -> bool {
+    if let Some(reasoning) = model_config.reasoning {
+        return reasoning;
+    }
+    if model_config.is_reasoning_model()
+        || model_config.thinking_effort_levels(provider_name).is_some()
+    {
+        return true;
+    }
+    match oi_kit_providers::canonical::maybe_get_canonical_model(
+        provider_name,
+        &model_config.model_name,
+    ) {
+        Some(canonical) => match canonical.reasoning {
+            Some(reasoning) => reasoning,
+            None => {
+                canonical.reasoning_toggle
+                    || canonical.thinking_mode.is_some()
+                    || canonical
+                        .reasoning_efforts
+                        .as_ref()
+                        .is_some_and(|efforts| !efforts.is_empty())
+            }
+        },
+        // Uncatalogued custom models may still consume thinking_effort through the legacy path.
+        None => true,
     }
 }
 
@@ -2891,6 +2919,7 @@ You review code."#;
             ("google", "gemini-3-pro"),
             ("xai", "grok-4.5"),
             ("test-effort", "claude-sonnet-4"),
+            ("test-effort", "deepseek-r1"),
         ] {
             let reasoning = oi_kit_providers::model::ModelConfig::new(model);
             assert!(validate_requested_effort_support(
@@ -2902,14 +2931,6 @@ You review code."#;
             .is_ok());
         }
 
-        let plain = oi_kit_providers::model::ModelConfig::new("test-model");
-        assert!(validate_requested_effort_support(
-            "test-effort",
-            &plain,
-            &ThinkingEffortSupport::Unspecified,
-            "medium"
-        )
-        .is_err());
         let openai_plain = oi_kit_providers::model::ModelConfig::new("gpt-4o");
         assert!(validate_requested_effort_support(
             "openai",
@@ -2918,6 +2939,14 @@ You review code."#;
             "medium"
         )
         .is_err());
+        let plain = oi_kit_providers::model::ModelConfig::new("test-model");
+        assert!(validate_requested_effort_support(
+            "test-effort",
+            &plain,
+            &ThinkingEffortSupport::Unspecified,
+            "medium"
+        )
+        .is_ok());
         assert!(validate_requested_effort_support(
             "test-effort",
             &plain,
