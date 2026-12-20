@@ -41,8 +41,65 @@ fn messages_for_acp_replay_messages(messages: &[Message]) -> Vec<Message> {
         .collect()
 }
 
+enum ReplaySink<'a> {
+    Client {
+        cx: &'a ConnectionTo<Client>,
+        supports_goose_custom_notifications: bool,
+    },
+    Collect {
+        notifications: &'a mut Vec<serde_json::Value>,
+    },
+}
+
+impl ReplaySink<'_> {
+    fn supports_goose(&self) -> bool {
+        matches!(
+            self,
+            Self::Collect { .. }
+                | Self::Client {
+                    supports_goose_custom_notifications: true,
+                    ..
+                }
+        )
+    }
+
+    fn send_session(
+        &mut self,
+        notification: SessionNotification,
+    ) -> std::result::Result<(), agent_client_protocol::Error> {
+        match self {
+            Self::Client { cx, .. } => cx.send_notification(notification),
+            Self::Collect { notifications } => {
+                notifications.push(serde_json::to_value(&notification).map_err(|error| {
+                    agent_client_protocol::Error::internal_error().data(error.to_string())
+                })?);
+                Ok(())
+            }
+        }
+    }
+
+    fn send_goose(
+        &mut self,
+        notification: GooseSessionNotification,
+    ) -> std::result::Result<(), agent_client_protocol::Error> {
+        match self {
+            Self::Client {
+                cx,
+                supports_goose_custom_notifications: true,
+            } => cx.send_notification(notification),
+            Self::Collect { notifications } => {
+                notifications.push(serde_json::to_value(&notification).map_err(|error| {
+                    agent_client_protocol::Error::internal_error().data(error.to_string())
+                })?);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 fn send_replay_content_chunk(
-    cx: &ConnectionTo<Client>,
+    sink: &mut ReplaySink,
     session_id: &SessionId,
     message: &Message,
     content: ContentBlock,
@@ -52,7 +109,7 @@ fn send_replay_content_chunk(
         Role::User => SessionUpdate::UserMessageChunk(chunk),
         Role::Assistant => SessionUpdate::AgentMessageChunk(chunk),
     };
-    cx.send_notification(SessionNotification::new(session_id.clone(), update))
+    sink.send_session(SessionNotification::new(session_id.clone(), update))
 }
 
 fn build_replayed_tool_call(
@@ -156,6 +213,81 @@ async fn load_recent_messages_for_tail(
     }
 }
 
+const DEFAULT_REPLAY_PAGE: usize = 400;
+
+struct EarlierPage {
+    messages: Vec<Message>,
+    has_earlier: bool,
+}
+
+fn replay_page_starts_at_turn(messages: &[Message], limit: usize, exhausted: bool) -> bool {
+    if exhausted {
+        return true;
+    }
+    if messages.len() <= limit {
+        return false;
+    }
+    replay_start_index(messages, limit) > 0
+        || messages
+            .first()
+            .is_some_and(|message| message.role == Role::User && !message.is_tool_response())
+}
+
+async fn load_earlier_replay_page(
+    session_manager: &SessionManager,
+    session_id: &str,
+    mut before: (i64, i64),
+    limit: usize,
+) -> Result<EarlierPage, agent_client_protocol::Error> {
+    let max_scan = limit
+        .saturating_mul(8)
+        .saturating_add(256)
+        .min(MAX_REPLAY_SCAN_MESSAGES)
+        .max(limit);
+    let mut raw_messages = Vec::new();
+    let mut exhausted = false;
+    loop {
+        let remaining = max_scan.saturating_sub(raw_messages.len());
+        if remaining == 0 {
+            break;
+        }
+        let batch = (limit.saturating_mul(2).saturating_add(64)).min(remaining);
+        let (older, exhausted_now, cursor) = session_manager
+            .get_recent_messages(session_id, batch, Some(before))
+            .await
+            .internal_err_ctx("Failed to load earlier session messages")?;
+        let mut combined = older;
+        combined.extend(raw_messages);
+        raw_messages = combined;
+        exhausted = exhausted_now;
+        let replay = messages_for_acp_replay_messages(&raw_messages);
+        if replay_page_starts_at_turn(&replay, limit, exhausted) {
+            break;
+        }
+        let Some(cursor) = cursor else {
+            exhausted = true;
+            break;
+        };
+        before = cursor;
+    }
+    let replay = messages_for_acp_replay_messages(&raw_messages);
+    if !exhausted && !replay_page_starts_at_turn(&replay, limit, false) {
+        return Ok(EarlierPage {
+            messages: Vec::new(),
+            has_earlier: true,
+        });
+    }
+    let start = if replay.len() > limit {
+        replay_start_index(&replay, limit)
+    } else {
+        0
+    };
+    Ok(EarlierPage {
+        messages: replay[start..].to_vec(),
+        has_earlier: start > 0 || !exhausted,
+    })
+}
+
 async fn confirmation_state(
     session_manager: &SessionManager,
     session_id: &str,
@@ -209,26 +341,12 @@ fn latest_inference_conversation(message: Option<Message>) -> Option<Conversatio
     message.map(|message| Conversation::new_unvalidated(vec![message]))
 }
 
-fn replay_conversation_to_client(
-    cx: &ConnectionTo<Client>,
-    session: &Session,
-    supports_goose_custom_notifications: bool,
+fn replay_messages(
+    sink: &mut ReplaySink,
+    session_id: &SessionId,
+    messages: &[Message],
     client_requests_tool_call_label_enrichment: bool,
-    replay_tail: Option<usize>,
-) -> Result<usize, agent_client_protocol::Error> {
-    let session_id = SessionId::new(session.id.clone());
-    let tool_call_notifier = ToolCallNotifier::new(cx, &session_id);
-
-    let messages = session
-        .conversation
-        .as_ref()
-        .map(messages_for_acp_replay)
-        .unwrap_or_default();
-    let skipped = replay_tail
-        .map(|tail| replay_start_index(&messages, tail))
-        .unwrap_or(0);
-    let messages = &messages[skipped..];
-
+) -> Result<(), agent_client_protocol::Error> {
     let mut replay_tool_requests = HashMap::new();
 
     for message in messages {
@@ -241,7 +359,7 @@ fn replay_conversation_to_client(
                     {
                         tc = tc.annotations(replay_audience_annotations(audience));
                     }
-                    send_replay_content_chunk(cx, &session_id, message, ContentBlock::Text(tc))?;
+                    send_replay_content_chunk(sink, session_id, message, ContentBlock::Text(tc))?;
                 }
                 MessageContent::Image(image) => {
                     let mut image_content =
@@ -253,8 +371,8 @@ fn replay_conversation_to_client(
                             image_content.annotations(replay_audience_annotations(audience));
                     }
                     send_replay_content_chunk(
-                        cx,
-                        &session_id,
+                        sink,
+                        session_id,
                         message,
                         ContentBlock::Image(image_content),
                     )?;
@@ -267,8 +385,10 @@ fn replay_conversation_to_client(
                         message,
                         client_requests_tool_call_label_enrichment,
                     );
-
-                    tool_call_notifier.send_initial(tool_call)?;
+                    sink.send_session(SessionNotification::new(
+                        session_id.clone(),
+                        SessionUpdate::ToolCall(tool_call),
+                    ))?;
                 }
                 MessageContent::ToolResponse(tool_response) => {
                     let fields = tool_call_update_fields_from_response(
@@ -280,10 +400,13 @@ fn replay_conversation_to_client(
                     let update =
                         ToolCallUpdate::new(ToolCallId::new(tool_response.id.clone()), fields)
                             .meta(merge_message_meta(meta, message));
-                    tool_call_notifier.send_update(update)?;
+                    sink.send_session(SessionNotification::new(
+                        session_id.clone(),
+                        SessionUpdate::ToolCallUpdate(update),
+                    ))?;
                 }
                 MessageContent::Thinking(thinking) => {
-                    cx.send_notification(SessionNotification::new(
+                    sink.send_session(SessionNotification::new(
                         session_id.clone(),
                         SessionUpdate::AgentThoughtChunk(content_chunk_for_message(
                             message,
@@ -293,16 +416,16 @@ fn replay_conversation_to_client(
                 }
                 MessageContent::Error(error) => {
                     send_replay_content_chunk(
-                        cx,
-                        &session_id,
+                        sink,
+                        session_id,
                         message,
                         ContentBlock::Text(TextContent::new(error.message.clone())),
                     )?;
                 }
                 MessageContent::AgentMessage(agent) => {
                     send_replay_content_chunk(
-                        cx,
-                        &session_id,
+                        sink,
+                        session_id,
                         message,
                         ContentBlock::Text(TextContent::new(agent.to_model_text())),
                     )?;
@@ -312,10 +435,10 @@ fn replay_conversation_to_client(
             }
         }
 
-        if supports_goose_custom_notifications {
+        if sink.supports_goose() {
             if let Some(usage) = &message.metadata.usage {
-                cx.send_notification(GooseSessionNotification {
-                    session_id: session.id.clone(),
+                sink.send_goose(GooseSessionNotification {
+                    session_id: session_id.0.to_string(),
                     update: GooseSessionUpdate::MessageUsage(message_usage_update(
                         message.id.clone(),
                         usage,
@@ -324,6 +447,56 @@ fn replay_conversation_to_client(
             }
         }
     }
+
+    Ok(())
+}
+
+fn collect_replay_notifications(
+    session_id: &SessionId,
+    messages: &[Message],
+    client_requests_tool_call_label_enrichment: bool,
+) -> Result<Vec<serde_json::Value>, agent_client_protocol::Error> {
+    let mut notifications = Vec::new();
+    {
+        let mut sink = ReplaySink::Collect {
+            notifications: &mut notifications,
+        };
+        replay_messages(
+            &mut sink,
+            session_id,
+            messages,
+            client_requests_tool_call_label_enrichment,
+        )?;
+    }
+    Ok(notifications)
+}
+
+fn replay_conversation_to_client(
+    cx: &ConnectionTo<Client>,
+    session: &Session,
+    supports_goose_custom_notifications: bool,
+    client_requests_tool_call_label_enrichment: bool,
+    replay_tail: Option<usize>,
+) -> Result<usize, agent_client_protocol::Error> {
+    let session_id = SessionId::new(session.id.clone());
+    let messages = session
+        .conversation
+        .as_ref()
+        .map(messages_for_acp_replay)
+        .unwrap_or_default();
+    let skipped = replay_tail
+        .map(|tail| replay_start_index(&messages, tail))
+        .unwrap_or(0);
+    let mut sink = ReplaySink::Client {
+        cx,
+        supports_goose_custom_notifications,
+    };
+    replay_messages(
+        &mut sink,
+        &session_id,
+        &messages[skipped..],
+        client_requests_tool_call_label_enrichment,
+    )?;
 
     Ok(skipped)
 }
@@ -476,6 +649,50 @@ impl AcpConnection {
         Ok(())
     }
 
+    pub(super) async fn on_load_earlier_messages(
+        &self,
+        _cx: &ConnectionTo<Client>,
+        request: LoadEarlierMessagesRequest,
+    ) -> Result<LoadEarlierMessagesResponse, agent_client_protocol::Error> {
+        let limit = request
+            .limit
+            .map(|value| value as usize)
+            .unwrap_or(DEFAULT_REPLAY_PAGE)
+            .clamp(1, MAX_REPLAY_TAIL);
+        let Some(before) = self
+            .services
+            .session_manager
+            .get_message_cursor(&request.session_id, &request.before_message_id)
+            .await
+            .internal_err_ctx("Failed to resolve session message cursor")?
+        else {
+            return Ok(LoadEarlierMessagesResponse {
+                notifications: Vec::new(),
+                has_earlier: false,
+                earliest_cursor: None,
+            });
+        };
+        let page = load_earlier_replay_page(
+            &self.services.session_manager,
+            &request.session_id,
+            before,
+            limit,
+        )
+        .await?;
+        let session_id = SessionId::new(request.session_id);
+        let notifications = collect_replay_notifications(
+            &session_id,
+            &page.messages,
+            self.requests_tool_call_label_enrichment(),
+        )?;
+        let earliest_cursor = page.messages.first().and_then(|message| message.id.clone());
+        Ok(LoadEarlierMessagesResponse {
+            notifications,
+            has_earlier: page.has_earlier,
+            earliest_cursor,
+        })
+    }
+
     pub(super) async fn handle_load_session(
         self: &Arc<Self>,
         cx: &ConnectionTo<Client>,
@@ -535,6 +752,15 @@ impl AcpConnection {
         )?;
         let has_earlier =
             replay_tail.is_some() && has_earlier_history(replay_exhausted, replayed_from);
+        let earliest_cursor = if has_earlier {
+            session.conversation.as_ref().and_then(|conversation| {
+                messages_for_acp_replay(conversation)
+                    .get(replayed_from)
+                    .and_then(|message| message.id.clone())
+            })
+        } else {
+            None
+        };
         let (pending_confirmations, awaiting_confirmation) = confirmation_state(
             &self.services.session_manager,
             &session_id_str,
@@ -580,6 +806,12 @@ impl AcpConnection {
             "hasEarlier".to_string(),
             serde_json::Value::Bool(has_earlier),
         );
+        if let Some(cursor) = earliest_cursor {
+            meta.insert(
+                "earliestCursor".to_string(),
+                serde_json::Value::String(cursor),
+            );
+        }
         response = response.meta(meta);
 
         let is_subagent = session.session_type == SessionType::SubAgent;
@@ -1023,6 +1255,87 @@ mod tests {
         assert!(bounded.messages.is_empty());
         assert!(!bounded.exhausted);
         assert!(bounded.capped);
+    }
+
+    #[tokio::test]
+    async fn earlier_page_loads_previous_turn_and_cursor() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(root.path().to_path_buf());
+        let session = manager
+            .create_session(
+                root.path().to_path_buf(),
+                "earlier".to_string(),
+                SessionType::Acp,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let messages = [
+            ("u1", Role::User, "u1"),
+            ("a1", Role::Assistant, "a1"),
+            ("u2", Role::User, "u2"),
+            ("a2", Role::Assistant, "a2"),
+            ("u3", Role::User, "u3"),
+            ("a3", Role::Assistant, "a3"),
+        ];
+        for (index, (id, role, text)) in messages.into_iter().enumerate() {
+            let mut message = Message::new(
+                role,
+                1_700_000_000 + index as i64,
+                vec![MessageContent::text(text)],
+            );
+            message.id = Some(id.to_string());
+            if id == "a2" {
+                message.metadata.usage =
+                    Some(Box::new(crate::conversation::message::MessageUsage {
+                        input_tokens: Some(120),
+                        output_tokens: Some(30),
+                        total_tokens: Some(150),
+                        ..Default::default()
+                    }));
+            }
+            manager.add_message(&session.id, &message).await.unwrap();
+        }
+        let cursor = manager
+            .get_message_cursor(&session.id, "u3")
+            .await
+            .unwrap()
+            .unwrap();
+        let page = load_earlier_replay_page(&manager, &session.id, cursor, 2)
+            .await
+            .unwrap();
+        let ids: Vec<_> = page
+            .messages
+            .iter()
+            .filter_map(|message| message.id.as_deref())
+            .collect();
+        assert_eq!(ids, ["u2", "a2"]);
+        assert!(page.has_earlier);
+        let notifications = collect_replay_notifications(
+            &SessionId::new(session.id.clone()),
+            &page.messages,
+            false,
+        )
+        .unwrap();
+        assert!(notifications
+            .iter()
+            .any(|n| n["update"]["sessionUpdate"] == "message_usage"
+                && n["update"]["messageId"] == "a2"));
+        let next = manager
+            .get_message_cursor(&session.id, "u2")
+            .await
+            .unwrap()
+            .unwrap();
+        let older = load_earlier_replay_page(&manager, &session.id, next, 2)
+            .await
+            .unwrap();
+        let ids: Vec<_> = older
+            .messages
+            .iter()
+            .filter_map(|message| message.id.as_deref())
+            .collect();
+        assert_eq!(ids, ["u1", "a1"]);
+        assert!(!older.has_earlier);
     }
 
     #[tokio::test]

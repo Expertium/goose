@@ -159,7 +159,10 @@ export default function BaseChat({
     retrySessionLoad,
     refreshSession,
     hasEarlier,
+    earlierCursor,
+    earlierHistoryError,
     loadFullHistory,
+    loadEarlierMessages,
     sessionLoadError,
     sessionRefreshError,
     tokenState,
@@ -181,11 +184,15 @@ export default function BaseChat({
   const handleLoadFullHistory = useCallback(async () => {
     setLoadingFullHistory(true);
     try {
-      await loadFullHistory();
+      if (earlierCursor) {
+        await loadEarlierMessages();
+      } else {
+        await loadFullHistory();
+      }
     } finally {
       setLoadingFullHistory(false);
     }
-  }, [loadFullHistory]);
+  }, [earlierCursor, loadEarlierMessages, loadFullHistory]);
 
   const sessionLoaded = session !== undefined;
   const isSubagentSession = session?.session_type === 'sub_agent';
@@ -511,13 +518,24 @@ export default function BaseChat({
                 role="status"
                 className="mb-4 flex items-center justify-between gap-2 rounded-md border border-border-primary bg-background-secondary px-3 py-2 text-sm text-text-secondary"
               >
-                <span>Earlier messages are hidden for faster loading.</span>
+                <div className="flex flex-col gap-1">
+                  <span>Earlier messages are hidden for faster loading.</span>
+                  {earlierHistoryError && (
+                    <span role="alert" className="text-red-700 dark:text-red-300">
+                      Failed to load earlier messages: {earlierHistoryError}
+                    </span>
+                  )}
+                </div>
                 <Button
                   variant="outline"
                   disabled={loadingFullHistory || chatState !== ChatState.Idle}
                   onClick={() => void handleLoadFullHistory()}
                 >
-                  {loadingFullHistory ? 'Loading…' : 'Load full history'}
+                  {loadingFullHistory
+                    ? 'Loading…'
+                    : earlierCursor
+                      ? 'Load earlier messages'
+                      : 'Load full history'}
                 </Button>
               </div>
             )}

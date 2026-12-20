@@ -842,6 +842,27 @@ pub struct GetSessionInfoResponse {
     pub session: SessionInfo,
 }
 
+/// Load an earlier page of replayed history before a message already shown by the client.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[request(
+    method = "_goose/unstable/session/messages/load-earlier",
+    response = LoadEarlierMessagesResponse
+)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadEarlierMessagesRequest {
+    pub session_id: String,
+    pub before_message_id: String,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadEarlierMessagesResponse {
+    pub notifications: Vec<serde_json::Value>,
+    pub has_earlier: bool,
+    pub earliest_cursor: Option<String>,
+}
+
 /// Truncate a session conversation from the given message timestamp onward.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
 #[request(

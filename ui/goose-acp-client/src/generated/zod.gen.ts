@@ -1641,6 +1641,21 @@ export const zGetSessionInfoResponse_unstable = z.object({
 });
 
 /**
+ * Load an earlier page of replayed history before a message already shown by the client.
+ */
+export const zLoadEarlierMessagesRequest_unstable = z.object({
+    sessionId: z.string(),
+    beforeMessageId: z.string(),
+    limit: z.int().gte(0).nullish()
+});
+
+export const zLoadEarlierMessagesResponse_unstable = z.object({
+    notifications: z.array(z.unknown()),
+    hasEarlier: z.boolean(),
+    earliestCursor: z.string().nullish()
+});
+
+/**
  * Truncate a session conversation from the given message timestamp onward.
  */
 export const zTruncateSessionConversationRequest_unstable = z.object({
@@ -2439,6 +2454,7 @@ export const zExtRequest = z.object({
             zKillRunningJobRequest_unstable,
             zInspectRunningJobRequest_unstable,
             zGetSessionInfoRequest_unstable,
+            zLoadEarlierMessagesRequest_unstable,
             zTruncateSessionConversationRequest_unstable,
             zUpdateSessionProjectRequest_unstable,
             zRenameSessionRequest_unstable,
@@ -2538,6 +2554,7 @@ export const zExtResponse = z.union([
                 zKillRunningJobResponse_unstable,
                 zInspectRunningJobResponse_unstable,
                 zGetSessionInfoResponse_unstable,
+                zLoadEarlierMessagesResponse_unstable,
                 zCreateSourceResponse_unstable,
                 zListSourcesResponse_unstable,
                 zListAgentMentionsResponse_unstable,

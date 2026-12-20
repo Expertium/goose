@@ -4,6 +4,7 @@ import { getAcpClient } from '../acpConnection';
 import {
   acpGetSessionListItem,
   acpListSessions,
+  acpLoadEarlierMessages,
   acpLoadSession,
   acpNewSession,
   parseLoadMeta,
@@ -308,5 +309,35 @@ describe('ACP sessions', () => {
     ).toBe(false);
     expect(parseLoadMeta({ meta: { replaySkipped: 12 } } as never).hasEarlier).toBe(true);
     expect(parseLoadMeta({ _meta: { replaySkipped: 0 } } as never).hasEarlier).toBeUndefined();
+    expect(
+      parseLoadMeta({ meta: { hasEarlier: true, earliestCursor: 'msg-2' } } as never).earliestCursor
+    ).toBe('msg-2');
+  });
+
+  it('requests an earlier page before the cursor', async () => {
+    const notifications = [{ sessionId: 'session-1', update: { sessionUpdate: 'plan' } }];
+    const client = {
+      goose: {
+        sessionMessagesLoadEarlier_unstable: vi.fn().mockResolvedValue({
+          notifications,
+          hasEarlier: true,
+          earliestCursor: 'msg-1',
+        }),
+      },
+    };
+    vi.mocked(getAcpClient).mockResolvedValue(
+      client as unknown as Awaited<ReturnType<typeof getAcpClient>>
+    );
+
+    const result = await acpLoadEarlierMessages('session-1', 'msg-2', 50);
+
+    expect(client.goose.sessionMessagesLoadEarlier_unstable).toHaveBeenCalledWith({
+      sessionId: 'session-1',
+      beforeMessageId: 'msg-2',
+      limit: 50,
+    });
+    expect(result.notifications).toBe(notifications);
+    expect(result.hasEarlier).toBe(true);
+    expect(result.earlierCursor).toBe('msg-1');
   });
 });

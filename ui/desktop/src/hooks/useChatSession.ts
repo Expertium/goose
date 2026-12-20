@@ -78,6 +78,8 @@ export function useChatSession({
   const sessionLoadError = acpSnapshot?.sessionLoadError;
   const sessionRefreshError = acpSnapshot?.sessionRefreshError;
   const hasEarlier = acpSnapshot?.hasEarlier ?? false;
+  const earlierCursor = acpSnapshot?.earlierCursor;
+  const earlierHistoryError = acpSnapshot?.earlierHistoryError;
   const tokenState = acpSnapshot?.tokenState ?? initialTokenState;
   const queueProcessingBlocked = acpSnapshot?.pendingCancelPromptAttemptId != null;
   const hasActiveRun = acpSnapshot?.activeRunId != null;
@@ -175,6 +177,11 @@ export function useChatSession({
         fullHistory: true,
       }),
     [sessionId, onSessionLoaded]
+  );
+
+  const loadEarlierMessages = useCallback(
+    () => acpChatSessionController.loadEarlierMessages(sessionId),
+    [sessionId]
   );
 
   // The transcript can grow while this window is in the background (the phone
@@ -509,7 +516,10 @@ export function useChatSession({
     retrySessionLoad,
     refreshSession,
     hasEarlier,
+    earlierCursor,
+    earlierHistoryError,
     loadFullHistory,
+    loadEarlierMessages,
     tokenState,
     notifications: notificationsMap,
     pauseQueueOnStop: false,
