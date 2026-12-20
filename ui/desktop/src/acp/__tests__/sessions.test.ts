@@ -132,7 +132,7 @@ describe('ACP sessions', () => {
   it('omits replayTail when full history is requested', async () => {
     const client = {
       connection: {
-        agent: { request: vi.fn().mockResolvedValue({ _meta: { replaySkipped: 0 } }) },
+        agent: { request: vi.fn().mockResolvedValue({ _meta: { hasEarlier: true } }) },
       },
       goose: { sessionInfo_unstable: vi.fn().mockResolvedValue({ session: sessionInfo() }) },
     };
@@ -147,68 +147,28 @@ describe('ACP sessions', () => {
       cwd: '/tmp',
       mcpServers: [],
     });
-    expect(result.meta.replaySkipped).toBe(0);
+    expect(result.meta.hasEarlier).toBe(true);
   });
 
-  it('serializes a full-history load behind an in-flight bounded load', async () => {
-    let resolveBounded!: (value: unknown) => void;
-    const boundedRequest = new Promise((resolve) => {
-      resolveBounded = resolve;
-    });
-    const events: string[] = [];
-    const client = newSessionClient();
-    const request = client.connection.agent.request
-      .mockImplementationOnce(() => {
-        events.push('request-bounded');
-        return boundedRequest;
-      })
-      .mockImplementationOnce(() => {
-        events.push('request-full');
-        return Promise.resolve({ _meta: { replaySkipped: 0 } });
-      });
-
-    const boundedLoad = acpLoadSession('session-1');
-    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
-    const onStart = vi.fn(() => events.push('start-full'));
-    const fullLoad = acpLoadSession('session-1', { fullHistory: true, onStart });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(request).toHaveBeenCalledTimes(1);
-    expect(onStart).not.toHaveBeenCalled();
-
-    resolveBounded({ _meta: { replaySkipped: 2 } });
-    await expect(boundedLoad).resolves.toMatchObject({
-      meta: { replaySkipped: 2 },
-      fullHistory: false,
-    });
-    await expect(fullLoad).resolves.toMatchObject({
-      meta: { replaySkipped: 0 },
-      fullHistory: true,
-    });
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(events).toEqual(['request-bounded', 'start-full', 'request-full']);
-    expect(request.mock.calls[0][1]).toMatchObject({
-      _meta: { replayTail: SESSION_LOAD_REPLAY_TAIL },
-    });
-    expect(request.mock.calls[1][1]).not.toHaveProperty('_meta');
-  });
-
-  it('reuses an in-flight full-history load for bounded requests', async () => {
-    let resolveFull!: (value: unknown) => void;
-    const fullRequest = new Promise((resolve) => {
-      resolveFull = resolve;
+  it('shares one in-flight load per session', async () => {
+    let resolveRequest!: (value: unknown) => void;
+    const pendingRequest = new Promise((resolve) => {
+      resolveRequest = resolve;
     });
     const client = newSessionClient();
-    const request = client.connection.agent.request.mockReturnValueOnce(fullRequest);
+    const request = client.connection.agent.request.mockReturnValueOnce(pendingRequest);
 
-    const fullLoad = acpLoadSession('session-1', { fullHistory: true });
+    const firstLoad = acpLoadSession('session-1');
     await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
-    const boundedLoad = acpLoadSession('session-1');
+    const secondLoad = acpLoadSession('session-1');
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(request).toHaveBeenCalledTimes(1);
 
-    resolveFull({ _meta: { replaySkipped: 0 } });
-    await Promise.all([fullLoad, boundedLoad]);
+    resolveRequest({ _meta: { hasEarlier: true } });
+    const [first, second] = await Promise.all([firstLoad, secondLoad]);
     expect(request).toHaveBeenCalledTimes(1);
+    expect(first.meta.hasEarlier).toBe(true);
+    expect(second.meta.hasEarlier).toBe(true);
   });
 
   it('sends an explicitly empty extension set as an empty list', async () => {
@@ -308,11 +268,11 @@ describe('ACP sessions', () => {
     });
   });
 
-  it('parses replaySkipped from normalized or legacy response meta', () => {
-    expect(parseLoadMeta({ meta: { replaySkipped: 12 } } as never).replaySkipped).toBe(12);
+  it('parses hasEarlier from normalized or legacy response meta', () => {
+    expect(parseLoadMeta({ meta: { hasEarlier: true } } as never).hasEarlier).toBe(true);
     expect(
-      parseLoadMeta({ _meta: { replaySkipped: 5 }, meta: { replaySkipped: 12 } } as never)
-        .replaySkipped
-    ).toBe(5);
+      parseLoadMeta({ _meta: { hasEarlier: false }, meta: { hasEarlier: true } } as never)
+        .hasEarlier
+    ).toBe(false);
   });
 });

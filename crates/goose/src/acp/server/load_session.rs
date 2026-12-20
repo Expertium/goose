@@ -97,14 +97,8 @@ fn build_replayed_tool_call(
 const MAX_REPLAY_TAIL: usize = 2_000;
 const MAX_REPLAY_SCAN_MESSAGES: usize = MAX_REPLAY_TAIL * 2 + 64;
 
-fn replay_skipped_count(
-    total_visible: usize,
-    visible_in_window: usize,
-    replayed_from: usize,
-) -> usize {
-    total_visible
-        .saturating_sub(visible_in_window)
-        .saturating_add(replayed_from)
+fn has_earlier_history(exhausted: bool, replayed_from: usize) -> bool {
+    !exhausted || replayed_from > 0
 }
 
 async fn load_recent_messages_for_tail(
@@ -112,7 +106,7 @@ async fn load_recent_messages_for_tail(
     session_id: &str,
     tail: usize,
     max_messages: usize,
-) -> Result<Vec<Message>, agent_client_protocol::Error> {
+) -> Result<(Vec<Message>, bool), agent_client_protocol::Error> {
     let mut limit = (tail.saturating_mul(4).saturating_add(64)).min(max_messages);
     let mut before = None;
     let mut messages = Vec::new();
@@ -126,13 +120,13 @@ async fn load_recent_messages_for_tail(
         messages = combined;
         let replay = messages_for_acp_replay_messages(&messages);
         if tail_window_is_complete(&replay, tail, exhausted) {
-            return Ok(messages);
+            return Ok((messages, exhausted));
         }
         if messages.len() >= max_messages {
-            return Ok(messages);
+            return Ok((messages, false));
         }
         let Some(cursor) = cursor else {
-            return Ok(messages);
+            return Ok((messages, exhausted));
         };
         before = Some(cursor);
         limit = limit
@@ -158,31 +152,6 @@ fn replay_start_index(messages: &[Message], tail: usize) -> usize {
         .iter()
         .rposition(|message| message.role == Role::User && !message.is_tool_response())
         .unwrap_or(0)
-}
-
-fn visible_before_replay_start(messages: &[Message], skipped: usize) -> usize {
-    if skipped == 0 {
-        return 0;
-    }
-    let mut output_limit = OutputTokenLimitTracker::default();
-    let mut replayed = 0;
-    let mut visible = 0;
-    for message in messages {
-        let limit = output_limit.observe(message);
-        if !message.is_user_visible() {
-            continue;
-        }
-        visible += 1;
-        let mut message = message.user_visible_content();
-        populate_output_token_limit_content(&mut message, limit);
-        if !message.content.is_empty() {
-            if replayed == skipped {
-                return visible - 1;
-            }
-            replayed += 1;
-        }
-    }
-    visible
 }
 
 fn replay_tail_from_meta(meta: Option<&Meta>) -> Option<usize> {
@@ -213,11 +182,6 @@ fn replay_conversation_to_client(
     let skipped = replay_tail
         .map(|tail| replay_start_index(&messages, tail))
         .unwrap_or(0);
-    let skipped_visible = session
-        .conversation
-        .as_ref()
-        .map(|conversation| visible_before_replay_start(conversation.messages(), skipped))
-        .unwrap_or(skipped);
     let messages = &messages[skipped..];
 
     let mut replay_tool_requests = HashMap::new();
@@ -316,7 +280,7 @@ fn replay_conversation_to_client(
         }
     }
 
-    Ok(skipped_visible)
+    Ok(skipped)
 }
 
 impl AcpConnection {
@@ -496,14 +460,16 @@ impl AcpConnection {
             .await?;
 
         let mut resume_conversation = None;
+        let mut replay_exhausted = true;
         if let Some(tail) = replay_tail {
-            let messages = load_recent_messages_for_tail(
+            let (messages, exhausted) = load_recent_messages_for_tail(
                 &self.services.session_manager,
                 &session_id_str,
                 tail,
                 MAX_REPLAY_SCAN_MESSAGES,
             )
             .await?;
+            replay_exhausted = exhausted;
             session.conversation = Some(Conversation::new_unvalidated(messages));
             let latest = self
                 .services
@@ -520,22 +486,8 @@ impl AcpConnection {
             self.requests_tool_call_label_enrichment(),
             replay_tail,
         )?;
-        let replayed_from = if replay_tail.is_some() {
-            let visible_in_window = session
-                .conversation
-                .as_ref()
-                .map(|conversation| {
-                    conversation
-                        .messages()
-                        .iter()
-                        .filter(|message| message.is_user_visible())
-                        .count()
-                })
-                .unwrap_or(0);
-            replay_skipped_count(session.message_count, visible_in_window, replayed_from)
-        } else {
-            replayed_from
-        };
+        let has_earlier =
+            replay_tail.is_some() && has_earlier_history(replay_exhausted, replayed_from);
         let pending_confirmations = session
             .conversation
             .as_ref()
@@ -580,12 +532,10 @@ impl AcpConnection {
         }
 
         let mut meta = session_response_meta(&session, &extension_results);
-        if replayed_from > 0 {
-            meta.insert(
-                "replaySkipped".to_string(),
-                serde_json::Value::Number(replayed_from.into()),
-            );
-        }
+        meta.insert(
+            "hasEarlier".to_string(),
+            serde_json::Value::Bool(has_earlier),
+        );
         response = response.meta(meta);
 
         let is_subagent = session.session_type == SessionType::SubAgent;
@@ -988,44 +938,10 @@ mod tests {
     }
 
     #[test]
-    fn replay_skipped_count_includes_history_omitted_by_bounded_load() {
-        let window = [
-            Message::user(),
-            Message::user().with_text("q"),
-            Message::assistant().with_text("a"),
-        ];
-        assert!(window[0].is_user_visible());
-        assert!(messages_for_acp_replay_messages(&window[..1]).is_empty());
-        assert_eq!(replay_skipped_count(500, window.len(), 1), 498);
-        assert_eq!(replay_skipped_count(2, window.len(), 0), 0);
-    }
-
-    #[test]
-    fn replay_skipped_count_ignores_non_replayable_visible_rows() {
-        let window = [Message::user().with_text("q"), Message::assistant()];
-        assert!(window[1].is_user_visible());
-        assert_eq!(messages_for_acp_replay_messages(&window).len(), 1);
-        assert_eq!(replay_skipped_count(2, window.len(), 0), 0);
-        assert_eq!(replay_skipped_count(10, window.len(), 0), 8);
-    }
-
-    #[test]
-    fn visible_before_replay_start_counts_raw_visible_rows() {
-        let mut marked = Message::assistant();
-        marked.metadata.output_token_limit_reached = true;
-        let messages = [
-            Message::user().with_text("u1"),
-            Message::assistant().with_text("a1"),
-            marked,
-            Message::user(),
-            Message::user().with_text("u2"),
-            Message::assistant().with_text("a2"),
-        ];
-        assert_eq!(messages_for_acp_replay_messages(&messages).len(), 5);
-        assert_eq!(visible_before_replay_start(&messages, 0), 0);
-        assert_eq!(visible_before_replay_start(&messages, 3), 4);
-        assert_eq!(visible_before_replay_start(&messages, 5), 6);
-        assert_eq!(replay_skipped_count(10, 6, 4), 8);
+    fn earlier_history_flag_uses_exhaustion_and_replay_boundary() {
+        assert!(!has_earlier_history(true, 0));
+        assert!(has_earlier_history(true, 5));
+        assert!(has_earlier_history(false, 0));
     }
 
     #[tokio::test]
@@ -1050,15 +966,18 @@ mod tests {
             );
             manager.add_message(&session.id, &message).await.unwrap();
         }
-        let messages = load_recent_messages_for_tail(&manager, &session.id, 2, 100)
+        let (messages, exhausted) = load_recent_messages_for_tail(&manager, &session.id, 2, 100)
             .await
             .unwrap();
         assert_eq!(messages.len(), 73);
         assert_eq!(messages[0].role, Role::User);
-        let bounded = load_recent_messages_for_tail(&manager, &session.id, 1, 10)
-            .await
-            .unwrap();
+        assert!(exhausted);
+        let (bounded, bounded_exhausted) =
+            load_recent_messages_for_tail(&manager, &session.id, 1, 10)
+                .await
+                .unwrap();
         assert_eq!(bounded.len(), 10);
+        assert!(!bounded_exhausted);
     }
 
     #[test]

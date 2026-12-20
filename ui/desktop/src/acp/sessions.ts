@@ -54,7 +54,7 @@ export interface LoadSessionMeta {
   userRecipeValues?: Record<string, string> | null;
   extensionResults?: ExtensionLoadResult[] | null;
   workingDir?: string;
-  replaySkipped?: number;
+  hasEarlier?: boolean;
 }
 
 export const SESSION_LOAD_REPLAY_TAIL = 400;
@@ -63,15 +63,9 @@ export interface AcpLoadSessionResult {
   sessionInfo: SessionInfo;
   response: LoadSessionResponse;
   meta: LoadSessionMeta;
-  fullHistory: boolean;
 }
 
-interface InFlightSessionLoad {
-  promise: Promise<AcpLoadSessionResult>;
-  fullHistory: boolean;
-}
-
-const inFlightSessionLoads = new Map<string, InFlightSessionLoad>();
+const inFlightSessionLoads = new Map<string, Promise<AcpLoadSessionResult>>();
 
 function parseSessionResponseMeta(rawMeta: unknown): LoadSessionMeta {
   const meta = (rawMeta ?? {}) as LoadSessionMeta;
@@ -80,7 +74,7 @@ function parseSessionResponseMeta(rawMeta: unknown): LoadSessionMeta {
     userRecipeValues: meta.userRecipeValues,
     extensionResults: meta.extensionResults,
     workingDir: typeof meta.workingDir === 'string' ? meta.workingDir : undefined,
-    replaySkipped: typeof meta.replaySkipped === 'number' ? meta.replaySkipped : undefined,
+    hasEarlier: typeof meta.hasEarlier === 'boolean' ? meta.hasEarlier : undefined,
   };
 }
 
@@ -207,35 +201,23 @@ export async function acpGetSessionListItem(sessionId: string): Promise<SessionL
 
 export interface AcpLoadSessionOptions {
   fullHistory?: boolean;
-  onStart?: () => void;
 }
 
 export async function acpLoadSession(
   sessionId: string,
   options: AcpLoadSessionOptions = {}
 ): Promise<AcpLoadSessionResult> {
-  const fullHistory = options.fullHistory === true;
   const pendingLoad = inFlightSessionLoads.get(sessionId);
-  if (pendingLoad && (!fullHistory || pendingLoad.fullHistory)) {
-    return pendingLoad.promise;
+  if (pendingLoad) {
+    return pendingLoad;
   }
 
-  // Serialize per session: a full-history load waits for an in-flight bounded
-  // load to finish, while a bounded load reuses an in-flight full load.
-  const loadPromise = pendingLoad
-    ? pendingLoad.promise
-        .catch(() => undefined)
-        .then(() => {
-          options.onStart?.();
-          return loadAcpSession(sessionId, fullHistory);
-        })
-    : loadAcpSession(sessionId, fullHistory);
-  const entry: InFlightSessionLoad = { promise: loadPromise, fullHistory };
-  inFlightSessionLoads.set(sessionId, entry);
+  const loadPromise = loadAcpSession(sessionId, options.fullHistory === true);
+  inFlightSessionLoads.set(sessionId, loadPromise);
   try {
     return await loadPromise;
   } finally {
-    if (inFlightSessionLoads.get(sessionId) === entry) {
+    if (inFlightSessionLoads.get(sessionId) === loadPromise) {
       inFlightSessionLoads.delete(sessionId);
     }
   }
@@ -265,7 +247,6 @@ async function loadAcpSession(
     sessionInfo: sessionInfoResponse.session,
     response,
     meta: parseLoadMeta(response),
-    fullHistory: fullHistory === true,
   };
 }
 

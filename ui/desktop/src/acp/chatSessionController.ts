@@ -143,7 +143,7 @@ async function loadSession(sessionId: string, options: AcpLoadSessionOptions = {
   // A cached snapshot is only good for the moment it was taken: another client
   // (the phone bridge, another window) may have added to the transcript since.
   // `force` is how the chat view asks for the transcript as it is now.
-  if (!options.force && !options.fullHistory) {
+  if (!options.force) {
     const cached = acpChatSessionStore.getSnapshot(sessionId);
     if (cached?.session && !cached.sessionLoadError) {
       window.dispatchEvent(
@@ -169,21 +169,9 @@ async function loadSessionFromServer(
     acpChatSessionActions.startSessionLoad(sessionId);
   }
 
-  const fullHistory =
-    options.fullHistory || acpChatSessionStore.getSnapshot(sessionId)?.fullHistory === true;
-
   try {
-    const {
-      sessionInfo,
-      meta,
-      fullHistory: loadedFullHistory,
-    } = fullHistory
-      ? await acpLoadSession(sessionId, {
-          fullHistory: true,
-          onStart: () => {
-            acpChatSessionActions.startSessionLoad(sessionId);
-          },
-        })
+    const { sessionInfo, meta } = options.fullHistory
+      ? await acpLoadSession(sessionId, { fullHistory: true })
       : await acpLoadSession(sessionId);
 
     showExtensionLoadResults(meta.extensionResults);
@@ -193,8 +181,7 @@ async function loadSessionFromServer(
     acpChatSessionActions.finishSessionLoad(
       sessionId,
       sessionInfoToSession(sessionInfo, meta),
-      meta.replaySkipped ?? 0,
-      loadedFullHistory
+      meta.hasEarlier ?? false
     );
     options.onSessionLoaded?.();
   } catch (error) {

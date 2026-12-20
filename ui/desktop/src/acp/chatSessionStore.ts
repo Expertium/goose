@@ -25,8 +25,7 @@ export interface AcpChatSessionSnapshot {
   sessionLoadError: string | undefined;
   sessionRefreshError: string | undefined;
   replaying: boolean;
-  replaySkipped?: number;
-  fullHistory?: boolean;
+  hasEarlier?: boolean;
   activePromptAttemptId: string | null;
   activeRunId: string | null;
   pendingCancelPromptAttemptId: string | null;
@@ -97,8 +96,7 @@ export interface AcpChatSessionActions {
   finishSessionLoad(
     sessionId: string,
     session: Session,
-    replaySkipped?: number,
-    fullHistory?: boolean
+    hasEarlier?: boolean
   ): AcpChatSessionSnapshot;
   failSessionLoad(sessionId: string, sessionLoadError: string): AcpChatSessionSnapshot;
   failSessionRefresh(sessionId: string, sessionRefreshError: string): AcpChatSessionSnapshot;
@@ -216,8 +214,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       pendingLocalSteerMessages: new Map(),
       replayFallback: null,
       replaying: false,
-      replaySkipped: 0,
-      fullHistory: false,
+      hasEarlier: false,
       adapter: createAcpSessionNotificationAdapter(),
     };
     sessionsById.set(sessionId, entry);
@@ -280,13 +277,11 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   const finishSessionLoad: AcpChatSessionActions['finishSessionLoad'] = (
     sessionId,
     session,
-    replaySkipped = 0,
-    fullHistory = false
+    hasEarlier = false
   ) => {
     const entry = getOrCreateEntry(sessionId);
     entry.replaying = false;
-    entry.replaySkipped = replaySkipped;
-    entry.fullHistory = fullHistory;
+    entry.hasEarlier = hasEarlier;
     entry.replayFallback = null;
     entry.session = session;
     entry.sessionLoadError = undefined;
@@ -968,8 +963,7 @@ function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
     sessionLoadError: entry.sessionLoadError,
     sessionRefreshError: entry.sessionRefreshError,
     replaying: entry.replaying,
-    replaySkipped: entry.replaySkipped ?? 0,
-    fullHistory: entry.fullHistory ?? false,
+    hasEarlier: entry.hasEarlier ?? false,
     activePromptAttemptId: entry.activePromptAttemptId,
     activeRunId: entry.activeRunId,
     pendingCancelPromptAttemptId: entry.pendingCancelPromptAttemptId,
