@@ -831,7 +831,14 @@ impl SummonClient {
             .provider_for(&session)
             .await
             .map_err(|e| e.to_string())?;
-        validate_requested_effort_support(&provider.thinking_effort_support(), &effort)?;
+        let model_config = crate::agents::provider_manager::model_config_for(&session)
+            .map_err(|e| e.to_string())?;
+        validate_requested_effort_support(
+            provider.get_name(),
+            &model_config,
+            &provider.thinking_effort_support(),
+            &effort,
+        )?;
         crate::agents::services::update_session_thinking_effort(
             &self.context.providers,
             &self.context.session_manager,
@@ -1717,24 +1724,34 @@ impl PlatformExtension for SummonClient {
 }
 
 fn validate_requested_effort_support(
+    provider_name: &str,
+    model_config: &oi_kit_providers::model::ModelConfig,
     support: &ThinkingEffortSupport,
     effort: &str,
 ) -> Result<(), String> {
+    let unsupported = || format!("Thinking effort '{effort}' is not supported by this provider");
     match support {
         ThinkingEffortSupport::Options(capability) => {
             crate::acp::map_effort_value(capability, effort)
                 .map(|_| ())
-                .ok_or_else(|| {
-                    format!("Thinking effort '{effort}' is not supported by this provider")
-                })
+                .ok_or_else(unsupported)
         }
-        ThinkingEffortSupport::Unsupported => Err(format!(
-            "Thinking effort '{effort}' is not supported by this provider"
-        )),
-        ThinkingEffortSupport::Unspecified => effort
-            .parse::<ThinkingEffort>()
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
+        ThinkingEffortSupport::Unsupported => Err(unsupported()),
+        ThinkingEffortSupport::Unspecified => {
+            let supported = crate::agents::services::available_auto_efforts(
+                provider_name,
+                model_config,
+                support.clone(),
+            );
+            let requested = effort
+                .parse::<ThinkingEffort>()
+                .map_err(|error| error.to_string())?;
+            if supported.contains(&requested) {
+                Ok(())
+            } else {
+                Err(unsupported())
+            }
+        }
     }
 }
 
@@ -2777,7 +2794,10 @@ You review code."#;
             }],
             current: None,
         };
+        let model = oi_kit_providers::model::ModelConfig::new("test-model");
         assert!(validate_requested_effort_support(
+            "test-effort",
+            &model,
             &ThinkingEffortSupport::Options(capability),
             "max"
         )
@@ -2795,16 +2815,129 @@ You review code."#;
         assert!(err.contains("must be low, medium, high, or max"), "{err}");
     }
 
+    struct TestEffortProvider {
+        support: ThinkingEffortSupport,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::base::Provider for TestEffortProvider {
+        fn get_name(&self) -> &str {
+            "test-effort"
+        }
+
+        fn thinking_effort_support(&self) -> ThinkingEffortSupport {
+            self.support.clone()
+        }
+
+        async fn stream(
+            &self,
+            _: &oi_kit_providers::model::ModelConfig,
+            _: &str,
+            _: &[crate::conversation::message::Message],
+            _: &[rmcp::model::Tool],
+        ) -> Result<crate::providers::base::MessageStream, oi_kit_providers::errors::ProviderError>
+        {
+            unimplemented!()
+        }
+
+        async fn set_thinking_effort(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<bool, oi_kit_providers::errors::ProviderError> {
+            Ok(true)
+        }
+    }
+
+    async fn create_effort_client(
+        support: ThinkingEffortSupport,
+    ) -> (SummonClient, String, TempDir) {
+        let temp_dir = TempDir::new().unwrap();
+        let manager = Arc::new(crate::session::SessionManager::new(
+            temp_dir.path().to_path_buf(),
+        ));
+        let session = manager
+            .create_session(
+                temp_dir.path().to_path_buf(),
+                "effort".to_string(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        manager
+            .update(&session.id)
+            .provider_name("test-effort")
+            .model_config(oi_kit_providers::model::ModelConfig::new("test-model"))
+            .apply()
+            .await
+            .unwrap();
+        let context = create_test_context_with_session_manager(manager);
+        context
+            .providers
+            .set_provider(&session.id, Arc::new(TestEffortProvider { support }))
+            .await;
+        (SummonClient::new(context).unwrap(), session.id, temp_dir)
+    }
+
     #[test]
-    fn test_set_thinking_effort_validation_accepts_unspecified_provider() {
-        assert!(
-            validate_requested_effort_support(&ThinkingEffortSupport::Unspecified, "medium")
-                .is_ok()
-        );
-        assert!(
-            validate_requested_effort_support(&ThinkingEffortSupport::Unsupported, "medium")
-                .is_err()
-        );
+    fn test_set_thinking_effort_validation_requires_reasoning_capable_unspecified_model() {
+        let reasoning = oi_kit_providers::model::ModelConfig::new("o3");
+        assert!(validate_requested_effort_support(
+            "openai",
+            &reasoning,
+            &ThinkingEffortSupport::Unspecified,
+            "medium"
+        )
+        .is_ok());
+
+        let plain = oi_kit_providers::model::ModelConfig::new("test-model");
+        assert!(validate_requested_effort_support(
+            "test-effort",
+            &plain,
+            &ThinkingEffortSupport::Unspecified,
+            "medium"
+        )
+        .is_err());
+        assert!(validate_requested_effort_support(
+            "test-effort",
+            &plain,
+            &ThinkingEffortSupport::Unsupported,
+            "medium"
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_set_thinking_effort_handler_updates_supported_provider() {
+        let capability = oi_kit_providers::thinking::ThinkingEffortCapability {
+            option_id: "effort".to_string(),
+            values: vec![oi_kit_providers::thinking::ThinkingEffortOption {
+                value: "medium".to_string(),
+                label: "Medium".to_string(),
+            }],
+            current: Some("medium".to_string()),
+        };
+        let (client, session_id, _temp_dir) =
+            create_effort_client(ThinkingEffortSupport::Options(capability)).await;
+        let args = serde_json::json!({"effort": "medium"});
+        let result = client
+            .handle_set_thinking_effort(&session_id, args.as_object().cloned())
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn test_set_thinking_effort_handler_rejects_unsupported_provider() {
+        let (client, session_id, _temp_dir) =
+            create_effort_client(ThinkingEffortSupport::Unsupported).await;
+        let args = serde_json::json!({"effort": "medium"});
+        let err = client
+            .handle_set_thinking_effort(&session_id, args.as_object().cloned())
+            .await
+            .unwrap_err();
+        assert!(err.contains("not supported by this provider"), "{err}");
     }
 
     #[tokio::test]
