@@ -93,6 +93,21 @@ function createRange(pieces: TextPiece[], start: number, end: number): ChatSearc
   return range;
 }
 
+function findScopeRanges(pieces: TextPiece[], regex: RegExp): ChatSearchRange[] {
+  const combined = pieces.map((piece) => piece.text).join('');
+  const ranges: ChatSearchRange[] = [];
+  regex.lastIndex = 0;
+  let match = regex.exec(combined);
+  while (match) {
+    const range = createRange(pieces, match.index, match.index + match[0].length);
+    if (range) {
+      ranges.push(range);
+    }
+    match = regex.exec(combined);
+  }
+  return ranges;
+}
+
 function getSearchScopes(messageElement: HTMLElement): HTMLElement[] {
   if (messageElement.hasAttribute('data-chat-search-text')) {
     return [messageElement];
@@ -137,28 +152,19 @@ export function applyChatSearchHighlights(
 
     for (const scope of getSearchScopes(messageElement)) {
       const pieces = collectTextPieces(scope);
-      if (pieces.length === 0) {
-        continue;
-      }
-      const combined = pieces.map((piece) => piece.text).join('');
-      regex.lastIndex = 0;
-      let match = regex.exec(combined);
-      while (match) {
-        const range = createRange(pieces, match.index, match.index + match[0].length);
-        if (range) {
-          if (isCurrentMessage && messageOccurrence === currentLocalIndex) {
-            currentRange = range;
-          } else if (isCurrentMessage) {
-            fallbackCurrentRange ??= range;
-            if (matchRanges.length < MAX_HIGHLIGHT_RANGES) {
-              matchRanges.push(range);
-            }
-          } else if (matchRanges.length < MAX_HIGHLIGHT_RANGES) {
-            matchRanges.push(range);
-          }
-        }
+      for (const range of findScopeRanges(pieces, regex)) {
+        const occurrence = messageOccurrence;
         messageOccurrence += 1;
-        match = regex.exec(combined);
+        if (isCurrentMessage && occurrence === currentLocalIndex) {
+          currentRange = range;
+          continue;
+        }
+        if (isCurrentMessage && !fallbackCurrentRange) {
+          fallbackCurrentRange = range;
+        }
+        if (matchRanges.length < MAX_HIGHLIGHT_RANGES) {
+          matchRanges.push(range);
+        }
       }
     }
   }

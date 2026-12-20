@@ -132,13 +132,11 @@ export function useChatSearch({ messages, sessionId, containerRef }: UseChatSear
     };
   }, []);
 
-  const searchResults = useMemo(
-    () =>
-      active && results
-        ? { count: total, currentIndex: total > 0 ? effectiveOrdinal + 1 : 0 }
-        : undefined,
-    [active, results, total, effectiveOrdinal]
-  );
+  const searchResults = useMemo(() => {
+    if (!active || !results) return undefined;
+    const currentIndex = total > 0 ? effectiveOrdinal + 1 : 0;
+    return { count: total, currentIndex };
+  }, [active, results, total, effectiveOrdinal]);
 
   const searchViewProps = useMemo<ChatSearchViewProps>(
     () => ({
