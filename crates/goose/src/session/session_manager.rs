@@ -3327,8 +3327,7 @@ mod tests {
         let id = create_session_for_list(&manager, "/tmp/corrupt-config", false).await;
         let pool = manager.storage.pool().await.unwrap();
         let sql = "UPDATE sessions SET model_config_json='x', extension_data='x' WHERE id=?";
-        let corrupt = sqlx::query(sql);
-        corrupt.bind(&id).execute(pool).await.unwrap();
+        sqlx::query(sql).bind(&id).execute(pool).await.unwrap();
         let fallback = ModelConfig::new("fallback-model");
         let update =
             manager.update_thinking_effort_and_extension_data(&id, "high", &fallback, |_| {});
@@ -3341,8 +3340,10 @@ mod tests {
         let config: ModelConfig = serde_json::from_str(&model_json).unwrap();
         let data: ExtensionData = serde_json::from_str(&extension_json).unwrap();
         assert_eq!(config.model_name, "fallback-model");
-        let expected = Some(oi_kit_providers::thinking::ThinkingEffort::High);
-        assert_eq!(config.thinking_effort(), expected);
+        assert_eq!(
+            config.thinking_effort(),
+            Some(oi_kit_providers::thinking::ThinkingEffort::High)
+        );
         assert!(serde_json::to_string(&data).is_ok());
     }
     #[test]

@@ -73,10 +73,8 @@ pub fn model_config_from_user_config_with_session_settings(
         previous.is_some_and(|config| config.request_param::<String>("thinking_effort").is_some());
     let mut inherited = previous.cloned();
     if !inherit_thinking_effort {
-        if let Some(params) = inherited
-            .as_mut()
-            .and_then(|config| config.request_params.as_mut())
-        {
+        let params = inherited.as_mut().and_then(|c| c.request_params.as_mut());
+        if let Some(params) = params {
             params.remove("thinking_effort");
         }
     }
@@ -610,25 +608,13 @@ mod daybreak_tests {
 #[cfg(test)]
 mod thinking_effort_inheritance_tests {
     use super::*;
-    fn resolved(
-        model: &str,
-        parent: &ModelConfig,
-        effort: Option<&str>,
-        inherit: bool,
-    ) -> Option<ThinkingEffort> {
-        let params = effort.map(|value| {
+    fn resolved(m: &str, p: &ModelConfig, e: Option<&str>, i: bool) -> Option<ThinkingEffort> {
+        let params = e.map(|value| {
             HashMap::from([("thinking_effort".to_string(), serde_json::json!(value))])
         });
-        model_config_from_user_config_with_session_settings(
-            "openai",
-            model,
-            Some(parent),
-            params,
-            inherit,
-            None,
-        )
-        .unwrap()
-        .thinking_effort()
+        model_config_from_user_config_with_session_settings("openai", m, Some(p), params, i, None)
+            .unwrap()
+            .thinking_effort()
     }
     #[test]
     fn inherit_flag_drops_only_inherited_effort() {

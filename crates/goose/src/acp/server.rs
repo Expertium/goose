@@ -2651,7 +2651,7 @@ impl AcpConnection {
         };
         let model = model_name.unwrap_or(&default_model);
         let selection_changed = crate::agents::model_selection_changed(
-            session.provider_name.as_deref(),
+            Some(current_provider_name),
             &resolved_provider_name,
             previous_requested_model.as_deref(),
             Some(current_model.as_str()),
@@ -3868,7 +3868,7 @@ print(\"hello, world\")
         assert!(check(Some("a"), "a", Some("o3-mini-high"), o, o, o));
         assert!(!check(Some("a"), "a", m, m, m, m));
         assert!(!check(Some("a"), "a", None, m, m, m));
-        assert!(!check(None, "a", o, m, o, o));
+        assert!(!check(None, "a", o, o, o, o));
         assert!(!check(None, "a", None, m, None, m));
     }
     #[test]
