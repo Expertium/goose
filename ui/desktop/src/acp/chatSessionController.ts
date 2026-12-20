@@ -183,19 +183,47 @@ async function restoreSession(sessionId: string): Promise<void> {
   await enqueueSessionLoad(sessionId, { background: true });
 }
 
+const earlierHistoryLoads = new Map<string, Promise<void>>();
+
 async function loadEarlierMessages(sessionId: string): Promise<void> {
+  const inFlight = earlierHistoryLoads.get(sessionId);
+  if (inFlight) {
+    return inFlight;
+  }
+  const current = loadEarlierMessagesFromServer(sessionId);
+  earlierHistoryLoads.set(sessionId, current);
+  try {
+    await current;
+  } finally {
+    if (earlierHistoryLoads.get(sessionId) === current) {
+      earlierHistoryLoads.delete(sessionId);
+    }
+  }
+}
+
+async function loadEarlierMessagesFromServer(sessionId: string): Promise<void> {
   const snapshot = acpChatSessionStore.getSnapshot(sessionId);
   const cursor = snapshot?.earlierCursor;
   if (!cursor || snapshot.replaying) {
     return;
   }
-  const result = await acpLoadEarlierMessages(sessionId, cursor);
-  acpChatSessionActions.prependEarlierMessages(
-    sessionId,
-    result.notifications,
-    result.hasEarlier,
-    result.earlierCursor
-  );
+  acpChatSessionActions.setEarlierHistoryError(sessionId, undefined);
+  try {
+    const result = await acpLoadEarlierMessages(sessionId, cursor);
+    const latest = acpChatSessionStore.getSnapshot(sessionId);
+    if (!latest || latest.replaying || latest.earlierCursor !== cursor) {
+      return;
+    }
+    acpChatSessionActions.prependEarlierMessages(
+      sessionId,
+      result.notifications,
+      result.hasEarlier,
+      result.earlierCursor
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    acpChatSessionActions.setEarlierHistoryError(sessionId, message);
+  }
 }
 
 async function loadSessionFromServer(

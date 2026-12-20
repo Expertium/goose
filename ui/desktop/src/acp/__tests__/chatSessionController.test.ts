@@ -32,6 +32,7 @@ vi.mock('../chatSessionStore', () => ({
     startSessionLoad: vi.fn(),
     finishSessionLoad: vi.fn(),
     prependEarlierMessages: vi.fn(),
+    setEarlierHistoryError: vi.fn(),
     failSessionLoad: vi.fn(),
     failSessionRefresh: vi.fn(),
     startPromptAttempt: vi.fn(),
@@ -914,6 +915,96 @@ describe('acpChatSessionController.updateMessage', () => {
       true,
       'msg-1'
     );
+  });
+
+  it('deduplicates overlapping earlier message loads for the same session', async () => {
+    const earlierSnapshot = {
+      sessionId: SESSION_ID,
+      earlierCursor: 'msg-2',
+      replaying: false,
+    } as unknown as AcpChatSessionSnapshot;
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(earlierSnapshot);
+    let resolveEarlier: (result: {
+      notifications: never[];
+      hasEarlier: boolean;
+      earlierCursor: string;
+    }) => void;
+    const earlierResult = new Promise<{
+      notifications: never[];
+      hasEarlier: boolean;
+      earlierCursor: string;
+    }>((resolve) => {
+      resolveEarlier = resolve;
+    });
+    vi.mocked(acpLoadEarlierMessages).mockReturnValue(earlierResult);
+
+    const firstLoad = acpChatSessionController.loadEarlierMessages(SESSION_ID);
+    const secondLoad = acpChatSessionController.loadEarlierMessages(SESSION_ID);
+    await Promise.resolve();
+
+    expect(acpLoadEarlierMessages).toHaveBeenCalledTimes(1);
+    resolveEarlier!({
+      notifications: [],
+      hasEarlier: false,
+      earlierCursor: 'msg-1',
+    });
+    await Promise.all([firstLoad, secondLoad]);
+
+    expect(acpChatSessionActions.prependEarlierMessages).toHaveBeenCalledTimes(1);
+    expect(acpChatSessionActions.prependEarlierMessages).toHaveBeenCalledWith(
+      SESSION_ID,
+      [],
+      false,
+      'msg-1'
+    );
+  });
+
+  it('records earlier message load failures instead of rejecting', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      sessionId: SESSION_ID,
+      earlierCursor: 'msg-2',
+      replaying: false,
+    } as unknown as AcpChatSessionSnapshot);
+    vi.mocked(acpLoadEarlierMessages).mockRejectedValue(new Error('backend unavailable'));
+
+    await expect(acpChatSessionController.loadEarlierMessages(SESSION_ID)).resolves.toBeUndefined();
+
+    expect(acpChatSessionActions.setEarlierHistoryError).toHaveBeenLastCalledWith(
+      SESSION_ID,
+      'backend unavailable'
+    );
+    expect(acpChatSessionActions.prependEarlierMessages).not.toHaveBeenCalled();
+  });
+
+  it('discards earlier message pages when the transcript reloads while loading', async () => {
+    const snapshot = {
+      sessionId: SESSION_ID,
+      earlierCursor: 'msg-2',
+      replaying: false,
+    } as unknown as AcpChatSessionSnapshot;
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(snapshot);
+    let resolveEarlier: (result: {
+      notifications: never[];
+      hasEarlier: boolean;
+      earlierCursor: string;
+    }) => void;
+    vi.mocked(acpLoadEarlierMessages).mockReturnValue(
+      new Promise((resolve) => {
+        resolveEarlier = resolve;
+      })
+    );
+
+    const load = acpChatSessionController.loadEarlierMessages(SESSION_ID);
+    await Promise.resolve();
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshot,
+      earlierCursor: 'msg-3',
+      replaying: false,
+    });
+    resolveEarlier!({ notifications: [], hasEarlier: false, earlierCursor: 'msg-1' });
+    await load;
+
+    expect(acpChatSessionActions.prependEarlierMessages).not.toHaveBeenCalled();
   });
 
   it('does not load earlier messages while replaying or without a cursor', async () => {

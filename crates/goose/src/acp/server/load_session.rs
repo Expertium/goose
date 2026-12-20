@@ -55,10 +55,11 @@ impl ReplaySink<'_> {
     fn supports_goose(&self) -> bool {
         matches!(
             self,
-            Self::Client {
-                supports_goose_custom_notifications: true,
-                ..
-            }
+            Self::Collect { .. }
+                | Self::Client {
+                    supports_goose_custom_notifications: true,
+                    ..
+                }
         )
     }
 
@@ -86,6 +87,12 @@ impl ReplaySink<'_> {
                 cx,
                 supports_goose_custom_notifications: true,
             } => cx.send_notification(notification),
+            Self::Collect { notifications } => {
+                notifications.push(serde_json::to_value(&notification).map_err(|error| {
+                    agent_client_protocol::Error::internal_error().data(error.to_string())
+                })?);
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -1310,6 +1317,54 @@ mod tests {
             .collect();
         assert_eq!(ids, ["u1", "a1"]);
         assert!(!older.has_earlier);
+    }
+
+    #[tokio::test]
+    async fn earlier_page_replays_message_usage_notifications() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(root.path().to_path_buf());
+        let session = manager
+            .create_session(
+                root.path().to_path_buf(),
+                "usage".to_string(),
+                SessionType::Acp,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let mut answer = Message::assistant().with_id("a1").with_text("answer");
+        answer.metadata.usage = Some(Box::new(crate::conversation::message::MessageUsage {
+            input_tokens: Some(120),
+            output_tokens: Some(30),
+            total_tokens: Some(150),
+            ..Default::default()
+        }));
+        for message in [
+            Message::user().with_id("u1").with_text("question"),
+            answer,
+            Message::user().with_id("u2").with_text("next"),
+        ] {
+            manager.add_message(&session.id, &message).await.unwrap();
+        }
+        let cursor = manager
+            .get_message_cursor(&session.id, "u2")
+            .await
+            .unwrap()
+            .unwrap();
+        let page = load_earlier_replay_page(&manager, &session.id, cursor, 10)
+            .await
+            .unwrap();
+        let notifications = collect_replay_notifications(
+            &SessionId::new(session.id.clone()),
+            &page.messages,
+            false,
+        )
+        .unwrap();
+        let usage_notification = notifications
+            .iter()
+            .find(|notification| notification["update"]["sessionUpdate"] == "message_usage")
+            .expect("earlier page should replay the message usage notification");
+        assert_eq!(usage_notification["update"]["messageId"], "a1");
     }
 
     #[tokio::test]

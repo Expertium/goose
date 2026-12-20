@@ -79,6 +79,7 @@ export function useChatSession({
   const sessionRefreshError = acpSnapshot?.sessionRefreshError;
   const hasEarlier = acpSnapshot?.hasEarlier ?? false;
   const earlierCursor = acpSnapshot?.earlierCursor;
+  const earlierHistoryError = acpSnapshot?.earlierHistoryError;
   const tokenState = acpSnapshot?.tokenState ?? initialTokenState;
   const queueProcessingBlocked = acpSnapshot?.pendingCancelPromptAttemptId != null;
   const hasActiveRun = acpSnapshot?.activeRunId != null;
@@ -516,6 +517,7 @@ export function useChatSession({
     refreshSession,
     hasEarlier,
     earlierCursor,
+    earlierHistoryError,
     loadFullHistory,
     loadEarlierMessages,
     tokenState,

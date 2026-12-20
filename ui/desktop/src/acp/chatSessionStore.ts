@@ -14,6 +14,7 @@ import type { ElicitationStatus } from './adapter/elicitations';
 import { cloneMessage } from './adapter/shared';
 import type { AcpElicitationRequest } from './elicitationRequests';
 import type { AcpPermissionRequest } from './permissionRequestTypes';
+import type { AcpReplayNotification } from './sessions';
 
 export interface AcpChatSessionSnapshot {
   session: Session | undefined;
@@ -24,6 +25,7 @@ export interface AcpChatSessionSnapshot {
   chatState: ChatState;
   sessionLoadError: string | undefined;
   sessionRefreshError: string | undefined;
+  earlierHistoryError?: string;
   replaying: boolean;
   hasEarlier?: boolean;
   earlierCursor?: string;
@@ -104,9 +106,13 @@ export interface AcpChatSessionActions {
   ): AcpChatSessionSnapshot;
   prependEarlierMessages(
     sessionId: string,
-    notifications: SessionNotification[],
+    notifications: AcpReplayNotification[],
     hasEarlier: boolean,
     earlierCursor?: string
+  ): AcpChatSessionSnapshot;
+  setEarlierHistoryError(
+    sessionId: string,
+    earlierHistoryError: string | undefined
   ): AcpChatSessionSnapshot;
   failSessionLoad(sessionId: string, sessionLoadError: string): AcpChatSessionSnapshot;
   failSessionRefresh(sessionId: string, sessionRefreshError: string): AcpChatSessionSnapshot;
@@ -216,6 +222,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       chatState: ChatState.Idle,
       sessionLoadError: undefined,
       sessionRefreshError: undefined,
+      earlierHistoryError: undefined,
       activePromptAttemptId: null,
       activeRunId: null,
       pendingCancelPromptAttemptId: null,
@@ -265,6 +272,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     resetReplayState(entry);
     entry.sessionLoadError = undefined;
     entry.sessionRefreshError = undefined;
+    entry.earlierHistoryError = undefined;
     entry.replaying = true;
     entry.replayFallback = {
       tokenState: visibleTokenState,
@@ -302,6 +310,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.session = session;
     entry.sessionLoadError = undefined;
     entry.sessionRefreshError = undefined;
+    entry.earlierHistoryError = undefined;
     entry.progressMessage = undefined;
     // Materialize the replayed conversation in one pass (the per-notification
     // fast path above skips message copies while loading).
@@ -324,12 +333,26 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     }
     const earlierAdapter = createAcpSessionNotificationAdapter();
     for (const notification of notifications) {
-      earlierAdapter.apply(notification);
+      if (isGooseReplayNotification(notification)) {
+        earlierAdapter.applyGoose(notification);
+      } else {
+        earlierAdapter.apply(notification);
+      }
     }
     entry.adapter.prependMessages(earlierAdapter.getMessages());
     entry.messages = entry.adapter.getMessages();
     entry.hasEarlier = hasEarlier;
     entry.earlierCursor = earlierCursor;
+    entry.earlierHistoryError = undefined;
+    return notify(sessionId, entry);
+  };
+
+  const setEarlierHistoryError: AcpChatSessionActions['setEarlierHistoryError'] = (
+    sessionId,
+    earlierHistoryError
+  ) => {
+    const entry = getOrCreateEntry(sessionId);
+    entry.earlierHistoryError = earlierHistoryError;
     return notify(sessionId, entry);
   };
 
@@ -350,6 +373,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.replaying = false;
     entry.sessionLoadError = sessionLoadError;
     entry.sessionRefreshError = undefined;
+    entry.earlierHistoryError = undefined;
     entry.progressMessage = undefined;
     entry.chatState = ChatState.Idle;
     mergePendingLocalSteerMessages(entry);
@@ -756,6 +780,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     startSessionLoad,
     finishSessionLoad,
     prependEarlierMessages,
+    setEarlierHistoryError,
     failSessionLoad,
     failSessionRefresh,
     setSessionLoadError,
@@ -842,6 +867,7 @@ function actionsFromStore(store: AcpChatSessionStoreInternal): AcpChatSessionAct
     startSessionLoad: store.startSessionLoad,
     finishSessionLoad: store.finishSessionLoad,
     prependEarlierMessages: store.prependEarlierMessages,
+    setEarlierHistoryError: store.setEarlierHistoryError,
     failSessionLoad: store.failSessionLoad,
     failSessionRefresh: store.failSessionRefresh,
     setSessionLoadError: store.setSessionLoadError,
@@ -991,6 +1017,18 @@ function confirmedLocalSteerTextByMessageId(entry: StoreEntry): Map<string, stri
   return textByMessageId;
 }
 
+function isGooseReplayNotification(
+  notification: AcpReplayNotification
+): notification is GooseSessionNotification_unstable {
+  const sessionUpdate = (notification as { update?: { sessionUpdate?: string } }).update
+    ?.sessionUpdate;
+  return (
+    sessionUpdate === 'message_usage' ||
+    sessionUpdate === 'status_message' ||
+    sessionUpdate === 'live_voice_interaction_ended'
+  );
+}
+
 function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
   return {
     session: entry.session,
@@ -1001,6 +1039,7 @@ function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
     chatState: entry.chatState,
     sessionLoadError: entry.sessionLoadError,
     sessionRefreshError: entry.sessionRefreshError,
+    earlierHistoryError: entry.earlierHistoryError,
     replaying: entry.replaying,
     hasEarlier: entry.hasEarlier ?? false,
     earlierCursor: entry.earlierCursor,

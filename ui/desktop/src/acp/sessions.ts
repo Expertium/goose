@@ -7,7 +7,11 @@ import {
   type SessionInfo,
   type SessionNotification,
 } from '@agentclientprotocol/sdk/unstable';
-import type { GooseExtension, SessionExportFormat } from '@aaif/goose-acp-client';
+import type {
+  GooseExtension,
+  GooseSessionNotification_unstable,
+  SessionExportFormat,
+} from '@aaif/goose-acp-client';
 import { getAcpClient } from './acpConnection';
 import type { ExtensionLoadResult } from '../types/extensions';
 import type { Session } from '../types/session';
@@ -213,8 +217,10 @@ export interface AcpLoadSessionOptions {
   fullHistory?: boolean;
 }
 
+export type AcpReplayNotification = SessionNotification | GooseSessionNotification_unstable;
+
 export interface AcpEarlierMessagesResult {
-  notifications: SessionNotification[];
+  notifications: AcpReplayNotification[];
   hasEarlier: boolean;
   earlierCursor?: string;
 }
@@ -231,7 +237,7 @@ export async function acpLoadEarlierMessages(
     ...(limit !== undefined ? { limit } : {}),
   });
   return {
-    notifications: response.notifications as unknown as SessionNotification[],
+    notifications: response.notifications as unknown as AcpReplayNotification[],
     hasEarlier: response.hasEarlier,
     earlierCursor: response.earliestCursor ?? undefined,
   };

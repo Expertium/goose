@@ -71,7 +71,22 @@ export function createAcpSessionNotificationAdapter(
       return state.messages.map(cloneMessage);
     },
     prependMessages(earlierMessages) {
-      state.messages = [...earlierMessages.map(cloneMessage), ...state.messages];
+      const seenIds = new Set(
+        state.messages
+          .map((message) => message.id)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0)
+      );
+      const uniqueEarlier = earlierMessages.map(cloneMessage).filter((message) => {
+        if (typeof message.id !== 'string' || message.id.length === 0) {
+          return true;
+        }
+        if (seenIds.has(message.id)) {
+          return false;
+        }
+        seenIds.add(message.id);
+        return true;
+      });
+      state.messages = [...uniqueEarlier, ...state.messages];
     },
     getStreamedSteerMessageIds() {
       return new Set(state.localSteerTextByMessageId.keys());

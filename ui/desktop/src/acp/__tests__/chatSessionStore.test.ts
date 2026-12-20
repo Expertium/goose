@@ -2,6 +2,7 @@ import type {
   RequestPermissionRequest,
   SessionNotification,
 } from '@agentclientprotocol/sdk/unstable';
+import type { GooseSessionNotification_unstable } from '@aaif/goose-acp-client';
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Message } from '../../types/message';
@@ -236,6 +237,69 @@ describe('acpChatSessionStore', () => {
     expect(
       acpChatSessionStore.getSnapshot(currentSessionId)?.messages.map((item) => item.id)
     ).toEqual(['earlier', 'later', 'live']);
+  });
+
+  it('deduplicates earlier messages by id when prepending', () => {
+    const currentSessionId = sessionId('session-earlier-dedupe');
+    acpChatSessionActions.setMessages(currentSessionId, [message('later', 'Live later')]);
+
+    const snapshot = acpChatSessionActions.prependEarlierMessages(
+      currentSessionId,
+      [
+        agentMessageChunkNotification(currentSessionId, 'earlier', 'Earlier'),
+        agentMessageChunkNotification(currentSessionId, 'later', 'Stale duplicate'),
+      ],
+      false,
+      'earlier'
+    );
+
+    expect(snapshot.messages.map((item) => item.id)).toEqual(['earlier', 'later']);
+    expect(snapshot.messages[1].content).toEqual([{ type: 'text', text: 'Live later' }]);
+  });
+
+  it('applies goose message usage notifications from earlier history pages', () => {
+    const currentSessionId = sessionId('session-earlier-usage');
+    acpChatSessionActions.setMessages(currentSessionId, [message('later', 'Later')]);
+
+    const snapshot = acpChatSessionActions.prependEarlierMessages(
+      currentSessionId,
+      [
+        agentMessageChunkNotification(currentSessionId, 'earlier', 'Earlier'),
+        {
+          sessionId: currentSessionId,
+          update: {
+            sessionUpdate: 'message_usage',
+            messageId: 'earlier',
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+          },
+        } as unknown as GooseSessionNotification_unstable,
+      ],
+      true,
+      'earlier'
+    );
+
+    expect(snapshot.messages.map((item) => item.id)).toEqual(['earlier', 'later']);
+    expect(snapshot.messages[0].metadata?.usage?.totalTokens).toBe(15);
+  });
+
+  it('records earlier history load errors and clears them on reload', () => {
+    const currentSessionId = sessionId('session-earlier-error');
+    acpChatSessionActions.setMessages(currentSessionId, [message('later', 'Later')]);
+
+    expect(
+      acpChatSessionActions.setEarlierHistoryError(currentSessionId, 'backend unavailable')
+        .earlierHistoryError
+    ).toBe('backend unavailable');
+
+    acpChatSessionActions.setEarlierHistoryError(currentSessionId, undefined);
+    expect(acpChatSessionStore.getSnapshot(currentSessionId)?.earlierHistoryError).toBeUndefined();
+
+    acpChatSessionActions.setEarlierHistoryError(currentSessionId, 'still failing');
+    const snapshot = acpChatSessionActions.finishSessionLoad(
+      currentSessionId,
+      session(currentSessionId)
+    );
+    expect(snapshot.earlierHistoryError).toBeUndefined();
   });
 
   it('keeps multiple session snapshots isolated', () => {
