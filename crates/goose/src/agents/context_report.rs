@@ -335,7 +335,13 @@ fn rescale_segments(segments: &mut [ContextSegment], total: u64) {
     {
         let old_tokens = segment.token_count;
         segment.token_count = scaled;
-        if segment.parts.is_empty() || old_tokens == 0 || scaled == 0 {
+        if segment.parts.is_empty() {
+            continue;
+        }
+        if old_tokens == 0 || scaled == 0 {
+            for part in &mut segment.parts {
+                part.token_count = 0;
+            }
             continue;
         }
         let part_weights: Vec<u64> = segment.parts.iter().map(|part| part.token_count).collect();
@@ -983,6 +989,33 @@ Finish the regression test
                 .sum::<u64>(),
             221_000
         );
+        for segment in &segments {
+            assert!(part_total(segment) <= segment.token_count);
+        }
+    }
+
+    #[tokio::test]
+    async fn rescaling_to_a_tiny_total_zeroes_segment_parts() {
+        let token_counter = TokenCounter::new().await.unwrap();
+        let messages = vec![
+            Message::user().with_text("hello world ".repeat(50)),
+            Message::assistant().with_text("reply text ".repeat(50)),
+        ];
+        let mut segments = message_segments(&messages, &messages, &token_counter);
+        assert!(segments.len() >= 2);
+
+        rescale_segments(&mut segments, 1);
+
+        assert_eq!(
+            segments
+                .iter()
+                .map(|segment| segment.token_count)
+                .sum::<u64>(),
+            1
+        );
+        assert!(segments
+            .iter()
+            .any(|segment| segment.token_count == 0 && !segment.parts.is_empty()));
         for segment in &segments {
             assert!(part_total(segment) <= segment.token_count);
         }
