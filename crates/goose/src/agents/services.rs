@@ -1588,9 +1588,8 @@ pub(crate) async fn switch_provider_with_effort_for(
         None => model_config.model_name.clone(),
     };
     let next_selection = selected_effort.map(str::to_string);
-    let registry_entry = crate::providers::get_from_registry(provider_name)
-        .await
-        .ok();
+    let registry = crate::providers::get_from_registry(provider_name);
+    let registry_entry = registry.await.ok();
     let model_config = if registry_entry.is_some() {
         crate::model_config::materialize_model_config(provider_name, model_config.clone())
             .unwrap_or(model_config)
@@ -1614,10 +1613,8 @@ pub(crate) async fn switch_provider_with_effort_for(
         None => model_config.clone(),
     };
     // Tell self-managed providers early; failures are retried at stream time.
-    if let Err(e) = provider
-        .apply_model_selection(&effective_model_config)
-        .await
-    {
+    let applied = provider.apply_model_selection(&effective_model_config);
+    if let Err(e) = applied.await {
         warn!("Failed to apply model selection to provider: {e}");
     }
     let previous_effective_config =
@@ -1627,15 +1624,13 @@ pub(crate) async fn switch_provider_with_effort_for(
         selected_effort.is_none() && !selection_changed,
         &requested_model_name,
     )?;
-    if let Err(error) = session_manager
-        .update_model_config_and_extension_data(
-            session_id,
-            Some(provider_name),
-            &model_config,
-            update_extension,
-        )
-        .await
-    {
+    let update = session_manager.update_model_config_and_extension_data(
+        session_id,
+        Some(provider_name),
+        &model_config,
+        update_extension,
+    );
+    if let Err(error) = update.await {
         if let Ok(previous_provider) = providers.provider_for(&previous_session).await {
             if let Some(previous_config) = previous_effective_config.as_ref() {
                 if let Err(restore_error) = previous_provider
@@ -1668,31 +1663,25 @@ pub(crate) async fn update_session_thinking_effort(
         ThinkingEffortSupport::Options(capability) => capability.current.or_else(persisted_effort),
         _ => persisted_effort(),
     };
-    // Context rather than a formatted string: the caller distinguishes a
-    // value rejection from an operational failure by downcasting to
-    // `ProviderError`, which stringifying would destroy.
-    let provider_handled = current_provider
-        .set_thinking_effort(session_id, effort)
+    // Keep ProviderError intact so callers can tell value rejection from operational failure.
+    let model_config = crate::agents::provider_manager::model_config_for(&session)?;
+    let set_effort = current_provider.set_thinking_effort(session_id, effort);
+    let provider_handled = set_effort
         .await
         .context("Provider rejected thinking effort update")?;
-    let model_config = crate::agents::provider_manager::model_config_for(&session)?;
     if provider_handled {
         let update_extension = crate::agents::state_machine::effort_selection_updater(effort)?;
-        if let Err(error) = session_manager
-            .update_thinking_effort_and_extension_data(
-                session_id,
-                effort,
-                &model_config,
-                update_extension,
-            )
-            .await
-        {
+        let update = session_manager.update_thinking_effort_and_extension_data(
+            session_id,
+            effort,
+            &model_config,
+            update_extension,
+        );
+        if let Err(error) = update.await {
             match previous_provider_effort.as_deref() {
                 Some(previous) => {
-                    if let Err(err) = current_provider
-                        .set_thinking_effort(session_id, previous)
-                        .await
-                    {
+                    let restore = current_provider.set_thinking_effort(session_id, previous);
+                    if let Err(err) = restore.await {
                         warn!("Failed to restore provider thinking effort: {err}");
                     }
                 }
@@ -2852,8 +2841,9 @@ mod tests {
     async fn failed_effort_persistence_restores_provider_effort() {
         let low = TestConfig::new("mock-model").with_thinking_effort(ThinkingEffort::Low);
         for (known, config, restored) in [
-            (true, TestConfig::new("mock-model"), "default"),
-            (false, low, "low"),
+            (true, TestConfig::new("mock-model"), Some("default")),
+            (false, low, Some("low")),
+            (true, TestConfig::new("mock-model"), None),
         ] {
             let (services, session, _data_dir) = tracing_test_agent_and_session().await;
             let mut provider = EffortProvider::new(EffortOutcome::Applied);
@@ -2862,9 +2852,17 @@ mod tests {
             let provider = Arc::new(provider);
             let update = services.update_provider(provider.clone(), config, &session.id);
             update.await.unwrap();
+            if restored.is_none() {
+                let manager = &services.session_manager;
+                let update = manager.update(&session.id).clear_model_config();
+                update.apply().await.unwrap();
+            }
+            let env = [("GOOSE_PROVIDER", Some("")), ("GOOSE_MODEL", None)];
+            let _env = restored.is_none().then(|| env_lock::lock_env(env));
             let update = services.update_thinking_effort(&session.id, "medium");
             assert!(update.await.is_err());
-            assert_eq!(provider.effort_calls(), ["medium", restored]);
+            let expected = restored.map(|r| vec!["medium", r]).unwrap_or_default();
+            assert_eq!(provider.effort_calls(), expected);
         }
     }
     #[tokio::test]
