@@ -26,6 +26,7 @@ export interface AcpChatSessionSnapshot {
   sessionRefreshError: string | undefined;
   replaying: boolean;
   hasEarlier?: boolean;
+  fullHistory?: boolean;
   activePromptAttemptId: string | null;
   activeRunId: string | null;
   pendingCancelPromptAttemptId: string | null;
@@ -96,7 +97,8 @@ export interface AcpChatSessionActions {
   finishSessionLoad(
     sessionId: string,
     session: Session,
-    hasEarlier?: boolean
+    hasEarlier?: boolean,
+    fullHistory?: boolean
   ): AcpChatSessionSnapshot;
   failSessionLoad(sessionId: string, sessionLoadError: string): AcpChatSessionSnapshot;
   failSessionRefresh(sessionId: string, sessionRefreshError: string): AcpChatSessionSnapshot;
@@ -215,6 +217,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       replayFallback: null,
       replaying: false,
       hasEarlier: false,
+      fullHistory: false,
       adapter: createAcpSessionNotificationAdapter(),
     };
     sessionsById.set(sessionId, entry);
@@ -277,11 +280,13 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   const finishSessionLoad: AcpChatSessionActions['finishSessionLoad'] = (
     sessionId,
     session,
-    hasEarlier = false
+    hasEarlier = false,
+    fullHistory = false
   ) => {
     const entry = getOrCreateEntry(sessionId);
     entry.replaying = false;
     entry.hasEarlier = hasEarlier;
+    entry.fullHistory = fullHistory;
     entry.replayFallback = null;
     entry.session = session;
     entry.sessionLoadError = undefined;
@@ -964,6 +969,7 @@ function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
     sessionRefreshError: entry.sessionRefreshError,
     replaying: entry.replaying,
     hasEarlier: entry.hasEarlier ?? false,
+    fullHistory: entry.fullHistory ?? false,
     activePromptAttemptId: entry.activePromptAttemptId,
     activeRunId: entry.activeRunId,
     pendingCancelPromptAttemptId: entry.pendingCancelPromptAttemptId,

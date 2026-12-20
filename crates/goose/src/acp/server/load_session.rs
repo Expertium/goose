@@ -123,7 +123,10 @@ async fn load_recent_messages_for_tail(
             return Ok((messages, exhausted));
         }
         if messages.len() >= max_messages {
-            return Ok((messages, false));
+            // The scan cap was reached without a turn boundary. Replaying from the
+            // middle of a turn could orphan tool responses, so leave the window empty
+            // and let the client use full history instead.
+            return Ok((Vec::new(), false));
         }
         let Some(cursor) = cursor else {
             return Ok((messages, exhausted));
@@ -945,7 +948,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tail_loader_pages_to_turn_boundary_and_stops_at_cap() {
+    async fn tail_loader_pages_to_turn_boundary_and_drops_partial_cap() {
         let root = tempfile::tempdir().unwrap();
         let manager = SessionManager::new(root.path().to_path_buf());
         let session = manager
@@ -976,7 +979,7 @@ mod tests {
             load_recent_messages_for_tail(&manager, &session.id, 1, 10)
                 .await
                 .unwrap();
-        assert_eq!(bounded.len(), 10);
+        assert!(bounded.is_empty());
         assert!(!bounded_exhausted);
     }
 

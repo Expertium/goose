@@ -171,6 +171,38 @@ describe('ACP sessions', () => {
     expect(second.meta.hasEarlier).toBe(true);
   });
 
+  it('does not coalesce bounded and full-history loads', async () => {
+    let resolveBounded!: (value: unknown) => void;
+    let resolveFull!: (value: unknown) => void;
+    const client = newSessionClient();
+    const request = client.connection.agent.request;
+    request
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveBounded = resolve;
+        })
+      )
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveFull = resolve;
+        })
+      );
+
+    const bounded = acpLoadSession('session-1');
+    const full = acpLoadSession('session-1', { fullHistory: true });
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    expect(request.mock.calls[0][1]).toMatchObject({
+      _meta: { replayTail: SESSION_LOAD_REPLAY_TAIL },
+    });
+    expect(request.mock.calls[1][1]).not.toHaveProperty('_meta');
+
+    resolveBounded({ _meta: { hasEarlier: true } });
+    resolveFull({ _meta: { hasEarlier: false } });
+    const [boundedResult, fullResult] = await Promise.all([bounded, full]);
+    expect(boundedResult.meta.hasEarlier).toBe(true);
+    expect(fullResult.meta.hasEarlier).toBe(false);
+  });
+
   it('sends an explicitly empty extension set as an empty list', async () => {
     const client = newSessionClient();
 

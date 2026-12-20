@@ -139,6 +139,26 @@ async function createSession(
   return session;
 }
 
+const sessionLoadQueues = new Map<string, Promise<void>>();
+
+async function enqueueSessionLoad(
+  sessionId: string,
+  options: AcpLoadSessionOptions = {}
+): Promise<void> {
+  const previous = sessionLoadQueues.get(sessionId) ?? Promise.resolve();
+  const current = previous
+    .catch(() => undefined)
+    .then(() => loadSessionFromServer(sessionId, options));
+  sessionLoadQueues.set(sessionId, current);
+  try {
+    await current;
+  } finally {
+    if (sessionLoadQueues.get(sessionId) === current) {
+      sessionLoadQueues.delete(sessionId);
+    }
+  }
+}
+
 async function loadSession(sessionId: string, options: AcpLoadSessionOptions = {}): Promise<void> {
   // A cached snapshot is only good for the moment it was taken: another client
   // (the phone bridge, another window) may have added to the transcript since.
@@ -154,11 +174,11 @@ async function loadSession(sessionId: string, options: AcpLoadSessionOptions = {
     }
   }
 
-  await loadSessionFromServer(sessionId, options);
+  await enqueueSessionLoad(sessionId, options);
 }
 
 async function restoreSession(sessionId: string): Promise<void> {
-  await loadSessionFromServer(sessionId, { background: true });
+  await enqueueSessionLoad(sessionId, { background: true });
 }
 
 async function loadSessionFromServer(
@@ -170,7 +190,10 @@ async function loadSessionFromServer(
   }
 
   try {
-    const { sessionInfo, meta } = options.fullHistory
+    const fullHistory =
+      options.fullHistory === true ||
+      acpChatSessionStore.getSnapshot(sessionId)?.fullHistory === true;
+    const { sessionInfo, meta } = fullHistory
       ? await acpLoadSession(sessionId, { fullHistory: true })
       : await acpLoadSession(sessionId);
 
@@ -181,7 +204,8 @@ async function loadSessionFromServer(
     acpChatSessionActions.finishSessionLoad(
       sessionId,
       sessionInfoToSession(sessionInfo, meta),
-      meta.hasEarlier ?? false
+      meta.hasEarlier ?? false,
+      fullHistory
     );
     options.onSessionLoaded?.();
   } catch (error) {

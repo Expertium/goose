@@ -203,6 +203,7 @@ describe('acpChatSessionStore', () => {
     const snapshot = acpChatSessionActions.finishSessionLoad(
       currentSessionId,
       session(currentSessionId),
+      true,
       true
     );
 
@@ -211,6 +212,7 @@ describe('acpChatSessionStore', () => {
     expect(snapshot.chatState).toBe(ChatState.Idle);
     expect(snapshot.sessionLoadError).toBeUndefined();
     expect(snapshot.hasEarlier).toBe(true);
+    expect(snapshot.fullHistory).toBe(true);
   });
 
   it('keeps multiple session snapshots isolated', () => {

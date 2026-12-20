@@ -207,24 +207,26 @@ export async function acpLoadSession(
   sessionId: string,
   options: AcpLoadSessionOptions = {}
 ): Promise<AcpLoadSessionResult> {
-  const pendingLoad = inFlightSessionLoads.get(sessionId);
+  const fullHistory = options.fullHistory === true;
+  const key = fullHistory ? `${sessionId}:full` : sessionId;
+  const pendingLoad = inFlightSessionLoads.get(key);
   if (pendingLoad) {
     return pendingLoad;
   }
 
-  const loadPromise = loadAcpSession(sessionId, options.fullHistory === true);
-  inFlightSessionLoads.set(sessionId, loadPromise);
+  const loadPromise = loadAcpSession(sessionId, fullHistory);
+  inFlightSessionLoads.set(key, loadPromise);
   try {
     return await loadPromise;
   } finally {
-    if (inFlightSessionLoads.get(sessionId) === loadPromise) {
-      inFlightSessionLoads.delete(sessionId);
+    if (inFlightSessionLoads.get(key) === loadPromise) {
+      inFlightSessionLoads.delete(key);
     }
   }
 }
 
 export function isAcpSessionLoadInFlight(sessionId: string): boolean {
-  return inFlightSessionLoads.has(sessionId);
+  return inFlightSessionLoads.has(sessionId) || inFlightSessionLoads.has(`${sessionId}:full`);
 }
 
 async function loadAcpSession(
