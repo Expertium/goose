@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use goose_acp_types::custom_requests::{SourceEntry, SourceType};
 use oi_kit_agent::final_output::FinalOutputTool;
 use oi_kit_agent::mcp::client::Error;
-use oi_kit_providers::thinking::{ThinkingEffort, ThinkingEffortSupport};
+use oi_kit_providers::thinking::ThinkingEffortSupport;
 use rmcp::model::{
     CallToolResult, ContentBlock, Implementation, InitializeResult, JsonObject, MetaObject,
     ServerCapabilities, Tool,
@@ -1738,15 +1738,11 @@ fn validate_requested_effort_support(
         }
         ThinkingEffortSupport::Unsupported => Err(unsupported()),
         ThinkingEffortSupport::Unspecified => {
-            let supported = crate::agents::services::available_auto_efforts(
-                provider_name,
-                model_config,
-                support.clone(),
-            );
-            let requested = effort
-                .parse::<ThinkingEffort>()
-                .map_err(|error| error.to_string())?;
-            if supported.contains(&requested) {
+            let supports_effort = model_config.reasoning.unwrap_or_else(|| {
+                model_config.is_reasoning_model()
+                    || model_config.thinking_effort_levels(provider_name).is_some()
+            });
+            if supports_effort {
                 Ok(())
             } else {
                 Err(unsupported())
@@ -2891,10 +2887,33 @@ You review code."#;
         )
         .is_ok());
 
+        for (provider, model) in [
+            ("google", "gemini-3-pro"),
+            ("xai", "grok-4.5"),
+            ("test-effort", "claude-sonnet-4"),
+        ] {
+            let reasoning = oi_kit_providers::model::ModelConfig::new(model);
+            assert!(validate_requested_effort_support(
+                provider,
+                &reasoning,
+                &ThinkingEffortSupport::Unspecified,
+                "high"
+            )
+            .is_ok());
+        }
+
         let plain = oi_kit_providers::model::ModelConfig::new("test-model");
         assert!(validate_requested_effort_support(
             "test-effort",
             &plain,
+            &ThinkingEffortSupport::Unspecified,
+            "medium"
+        )
+        .is_err());
+        let openai_plain = oi_kit_providers::model::ModelConfig::new("gpt-4o");
+        assert!(validate_requested_effort_support(
+            "openai",
+            &openai_plain,
             &ThinkingEffortSupport::Unspecified,
             "medium"
         )
