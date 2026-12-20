@@ -137,9 +137,6 @@
   "backButton.back": {
     "defaultMessage": "Back"
   },
-  "baseChat.earlierMessagesHidden": {
-    "defaultMessage": "{count,plural,one{# earlier message is hidden for faster loading.} other{# earlier messages are hidden for faster loading.}}"
-  },
   "baseChat.failedToLoadSession": {
     "defaultMessage": "Failed to Load Session"
   },
@@ -148,12 +145,6 @@
   },
   "baseChat.goHome": {
     "defaultMessage": "Go home"
-  },
-  "baseChat.loadFullHistory": {
-    "defaultMessage": "Load full history"
-  },
-  "baseChat.loadingFullHistory": {
-    "defaultMessage": "Loading…"
   },
   "baseChat.reconnecting": {
     "defaultMessage": "Connection lost. Reconnecting…"

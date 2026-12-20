@@ -4855,14 +4855,5 @@
   },
   "contextXray.autoCompactionPending": {
     "defaultMessage": "自動コンパクション閾値を超えています。次のリクエストを送信する前に会話がコンパクションされます。"
-  },
-  "baseChat.earlierMessagesHidden": {
-    "defaultMessage": "{count,plural,one{# earlier message is hidden for faster loading.} other{# earlier messages are hidden for faster loading.}}"
-  },
-  "baseChat.loadFullHistory": {
-    "defaultMessage": "Load full history"
-  },
-  "baseChat.loadingFullHistory": {
-    "defaultMessage": "Loading…"
   }
 }

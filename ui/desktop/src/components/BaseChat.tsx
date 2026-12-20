@@ -61,19 +61,6 @@ const i18n = defineMessages({
     id: 'baseChat.reconnecting',
     defaultMessage: 'Connection lost. Reconnecting…',
   },
-  earlierMessagesHidden: {
-    id: 'baseChat.earlierMessagesHidden',
-    defaultMessage:
-      '{count, plural, one {# earlier message is} other {# earlier messages are}} hidden for faster loading.',
-  },
-  loadFullHistory: {
-    id: 'baseChat.loadFullHistory',
-    defaultMessage: 'Load full history',
-  },
-  loadingFullHistory: {
-    id: 'baseChat.loadingFullHistory',
-    defaultMessage: 'Loading…',
-  },
 });
 
 const isUserMessage = (message: Message) => message.role === 'user';
@@ -525,16 +512,16 @@ export default function BaseChat({
                 className="mb-4 flex items-center justify-between gap-2 rounded-md border border-border-primary bg-background-secondary px-3 py-2 text-sm text-text-secondary"
               >
                 <span>
-                  {intl.formatMessage(i18n.earlierMessagesHidden, { count: replaySkipped })}
+                  {replaySkipped === 1
+                    ? '1 earlier message is hidden for faster loading.'
+                    : `${replaySkipped} earlier messages are hidden for faster loading.`}
                 </span>
                 <Button
                   variant="outline"
                   disabled={loadingFullHistory || chatState !== ChatState.Idle}
                   onClick={() => void handleLoadFullHistory()}
                 >
-                  {intl.formatMessage(
-                    loadingFullHistory ? i18n.loadingFullHistory : i18n.loadFullHistory
-                  )}
+                  {loadingFullHistory ? 'Loading…' : 'Load full history'}
                 </Button>
               </div>
             )}

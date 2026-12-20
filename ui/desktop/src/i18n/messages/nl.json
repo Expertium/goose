@@ -4855,14 +4855,5 @@
   },
   "userMessage.removeImageFromEdit": {
     "defaultMessage": "Afbeelding uit het bericht halen"
-  },
-  "baseChat.earlierMessagesHidden": {
-    "defaultMessage": "{count,plural,one{# earlier message is hidden for faster loading.} other{# earlier messages are hidden for faster loading.}}"
-  },
-  "baseChat.loadFullHistory": {
-    "defaultMessage": "Load full history"
-  },
-  "baseChat.loadingFullHistory": {
-    "defaultMessage": "Loading…"
   }
 }
