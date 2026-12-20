@@ -104,6 +104,8 @@ import type {
   LiveVoiceStartRequest_unstable,
   LiveVoiceStartResponse_unstable,
   LiveVoiceStopRequest_unstable,
+  LoadEarlierMessagesRequest_unstable,
+  LoadEarlierMessagesResponse_unstable,
   LocalInferenceBuiltinChatTemplatesListRequest_unstable,
   LocalInferenceBuiltinChatTemplatesListResponse_unstable,
   LocalInferenceHuggingFaceRepoVariantsRequest_unstable,
@@ -235,6 +237,7 @@ import {
   zListSourcesResponse_unstable,
   zLiveVoiceAvailabilityResponse_unstable,
   zLiveVoiceStartResponse_unstable,
+  zLoadEarlierMessagesResponse_unstable,
   zLocalInferenceBuiltinChatTemplatesListResponse_unstable,
   zLocalInferenceHuggingFaceRepoVariantsResponse_unstable,
   zLocalInferenceHuggingFaceSearchResponse_unstable,
@@ -1095,6 +1098,18 @@ export class GooseExtClient {
     return zGetSessionInfoResponse_unstable.parse(
       raw,
     ) as GetSessionInfoResponse_unstable;
+  }
+
+  async sessionMessagesLoadEarlier_unstable(
+    params: LoadEarlierMessagesRequest_unstable,
+  ): Promise<LoadEarlierMessagesResponse_unstable> {
+    const raw = await this.conn.request(
+      "_goose/unstable/session/messages/load-earlier",
+      params,
+    );
+    return zLoadEarlierMessagesResponse_unstable.parse(
+      raw,
+    ) as LoadEarlierMessagesResponse_unstable;
   }
 
   async sessionConversationTruncate_unstable(

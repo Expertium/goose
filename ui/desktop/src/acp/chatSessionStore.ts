@@ -26,6 +26,7 @@ export interface AcpChatSessionSnapshot {
   sessionRefreshError: string | undefined;
   replaying: boolean;
   hasEarlier?: boolean;
+  earlierCursor?: string;
   fullHistory?: boolean;
   activePromptAttemptId: string | null;
   activeRunId: string | null;
@@ -98,7 +99,14 @@ export interface AcpChatSessionActions {
     sessionId: string,
     session: Session,
     hasEarlier?: boolean,
-    fullHistory?: boolean
+    fullHistory?: boolean,
+    earlierCursor?: string
+  ): AcpChatSessionSnapshot;
+  prependEarlierMessages(
+    sessionId: string,
+    notifications: SessionNotification[],
+    hasEarlier: boolean,
+    earlierCursor?: string
   ): AcpChatSessionSnapshot;
   failSessionLoad(sessionId: string, sessionLoadError: string): AcpChatSessionSnapshot;
   failSessionRefresh(sessionId: string, sessionRefreshError: string): AcpChatSessionSnapshot;
@@ -217,6 +225,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       replayFallback: null,
       replaying: false,
       hasEarlier: false,
+      earlierCursor: undefined,
       fullHistory: false,
       adapter: createAcpSessionNotificationAdapter(),
     };
@@ -281,11 +290,13 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     sessionId,
     session,
     hasEarlier = false,
-    fullHistory = false
+    fullHistory = false,
+    earlierCursor
   ) => {
     const entry = getOrCreateEntry(sessionId);
     entry.replaying = false;
     entry.hasEarlier = hasEarlier;
+    entry.earlierCursor = earlierCursor;
     entry.fullHistory = fullHistory;
     entry.replayFallback = null;
     entry.session = session;
@@ -298,6 +309,27 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     entry.chatState = entry.activePromptAttemptId ? ChatState.Streaming : ChatState.Idle;
+    return notify(sessionId, entry);
+  };
+
+  const prependEarlierMessages: AcpChatSessionActions['prependEarlierMessages'] = (
+    sessionId,
+    notifications,
+    hasEarlier,
+    earlierCursor
+  ) => {
+    const entry = getOrCreateEntry(sessionId);
+    if (entry.replaying) {
+      return notify(sessionId, entry);
+    }
+    const earlierAdapter = createAcpSessionNotificationAdapter();
+    for (const notification of notifications) {
+      earlierAdapter.apply(notification);
+    }
+    entry.adapter.prependMessages(earlierAdapter.getMessages());
+    entry.messages = entry.adapter.getMessages();
+    entry.hasEarlier = hasEarlier;
+    entry.earlierCursor = earlierCursor;
     return notify(sessionId, entry);
   };
 
@@ -723,6 +755,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     setSessionMetadata,
     startSessionLoad,
     finishSessionLoad,
+    prependEarlierMessages,
     failSessionLoad,
     failSessionRefresh,
     setSessionLoadError,
@@ -808,6 +841,7 @@ function actionsFromStore(store: AcpChatSessionStoreInternal): AcpChatSessionAct
     setSessionMetadata: store.setSessionMetadata,
     startSessionLoad: store.startSessionLoad,
     finishSessionLoad: store.finishSessionLoad,
+    prependEarlierMessages: store.prependEarlierMessages,
     failSessionLoad: store.failSessionLoad,
     failSessionRefresh: store.failSessionRefresh,
     setSessionLoadError: store.setSessionLoadError,
@@ -969,6 +1003,7 @@ function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
     sessionRefreshError: entry.sessionRefreshError,
     replaying: entry.replaying,
     hasEarlier: entry.hasEarlier ?? false,
+    earlierCursor: entry.earlierCursor,
     fullHistory: entry.fullHistory ?? false,
     activePromptAttemptId: entry.activePromptAttemptId,
     activeRunId: entry.activeRunId,

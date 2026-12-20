@@ -5,6 +5,7 @@ import {
   type LoadSessionResponse,
   type NewSessionRequest,
   type SessionInfo,
+  type SessionNotification,
 } from '@agentclientprotocol/sdk/unstable';
 import type { GooseExtension, SessionExportFormat } from '@aaif/goose-acp-client';
 import { getAcpClient } from './acpConnection';
@@ -55,6 +56,7 @@ export interface LoadSessionMeta {
   extensionResults?: ExtensionLoadResult[] | null;
   workingDir?: string;
   hasEarlier?: boolean;
+  earliestCursor?: string;
 }
 
 export const SESSION_LOAD_REPLAY_TAIL = 400;
@@ -82,6 +84,7 @@ function parseSessionResponseMeta(rawMeta: unknown): LoadSessionMeta {
     extensionResults: meta.extensionResults,
     workingDir: typeof meta.workingDir === 'string' ? meta.workingDir : undefined,
     hasEarlier,
+    earliestCursor: typeof meta.earliestCursor === 'string' ? meta.earliestCursor : undefined,
   };
 }
 
@@ -208,6 +211,30 @@ export async function acpGetSessionListItem(sessionId: string): Promise<SessionL
 
 export interface AcpLoadSessionOptions {
   fullHistory?: boolean;
+}
+
+export interface AcpEarlierMessagesResult {
+  notifications: SessionNotification[];
+  hasEarlier: boolean;
+  earlierCursor?: string;
+}
+
+export async function acpLoadEarlierMessages(
+  sessionId: string,
+  beforeMessageId: string,
+  limit?: number
+): Promise<AcpEarlierMessagesResult> {
+  const client = await getAcpClient();
+  const response = await client.goose.sessionMessagesLoadEarlier_unstable({
+    sessionId,
+    beforeMessageId,
+    ...(limit !== undefined ? { limit } : {}),
+  });
+  return {
+    notifications: response.notifications as unknown as SessionNotification[],
+    hasEarlier: response.hasEarlier,
+    earlierCursor: response.earliestCursor ?? undefined,
+  };
 }
 
 export async function acpLoadSession(

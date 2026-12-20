@@ -5066,6 +5066,55 @@
       "x-side": "agent",
       "x-method": "_goose/unstable/session/info"
     },
+    "LoadEarlierMessagesRequest_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "beforeMessageId": {
+          "type": "string"
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "sessionId",
+        "beforeMessageId"
+      ],
+      "description": "Load an earlier page of replayed history before a message already shown by the client.",
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/messages/load-earlier"
+    },
+    "LoadEarlierMessagesResponse_unstable": {
+      "type": "object",
+      "properties": {
+        "notifications": {
+          "type": "array",
+          "items": {}
+        },
+        "hasEarlier": {
+          "type": "boolean"
+        },
+        "earliestCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "notifications",
+        "hasEarlier"
+      ],
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/messages/load-earlier"
+    },
     "TruncateSessionConversationRequest_unstable": {
       "type": "object",
       "properties": {
@@ -7942,6 +7991,15 @@
                 {
                   "allOf": [
                     {
+                      "$ref": "#/$defs/LoadEarlierMessagesRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/messages/load-earlier",
+                  "title": "LoadEarlierMessagesRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
                       "$ref": "#/$defs/TruncateSessionConversationRequest_unstable"
                     }
                   ],
@@ -8711,6 +8769,14 @@
                         }
                       ],
                       "title": "GetSessionInfoResponse_unstable"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/LoadEarlierMessagesResponse_unstable"
+                        }
+                      ],
+                      "title": "LoadEarlierMessagesResponse_unstable"
                     },
                     {
                       "allOf": [

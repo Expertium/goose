@@ -215,6 +215,29 @@ describe('acpChatSessionStore', () => {
     expect(snapshot.fullHistory).toBe(true);
   });
 
+  it('prepends earlier history notifications and preserves later live messages', () => {
+    const currentSessionId = sessionId('session-earlier');
+    acpChatSessionActions.setMessages(currentSessionId, [message('later', 'Later')]);
+
+    const snapshot = acpChatSessionActions.prependEarlierMessages(
+      currentSessionId,
+      [agentMessageChunkNotification(currentSessionId, 'earlier', 'Earlier')],
+      true,
+      'earlier'
+    );
+
+    expect(snapshot.messages.map((item) => item.id)).toEqual(['earlier', 'later']);
+    expect(snapshot.hasEarlier).toBe(true);
+    expect(snapshot.earlierCursor).toBe('earlier');
+
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'live', 'Live')
+    );
+    expect(
+      acpChatSessionStore.getSnapshot(currentSessionId)?.messages.map((item) => item.id)
+    ).toEqual(['earlier', 'later', 'live']);
+  });
+
   it('keeps multiple session snapshots isolated', () => {
     const firstSessionId = sessionId('session-1');
     const secondSessionId = sessionId('session-2');

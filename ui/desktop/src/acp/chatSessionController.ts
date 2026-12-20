@@ -27,6 +27,7 @@ import { cancelAcpPermissionRequestsForSession } from './permissionRequests';
 import { acpCancelPrompt, acpPromptSession, acpSteerSession } from './prompt';
 import {
   acpForkSession,
+  acpLoadEarlierMessages,
   acpLoadSession,
   acpNewSession,
   acpTruncateSessionConversation,
@@ -63,6 +64,7 @@ export interface AcpChatSessionController {
   ): Promise<Session>;
   loadSession(sessionId: string, options?: AcpLoadSessionOptions): Promise<void>;
   restoreSession(sessionId: string): Promise<void>;
+  loadEarlierMessages(sessionId: string): Promise<void>;
   submitMessage(
     sessionId: string,
     userMessage: Message,
@@ -181,6 +183,21 @@ async function restoreSession(sessionId: string): Promise<void> {
   await enqueueSessionLoad(sessionId, { background: true });
 }
 
+async function loadEarlierMessages(sessionId: string): Promise<void> {
+  const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+  const cursor = snapshot?.earlierCursor;
+  if (!cursor || snapshot.replaying) {
+    return;
+  }
+  const result = await acpLoadEarlierMessages(sessionId, cursor);
+  acpChatSessionActions.prependEarlierMessages(
+    sessionId,
+    result.notifications,
+    result.hasEarlier,
+    result.earlierCursor
+  );
+}
+
 async function loadSessionFromServer(
   sessionId: string,
   options: AcpLoadSessionOptions = {}
@@ -201,12 +218,23 @@ async function loadSessionFromServer(
     window.dispatchEvent(
       new CustomEvent(AppEvents.SESSION_EXTENSIONS_LOADED, { detail: { sessionId } })
     );
-    acpChatSessionActions.finishSessionLoad(
-      sessionId,
-      sessionInfoToSession(sessionInfo, meta),
-      meta.hasEarlier ?? false,
-      fullHistory
-    );
+    const session = sessionInfoToSession(sessionInfo, meta);
+    if (meta.earliestCursor) {
+      acpChatSessionActions.finishSessionLoad(
+        sessionId,
+        session,
+        meta.hasEarlier ?? false,
+        fullHistory,
+        meta.earliestCursor
+      );
+    } else {
+      acpChatSessionActions.finishSessionLoad(
+        sessionId,
+        session,
+        meta.hasEarlier ?? false,
+        fullHistory
+      );
+    }
     options.onSessionLoaded?.();
   } catch (error) {
     console.error('Failed to load ACP session:', error);
@@ -512,6 +540,7 @@ export const acpChatSessionController: AcpChatSessionController = {
   createSession,
   loadSession,
   restoreSession,
+  loadEarlierMessages,
   submitMessage,
   stop,
   updateMessage,

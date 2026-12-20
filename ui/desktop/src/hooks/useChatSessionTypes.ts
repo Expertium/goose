@@ -26,7 +26,9 @@ export interface UseChatSessionResult {
   retrySessionLoad: () => Promise<void>;
   refreshSession: () => Promise<void>;
   hasEarlier: boolean;
+  earlierCursor?: string;
   loadFullHistory: () => Promise<void>;
+  loadEarlierMessages: () => Promise<void>;
   sessionLoadError?: string;
   sessionRefreshError?: string;
   tokenState: TokenState;

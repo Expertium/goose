@@ -159,7 +159,9 @@ export default function BaseChat({
     retrySessionLoad,
     refreshSession,
     hasEarlier,
+    earlierCursor,
     loadFullHistory,
+    loadEarlierMessages,
     sessionLoadError,
     sessionRefreshError,
     tokenState,
@@ -181,11 +183,15 @@ export default function BaseChat({
   const handleLoadFullHistory = useCallback(async () => {
     setLoadingFullHistory(true);
     try {
-      await loadFullHistory();
+      if (earlierCursor) {
+        await loadEarlierMessages();
+      } else {
+        await loadFullHistory();
+      }
     } finally {
       setLoadingFullHistory(false);
     }
-  }, [loadFullHistory]);
+  }, [earlierCursor, loadEarlierMessages, loadFullHistory]);
 
   const sessionLoaded = session !== undefined;
   const isSubagentSession = session?.session_type === 'sub_agent';
@@ -517,7 +523,11 @@ export default function BaseChat({
                   disabled={loadingFullHistory || chatState !== ChatState.Idle}
                   onClick={() => void handleLoadFullHistory()}
                 >
-                  {loadingFullHistory ? 'Loading…' : 'Load full history'}
+                  {loadingFullHistory
+                    ? 'Loading…'
+                    : earlierCursor
+                      ? 'Load earlier messages'
+                      : 'Load full history'}
                 </Button>
               </div>
             )}

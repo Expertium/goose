@@ -503,6 +503,16 @@ impl SessionManager {
         self.storage.get_recent_messages(id, limit, before).await
     }
 
+    pub async fn get_message_cursor(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<Option<(i64, i64)>> {
+        self.storage
+            .get_message_cursor(session_id, message_id)
+            .await
+    }
+
     pub async fn get_latest_inference_message(&self, id: &str) -> Result<Option<Message>> {
         self.storage.get_latest_inference_message(id).await
     }
@@ -2371,6 +2381,22 @@ impl SessionStorage {
             .map(|(role, content, created, metadata, id, _)| (role, content, created, metadata, id))
             .collect();
         Ok((parse_stored_messages(rows)?, exhausted, cursor))
+    }
+
+    async fn get_message_cursor(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<Option<(i64, i64)>> {
+        let pool = self.pool().await?;
+        let cursor = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT created_timestamp, id FROM messages WHERE session_id = ? AND message_id = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(message_id)
+        .fetch_optional(pool)
+        .await?;
+        Ok(cursor)
     }
 
     async fn get_latest_inference_message(&self, session_id: &str) -> Result<Option<Message>> {
