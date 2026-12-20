@@ -1543,7 +1543,7 @@ pub(crate) fn model_selection_changed(
     requested_model: Option<&str>,
     target_model_name: Option<&str>,
 ) -> bool {
-    if current_provider != Some(target_provider) {
+    if current_provider.is_some_and(|provider| provider != target_provider) {
         return true;
     }
     match requested_model {
@@ -1658,12 +1658,15 @@ pub(crate) async fn update_session_thinking_effort(
 ) -> Result<()> {
     let session = session_manager.get_session(session_id, false).await?;
     let current_provider = providers.provider_for(&session).await?;
-    let previous_provider_effort = match current_provider.thinking_effort_support() {
-        ThinkingEffortSupport::Options(capability) => capability.current,
-        _ => session
+    let persisted_effort = || {
+        session
             .model_config
             .as_ref()
-            .and_then(|config| config.request_param::<String>("thinking_effort")),
+            .and_then(|config| config.request_param::<String>("thinking_effort"))
+    };
+    let previous_provider_effort = match current_provider.thinking_effort_support() {
+        ThinkingEffortSupport::Options(capability) => capability.current.or_else(persisted_effort),
+        _ => persisted_effort(),
     };
     // Context rather than a formatted string: the caller distinguishes a
     // value rejection from an operational failure by downcasting to
@@ -2428,6 +2431,7 @@ mod tests {
 
     struct EffortProvider {
         applies_effort: bool,
+        current_effort_known: bool,
         rejects_effort: bool,
         delete_session_on_effort: Option<Arc<SessionManager>>,
         switch_model_on_effort: Option<Arc<SessionManager>>,
@@ -2440,6 +2444,7 @@ mod tests {
         fn new(outcome: EffortOutcome) -> Self {
             Self {
                 applies_effort: matches!(outcome, EffortOutcome::Applied),
+                current_effort_known: true,
                 rejects_effort: matches!(outcome, EffortOutcome::Rejected),
                 delete_session_on_effort: None,
                 switch_model_on_effort: None,
@@ -2472,7 +2477,7 @@ mod tests {
                             value: "default".to_string(),
                             label: "Default".to_string(),
                         }],
-                        current: Some("default".to_string()),
+                        current: self.current_effort_known.then(|| "default".to_string()),
                     },
                 )
             } else {
@@ -2781,8 +2786,7 @@ mod tests {
         services: &Arc<StateMachineServices>,
         session_id: &str,
     ) -> (Option<String>, Option<String>) {
-        let manager = &services.session_manager;
-        let get = manager.get_session(session_id, false);
+        let get = services.session_manager.get_session(session_id, false);
         let session = get.await.unwrap();
         (
             crate::agents::state_machine::effort_selection(&session),
@@ -2794,8 +2798,7 @@ mod tests {
         provider: Arc<EffortProvider>,
         session_id: &str,
     ) {
-        let config = TestConfig::new("mock-model");
-        let update = services.update_provider(provider, config, session_id);
+        let update = services.update_provider(provider, TestConfig::new("mock-model"), session_id);
         update.await.unwrap();
     }
     #[tokio::test]
@@ -2815,9 +2818,8 @@ mod tests {
             Some("other-model"),
         );
         assert!(switch.await.is_err());
-        let selections = provider.model_selections();
-        assert_eq!(selections.len(), 3);
-        assert_eq!(selections[2], "mock-model");
+        assert_eq!(provider.model_selections().len(), 3);
+        assert_eq!(provider.model_selections()[2], "mock-model");
     }
     #[tokio::test]
     async fn legacy_switch_without_requested_model_preserves_raw_model_and_selection() {
@@ -2848,14 +2850,22 @@ mod tests {
     }
     #[tokio::test]
     async fn failed_effort_persistence_restores_provider_effort() {
-        let (services, session, _data_dir) = tracing_test_agent_and_session().await;
-        let mut provider = EffortProvider::new(EffortOutcome::Applied);
-        provider.delete_session_on_effort = Some(services.session_manager.clone());
-        let provider = Arc::new(provider);
-        configure_provider(&services, provider.clone(), &session.id).await;
-        let update = services.update_thinking_effort(&session.id, "medium");
-        assert!(update.await.is_err());
-        assert_eq!(provider.effort_calls(), ["medium", "default"]);
+        let low = TestConfig::new("mock-model").with_thinking_effort(ThinkingEffort::Low);
+        for (known, config, restored) in [
+            (true, TestConfig::new("mock-model"), "default"),
+            (false, low, "low"),
+        ] {
+            let (services, session, _data_dir) = tracing_test_agent_and_session().await;
+            let mut provider = EffortProvider::new(EffortOutcome::Applied);
+            provider.current_effort_known = known;
+            provider.delete_session_on_effort = Some(services.session_manager.clone());
+            let provider = Arc::new(provider);
+            let update = services.update_provider(provider.clone(), config, &session.id);
+            update.await.unwrap();
+            let update = services.update_thinking_effort(&session.id, "medium");
+            assert!(update.await.is_err());
+            assert_eq!(provider.effort_calls(), ["medium", restored]);
+        }
     }
     #[tokio::test]
     async fn concurrent_model_switch_is_preserved_by_effort_persistence() {
@@ -2867,13 +2877,8 @@ mod tests {
             configure_provider(&services, provider, &session.id).await;
             let update = services.update_thinking_effort(&session.id, "medium");
             update.await.unwrap();
-            let manager = &services.session_manager;
-            let config = manager
-                .get_session(&session.id, false)
-                .await
-                .unwrap()
-                .model_config
-                .unwrap();
+            let get = services.session_manager.get_session(&session.id, false);
+            let config = get.await.unwrap().model_config.unwrap();
             assert_eq!(config.model_name, "concurrent-model");
             assert_eq!(config.thinking_effort(), Some(ThinkingEffort::Medium));
         }

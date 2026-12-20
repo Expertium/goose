@@ -3868,6 +3868,8 @@ print(\"hello, world\")
         assert!(check(Some("a"), "a", Some("o3-mini-high"), o, o, o));
         assert!(!check(Some("a"), "a", m, m, m, m));
         assert!(!check(Some("a"), "a", None, m, m, m));
+        assert!(!check(None, "a", o, m, o, o));
+        assert!(!check(None, "a", None, m, None, m));
     }
     #[test]
     fn thinking_effort_error_maps_a_rejected_value_to_invalid_params() {
