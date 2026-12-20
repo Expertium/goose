@@ -18,6 +18,7 @@ import { useIsMobile } from '../hooks/use-mobile';
 import { useNavigationContextSafe } from './Layout/NavigationContext';
 import { cn } from '../utils';
 import { useChatSession } from '../hooks/useChatSession';
+import { useChatSearch } from '../hooks/useChatSearch';
 import { acpUpdateWorkingDir } from '../acp/sessions';
 import { useNavigation } from '../hooks/useNavigation';
 import { RecipeHeader } from './RecipeHeader';
@@ -175,6 +176,11 @@ export default function BaseChat({
     sessionId,
     onStreamFinish,
     isActive: isActiveSession,
+  });
+  const { searchViewProps, focusMessageIndex } = useChatSearch({
+    messages,
+    sessionId,
+    containerRef: conversationRef,
   });
   const appendToChat = useCallback(
     (text: string) => handleSubmit({ msg: text, images: [] }),
@@ -557,10 +563,11 @@ export default function BaseChat({
 
             {messages.length > 0 || recipe ? (
               <>
-                <SearchView key={sessionId}>
+                <SearchView key={sessionId} {...searchViewProps}>
                   <div ref={conversationRef}>
                     <MessageList
                       messages={messages}
+                      focusMessageIndex={focusMessageIndex}
                       sessionId={sessionId}
                       toolCallNotifications={toolCallNotifications}
                       append={isSubagentSession ? undefined : appendToChat}

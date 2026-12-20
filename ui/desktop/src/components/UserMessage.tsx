@@ -361,6 +361,7 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
                   <div
                     className="user-message-bubble flex bg-text-primary text-background-primary rounded-xl py-2.5 px-4"
                     dir={messageDir}
+                    data-chat-search-text=""
                   >
                     <div ref={contentRef}>
                       <MarkdownContent

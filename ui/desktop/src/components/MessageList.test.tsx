@@ -86,13 +86,14 @@ function toolResponse(id: string): MessageContent {
   };
 }
 
-function renderList(messages: Message[]) {
+function renderList(messages: Message[], focusMessageIndex: number | null = null) {
   return render(
     <MessageList
       messages={messages}
       sessionId="test-session"
       append={append}
       isUserMessage={isUserMessage}
+      focusMessageIndex={focusMessageIndex}
     />,
     { wrapper: IntlTestWrapper }
   );
@@ -322,15 +323,15 @@ describe('MessageList transcript window', () => {
     expect(screen.queryByText(/message hidden/)).toBeNull();
   });
 
-  it('renders the full conversation when search opens from the keyboard', () => {
+  it('keeps hidden messages hidden when search opens from the keyboard', () => {
     renderList(messages(221));
 
     act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', metaKey: true })));
 
-    expect(screen.queryByText('assistant-20')).not.toBeNull();
+    expect(screen.queryByText('assistant-20')).toBeNull();
   });
 
-  it('renders the full conversation when search opens from the menu', () => {
+  it('keeps hidden messages hidden when search opens from the menu', () => {
     renderList(messages(221));
     const findHandler = vi
       .mocked(window.electron.on)
@@ -338,7 +339,19 @@ describe('MessageList transcript window', () => {
 
     act(() => findHandler?.({} as IpcRendererEvent));
 
-    expect(screen.queryByText('assistant-20')).not.toBeNull();
+    expect(screen.queryByText('assistant-20')).toBeNull();
+  });
+
+  it('reveals a window around the focused search match without rendering the full transcript', () => {
+    renderList(messages(500), 150);
+
+    expect(screen.queryByText('assistant-141')).toBeNull();
+    expect(screen.queryByText('assistant-142')).not.toBeNull();
+    expect(screen.queryByText('assistant-150')).not.toBeNull();
+    expect(screen.queryByText('assistant-158')).not.toBeNull();
+    expect(screen.queryByText('assistant-159')).toBeNull();
+    expect(screen.queryByText('122 messages hidden')).not.toBeNull();
+    expect(screen.queryByText('141 messages hidden')).not.toBeNull();
   });
 
   it('uses the hidden messages when deriving row context', () => {
