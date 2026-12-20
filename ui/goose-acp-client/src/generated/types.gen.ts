@@ -743,7 +743,8 @@ export type ContextReportRequest_unstable = {
 export type ContextReportResponse_unstable = {
     model: ContextReportModel;
     /**
-     * Measured with goose's local tokenizer; always the sum of the segments.
+     * Provider-reported usage plus trailing tool results not yet reported, or a
+     * local estimate when usage is absent; always the sum of the segments.
      */
     totalTokens: number;
     /**
