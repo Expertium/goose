@@ -1467,7 +1467,7 @@
         },
         "totalTokens": {
           "type": "integer",
-          "description": "Measured with goose's local tokenizer; always the sum of the segments.",
+          "description": "Provider-reported usage plus trailing tool results not yet reported, or a\nlocal estimate when usage is absent; always the sum of the segments.",
           "minimum": 0
         },
         "segments": {
