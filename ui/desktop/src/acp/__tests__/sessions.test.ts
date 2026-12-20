@@ -150,6 +150,51 @@ describe('ACP sessions', () => {
     expect(result.meta.replaySkipped).toBe(0);
   });
 
+  it('serializes a full-history load behind an in-flight bounded load', async () => {
+    let resolveBounded!: (value: unknown) => void;
+    const boundedRequest = new Promise((resolve) => {
+      resolveBounded = resolve;
+    });
+    const client = newSessionClient();
+    const request = client.connection.agent.request
+      .mockReturnValueOnce(boundedRequest)
+      .mockResolvedValueOnce({ _meta: { replaySkipped: 0 } });
+
+    const boundedLoad = acpLoadSession('session-1');
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    const fullLoad = acpLoadSession('session-1', { fullHistory: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(request).toHaveBeenCalledTimes(1);
+
+    resolveBounded({ _meta: { replaySkipped: 2 } });
+    await expect(boundedLoad).resolves.toMatchObject({ meta: { replaySkipped: 2 } });
+    await expect(fullLoad).resolves.toMatchObject({ meta: { replaySkipped: 0 } });
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0][1]).toMatchObject({
+      _meta: { replayTail: SESSION_LOAD_REPLAY_TAIL },
+    });
+    expect(request.mock.calls[1][1]).not.toHaveProperty('_meta');
+  });
+
+  it('reuses an in-flight full-history load for bounded requests', async () => {
+    let resolveFull!: (value: unknown) => void;
+    const fullRequest = new Promise((resolve) => {
+      resolveFull = resolve;
+    });
+    const client = newSessionClient();
+    const request = client.connection.agent.request.mockReturnValueOnce(fullRequest);
+
+    const fullLoad = acpLoadSession('session-1', { fullHistory: true });
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    const boundedLoad = acpLoadSession('session-1');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(request).toHaveBeenCalledTimes(1);
+
+    resolveFull({ _meta: { replaySkipped: 0 } });
+    await Promise.all([fullLoad, boundedLoad]);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
   it('sends an explicitly empty extension set as an empty list', async () => {
     const client = newSessionClient();
 

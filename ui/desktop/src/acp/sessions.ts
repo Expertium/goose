@@ -65,7 +65,12 @@ export interface AcpLoadSessionResult {
   meta: LoadSessionMeta;
 }
 
-const inFlightSessionLoads = new Map<string, Promise<AcpLoadSessionResult>>();
+interface InFlightSessionLoad {
+  promise: Promise<AcpLoadSessionResult>;
+  fullHistory: boolean;
+}
+
+const inFlightSessionLoads = new Map<string, InFlightSessionLoad>();
 
 function parseSessionResponseMeta(rawMeta: unknown): LoadSessionMeta {
   const meta = (rawMeta ?? {}) as LoadSessionMeta;
@@ -207,25 +212,30 @@ export async function acpLoadSession(
   sessionId: string,
   options: AcpLoadSessionOptions = {}
 ): Promise<AcpLoadSessionResult> {
-  const key = options.fullHistory ? `${sessionId}:full` : sessionId;
-  const pendingLoad = inFlightSessionLoads.get(key);
-  if (pendingLoad) {
-    return pendingLoad;
+  const fullHistory = options.fullHistory === true;
+  const pendingLoad = inFlightSessionLoads.get(sessionId);
+  if (pendingLoad && (!fullHistory || pendingLoad.fullHistory)) {
+    return pendingLoad.promise;
   }
 
-  const loadPromise = loadAcpSession(sessionId, options.fullHistory);
-  inFlightSessionLoads.set(key, loadPromise);
+  // Serialize per session: a full-history load waits for an in-flight bounded
+  // load to finish, while a bounded load reuses an in-flight full load.
+  const loadPromise = pendingLoad
+    ? pendingLoad.promise.catch(() => undefined).then(() => loadAcpSession(sessionId, fullHistory))
+    : loadAcpSession(sessionId, fullHistory);
+  const entry: InFlightSessionLoad = { promise: loadPromise, fullHistory };
+  inFlightSessionLoads.set(sessionId, entry);
   try {
     return await loadPromise;
   } finally {
-    if (inFlightSessionLoads.get(key) === loadPromise) {
-      inFlightSessionLoads.delete(key);
+    if (inFlightSessionLoads.get(sessionId) === entry) {
+      inFlightSessionLoads.delete(sessionId);
     }
   }
 }
 
 export function isAcpSessionLoadInFlight(sessionId: string): boolean {
-  return inFlightSessionLoads.has(sessionId) || inFlightSessionLoads.has(`${sessionId}:full`);
+  return inFlightSessionLoads.has(sessionId);
 }
 
 async function loadAcpSession(
