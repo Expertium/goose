@@ -384,7 +384,7 @@
     "defaultMessage": "Context window"
   },
   "contextXray.tokenizerNote": {
-    "defaultMessage": "Token counts are estimated with the o200k tokenizer and scaled to the provider-reported total."
+    "defaultMessage": "Token counts are estimated with the o200k tokenizer and scaled to the provider-reported total when available."
   },
   "contextXray.usage": {
     "defaultMessage": "of {limit} tokens · {percent} of the context window"

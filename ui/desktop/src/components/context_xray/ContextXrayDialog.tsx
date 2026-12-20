@@ -38,7 +38,7 @@ const i18n = defineMessages({
   tokenizerNote: {
     id: 'contextXray.tokenizerNote',
     defaultMessage:
-      'Token counts are estimated with the o200k tokenizer and scaled to the provider-reported total.',
+      'Token counts are estimated with the o200k tokenizer and scaled to the provider-reported total when available.',
   },
   compactNow: {
     id: 'contextXray.compactNow',
