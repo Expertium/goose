@@ -94,12 +94,10 @@ fn build_replayed_tool_call(
 /// nearest turn boundary (a visible user message that is not a tool response),
 /// so tool request/response pairs are never separated. Returns 0 (full
 /// replay) when the history is short enough or no boundary exists.
-fn replay_skipped_count(total_visible: usize, window: &[Message], replayed_from: usize) -> usize {
-    let window_visible = window
-        .iter()
-        .filter(|message| message.is_user_visible())
-        .count();
-    total_visible.saturating_sub(window_visible) + replayed_from
+const MAX_REPLAY_TAIL: usize = 2_000;
+
+fn replay_skipped_count(total_visible: usize, replay_len: usize, replayed_from: usize) -> usize {
+    total_visible.saturating_sub(replay_len) + replayed_from
 }
 
 fn tail_window_is_complete(replay: &[Message], tail: usize, exhausted: bool) -> bool {
@@ -124,7 +122,11 @@ fn replay_start_index(messages: &[Message], tail: usize) -> usize {
 fn replay_tail_from_meta(meta: Option<&Meta>) -> Option<usize> {
     meta.and_then(|m| m.get("replayTail"))
         .and_then(|v| v.as_u64())
-        .map(|v| v as usize)
+        .map(|v| v.min(MAX_REPLAY_TAIL as u64) as usize)
+}
+
+fn latest_inference_conversation(message: Option<Message>) -> Option<Conversation> {
+    message.map(|message| Conversation::new_unvalidated(vec![message]))
 }
 
 fn replay_conversation_to_client(
@@ -449,11 +451,19 @@ impl AcpConnection {
             .prepare_session_for_activation(session, cwd, args.mcp_servers, include_messages)
             .await?;
 
+        let mut resume_conversation = None;
         if let Some(tail) = replay_tail {
             let messages = self
                 .load_recent_messages_for_tail(&session_id_str, tail)
                 .await?;
             session.conversation = Some(Conversation::new_unvalidated(messages));
+            let latest = self
+                .services
+                .session_manager
+                .get_latest_inference_message(&session_id_str)
+                .await
+                .internal_err_ctx("Failed to load latest session inference metadata")?;
+            resume_conversation = latest_inference_conversation(latest);
         }
         let replayed_from = replay_conversation_to_client(
             cx,
@@ -463,12 +473,12 @@ impl AcpConnection {
             replay_tail,
         )?;
         let replayed_from = if replay_tail.is_some() {
-            let window = session
+            let replay_len = session
                 .conversation
                 .as_ref()
-                .map(|conversation| conversation.messages().as_slice())
-                .unwrap_or(&[]);
-            replay_skipped_count(session.message_count, window, replayed_from)
+                .map(|conversation| messages_for_acp_replay_messages(conversation.messages()).len())
+                .unwrap_or(0);
+            replay_skipped_count(session.message_count, replay_len, replayed_from)
         } else {
             replayed_from
         };
@@ -490,7 +500,12 @@ impl AcpConnection {
             .await
             .internal_err_ctx("Failed to get provider while loading ACP session")?;
         let model_name = effective_agent_model_name(&self.services, &session.id).await;
-        resume_saved_provider_session(&provider, session.conversation.as_ref(), &model_name).await;
+        let conversation = if replay_tail.is_some() {
+            resume_conversation.as_ref()
+        } else {
+            session.conversation.as_ref()
+        };
+        resume_saved_provider_session(&provider, conversation, &model_name).await;
         session = self
             .services
             .session_manager
@@ -606,6 +621,31 @@ mod tests {
             panic!("expected resumed effort capability");
         };
         assert_eq!(capability.current.as_deref(), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn bounded_load_resumes_provider_from_latest_inference_message() {
+        let provider = Arc::new(ResumeEffortProvider {
+            resumed: AtomicBool::new(false),
+        });
+        let tail = Conversation::new_unvalidated([Message::assistant().with_text("tail")]);
+        assert!(crate::agents::latest_provider_session_id(
+            tail.messages(),
+            "claude-acp",
+            "current"
+        )
+        .is_none());
+        let resume = latest_inference_conversation(Some(Message::assistant().with_inference(
+            InferenceMetadata {
+                provider: "claude-acp".to_string(),
+                requested_model: "current".to_string(),
+                resolved_model: None,
+                provider_session_id: Some("saved-inner-session".to_string()),
+            },
+        )));
+        let provider_dyn: Arc<dyn Provider> = provider.clone();
+        resume_saved_provider_session(&provider_dyn, resume.as_ref(), "current").await;
+        assert!(provider.resumed.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -896,11 +936,22 @@ mod tests {
     #[test]
     fn replay_skipped_count_includes_history_omitted_by_bounded_load() {
         let window = [
+            Message::user(),
             Message::user().with_text("q"),
             Message::assistant().with_text("a"),
         ];
-        assert_eq!(replay_skipped_count(500, &window, 1), 499);
-        assert_eq!(replay_skipped_count(2, &window, 0), 0);
+        assert!(window[0].is_user_visible());
+        assert!(messages_for_acp_replay_messages(&window[..1]).is_empty());
+        let replay_len = messages_for_acp_replay_messages(&window).len();
+        assert_eq!(replay_skipped_count(500, replay_len, 1), 499);
+        assert_eq!(replay_skipped_count(2, replay_len, 0), 0);
+    }
+
+    #[test]
+    fn replay_tail_from_meta_is_capped() {
+        let mut meta = Meta::new();
+        meta.insert("replayTail".to_string(), serde_json::json!(u64::MAX));
+        assert_eq!(replay_tail_from_meta(Some(&meta)), Some(MAX_REPLAY_TAIL));
     }
 
     #[test]
