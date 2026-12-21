@@ -521,7 +521,9 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       ? entry.messages.findIndex((message) => message.id === originalMessageId)
       : -1;
     if (existingIndex >= 0) {
-      entry.messages[existingIndex] = cloned;
+      entry.messages = entry.messages.map((message, index) =>
+        index === existingIndex ? cloned : message
+      );
     } else if (!cloned.id || !entry.messages.some((message) => message.id === cloned.id)) {
       entry.messages = [...entry.messages, cloned];
     }
@@ -1026,7 +1028,8 @@ const isGooseReplayNotification = (
 function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
   return {
     session: entry.session,
-    messages: cloneMessages(entry.messages),
+    // Each mutation replaces entry.messages with a fresh array, so snapshots can share it.
+    messages: entry.messages,
     tokenState: { ...entry.tokenState },
     notifications: [...entry.notifications],
     progressMessage: entry.progressMessage,

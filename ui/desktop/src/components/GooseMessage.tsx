@@ -139,7 +139,12 @@ function GooseMessage({
         {(displayText.trim() || imagePaths.length > 0) && (
           <div className="flex flex-col group">
             {displayText.trim() && (
-              <div ref={contentRef} className="agent-message-bubble w-full" dir={messageDir}>
+              <div
+                ref={contentRef}
+                className="agent-message-bubble w-full"
+                dir={messageDir}
+                data-chat-search-text=""
+              >
                 <MarkdownContent content={markdownText} />
               </div>
             )}

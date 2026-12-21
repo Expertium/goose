@@ -65,7 +65,10 @@ export const CreditsExhaustedNotification: React.FC<CreditsExhaustedNotification
           <div className="text-sm font-semibold text-yellow-800 dark:text-yellow-200">
             {intl.formatMessage(i18n.insufficientCredits)}
           </div>
-          <div className="text-sm text-yellow-800/80 dark:text-yellow-200/80 mt-1">
+          <div
+            className="text-sm text-yellow-800/80 dark:text-yellow-200/80 mt-1"
+            data-chat-search-text=""
+          >
             {notification.msg}
           </div>
           {topUpUrl && (

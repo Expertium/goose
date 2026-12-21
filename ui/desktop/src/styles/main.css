@@ -891,6 +891,19 @@ pre:has(> code.bg-inline-code) {
   z-index: 2;
 }
 
+::highlight(chat-search-match) {
+  background-color: var(--highlight-color);
+  color: var(--color-text-primary);
+}
+::highlight(chat-search-current) {
+  background-color: var(--highlight-current);
+  color: var(--color-text-primary);
+}
+.message-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 160px;
+}
+
 /* Search Bar Animations */
 @keyframes expandDown {
   from {

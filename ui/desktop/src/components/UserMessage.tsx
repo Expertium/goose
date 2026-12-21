@@ -246,7 +246,7 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
                   <div className="mb-1 text-xs font-medium text-text-secondary">
                     Received a message from &apos;{agentMessage.fromTitle}&apos;
                   </div>
-                  <div ref={contentRef}>
+                  <div ref={contentRef} data-chat-search-text="">
                     <MarkdownContent
                       content={receivedText}
                       className="!text-inherit prose-a:!text-inherit prose-headings:!text-inherit prose-strong:!text-inherit prose-em:!text-inherit prose-li:!text-inherit prose-p:!text-inherit"
@@ -361,6 +361,7 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
                   <div
                     className="user-message-bubble flex bg-text-primary text-background-primary rounded-xl py-2.5 px-4"
                     dir={messageDir}
+                    data-chat-search-text=""
                   >
                     <div ref={contentRef}>
                       <MarkdownContent
