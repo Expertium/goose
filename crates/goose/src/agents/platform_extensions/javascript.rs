@@ -5,8 +5,10 @@ use boa_engine::{
             Call, Expression, Optional, OptionalOperation, OptionalOperationKind,
         },
         function::{ClassDeclaration, ClassExpression, FormalParameterList, FunctionBody},
+        operations::{lexically_scoped_declarations, var_scoped_declarations},
         scope::Scope,
         visitor::{VisitWith, Visitor},
+        Script as AstScript, Span, Spanned, StatementList,
     },
     builtins::promise::PromiseState,
     interner::{Interner, Sym},
@@ -229,7 +231,8 @@ struct RunCallFinder {
     run_sym: Sym,
     call_sym: Option<Sym>,
     apply_sym: Option<Sym>,
-    found: bool,
+    spans: Vec<Span>,
+    shadowed: Vec<bool>,
 }
 
 impl RunCallFinder {
@@ -268,6 +271,24 @@ impl RunCallFinder {
         };
         Some(field.sym()) == self.call_sym || Some(field.sym()) == self.apply_sym
     }
+
+    fn is_shadowed(&self) -> bool {
+        self.shadowed.last().copied().unwrap_or(false)
+    }
+
+    fn record_entry_call(&mut self, span: Span) {
+        if !self.is_shadowed() {
+            self.spans.push(span);
+        }
+    }
+
+    fn visit_function_scope<'ast>(&mut self, body: &'ast FunctionBody) -> ControlFlow<()> {
+        let shadow = self.is_shadowed() || declares_run(body.statement_list(), self.run_sym, true);
+        self.shadowed.push(shadow);
+        let flow = body.statement_list().visit_with(self);
+        self.shadowed.pop();
+        flow
+    }
 }
 
 fn immediate_function_body(expression: &Expression) -> Option<&FunctionBody> {
@@ -285,18 +306,42 @@ fn immediate_function_body(expression: &Expression) -> Option<&FunctionBody> {
     }
 }
 
+fn declares_run(list: &StatementList, run_sym: Sym, include_var: bool) -> bool {
+    let lexical = lexically_scoped_declarations(list)
+        .iter()
+        .any(|declaration| declaration.bound_names().contains(&run_sym));
+    lexical
+        || (include_var
+            && var_scoped_declarations(list)
+                .iter()
+                .any(|declaration| declaration.bound_names().contains(&run_sym)))
+}
+
 impl<'ast> Visitor<'ast> for RunCallFinder {
     type BreakTy = ();
 
+    fn visit_script(&mut self, script: &'ast AstScript) -> ControlFlow<()> {
+        self.shadowed.push(false);
+        let flow = script.statements().visit_with(self);
+        self.shadowed.pop();
+        flow
+    }
+
+    fn visit_statement_list(&mut self, list: &'ast StatementList) -> ControlFlow<()> {
+        let shadow = self.is_shadowed() || declares_run(list, self.run_sym, false);
+        self.shadowed.push(shadow);
+        let flow = list.visit_with(self);
+        self.shadowed.pop();
+        flow
+    }
+
     fn visit_call(&mut self, call: &'ast Call) -> ControlFlow<()> {
         if self.is_entry_call_target(call.function()) {
-            self.found = true;
-            return ControlFlow::Break(());
+            let span = Span::new(call.function().span().start(), call.span().end());
+            self.record_entry_call(span);
         }
         if let Some(body) = immediate_function_body(call.function()) {
-            for statement in body.statements() {
-                statement.visit_with(self)?;
-            }
+            self.visit_function_scope(body)?;
         } else {
             call.function().visit_with(self)?;
         }
@@ -307,20 +352,27 @@ impl<'ast> Visitor<'ast> for RunCallFinder {
     }
 
     fn visit_optional(&mut self, optional: &'ast Optional) -> ControlFlow<()> {
-        if self.is_run_reference(optional.target()) {
-            let chain = optional.chain();
-            let invokes_run = matches!(
-                chain.first().map(OptionalOperation::kind),
-                Some(OptionalOperationKind::Call { .. })
-            ) || (chain
-                .first()
-                .is_some_and(|operation| self.is_call_or_apply(operation))
-                && chain.iter().skip(1).any(|operation| {
-                    matches!(operation.kind(), OptionalOperationKind::Call { .. })
-                }));
-            if invokes_run {
-                self.found = true;
-                return ControlFlow::Break(());
+        let chain = optional.chain();
+        let calls_first = matches!(
+            chain.first().map(OptionalOperation::kind),
+            Some(OptionalOperationKind::Call { .. })
+        );
+        let invokes_method = chain
+            .first()
+            .is_some_and(|operation| self.is_call_or_apply(operation))
+            && chain
+                .iter()
+                .skip(1)
+                .any(|operation| matches!(operation.kind(), OptionalOperationKind::Call { .. }));
+        if self.is_run_reference(optional.target())
+            && (calls_first || invokes_method)
+            && !self.is_shadowed()
+        {
+            self.record_entry_call(optional.span());
+        }
+        if calls_first {
+            if let Some(body) = immediate_function_body(optional.target()) {
+                self.visit_function_scope(body)?;
             }
         }
         optional.visit_with(self)
@@ -343,22 +395,57 @@ impl<'ast> Visitor<'ast> for RunCallFinder {
     }
 }
 
-fn has_top_level_run_call(code: &str) -> Result<bool, String> {
+fn instrument_entry_calls(code: &str) -> Result<String, String> {
     let mut interner = Interner::default();
     let script = Parser::new(Source::from_bytes(code))
         .parse_script(&Scope::default(), &mut interner)
         .map_err(|e| format!("JavaScript syntax error: {e}. {RUN_ENTRYPOINT_HELP}"))?;
     let Some(run_sym) = interner.get("run") else {
-        return Ok(false);
+        return Ok(code.to_string());
     };
     let mut finder = RunCallFinder {
         run_sym,
         call_sym: interner.get("call"),
         apply_sym: interner.get("apply"),
-        found: false,
+        spans: Vec::new(),
+        shadowed: Vec::new(),
     };
     let _ = script.visit_with(&mut finder);
-    Ok(finder.found)
+    if finder.spans.is_empty() {
+        return Ok(code.to_string());
+    }
+    let lines: Vec<&str> = code.split('\n').collect();
+    let mut line_starts = Vec::with_capacity(lines.len());
+    let mut next_start = 0;
+    for line in &lines {
+        line_starts.push(next_start);
+        next_start += line.len() + 1;
+    }
+    let offset = |position: boa_engine::ast::Position| -> Option<usize> {
+        let line_index = position.line_number() as usize - 1;
+        let line = *lines.get(line_index)?;
+        let byte_in_line = line
+            .char_indices()
+            .nth(position.column_number() as usize - 1)
+            .map_or(line.len(), |(index, _)| index);
+        Some(line_starts[line_index] + byte_in_line)
+    };
+    let mut inserts = Vec::new();
+    for span in finder.spans {
+        let start = offset(span.start()).ok_or("Invalid call span start")?;
+        let end = offset(span.end()).ok_or("Invalid call span end")?;
+        inserts.push((
+            start,
+            "(globalThis.__gooseEntryCalled = true, globalThis.__gooseEntryPromise = (",
+        ));
+        inserts.push((end, "))"));
+    }
+    inserts.sort_by(|left, right| right.0.cmp(&left.0));
+    let mut output = code.to_string();
+    for (index, text) in inserts {
+        output.insert_str(index, text);
+    }
+    Ok(output)
 }
 
 async fn evaluate(
@@ -403,11 +490,13 @@ async fn evaluate(
         .register_global_property(js_string!("console"), console_object, Attribute::READONLY)
         .map_err(|e| e.to_string())?;
 
-    let source = if has_top_level_run_call(code)? {
-        code.to_string()
-    } else {
-        format!("{code}\n;run();")
-    };
+    let instrumented = instrument_entry_calls(code)?;
+    let source = format!(
+        "globalThis.__gooseEntryCalled = false;\n\
+         globalThis.__gooseEntryPromise = undefined;\n\
+         {instrumented}\n\
+         ;globalThis.__gooseEntryCalled ? globalThis.__gooseEntryPromise : run();"
+    );
     let script = Script::parse(
         Source::from_bytes(&source).with_path(std::path::Path::new("code_mode.js")),
         None,
@@ -801,28 +890,42 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_entry_call_does_not_run_twice() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let callback: ToolCallback = Arc::new({
-            let calls = calls.clone();
-            move |_, _| {
+        let prefix = "async function run() { return await tools.call('once', {}); }\n";
+        for body in [
+            "run();",
+            "`${run()}`;",
+            "const o = { x: run() };",
+            "if (false) { run(); }",
+            "(() => run())();",
+            "(run)();",
+            "run?.();",
+            "run.call();",
+            "run /* comment */ ();",
+            "{ const run = () => 0; run(); }",
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let callback: ToolCallback = Arc::new({
                 let calls = calls.clone();
-                Box::pin(async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(json!(true))
-                })
-            }
-        });
-        let result = execute(
-            "async function run() { return await tools.call('once', {}); }\nrun();".into(),
-            callback,
-            Duration::from_secs(2),
-            CancellationToken::new(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(result.contains("Result: true"), "{result}");
+                move |_, _| {
+                    let calls = calls.clone();
+                    Box::pin(async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!(true))
+                    })
+                }
+            });
+            let result = execute(
+                format!("{prefix}{body}"),
+                callback,
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{body}");
+            assert!(result.contains("Result: true"), "{body}: {result}");
+        }
     }
 
     #[test]
@@ -839,15 +942,26 @@ mod tests {
             "async function run() {}\nrun.call();",
             "async function run() {}\nrun /* comment */ ();",
         ] {
-            assert!(has_top_level_run_call(code).unwrap(), "{code}");
+            assert!(
+                instrument_entry_calls(code)
+                    .unwrap()
+                    .contains("__gooseEntryCalled"),
+                "{code}"
+            );
         }
         for code in [
             "async function run() { return 1; }\nconst re = /run()/;",
             "async function run() { return 1; }\nconst f = () => run();",
             "async function run() { return 1; }\nfunction f(x = run()) {}",
             "async function run() { return 1; }\nasync function example() { run(); }",
+            "async function run() { return 1; }\n{ const run = () => 0; run(); }",
         ] {
-            assert!(!has_top_level_run_call(code).unwrap(), "{code}");
+            assert!(
+                !instrument_entry_calls(code)
+                    .unwrap()
+                    .contains("__gooseEntryCalled"),
+                "{code}"
+            );
         }
     }
 
