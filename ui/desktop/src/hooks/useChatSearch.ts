@@ -38,10 +38,14 @@ export function useChatSearch({
   const debounceRef = useRef<number | null>(null);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const deferredSessionRef = useRef(sessionId);
   const owner = useMemo(() => Symbol('chat-search'), []);
 
   const active = term.length > 0;
-  const indexMessages = active ? deferredMessages : messages;
+  const deferredMatchesSession = deferredSessionRef.current === sessionId;
+  const indexMessages = active && deferredMatchesSession ? deferredMessages : messages;
   const lastFocus = useRef<Focus>({ sessionId, messageIndex: null, messageId: null });
   if (lastFocus.current.sessionId !== sessionId) {
     lastFocus.current = { sessionId, messageIndex: null, messageId: null };
@@ -53,12 +57,14 @@ export function useChatSearch({
       debounceRef.current = null;
       return;
     }
-    if (deferredMessages === messages || debounceRef.current != null) return;
+    if (!deferredMatchesSession || deferredMessages === messages || debounceRef.current != null)
+      return;
     debounceRef.current = window.setTimeout(() => {
       debounceRef.current = null;
+      deferredSessionRef.current = sessionIdRef.current;
       setDeferredMessages(messagesRef.current);
     }, 120);
-  }, [active, deferredMessages, messages]);
+  }, [active, deferredMatchesSession, deferredMessages, messages]);
   const index = useMemo(
     () => (active ? chatSearch.buildChatSearchIndex(indexMessages) : null),
     [active, indexMessages]
@@ -78,7 +84,8 @@ export function useChatSearch({
   const currentLocalIndex = currentMatch?.localIndex ?? null;
 
   const handleSearch = useCallback((nextTerm: string, nextCaseSensitive: boolean) => {
-    if (nextTerm) setDeferredMessages(messagesRef.current);
+    deferredSessionRef.current = sessionIdRef.current;
+    setDeferredMessages(messagesRef.current);
     setTerm(nextTerm);
     setCaseSensitive(nextCaseSensitive);
     setCurrentOrdinal(0);
@@ -115,6 +122,12 @@ export function useChatSearch({
         if (caseSensitive) setCaseSensitive(false);
         if (currentOrdinal !== 0) setCurrentOrdinal(0);
         lastFocus.current = { sessionId, messageIndex: null, messageId: null };
+        if (sessionChanged) {
+          deferredSessionRef.current = sessionId;
+          setDeferredMessages(messagesRef.current);
+          if (debounceRef.current != null) window.clearTimeout(debounceRef.current);
+          debounceRef.current = null;
+        }
       }
       return;
     }

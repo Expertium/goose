@@ -3,7 +3,6 @@ import { useRef } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import type { Message } from '../types/message';
 import { useChatSearch } from './useChatSearch';
-
 const { applySpy } = vi.hoisted(() => ({ applySpy: vi.fn() }));
 vi.mock('../utils/chatSearchHighlights', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../utils/chatSearchHighlights')>();
@@ -15,11 +14,9 @@ vi.mock('../utils/chatSearchHighlights', async (importOriginal) => {
     },
   };
 });
-
 const results = () => screen.getByTestId('results').textContent;
 const focus = () => screen.getByTestId('focus').textContent;
 const state = () => `${results()}|${focus()}`;
-
 let latestProps: ReturnType<typeof useChatSearch>['searchViewProps'];
 const message = (id: string, role: 'user' | 'assistant', text: string, created: number) =>
   ({
@@ -34,7 +31,6 @@ const messages = [
   message('m1', 'assistant', 'nothing', 2),
   message('m2', 'assistant', 'Alpha', 3),
 ];
-
 function Harness({
   items = messages,
   sessionId = 'session-1',
@@ -78,7 +74,6 @@ function Harness({
     </div>
   );
 }
-
 describe('useChatSearch', () => {
   it('indexes messages, navigates matches and focuses the match message', () => {
     render(<Harness />);
