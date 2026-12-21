@@ -1,8 +1,12 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { useRef } from 'react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Message } from '../types/message';
 import { useChatSearch } from './useChatSearch';
+
+const results = () => screen.getByTestId('results').textContent;
+const focus = () => screen.getByTestId('focus').textContent;
+const state = () => `${results()}|${focus()}`;
 
 const message = (id: string, role: 'user' | 'assistant', text: string, created: number) =>
   ({
@@ -66,59 +70,67 @@ describe('useChatSearch', () => {
   it('indexes messages, navigates matches and focuses the match message', () => {
     render(<Harness />);
     expect(screen.getByTestId('highlight').textContent).toBe('false');
-    expect(screen.getByTestId('results').textContent).toBe('none');
+    expect(results()).toBe('none');
 
     fireEvent.click(screen.getByText('search'));
-    expect(screen.getByTestId('results').textContent).toBe('1/3');
-    expect(screen.getByTestId('focus').textContent).toBe('0');
+    expect(state()).toBe('1/3|0');
 
     fireEvent.click(screen.getByText('next'));
-    expect(screen.getByTestId('results').textContent).toBe('2/3');
-    expect(screen.getByTestId('focus').textContent).toBe('0');
+    expect(state()).toBe('2/3|0');
 
     fireEvent.click(screen.getByText('next'));
-    expect(screen.getByTestId('results').textContent).toBe('3/3');
-    expect(screen.getByTestId('focus').textContent).toBe('2');
+    expect(state()).toBe('3/3|2');
 
     fireEvent.click(screen.getByText('next'));
-    expect(screen.getByTestId('results').textContent).toBe('1/3');
-    expect(screen.getByTestId('focus').textContent).toBe('0');
+    expect(state()).toBe('1/3|0');
 
     fireEvent.click(screen.getByText('prev'));
-    expect(screen.getByTestId('results').textContent).toBe('3/3');
-    expect(screen.getByTestId('focus').textContent).toBe('2');
+    expect(state()).toBe('3/3|2');
   });
 
   it('honors case sensitivity, retains focus and remaps it after a prepend', () => {
     const { rerender } = render(<Harness />);
     fireEvent.click(screen.getByText('sensitive'));
-    expect(screen.getByTestId('results').textContent).toBe('1/1');
-    expect(screen.getByTestId('focus').textContent).toBe('2');
+    expect(state()).toBe('1/1|2');
 
     fireEvent.click(screen.getByText('clear'));
-    expect(screen.getByTestId('results').textContent).toBe('none');
-    expect(screen.getByTestId('focus').textContent).toBe('2');
+    expect(state()).toBe('none|2');
 
     rerender(<Harness items={[message('pre', 'user', '', 0), ...messages]} />);
-    expect(screen.getByTestId('focus').textContent).toBe('3');
+    expect(focus()).toBe('3');
   });
 
   it('resets search state when the conversation empties or the session changes', () => {
     const { rerender } = render(<Harness />);
     fireEvent.click(screen.getByText('sensitive'));
-    expect(screen.getByTestId('results').textContent).toBe('1/1');
+    expect(results()).toBe('1/1');
     rerender(<Harness items={[]} />);
-    expect(screen.getByTestId('results').textContent).toBe('none');
+    expect(results()).toBe('none');
     rerender(<Harness />);
     fireEvent.click(screen.getByText('search'));
     rerender(<Harness sessionId="session-2" />);
-    expect(screen.getByTestId('results').textContent).toBe('none');
+    expect(results()).toBe('none');
   });
 
   it('keeps search state while the session is inactive', () => {
     const { rerender } = render(<Harness />);
     fireEvent.click(screen.getByText('search'));
     rerender(<Harness isActiveSession={false} />);
-    expect(screen.getByTestId('results').textContent).toBe('1/3');
+    expect(results()).toBe('1/3');
+  });
+
+  it('debounces message updates while search is active', () => {
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(<Harness />);
+      fireEvent.click(screen.getByText('search'));
+      expect(results()).toBe('1/3');
+      rerender(<Harness items={[...messages, message('m3', 'assistant', 'alpha', 4)]} />);
+      expect(results()).toBe('1/3');
+      act(() => vi.advanceTimersByTime(150));
+      expect(results()).toBe('1/4');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

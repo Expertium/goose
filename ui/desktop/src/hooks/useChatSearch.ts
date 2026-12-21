@@ -27,6 +27,8 @@ interface UseChatSearchOptions {
   isActiveSession: boolean;
 }
 
+type Focus = { sessionId: string; messageIndex: number | null; messageId: string | null };
+
 export interface ChatSearchViewProps {
   onSearch: (term: string, caseSensitive: boolean) => void;
   onNavigate: (direction: 'next' | 'prev') => void;
@@ -46,20 +48,38 @@ export function useChatSearch({
   const [term, setTerm] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [currentOrdinal, setCurrentOrdinal] = useState(0);
+  const [deferredMessages, setDeferredMessages] = useState(messages);
   const scrolledKeyRef = useRef('');
   const previousSessionRef = useRef(sessionId);
+  const searchingRef = useRef(false);
+  const appliedRef = useRef<[HTMLElement, object, string] | null>(null);
   const owner = useMemo(() => Symbol('chat-search'), []);
 
   const active = term.length > 0;
-  const lastFocus = useRef<{
-    sessionId: string;
-    messageIndex: number | null;
-    messageId: string | null;
-  }>({ sessionId, messageIndex: null, messageId: null });
+  const indexMessages = active && searchingRef.current ? deferredMessages : messages;
+  const lastFocus = useRef<Focus>({ sessionId, messageIndex: null, messageId: null });
   if (lastFocus.current.sessionId !== sessionId) {
     lastFocus.current = { sessionId, messageIndex: null, messageId: null };
   }
-  const index = useMemo(() => (active ? buildChatSearchIndex(messages) : null), [active, messages]);
+  // Debounce index rebuilds while a response streams in, so search work does not run per chunk.
+  useLayoutEffect(() => {
+    if (!active) {
+      searchingRef.current = false;
+      return;
+    }
+    if (!searchingRef.current) {
+      searchingRef.current = true;
+      if (deferredMessages !== messages) setDeferredMessages(messages);
+      return;
+    }
+    if (deferredMessages === messages) return;
+    const timer = window.setTimeout(() => setDeferredMessages(messages), 120);
+    return () => window.clearTimeout(timer);
+  }, [active, deferredMessages, messages]);
+  const index = useMemo(
+    () => (active ? buildChatSearchIndex(indexMessages) : null),
+    [active, indexMessages]
+  );
   const results = useMemo(
     () => (index ? searchChatIndex(index, term, caseSensitive) : null),
     [index, term, caseSensitive]
@@ -82,9 +102,7 @@ export function useChatSearch({
 
   const handleNavigate = useCallback(
     (direction: 'next' | 'prev') => {
-      if (total <= 0) {
-        return;
-      }
+      if (total <= 0) return;
       setCurrentOrdinal((previous) => {
         const clamped = Math.min(previous, total - 1);
         return direction === 'next' ? (clamped + 1) % total : (clamped - 1 + total) % total;
@@ -102,10 +120,14 @@ export function useChatSearch({
     const container = containerRef.current;
     const sessionChanged = previousSessionRef.current !== sessionId;
     if (sessionChanged) previousSessionRef.current = sessionId;
-    // Inactive sessions keep their query so the hidden search bar stays in sync, but release highlights.
-    if (!container || !isActiveSession || sessionChanged) {
+    const reset = () => {
       clearChatSearchHighlights(owner);
       scrolledKeyRef.current = '';
+      appliedRef.current = null;
+    };
+    // Inactive sessions keep their query so the hidden search bar stays in sync, but release highlights.
+    if (!container || !isActiveSession || sessionChanged) {
+      reset();
       if (!container || sessionChanged) {
         if (term) setTerm('');
         if (caseSensitive) setCaseSensitive(false);
@@ -115,10 +137,12 @@ export function useChatSearch({
       return;
     }
     if (!active || !results || currentMessageIndex == null || currentLocalIndex == null) {
-      clearChatSearchHighlights(owner);
-      scrolledKeyRef.current = '';
+      reset();
       return;
     }
+    const applied = appliedRef.current;
+    if (applied?.[0] === container && applied[1] === results && applied[2] === scrollKey) return;
+    appliedRef.current = [container, results, scrollKey];
 
     const range = applyChatSearchHighlights(container, {
       owner,
@@ -148,11 +172,7 @@ export function useChatSearch({
     currentOrdinal,
   ]);
 
-  useEffect(() => {
-    return () => {
-      clearChatSearchHighlights(owner);
-    };
-  }, [owner]);
+  useEffect(() => () => clearChatSearchHighlights(owner), [owner]);
 
   const searchResults = useMemo(() => {
     if (!active || !results) return undefined;
@@ -171,32 +191,23 @@ export function useChatSearch({
   );
 
   if (currentMessageIndex != null) {
-    lastFocus.current = {
-      sessionId,
-      messageIndex: currentMessageIndex,
-      messageId: messages[currentMessageIndex]?.id ?? null,
-    };
+    const messageId = messages[currentMessageIndex]?.id ?? null;
+    lastFocus.current = { sessionId, messageIndex: currentMessageIndex, messageId };
   }
   // Keep the last match window rendered after closing search, tracking its message by id.
   let retainedFocusIndex = currentMessageIndex;
-  if (retainedFocusIndex == null && lastFocus.current.messageId) {
-    const { messageId } = lastFocus.current;
-    const candidate = lastFocus.current.messageIndex;
+  const { messageIndex: candidate, messageId } = lastFocus.current;
+  if (retainedFocusIndex == null && messageId) {
     if (candidate != null && messages[candidate]?.id === messageId) {
       retainedFocusIndex = candidate;
     } else {
       const remapped = messages.findIndex((message) => message.id === messageId);
-      retainedFocusIndex = remapped === -1 ? null : remapped;
-      lastFocus.current =
-        remapped === -1
-          ? { sessionId, messageIndex: null, messageId: null }
-          : { sessionId, messageIndex: remapped, messageId };
+      if (remapped === -1) lastFocus.current = { sessionId, messageIndex: null, messageId: null };
+      else {
+        retainedFocusIndex = remapped;
+        lastFocus.current = { sessionId, messageIndex: remapped, messageId };
+      }
     }
   }
-  const focusMessageIndex = retainedFocusIndex;
-
-  return {
-    searchViewProps,
-    focusMessageIndex,
-  };
+  return { searchViewProps, focusMessageIndex: retainedFocusIndex };
 }

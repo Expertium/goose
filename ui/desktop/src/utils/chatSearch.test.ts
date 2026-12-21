@@ -46,8 +46,17 @@ describe('chat search index', () => {
       ),
     ]);
     const normalized = buildChatSearchIndex([doc]).texts[0];
-    expect(normalized).toBe('alpha betagammadeltazetaetathetaiotakappa mu and **keep**');
+    expect(normalized).toBe(
+      'alpha beta\ngamma\n\ndelta\n\n\nzeta\n\netathetaiotakappa\n mu and **keep**'
+    );
     expect(normalized).not.toContain('lambda');
+
+    const extra = message('extra', [
+      text(
+        '\\*not italic\\* &amp; [ref][id]\n\n[id]: https://hidden.example\n\n```\nline1\nline2\n```'
+      ),
+    ]);
+    expect(getChatSearchText(extra)).toBe('*not italic* & ref\nline1\nline2');
   });
 
   it('includes rendered system notification text only', () => {

@@ -27,6 +27,16 @@ describe('chatSearchHighlights', () => {
     vi.unstubAllGlobals();
   });
 
+  const textsFor = (registry: Map<string, FakeHighlight>, name: string) =>
+    registry.get(name)?.ranges.map((range) => range.toString());
+
+  const options = (
+    owner: symbol,
+    currentMessageIndex: number,
+    currentLocalIndex: number,
+    caseSensitive = false
+  ) => ({ owner, term: 'alpha', caseSensitive, currentMessageIndex, currentLocalIndex });
+
   it('highlights cross-node matches, separates the current match and respects ownership', () => {
     const registry = installHighlightApi();
     const owner = Symbol('chat-search');
@@ -36,34 +46,17 @@ describe('chatSearchHighlights', () => {
       <div data-message-index="1"><div data-chat-search-text="">Alpha</div></div>
     `;
 
-    applyChatSearchHighlights(container, {
-      owner,
-      term: 'alpha',
-      caseSensitive: false,
-      currentMessageIndex: 1,
-      currentLocalIndex: 0,
-    });
+    applyChatSearchHighlights(container, options(owner, 1, 0));
 
-    expect(registry.get('chat-search-match')?.ranges.map((range) => range.toString())).toEqual([
-      'alpha',
-      'alpha',
-    ]);
-    expect(registry.get('chat-search-current')?.ranges.map((range) => range.toString())).toEqual([
-      'Alpha',
-    ]);
+    expect(textsFor(registry, 'chat-search-match')).toEqual(['alpha', 'alpha']);
+    expect(textsFor(registry, 'chat-search-current')).toEqual(['Alpha']);
 
     clearChatSearchHighlights(Symbol('other-session'));
     expect(registry.size).toBe(2);
     clearChatSearchHighlights(owner);
     expect(registry.size).toBe(0);
 
-    applyChatSearchHighlights(container, {
-      owner: Symbol('next-search'),
-      term: 'alpha',
-      caseSensitive: true,
-      currentMessageIndex: 0,
-      currentLocalIndex: 1,
-    });
+    applyChatSearchHighlights(container, options(Symbol('next-search'), 0, 1, true));
     expect(registry.get('chat-search-match')?.ranges[0].startOffset).toBe(0);
     expect(registry.get('chat-search-current')?.ranges[0].startOffset).toBe(1);
     expect(registry.get('chat-search-current')?.ranges[0].startContainer.textContent).toBe(

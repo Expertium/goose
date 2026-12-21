@@ -12,10 +12,7 @@ interface HighlightRegistryLike {
 
 type HighlightConstructor = new (...ranges: ChatSearchRange[]) => unknown;
 
-function getHighlightApi(): {
-  registry: HighlightRegistryLike;
-  Highlight: HighlightConstructor;
-} | null {
+function getHighlightApi() {
   const css = (globalThis as { CSS?: { highlights?: HighlightRegistryLike } }).CSS;
   const Highlight = (globalThis as { Highlight?: HighlightConstructor }).Highlight;
   return css?.highlights && Highlight ? { registry: css.highlights, Highlight } : null;
@@ -112,28 +109,21 @@ export function applyChatSearchHighlights(
   clearChatSearchHighlights();
   const api = getHighlightApi();
   if (!api || !options.term) return null;
-  const {
-    owner,
-    term,
-    caseSensitive,
-    currentMessageIndex,
-    currentLocalIndex,
-    hasMatchesForMessage,
-  } = options;
-  highlightOwner = owner;
-  const regex = new RegExp(escapeRegExp(term), caseSensitive ? 'g' : 'gi');
+  highlightOwner = options.owner;
+  const regex = new RegExp(escapeRegExp(options.term), options.caseSensitive ? 'g' : 'gi');
   const matchRanges: ChatSearchRange[] = [];
   let currentRange: ChatSearchRange | null = null;
   let fallbackCurrentRange: ChatSearchRange | null = null;
 
   for (const messageElement of container.querySelectorAll<HTMLElement>('[data-message-index]')) {
     const messageIndex = Number(messageElement.dataset.messageIndex);
-    if (!Number.isInteger(messageIndex) || hasMatchesForMessage?.(messageIndex) === false) continue;
-    const isCurrentMessage = messageIndex === currentMessageIndex;
+    const hasMatches = options.hasMatchesForMessage?.(messageIndex) === false;
+    if (!Number.isInteger(messageIndex) || hasMatches) continue;
+    const isCurrentMessage = messageIndex === options.currentMessageIndex;
     let occurrence = 0;
     for (const scope of getSearchScopes(messageElement)) {
       for (const range of findScopeRanges(collectTextPieces(scope), regex)) {
-        if (isCurrentMessage && occurrence === currentLocalIndex) {
+        if (isCurrentMessage && occurrence === options.currentLocalIndex) {
           currentRange = range;
         } else {
           if (isCurrentMessage && !fallbackCurrentRange) fallbackCurrentRange = range;

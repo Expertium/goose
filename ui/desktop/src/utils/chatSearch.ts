@@ -1,4 +1,11 @@
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
+import remarkGfm from 'remark-gfm';
+import remarkBreaks from 'remark-breaks';
+import remarkMath from 'remark-math';
+import remarkRehype from 'remark-rehype';
 import { getTextAndImageContent, type Message } from '../types/message';
+import { wrapHTMLInCodeBlock } from './htmlSecurity';
 
 export interface ChatSearchIndex {
   texts: readonly string[];
@@ -18,42 +25,45 @@ export interface ChatSearchMatch {
   localIndex: number;
 }
 
-const PROTECTED_PART = /\uE000(\d+)\uE001/g;
+const markdownProcessor = unified()
+  .use(remarkParse)
+  .use(remarkGfm)
+  .use(remarkBreaks)
+  .use(remarkMath, { singleDollarTextMath: false })
+  .use(remarkRehype, { allowDangerousHtml: true });
+
+interface HastNode {
+  type?: string;
+  tagName?: string;
+  value?: string;
+  properties?: { className?: unknown } | null;
+  children?: HastNode[];
+}
+
+const TABLE_ELEMENTS = new Set(['table', 'tbody', 'thead', 'tfoot', 'tr']);
+const markdownTextCache = new Map<string, string>();
+
+// Mirrors MarkdownContent DOM text: no math, code drops a trailing newline, tables drop layout space.
+function hastText(node: HastNode): string {
+  if (node.type === 'text' || node.type === 'raw') return node.value ?? '';
+  const classes = node.properties?.className;
+  if (Array.isArray(classes) && classes.includes('language-math')) return '';
+  let children = (node.children ?? []).map(hastText);
+  if (node.tagName && TABLE_ELEMENTS.has(node.tagName)) {
+    children = children.filter((child) => child.trim() !== '');
+  }
+  const text = children.join('');
+  return node.tagName === 'pre' ? text.replace(/\n$/, '') : text;
+}
 
 function markdownToSearchText(markdown: string): string {
-  const parts: string[] = [];
-  const protect = (value: string) => `\uE000${parts.push(value) - 1}\uE001`;
-  let text = markdown
-    .replace(/```[^\n]*\n([\s\S]*?)```/g, (_, code: string) => protect(code.replace(/\n$/, '')))
-    .replace(/`([^`\n]+)`/g, (_, code: string) => protect(code))
-    .replace(/\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)/g, '')
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/^\s*\[[^\]]+\]:\s*\S+\s*$/gm, '')
-    .replace(/<((?:https?|mailto):[^>]+)>/g, '$1')
-    .replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/gm, '')
-    .replace(/^\s*>+\s?/gm, '')
-    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
-    .replace(/\s+#+\s*$/gm, '')
-    .replace(/^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?/gm, '')
-    .replace(/(\*\*\*|___)(.+?)\1/g, '$2')
-    .replace(/(\*\*|__)(.+?)\1/g, '$2')
-    .replace(/~~(.+?)~~/g, '$1')
-    .replace(/(^|[^\w*])\*([^*\n]+)\*/g, '$1$2')
-    .replace(/(^|[^\w_])_([^_\n]+)_/g, '$1$2');
-  text = text
-    .split('\n')
-    .map((line) => {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('|') || !trimmed.endsWith('|')) return line;
-      return trimmed
-        .slice(1, -1)
-        .split('|')
-        .map((cell) => cell.trim())
-        .join('');
-    })
-    .join('');
-  return text.replace(PROTECTED_PART, (_, index: string) => parts[Number(index)]);
+  const cached = markdownTextCache.get(markdown);
+  if (cached !== undefined) return cached;
+  const tree = markdownProcessor.runSync(markdownProcessor.parse(wrapHTMLInCodeBlock(markdown)));
+  const text = hastText(tree as HastNode);
+  if (markdownTextCache.size >= 2000) markdownTextCache.clear();
+  markdownTextCache.set(markdown, text);
+  return text;
 }
 
 export function getChatSearchText(message: Message): string {
@@ -79,12 +89,10 @@ export function buildChatSearchIndex(messages: readonly Message[]): ChatSearchIn
 
 function countOccurrences(text: string, term: string): number {
   let count = 0;
-  for (
-    let position = text.indexOf(term);
-    position !== -1;
-    position = text.indexOf(term, position + term.length)
-  ) {
+  let position = text.indexOf(term);
+  while (position !== -1) {
     count += 1;
+    position = text.indexOf(term, position + term.length);
   }
   return count;
 }
