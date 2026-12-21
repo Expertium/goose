@@ -178,18 +178,27 @@ export function useChatSearch({
     [active, results, total, effectiveOrdinal, handleSearch, handleNavigate]
   );
 
+  if (active && currentMessageIndex == null) {
+    lastFocus.current = { sessionId, messageIndex: null, messageId: null };
+    return { searchViewProps, focusMessageIndex: null, refreshHighlights };
+  }
   if (currentMessageIndex != null) {
     const messageId = indexMessages[currentMessageIndex]?.id ?? null;
-    lastFocus.current = { sessionId, messageIndex: currentMessageIndex, messageId };
+    if (lastFocus.current.messageId !== messageId) {
+      lastFocus.current = { sessionId, messageIndex: currentMessageIndex, messageId };
+    }
   }
   // Keep the last match window rendered after closing search, tracking its message by id.
-  let retainedFocusIndex = currentMessageIndex;
+  let retainedFocusIndex = lastFocus.current.messageIndex;
   const trackedId = lastFocus.current.messageId;
   if (trackedId && messages[retainedFocusIndex ?? -1]?.id !== trackedId) {
     const remapped = messages.findIndex((message) => message.id === trackedId);
     retainedFocusIndex = remapped === -1 ? null : remapped;
-    const nextId = retainedFocusIndex == null ? null : trackedId;
-    lastFocus.current = { sessionId, messageIndex: retainedFocusIndex, messageId: nextId };
+    lastFocus.current = {
+      sessionId,
+      messageIndex: retainedFocusIndex,
+      messageId: retainedFocusIndex == null ? null : trackedId,
+    };
   }
   return { searchViewProps, focusMessageIndex: retainedFocusIndex, refreshHighlights };
 }

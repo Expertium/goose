@@ -27,11 +27,9 @@ describe('chat search index', () => {
       } as MessageContent,
     ]);
     const assistant = message('assistant', [text('Needle in prose')]);
-
     expect(getChatSearchText(hidden)).toBe('');
     expect(getChatSearchText(toolResponse)).toBe('');
     expect(getChatSearchText(assistant)).toBe('Needle in prose');
-
     const index = buildChatSearchIndex([hidden, toolResponse, assistant]);
     expect(searchChatIndex(index, 'secret', false).total).toBe(0);
     const matches = searchChatIndex(index, 'needle', false);
@@ -50,7 +48,6 @@ describe('chat search index', () => {
       'alpha beta\ngamma\n\ndelta\n\n\nzeta\n\netathetaiotakappa\n mu and **keep**'
     );
     expect(normalized).not.toContain('lambda');
-
     const extra = message('extra', [
       text(
         '\\*not italic\\* &amp; [ref][id]\n\n[id]: https://hidden.example\n\n```\nline1\nline2\n```'
@@ -67,12 +64,10 @@ describe('chat search index', () => {
   it('matches rendered text for fallback and agent messages', () => {
     const link = message('link', [text('See [the guide](https://hidden.example) and `code`')]);
     expect(getChatSearchText(link)).toBe('See the guide and code');
-
     const fallback = message('fallback', [text('old partial text')]);
     fallback.metadata.outputTokenLimitReached = true;
     fallback.metadata.fallbackContent = true;
     expect(getChatSearchText(fallback)).toBe('');
-
     const agent = message('agent', [text('raw message')]);
     agent.metadata.agentMessage = { fromSessionId: 's', fromTitle: 'Agent', body: 'received body' };
     expect(getChatSearchText(agent)).toBe('received body');

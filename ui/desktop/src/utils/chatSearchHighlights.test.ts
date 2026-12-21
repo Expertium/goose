@@ -27,7 +27,6 @@ describe('chatSearchHighlights', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
-
   const textsFor = (registry: Map<string, FakeHighlight>, name: string) =>
     registry.get(name)?.ranges.map((range) => range.toString());
 
@@ -37,7 +36,6 @@ describe('chatSearchHighlights', () => {
     currentLocalIndex: number,
     caseSensitive = false
   ) => ({ owner, term: 'alpha', caseSensitive, currentMessageIndex, currentLocalIndex });
-
   it('highlights cross-node matches, separates the current match and respects ownership', () => {
     const registry = installHighlightApi();
     const owner = Symbol('chat-search');

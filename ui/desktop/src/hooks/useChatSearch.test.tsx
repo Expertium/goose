@@ -83,19 +83,14 @@ describe('useChatSearch', () => {
   it('indexes messages, navigates matches and focuses the match message', () => {
     render(<Harness />);
     expect(results()).toBe('none');
-
     fireEvent.click(screen.getByText('search'));
     expect(state()).toBe('1/3|0');
-
     fireEvent.click(screen.getByText('next'));
     expect(state()).toBe('2/3|0');
-
     fireEvent.click(screen.getByText('next'));
     expect(state()).toBe('3/3|2');
-
     fireEvent.click(screen.getByText('next'));
     expect(state()).toBe('1/3|0');
-
     fireEvent.click(screen.getByText('prev'));
     expect(state()).toBe('3/3|2');
   });
@@ -103,10 +98,8 @@ describe('useChatSearch', () => {
     const { rerender } = render(<Harness />);
     fireEvent.click(screen.getByText('sensitive'));
     expect(state()).toBe('1/1|2');
-
     fireEvent.click(screen.getByText('clear'));
     expect(state()).toBe('none|2');
-
     rerender(<Harness items={[message('pre', 'user', '', 0), ...messages]} />);
     expect(focus()).toBe('3');
   });
@@ -116,6 +109,7 @@ describe('useChatSearch', () => {
     expect(results()).toBe('1/1');
     rerender(<Harness items={[]} />);
     expect(results()).toBe('none');
+    expect(focus()).toBe('none');
     rerender(<Harness />);
     fireEvent.click(screen.getByText('search'));
     rerender(<Harness sessionId="session-2" />);
