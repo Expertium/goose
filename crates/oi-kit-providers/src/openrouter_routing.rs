@@ -541,7 +541,13 @@ impl OpenRouterRouting {
                 ordered_tags.push(endpoint.tag.clone());
             }
         }
-        ordered_tags.truncate(self.config.max_order_endpoints);
+        let has_extra_quantization = use_quantization_filter
+            && pool
+                .iter()
+                .any(|endpoint| !has_allowed_quantization(endpoint, &self.config.quantizations));
+        if !has_extra_quantization {
+            ordered_tags.truncate(self.config.max_order_endpoints);
+        }
 
         route.last_decision = Some(
             json!({
@@ -578,12 +584,7 @@ impl OpenRouterRouting {
                 .map(String::as_str)
                 .collect();
             if !extra_quantizations.is_empty() {
-                let has_allowed_endpoint = pool
-                    .iter()
-                    .any(|endpoint| has_allowed_quantization(endpoint, &self.config.quantizations));
-                if !has_allowed_endpoint {
-                    block.insert("allow_fallbacks".to_string(), json!(false));
-                }
+                block.insert("allow_fallbacks".to_string(), json!(false));
                 let ignored: Vec<String> = endpoints
                     .iter()
                     .filter(|endpoint| {
@@ -1053,7 +1054,7 @@ mod tests {
         let quantizations = block["quantizations"].as_array().unwrap();
         assert!(quantizations.contains(&json!("unknown")));
         assert_eq!(block["ignore"], json!(["relace/prime", "fireworks/spot"]));
-        assert_eq!(block["allow_fallbacks"], json!(true));
+        assert_eq!(block["allow_fallbacks"], json!(false));
     }
 
     #[test]
