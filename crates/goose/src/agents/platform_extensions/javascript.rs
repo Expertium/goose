@@ -1,16 +1,18 @@
 use boa_engine::{
     ast::{
-        declaration::{Binding, Declaration, Variable},
-        expression::{
-            operator::assign::{AssignOp, AssignTarget},
-            Expression,
-        },
+        declaration::{Binding, Declaration, VarDeclaration, Variable},
+        expression::operator::assign::{AssignOp, AssignTarget},
         function::{FormalParameterList, FunctionBody},
         operations::{bound_names, lexically_scoped_declarations, var_scoped_declarations},
         scope::Scope,
-        statement::Catch,
+        statement::{
+            iteration::{
+                ForInLoop, ForLoop, ForLoopInitializer, ForOfLoop, IterableLoopInitializer,
+            },
+            Catch,
+        },
         visitor::{VisitWith, Visitor},
-        Span, Spanned, Statement, StatementListItem,
+        Position, Span, Spanned, StatementListItem,
     },
     builtins::promise::PromiseState,
     interner::{Interner, Sym},
@@ -232,27 +234,35 @@ fn console(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
 const RUN_WRAPPER: &str = "\nfunction run() {\n\"use strict\";\n\
 return globalThis.__gooseInvokeRun(__gooseRunEntryImpl, this, arguments);\n}\n";
 
-fn function_like(expression: &Expression) -> bool {
-    let mut inner = expression;
-    while let Expression::Parenthesized(parenthesized) = inner {
-        inner = parenthesized.expression();
-    }
-    matches!(
-        inner,
-        Expression::FunctionExpression(_)
-            | Expression::AsyncFunctionExpression(_)
-            | Expression::ArrowFunction(_)
-            | Expression::AsyncArrowFunction(_)
-    )
-}
-
-fn run_variable_init(variable: &Variable, run_sym: Sym) -> Option<Span> {
-    if !matches!(variable.binding(), Binding::Identifier(identifier) if identifier.sym() == run_sym)
-    {
+fn run_variable_init(variable: &Variable, run_sym: Sym) -> Option<(Span, Span)> {
+    let Binding::Identifier(identifier) = variable.binding() else {
+        return None;
+    };
+    if identifier.sym() != run_sym {
         return None;
     }
-    let expression = variable.init()?;
-    function_like(expression).then(|| expression.span())
+    variable.init().map(|init| (identifier.span(), init.span()))
+}
+
+fn iterable_loop_binds_run(init: &IterableLoopInitializer, run_sym: Sym) -> bool {
+    match init {
+        IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) => {
+            bound_names(binding).contains(&run_sym)
+        }
+        _ => false,
+    }
+}
+
+fn for_loop_binds_run(init: &ForLoopInitializer, run_sym: Sym) -> bool {
+    match init {
+        ForLoopInitializer::Lexical(lexical) => lexical
+            .declaration()
+            .variable_list()
+            .as_ref()
+            .iter()
+            .any(|variable| bound_names(variable.binding()).contains(&run_sym)),
+        _ => false,
+    }
 }
 
 fn declares_run(list: &boa_engine::ast::StatementList, run_sym: Sym, include_var: bool) -> bool {
@@ -268,7 +278,8 @@ fn declares_run(list: &boa_engine::ast::StatementList, run_sym: Sym, include_var
 
 struct RunAssignmentFinder {
     run_sym: Sym,
-    spans: Vec<Span>,
+    spans: Vec<(Span, Span)>,
+    var_initializers: Vec<(Span, Span)>,
     shadowed: Vec<bool>,
     pending_params: Vec<bool>,
 }
@@ -325,14 +336,58 @@ impl<'ast> Visitor<'ast> for RunAssignmentFinder {
         flow
     }
 
+    fn visit_var_declaration(&mut self, declaration: &'ast VarDeclaration) -> ControlFlow<()> {
+        if !self.is_shadowed() {
+            for variable in declaration.0.as_ref() {
+                if let (Binding::Identifier(identifier), Some(init)) =
+                    (variable.binding(), variable.init())
+                {
+                    if identifier.sym() == self.run_sym {
+                        self.var_initializers.push((identifier.span(), init.span()));
+                    }
+                }
+            }
+        }
+        declaration.visit_with(self)
+    }
+
+    fn visit_for_loop(&mut self, loop_: &'ast ForLoop) -> ControlFlow<()> {
+        let shadow = self.is_shadowed()
+            || loop_
+                .init()
+                .is_some_and(|init| for_loop_binds_run(init, self.run_sym));
+        self.shadowed.push(shadow);
+        let flow = loop_.visit_with(self);
+        self.shadowed.pop();
+        flow
+    }
+
+    fn visit_for_in_loop(&mut self, loop_: &'ast ForInLoop) -> ControlFlow<()> {
+        let shadow =
+            self.is_shadowed() || iterable_loop_binds_run(loop_.initializer(), self.run_sym);
+        self.shadowed.push(shadow);
+        let flow = loop_.visit_with(self);
+        self.shadowed.pop();
+        flow
+    }
+
+    fn visit_for_of_loop(&mut self, loop_: &'ast ForOfLoop) -> ControlFlow<()> {
+        let shadow =
+            self.is_shadowed() || iterable_loop_binds_run(loop_.initializer(), self.run_sym);
+        self.shadowed.push(shadow);
+        let flow = loop_.visit_with(self);
+        self.shadowed.pop();
+        flow
+    }
+
     fn visit_assign(
         &mut self,
         assign: &'ast boa_engine::ast::expression::operator::assign::Assign,
     ) -> ControlFlow<()> {
         if assign.op() == AssignOp::Assign && !self.is_shadowed() {
             if let AssignTarget::Identifier(identifier) = assign.lhs() {
-                if identifier.sym() == self.run_sym && function_like(assign.rhs()) {
-                    self.spans.push(assign.rhs().span());
+                if identifier.sym() == self.run_sym {
+                    self.spans.push((identifier.span(), assign.rhs().span()));
                 }
             }
         }
@@ -371,22 +426,13 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
                 ),
                 _ => {}
             },
-            StatementListItem::Statement(statement) => {
-                if let Statement::Var(variables) = statement.as_ref() {
-                    initializers.extend(
-                        variables
-                            .0
-                            .as_ref()
-                            .iter()
-                            .filter_map(|variable| run_variable_init(variable, run_sym)),
-                    );
-                }
-            }
+            StatementListItem::Statement(_) => {}
         }
     }
     let mut finder = RunAssignmentFinder {
         run_sym,
         spans: Vec::new(),
+        var_initializers: Vec::new(),
         shadowed: vec![false],
         pending_params: Vec::new(),
     };
@@ -394,6 +440,7 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
         let _ = item.visit_with(&mut finder);
     }
     initializers.extend(finder.spans);
+    initializers.extend(finder.var_initializers);
     if names.is_empty() && initializers.is_empty() {
         return Ok(code.to_string());
     }
@@ -404,7 +451,7 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
         line_starts.push(next_start);
         next_start += line.len() + 1;
     }
-    let offset = |position: boa_engine::ast::Position| -> Option<usize> {
+    let offset = |position: Position| -> Option<usize> {
         let line_index = position.line_number() as usize - 1;
         let line = *lines.get(line_index)?;
         let byte_in_line = line
@@ -412,6 +459,15 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
             .nth(position.column_number() as usize - 1)
             .map_or(line.len(), |(index, _)| index);
         Some(line_starts[line_index] + byte_in_line)
+    };
+    let span_bounds = |(anchor, end): (Span, Span)| -> Option<(usize, usize)> {
+        let anchor_end = offset(anchor.end())?;
+        let end = offset(end.end())?;
+        let between = code.get(anchor_end..end)?;
+        let equals = between.find('=')?;
+        let rest = between.get(equals + 1..)?;
+        let start = end - rest.trim_start().len();
+        Some((start, end))
     };
     let mut edits = Vec::new();
     if !names.is_empty() {
@@ -423,8 +479,7 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
         edits.push((start, end, "__gooseRunEntryImpl".to_string()));
     }
     for span in initializers {
-        let start = offset(span.start()).ok_or("Invalid initializer start")?;
-        let end = offset(span.end()).ok_or("Invalid initializer end")?;
+        let (start, end) = span_bounds(span).ok_or("Invalid initializer span")?;
         edits.push((start, start, "globalThis.__gooseWrapRun(".to_string()));
         edits.push((end, end, ")".to_string()));
     }
@@ -480,17 +535,23 @@ async fn evaluate(
 
     let instrumented = instrument_entry_calls(code)?;
     let setup = r#"globalThis.__gooseEntryCalled = false;
+globalThis.__gooseEntryActive = 0;
 globalThis.__gooseEntryPromise = undefined;
 globalThis.__gooseInvokeRun = function (impl, thisArg, args) {
-  if (globalThis.__gooseEntryCalled) return impl.apply(thisArg, args);
+  if (globalThis.__gooseEntryActive > 0) return impl.apply(thisArg, args);
+  if (globalThis.__gooseEntryCalled) return globalThis.__gooseEntryPromise;
   globalThis.__gooseEntryCalled = true;
+  globalThis.__gooseEntryActive++;
   try {
     return globalThis.__gooseEntryPromise = Promise.resolve(impl.apply(thisArg, args));
   } catch (error) {
     return globalThis.__gooseEntryPromise = Promise.reject(error);
+  } finally {
+    globalThis.__gooseEntryActive--;
   }
 };
 globalThis.__gooseWrapRun = function (impl) {
+  if (typeof impl !== "function") return impl;
   return function () {
     "use strict";
     return globalThis.__gooseInvokeRun(impl, this, arguments);
@@ -951,6 +1012,11 @@ mod tests {
             "let run;\nif (true) { run = async () => { return await tools.call('once', {}); }; run(); }",
             "let run;\nif (true) { run = async () => { return await tools.call('once', {}); }; }\nrun();",
             "const f = (run) => (run = async () => 99, run());\nf(() => {});\nasync function run() { return await tools.call('once', {}); }",
+            "async function run() { return await tools.call('once', {}); }\nPromise.resolve().then(() => Promise.resolve()).then(() => run());",
+            "async function run() { return await tools.call('once', {}); }\nrun();\nrun();",
+            "function makeRun() { return async () => tools.call('once', {}); }\nif (true) { var run = makeRun(); }\nrun();",
+            "function makeRun() { return async () => tools.call('once', {}); }\nconst run = makeRun();\nrun();",
+            "for (let run of [null]) { run = async () => 42; run(); }\nasync function run() { return await tools.call('once', {}); }",
         ] {
             let calls = Arc::new(AtomicUsize::new(0));
             let callback: ToolCallback = Arc::new({
@@ -963,7 +1029,7 @@ mod tests {
                     })
                 }
             });
-            let result = execute(
+                let result = execute(
                 code.to_string(),
                 callback,
                 Duration::from_secs(2),
@@ -971,7 +1037,7 @@ mod tests {
                 CancellationToken::new(),
             )
             .await
-            .unwrap();
+            .unwrap_or_else(|error| panic!("{code}: {error}"));
             assert_eq!(calls.load(Ordering::SeqCst), 1, "{code}");
             assert!(result.contains("Result: true"), "{code}: {result}");
         }
@@ -1003,6 +1069,9 @@ mod tests {
             "const run = async () => 1;",
             "var run = function () { return Promise.resolve(1); };",
             "let run;\nif (true) { run = async () => 1; }",
+            "const run = makeRun();",
+            "if (true) { var run = makeRun(); }",
+            "for (var run = makeRun(); ; ) {}",
         ] {
             assert!(
                 instrument_entry_calls(code).unwrap().contains("__goose"),
@@ -1015,6 +1084,8 @@ mod tests {
             "function helper() { async function run() {} }",
             "{ async function run() {} }",
             "{ let run; run = async () => 1; }",
+            "for (let run of [1]) { run = async () => 1; }",
+            "function helper() { var run = makeRun(); }",
         ] {
             assert!(
                 !instrument_entry_calls(code).unwrap().contains("__goose"),
