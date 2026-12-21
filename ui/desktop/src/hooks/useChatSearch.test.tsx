@@ -20,6 +20,7 @@ const results = () => screen.getByTestId('results').textContent;
 const focus = () => screen.getByTestId('focus').textContent;
 const state = () => `${results()}|${focus()}`;
 
+let latestProps: ReturnType<typeof useChatSearch>['searchViewProps'];
 const message = (id: string, role: 'user' | 'assistant', text: string, created: number) =>
   ({
     id,
@@ -28,7 +29,6 @@ const message = (id: string, role: 'user' | 'assistant', text: string, created: 
     content: [{ type: 'text', text }],
     metadata: { userVisible: true },
   }) as Message;
-
 const messages = [
   message('m0', 'user', 'alpha alpha', 1),
   message('m1', 'assistant', 'nothing', 2),
@@ -51,6 +51,7 @@ function Harness({
     isActiveSession,
     containerRef,
   });
+  latestProps = searchViewProps;
   return (
     <div>
       <output data-testid="results">
@@ -132,11 +133,9 @@ describe('useChatSearch', () => {
       const { rerender } = render(<Harness />);
       fireEvent.click(screen.getByText('search'));
       applySpy.mockClear();
-      const updated = [
-        message('pre', 'user', '', 0),
-        ...messages,
-        message('m3', 'assistant', 'alpha', 4),
-      ];
+      const onSearch = latestProps.onSearch;
+      const updated = [...messages, message('m3', 'assistant', 'alpha', 4)];
+      updated.unshift(message('pre', 'user', '', 0));
       rerender(<Harness items={updated} />);
       expect(state()).toBe('1/3|1');
       expect(applySpy).not.toHaveBeenCalled();
@@ -144,6 +143,7 @@ describe('useChatSearch', () => {
       rerender(<Harness items={[...updated, message('m4', 'assistant', 'alpha', 5)]} />);
       act(() => vi.advanceTimersByTime(50));
       expect(state()).toBe('1/5|1');
+      expect(latestProps.onSearch).toBe(onSearch);
       expect(applySpy).toHaveBeenCalled();
     } finally {
       vi.useRealTimers();

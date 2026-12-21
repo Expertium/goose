@@ -77,16 +77,12 @@ export function useChatSearch({
   const currentMessageIndex = currentMatch?.messageIndex ?? null;
   const currentLocalIndex = currentMatch?.localIndex ?? null;
 
-  const handleSearch = useCallback(
-    (nextTerm: string, nextCaseSensitive: boolean) => {
-      if (nextTerm && deferredMessages !== messagesRef.current)
-        setDeferredMessages(messagesRef.current);
-      setTerm(nextTerm);
-      setCaseSensitive(nextCaseSensitive);
-      setCurrentOrdinal(0);
-    },
-    [deferredMessages]
-  );
+  const handleSearch = useCallback((nextTerm: string, nextCaseSensitive: boolean) => {
+    if (nextTerm) setDeferredMessages(messagesRef.current);
+    setTerm(nextTerm);
+    setCaseSensitive(nextCaseSensitive);
+    setCurrentOrdinal(0);
+  }, []);
 
   const handleNavigate = useCallback(
     (direction: 'next' | 'prev') => {
