@@ -1,14 +1,9 @@
 use boa_engine::{
     ast::{
-        expression::{
-            access::{PropertyAccess, PropertyAccessField},
-            Call, Expression, Optional, OptionalOperation, OptionalOperationKind,
-        },
-        function::{ClassDeclaration, ClassExpression, FormalParameterList, FunctionBody},
-        operations::{lexically_scoped_declarations, var_scoped_declarations},
+        declaration::{Binding, Declaration, Variable},
+        expression::Expression,
         scope::Scope,
-        visitor::{VisitWith, Visitor},
-        Script as AstScript, Span, Spanned, StatementList,
+        Span, Spanned, Statement, StatementListItem,
     },
     builtins::promise::PromiseState,
     interner::{Interner, Sym},
@@ -27,7 +22,6 @@ use std::{
     collections::{HashSet, VecDeque},
     future::Future,
     io::{self, Write},
-    ops::ControlFlow,
     pin::Pin,
     rc::Rc,
     sync::Arc,
@@ -227,172 +221,32 @@ fn console(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
     Ok(JsValue::undefined())
 }
 
-struct RunCallFinder {
-    run_sym: Sym,
-    call_sym: Option<Sym>,
-    apply_sym: Option<Sym>,
-    spans: Vec<Span>,
-    shadowed: Vec<bool>,
-}
+const RUN_GUARD_BLOCK_START: &str =
+    "if (globalThis.__gooseEntryCalled) return globalThis.__gooseEntryPromise;\n\
+globalThis.__gooseEntryCalled = true;\n\
+return globalThis.__gooseEntryPromise = (async () => {";
+const RUN_GUARD_BLOCK_END: &str = "}).call(this);";
+const RUN_GUARD_EXPR_START: &str =
+    "{if (globalThis.__gooseEntryCalled) return globalThis.__gooseEntryPromise;\n\
+globalThis.__gooseEntryCalled = true;\n\
+return globalThis.__gooseEntryPromise = (async () => (";
+const RUN_GUARD_EXPR_END: &str = ")).call(this);}";
 
-impl RunCallFinder {
-    fn is_run_reference(&self, expression: &Expression) -> bool {
-        match expression {
-            Expression::Identifier(identifier) => identifier.sym() == self.run_sym,
-            Expression::Parenthesized(parenthesized) => {
-                self.is_run_reference(parenthesized.expression())
-            }
-            _ => false,
-        }
-    }
-
-    fn is_invoked_method(&self, expression: &Expression) -> bool {
-        let Expression::PropertyAccess(PropertyAccess::Simple(access)) = expression else {
-            return false;
-        };
-        let PropertyAccessField::Const(field) = access.field() else {
-            return false;
-        };
-        let sym = field.sym();
-        (Some(sym) == self.call_sym || Some(sym) == self.apply_sym)
-            && self.is_run_reference(access.target())
-    }
-
-    fn is_entry_call_target(&self, expression: &Expression) -> bool {
-        self.is_run_reference(expression) || self.is_invoked_method(expression)
-    }
-
-    fn is_call_or_apply(&self, operation: &OptionalOperation) -> bool {
-        let OptionalOperationKind::SimplePropertyAccess {
-            field: PropertyAccessField::Const(field),
-        } = operation.kind()
-        else {
-            return false;
-        };
-        Some(field.sym()) == self.call_sym || Some(field.sym()) == self.apply_sym
-    }
-
-    fn is_shadowed(&self) -> bool {
-        self.shadowed.last().copied().unwrap_or(false)
-    }
-
-    fn record_entry_call(&mut self, span: Span) {
-        if !self.is_shadowed() {
-            self.spans.push(span);
-        }
-    }
-
-    fn visit_function_scope(&mut self, body: &FunctionBody) -> ControlFlow<()> {
-        let shadow = self.is_shadowed() || declares_run(body.statement_list(), self.run_sym, true);
-        self.shadowed.push(shadow);
-        let flow = body.statement_list().visit_with(self);
-        self.shadowed.pop();
-        flow
-    }
-}
-
-fn immediate_function_body(expression: &Expression) -> Option<&FunctionBody> {
+fn run_function_body(expression: &Expression) -> Option<Span> {
     match expression {
-        Expression::Parenthesized(parenthesized) => {
-            immediate_function_body(parenthesized.expression())
-        }
-        Expression::FunctionExpression(function) => Some(function.body()),
-        Expression::GeneratorExpression(function) => Some(function.body()),
-        Expression::AsyncFunctionExpression(function) => Some(function.body()),
-        Expression::AsyncGeneratorExpression(function) => Some(function.body()),
-        Expression::ArrowFunction(function) => Some(function.body()),
-        Expression::AsyncArrowFunction(function) => Some(function.body()),
+        Expression::Parenthesized(parenthesized) => run_function_body(parenthesized.expression()),
+        Expression::FunctionExpression(function) => Some(function.body().span()),
+        Expression::AsyncFunctionExpression(function) => Some(function.body().span()),
+        Expression::ArrowFunction(function) => Some(function.body().span()),
+        Expression::AsyncArrowFunction(function) => Some(function.body().span()),
         _ => None,
     }
 }
 
-fn declares_run(list: &StatementList, run_sym: Sym, include_var: bool) -> bool {
-    let lexical = lexically_scoped_declarations(list)
-        .iter()
-        .any(|declaration| declaration.bound_names().contains(&run_sym));
-    lexical
-        || (include_var
-            && var_scoped_declarations(list)
-                .iter()
-                .any(|declaration| declaration.bound_names().contains(&run_sym)))
-}
-
-impl<'ast> Visitor<'ast> for RunCallFinder {
-    type BreakTy = ();
-
-    fn visit_script(&mut self, script: &'ast AstScript) -> ControlFlow<()> {
-        self.shadowed.push(false);
-        let flow = script.statements().visit_with(self);
-        self.shadowed.pop();
-        flow
-    }
-
-    fn visit_statement_list(&mut self, list: &'ast StatementList) -> ControlFlow<()> {
-        let shadow = self.is_shadowed() || declares_run(list, self.run_sym, false);
-        self.shadowed.push(shadow);
-        let flow = list.visit_with(self);
-        self.shadowed.pop();
-        flow
-    }
-
-    fn visit_call(&mut self, call: &'ast Call) -> ControlFlow<()> {
-        if self.is_entry_call_target(call.function()) {
-            let span = Span::new(call.function().span().start(), call.span().end());
-            self.record_entry_call(span);
-        }
-        if let Some(body) = immediate_function_body(call.function()) {
-            self.visit_function_scope(body)?;
-        } else {
-            call.function().visit_with(self)?;
-        }
-        for argument in call.args() {
-            argument.visit_with(self)?;
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn visit_optional(&mut self, optional: &'ast Optional) -> ControlFlow<()> {
-        let chain = optional.chain();
-        let calls_first = matches!(
-            chain.first().map(OptionalOperation::kind),
-            Some(OptionalOperationKind::Call { .. })
-        );
-        let invokes_method = chain
-            .first()
-            .is_some_and(|operation| self.is_call_or_apply(operation))
-            && chain
-                .iter()
-                .skip(1)
-                .any(|operation| matches!(operation.kind(), OptionalOperationKind::Call { .. }));
-        if self.is_run_reference(optional.target())
-            && (calls_first || invokes_method)
-            && !self.is_shadowed()
-        {
-            self.record_entry_call(optional.span());
-        }
-        if calls_first {
-            if let Some(body) = immediate_function_body(optional.target()) {
-                self.visit_function_scope(body)?;
-            }
-        }
-        optional.visit_with(self)
-    }
-
-    fn visit_function_body(&mut self, _: &'ast FunctionBody) -> ControlFlow<()> {
-        ControlFlow::Continue(())
-    }
-
-    fn visit_formal_parameter_list(&mut self, _: &'ast FormalParameterList) -> ControlFlow<()> {
-        ControlFlow::Continue(())
-    }
-
-    fn visit_class_declaration(&mut self, _: &'ast ClassDeclaration) -> ControlFlow<()> {
-        ControlFlow::Continue(())
-    }
-
-    fn visit_class_expression(&mut self, _: &'ast ClassExpression) -> ControlFlow<()> {
-        ControlFlow::Continue(())
-    }
+fn run_variable_body(variable: &Variable, run_sym: Sym) -> Option<Span> {
+    matches!(variable.binding(), Binding::Identifier(identifier) if identifier.sym() == run_sym)
+        .then(|| variable.init().and_then(run_function_body))
+        .flatten()
 }
 
 fn instrument_entry_calls(code: &str) -> Result<String, String> {
@@ -403,15 +257,41 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
     let Some(run_sym) = interner.get("run") else {
         return Ok(code.to_string());
     };
-    let mut finder = RunCallFinder {
-        run_sym,
-        call_sym: interner.get("call"),
-        apply_sym: interner.get("apply"),
-        spans: Vec::new(),
-        shadowed: Vec::new(),
-    };
-    let _ = script.visit_with(&mut finder);
-    if finder.spans.is_empty() {
+    let mut spans = Vec::new();
+    for item in script.statements().iter() {
+        match item {
+            StatementListItem::Declaration(declaration) => match declaration.as_ref() {
+                Declaration::FunctionDeclaration(function) if function.name().sym() == run_sym => {
+                    spans.push(function.body().span());
+                }
+                Declaration::AsyncFunctionDeclaration(function)
+                    if function.name().sym() == run_sym =>
+                {
+                    spans.push(function.body().span());
+                }
+                Declaration::Lexical(lexical) => spans.extend(
+                    lexical
+                        .variable_list()
+                        .as_ref()
+                        .iter()
+                        .filter_map(|variable| run_variable_body(variable, run_sym)),
+                ),
+                _ => {}
+            },
+            StatementListItem::Statement(statement) => {
+                if let Statement::Var(variables) = statement.as_ref() {
+                    spans.extend(
+                        variables
+                            .0
+                            .as_ref()
+                            .iter()
+                            .filter_map(|variable| run_variable_body(variable, run_sym)),
+                    );
+                }
+            }
+        }
+    }
+    if spans.is_empty() {
         return Ok(code.to_string());
     }
     let lines: Vec<&str> = code.split('\n').collect();
@@ -431,14 +311,16 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
         Some(line_starts[line_index] + byte_in_line)
     };
     let mut inserts = Vec::new();
-    for span in finder.spans {
-        let start = offset(span.start()).ok_or("Invalid call span start")?;
-        let end = offset(span.end()).ok_or("Invalid call span end")?;
-        inserts.push((
-            start,
-            "(globalThis.__gooseEntryCalled = true, globalThis.__gooseEntryPromise = (",
-        ));
-        inserts.push((end, "))"));
+    for span in spans {
+        let start = offset(span.start()).ok_or("Invalid function span start")?;
+        let end = offset(span.end()).ok_or("Invalid function span end")?;
+        if code.as_bytes().get(start) == Some(&b'{') {
+            inserts.push((end - 1, RUN_GUARD_BLOCK_END));
+            inserts.push((start + 1, RUN_GUARD_BLOCK_START));
+        } else {
+            inserts.push((end, RUN_GUARD_EXPR_END));
+            inserts.push((start, RUN_GUARD_EXPR_START));
+        }
     }
     inserts.sort_by_key(|left| std::cmp::Reverse(left.0));
     let mut output = code.to_string();
@@ -491,10 +373,18 @@ async fn evaluate(
         .map_err(|e| e.to_string())?;
 
     let instrumented = instrument_entry_calls(code)?;
+    Script::parse(
+        Source::from_bytes(
+            "globalThis.__gooseEntryCalled = false;\nglobalThis.__gooseEntryPromise = undefined;",
+        ),
+        None,
+        &mut context,
+    )
+    .map_err(|e| e.to_string())?
+    .evaluate(&mut context)
+    .map_err(|e| e.to_string())?;
     let source = format!(
-        "globalThis.__gooseEntryCalled = false;\n\
-         globalThis.__gooseEntryPromise = undefined;\n\
-         {instrumented}\n\
+        "{instrumented}\n\
          ;globalThis.__gooseEntryCalled ? globalThis.__gooseEntryPromise : run();"
     );
     let script = Script::parse(
@@ -904,6 +794,12 @@ mod tests {
             "run.call();",
             "run /* comment */ ();",
             "{ const run = () => 0; run(); }",
+            "function helper() { return run(); }\nhelper();",
+            "Promise.resolve().then(() => run());",
+            "class C { static { run(); } }",
+            "((run) => run())(() => 42);",
+            "try { throw () => 42; } catch (run) { run(); }",
+            "for (const run of [() => 42]) { run(); }",
         ] {
             let calls = Arc::new(AtomicUsize::new(0));
             let callback: ToolCallback = Arc::new({
@@ -931,18 +827,13 @@ mod tests {
     }
 
     #[test]
-    fn detects_entry_calls_through_js_syntax() {
+    fn instruments_top_level_run_declarations() {
         for code in [
-            "async function run() {}\nrun();",
-            "async function run() {}\n`${run()}`;",
-            "async function run() {}\nconst o = { x: run() };",
-            "async function run() {}\nif (true) { run(); }",
-            "async function run() {}\ntry { run(); } finally {}",
-            "async function run() {}\n(() => run())();",
-            "async function run() {}\n(run)();",
-            "async function run() {}\nrun?.();",
-            "async function run() {}\nrun.call();",
-            "async function run() {}\nrun /* comment */ ();",
+            "async function run() { return 1; }",
+            "function run() { return Promise.resolve(1); }",
+            "const run = async () => { return 1; };",
+            "const run = async () => 1;",
+            "var run = function () { return Promise.resolve(1); };",
         ] {
             assert!(
                 instrument_entry_calls(code)
@@ -952,11 +843,10 @@ mod tests {
             );
         }
         for code in [
-            "async function run() { return 1; }\nconst re = /run()/;",
-            "async function run() { return 1; }\nconst f = () => run();",
-            "async function run() { return 1; }\nfunction f(x = run()) {}",
-            "async function run() { return 1; }\nasync function example() { run(); }",
-            "async function run() { return 1; }\n{ const run = () => 0; run(); }",
+            "const re = /run()/;",
+            "async function example() { run(); }",
+            "function helper() { async function run() {} }",
+            "{ async function run() {} }",
         ] {
             assert!(
                 !instrument_entry_calls(code)
@@ -965,6 +855,20 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn strict_directive_is_preserved() {
+        let error = run("\"use strict\";\nundeclared = 1;\nasync function run() { return 42; }")
+            .await
+            .unwrap_err();
+        assert!(error.contains("undeclared"), "{error}");
+        assert_eq!(
+            run("\"use strict\";\nasync function run() { return 42; }")
+                .await
+                .unwrap(),
+            "Result: 42"
+        );
     }
 
     #[tokio::test]
