@@ -1,7 +1,10 @@
 use boa_engine::{
     ast::{
         declaration::{Binding, Declaration, Variable},
-        expression::Expression,
+        expression::{
+            operator::assign::{AssignOp, AssignTarget},
+            Expression,
+        },
         scope::Scope,
         Span, Spanned, Statement, StatementListItem,
     },
@@ -221,32 +224,30 @@ fn console(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
     Ok(JsValue::undefined())
 }
 
-const RUN_GUARD_BLOCK_START: &str =
-    "if (globalThis.__gooseEntryCalled) return globalThis.__gooseEntryPromise;\n\
-globalThis.__gooseEntryCalled = true;\n\
-return globalThis.__gooseEntryPromise = (async () => {";
-const RUN_GUARD_BLOCK_END: &str = "}).call(this);";
-const RUN_GUARD_EXPR_START: &str =
-    "{if (globalThis.__gooseEntryCalled) return globalThis.__gooseEntryPromise;\n\
-globalThis.__gooseEntryCalled = true;\n\
-return globalThis.__gooseEntryPromise = (async () => (";
-const RUN_GUARD_EXPR_END: &str = ")).call(this);}";
+const RUN_WRAPPER: &str = "\nfunction run() {\n\"use strict\";\n\
+return globalThis.__gooseInvokeRun(__gooseRunEntryImpl, this, arguments);\n}\n";
 
-fn run_function_body(expression: &Expression) -> Option<Span> {
-    match expression {
-        Expression::Parenthesized(parenthesized) => run_function_body(parenthesized.expression()),
-        Expression::FunctionExpression(function) => Some(function.body().span()),
-        Expression::AsyncFunctionExpression(function) => Some(function.body().span()),
-        Expression::ArrowFunction(function) => Some(function.body().span()),
-        Expression::AsyncArrowFunction(function) => Some(function.body().span()),
-        _ => None,
+fn function_like(expression: &Expression) -> bool {
+    let mut inner = expression;
+    while let Expression::Parenthesized(parenthesized) = inner {
+        inner = parenthesized.expression();
     }
+    matches!(
+        inner,
+        Expression::FunctionExpression(_)
+            | Expression::AsyncFunctionExpression(_)
+            | Expression::ArrowFunction(_)
+            | Expression::AsyncArrowFunction(_)
+    )
 }
 
-fn run_variable_body(variable: &Variable, run_sym: Sym) -> Option<Span> {
-    matches!(variable.binding(), Binding::Identifier(identifier) if identifier.sym() == run_sym)
-        .then(|| variable.init().and_then(run_function_body))
-        .flatten()
+fn run_variable_init(variable: &Variable, run_sym: Sym) -> Option<Span> {
+    if !matches!(variable.binding(), Binding::Identifier(identifier) if identifier.sym() == run_sym)
+    {
+        return None;
+    }
+    let expression = variable.init()?;
+    function_like(expression).then(|| expression.span())
 }
 
 fn instrument_entry_calls(code: &str) -> Result<String, String> {
@@ -257,41 +258,48 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
     let Some(run_sym) = interner.get("run") else {
         return Ok(code.to_string());
     };
-    let mut spans = Vec::new();
+    let mut names = Vec::new();
+    let mut initializers = Vec::new();
     for item in script.statements().iter() {
         match item {
             StatementListItem::Declaration(declaration) => match declaration.as_ref() {
                 Declaration::FunctionDeclaration(function) if function.name().sym() == run_sym => {
-                    spans.push(function.body().span());
+                    names.push(function.name().span());
                 }
                 Declaration::AsyncFunctionDeclaration(function)
                     if function.name().sym() == run_sym =>
                 {
-                    spans.push(function.body().span());
+                    names.push(function.name().span());
                 }
-                Declaration::Lexical(lexical) => spans.extend(
+                Declaration::Lexical(lexical) => initializers.extend(
                     lexical
                         .variable_list()
                         .as_ref()
                         .iter()
-                        .filter_map(|variable| run_variable_body(variable, run_sym)),
+                        .filter_map(|variable| run_variable_init(variable, run_sym)),
                 ),
                 _ => {}
             },
-            StatementListItem::Statement(statement) => {
-                if let Statement::Var(variables) = statement.as_ref() {
-                    spans.extend(
-                        variables
-                            .0
-                            .as_ref()
-                            .iter()
-                            .filter_map(|variable| run_variable_body(variable, run_sym)),
-                    );
+            StatementListItem::Statement(statement) => match statement.as_ref() {
+                Statement::Var(variables) => initializers.extend(
+                    variables
+                        .0
+                        .as_ref()
+                        .iter()
+                        .filter_map(|variable| run_variable_init(variable, run_sym)),
+                ),
+                Statement::Expression(Expression::Assign(assign))
+                    if assign.op() == AssignOp::Assign
+                        && matches!(assign.lhs(), AssignTarget::Identifier(id) if id.sym() == run_sym)
+                        && function_like(assign.rhs()) =>
+                {
+                    initializers.push(assign.rhs().span());
                 }
-            }
+                _ => {}
+            },
         }
     }
-    if spans.is_empty() {
+    if names.is_empty() && initializers.is_empty() {
         return Ok(code.to_string());
     }
     let lines: Vec<&str> = code.split('\n').collect();
@@ -310,22 +318,25 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
             .map_or(line.len(), |(index, _)| index);
         Some(line_starts[line_index] + byte_in_line)
     };
-    let mut inserts = Vec::new();
-    for span in spans {
-        let start = offset(span.start()).ok_or("Invalid function span start")?;
-        let end = offset(span.end()).ok_or("Invalid function span end")?;
-        if code.as_bytes().get(start) == Some(&b'{') {
-            inserts.push((end - 1, RUN_GUARD_BLOCK_END));
-            inserts.push((start + 1, RUN_GUARD_BLOCK_START));
-        } else {
-            inserts.push((end, RUN_GUARD_EXPR_END));
-            inserts.push((start, RUN_GUARD_EXPR_START));
-        }
+    let mut edits = Vec::new();
+    if !names.is_empty() {
+        edits.push((code.len(), code.len(), RUN_WRAPPER.to_string()));
     }
-    inserts.sort_by_key(|left| std::cmp::Reverse(left.0));
+    for span in names {
+        let start = offset(span.start()).ok_or("Invalid function name start")?;
+        let end = offset(span.end()).ok_or("Invalid function name end")?;
+        edits.push((start, end, "__gooseRunEntryImpl".to_string()));
+    }
+    for span in initializers {
+        let start = offset(span.start()).ok_or("Invalid initializer start")?;
+        let end = offset(span.end()).ok_or("Invalid initializer end")?;
+        edits.push((start, start, "globalThis.__gooseWrapRun(".to_string()));
+        edits.push((end, end, ")".to_string()));
+    }
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
     let mut output = code.to_string();
-    for (index, text) in inserts {
-        output.insert_str(index, text);
+    for (start, end, text) in edits {
+        output.replace_range(start..end, &text);
     }
     Ok(output)
 }
@@ -373,16 +384,27 @@ async fn evaluate(
         .map_err(|e| e.to_string())?;
 
     let instrumented = instrument_entry_calls(code)?;
-    Script::parse(
-        Source::from_bytes(
-            "globalThis.__gooseEntryCalled = false;\nglobalThis.__gooseEntryPromise = undefined;",
-        ),
-        None,
-        &mut context,
-    )
-    .map_err(|e| e.to_string())?
-    .evaluate(&mut context)
-    .map_err(|e| e.to_string())?;
+    let setup = r#"globalThis.__gooseEntryCalled = false;
+globalThis.__gooseEntryPromise = undefined;
+globalThis.__gooseInvokeRun = function (impl, thisArg, args) {
+  if (globalThis.__gooseEntryCalled) return globalThis.__gooseEntryPromise;
+  globalThis.__gooseEntryCalled = true;
+  try {
+    return globalThis.__gooseEntryPromise = Promise.resolve(impl.apply(thisArg, args));
+  } catch (error) {
+    return globalThis.__gooseEntryPromise = Promise.reject(error);
+  }
+};
+globalThis.__gooseWrapRun = function (impl) {
+  return function () {
+    "use strict";
+    return globalThis.__gooseInvokeRun(impl, this, arguments);
+  };
+};"#;
+    Script::parse(Source::from_bytes(setup), None, &mut context)
+        .map_err(|e| e.to_string())?
+        .evaluate(&mut context)
+        .map_err(|e| e.to_string())?;
     let source = format!(
         "{instrumented}\n\
          ;globalThis.__gooseEntryCalled ? globalThis.__gooseEntryPromise : run();"
@@ -836,9 +858,7 @@ mod tests {
             "var run = function () { return Promise.resolve(1); };",
         ] {
             assert!(
-                instrument_entry_calls(code)
-                    .unwrap()
-                    .contains("__gooseEntryCalled"),
+                instrument_entry_calls(code).unwrap().contains("__goose"),
                 "{code}"
             );
         }
@@ -849,9 +869,7 @@ mod tests {
             "{ async function run() {} }",
         ] {
             assert!(
-                !instrument_entry_calls(code)
-                    .unwrap()
-                    .contains("__gooseEntryCalled"),
+                !instrument_entry_calls(code).unwrap().contains("__goose"),
                 "{code}"
             );
         }
@@ -869,6 +887,14 @@ mod tests {
                 .unwrap(),
             "Result: 42"
         );
+    }
+
+    #[tokio::test]
+    async fn strict_entry_point_body_is_preserved() {
+        let result = run("async function run(a) {\n\"use strict\";\na = 2;\nreturn [this === undefined, arguments[0]];\n}\nrun(1);")
+            .await
+            .unwrap();
+        assert_eq!(result, "Result: [true,1]");
     }
 
     #[tokio::test]
