@@ -3,6 +3,7 @@ import {
   applyChatSearchHighlights,
   type ChatSearchRange,
   clearChatSearchHighlights,
+  scrollToChatSearchMatch,
 } from './chatSearchHighlights';
 
 type FakeHighlight = { ranges: ChatSearchRange[] };
@@ -46,10 +47,14 @@ describe('chatSearchHighlights', () => {
       <div data-message-index="1"><div data-chat-search-text="">Alpha</div></div>
     `;
 
-    applyChatSearchHighlights(container, options(owner, 1, 0));
+    const range = applyChatSearchHighlights(container, options(owner, 1, 0));
 
     expect(textsFor(registry, 'chat-search-match')).toEqual(['alpha', 'alpha']);
     expect(textsFor(registry, 'chat-search-current')).toEqual(['Alpha']);
+    const row = container.querySelector<HTMLElement>('[data-message-index="1"]')!;
+    row.scrollIntoView = vi.fn();
+    scrollToChatSearchMatch(container, 1, range);
+    expect(row.scrollIntoView).toHaveBeenCalled();
 
     clearChatSearchHighlights(Symbol('other-session'));
     expect(registry.size).toBe(2);
@@ -57,10 +62,9 @@ describe('chatSearchHighlights', () => {
     expect(registry.size).toBe(0);
 
     applyChatSearchHighlights(container, options(Symbol('next-search'), 0, 1, true));
+    const currentRange = registry.get('chat-search-current')?.ranges[0];
     expect(registry.get('chat-search-match')?.ranges[0].startOffset).toBe(0);
-    expect(registry.get('chat-search-current')?.ranges[0].startOffset).toBe(1);
-    expect(registry.get('chat-search-current')?.ranges[0].startContainer.textContent).toBe(
-      ' alpha '
-    );
+    expect(currentRange?.startOffset).toBe(1);
+    expect(currentRange?.startContainer.textContent).toBe(' alpha ');
   });
 });

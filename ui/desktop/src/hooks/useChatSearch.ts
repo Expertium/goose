@@ -1,31 +1,7 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type RefObject,
-} from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { Message } from '../types/message';
-import {
-  buildChatSearchIndex,
-  messageHasChatMatches,
-  resolveChatMatch,
-  searchChatIndex,
-} from '../utils/chatSearch';
-import {
-  applyChatSearchHighlights,
-  clearChatSearchHighlights,
-  scrollToChatSearchMatch,
-} from '../utils/chatSearchHighlights';
-
-interface UseChatSearchOptions {
-  messages: Message[];
-  sessionId: string;
-  containerRef: RefObject<HTMLElement | null>;
-  isActiveSession: boolean;
-}
+import * as chatSearch from '../utils/chatSearch';
+import * as highlights from '../utils/chatSearchHighlights';
 
 type Focus = { sessionId: string; messageIndex: number | null; messageId: string | null };
 
@@ -41,13 +17,21 @@ export function useChatSearch({
   sessionId,
   containerRef,
   isActiveSession,
-}: UseChatSearchOptions): {
+}: {
+  messages: Message[];
+  sessionId: string;
+  containerRef: RefObject<HTMLElement | null>;
+  isActiveSession: boolean;
+}): {
   searchViewProps: ChatSearchViewProps;
   focusMessageIndex: number | null;
+  refreshHighlights: () => void;
 } {
   const [term, setTerm] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [currentOrdinal, setCurrentOrdinal] = useState(0);
+  const [searchRenderVersion, setSearchRenderVersion] = useState(0);
+  const refreshHighlights = useCallback(() => setSearchRenderVersion((version) => version + 1), []);
   const [deferredMessages, setDeferredMessages] = useState(messages);
   const scrolledKeyRef = useRef('');
   const previousSessionRef = useRef(sessionId);
@@ -77,18 +61,18 @@ export function useChatSearch({
     return () => window.clearTimeout(timer);
   }, [active, deferredMessages, messages]);
   const index = useMemo(
-    () => (active ? buildChatSearchIndex(indexMessages) : null),
+    () => (active ? chatSearch.buildChatSearchIndex(indexMessages) : null),
     [active, indexMessages]
   );
   const results = useMemo(
-    () => (index ? searchChatIndex(index, term, caseSensitive) : null),
+    () => (index ? chatSearch.searchChatIndex(index, term, caseSensitive) : null),
     [index, term, caseSensitive]
   );
 
   const total = results?.total ?? 0;
   const effectiveOrdinal = total > 0 ? Math.min(currentOrdinal, total - 1) : 0;
   const currentMatch = useMemo(
-    () => (results ? resolveChatMatch(results, effectiveOrdinal) : null),
+    () => (results ? chatSearch.resolveChatMatch(results, effectiveOrdinal) : null),
     [results, effectiveOrdinal]
   );
   const currentMessageIndex = currentMatch?.messageIndex ?? null;
@@ -102,18 +86,17 @@ export function useChatSearch({
 
   const handleNavigate = useCallback(
     (direction: 'next' | 'prev') => {
-      if (total <= 0) return;
-      setCurrentOrdinal((previous) => {
-        const clamped = Math.min(previous, total - 1);
-        return direction === 'next' ? (clamped + 1) % total : (clamped - 1 + total) % total;
-      });
+      if (total > 0)
+        setCurrentOrdinal(
+          (previous) => (previous + (direction === 'next' ? 1 : total - 1)) % total
+        );
     },
     [total]
   );
 
   const scrollKey =
     active && currentMessageIndex != null && currentLocalIndex != null
-      ? `${sessionId}:${term}:${caseSensitive}:${currentMessageIndex}:${currentLocalIndex}`
+      ? `${sessionId}:${term}:${caseSensitive}:${currentMessageIndex}:${currentLocalIndex}:${searchRenderVersion}`
       : '';
 
   useLayoutEffect(() => {
@@ -121,7 +104,7 @@ export function useChatSearch({
     const sessionChanged = previousSessionRef.current !== sessionId;
     if (sessionChanged) previousSessionRef.current = sessionId;
     const reset = () => {
-      clearChatSearchHighlights(owner);
+      highlights.clearChatSearchHighlights(owner);
       scrolledKeyRef.current = '';
       appliedRef.current = null;
     };
@@ -144,17 +127,18 @@ export function useChatSearch({
     if (applied?.[0] === container && applied[1] === results && applied[2] === scrollKey) return;
     appliedRef.current = [container, results, scrollKey];
 
-    const range = applyChatSearchHighlights(container, {
+    const range = highlights.applyChatSearchHighlights(container, {
       owner,
       term,
       caseSensitive,
       currentMessageIndex,
       currentLocalIndex,
-      hasMatchesForMessage: (messageIndex) => messageHasChatMatches(results, messageIndex),
+      hasMatchesForMessage: (messageIndex) =>
+        chatSearch.messageHasChatMatches(results, messageIndex),
     });
     if (scrolledKeyRef.current !== scrollKey) {
       scrolledKeyRef.current = scrollKey;
-      scrollToChatSearchMatch(container, currentMessageIndex, range);
+      highlights.scrollToChatSearchMatch(container, currentMessageIndex, range);
     }
   }, [
     containerRef,
@@ -172,42 +156,33 @@ export function useChatSearch({
     currentOrdinal,
   ]);
 
-  useEffect(() => () => clearChatSearchHighlights(owner), [owner]);
-
-  const searchResults = useMemo(() => {
-    if (!active || !results) return undefined;
-    const currentIndex = total > 0 ? effectiveOrdinal + 1 : 0;
-    return { count: total, currentIndex };
-  }, [active, results, total, effectiveOrdinal]);
+  useLayoutEffect(() => () => highlights.clearChatSearchHighlights(owner), [owner]);
 
   const searchViewProps = useMemo<ChatSearchViewProps>(
     () => ({
       onSearch: handleSearch,
       onNavigate: handleNavigate,
-      searchResults,
       highlightMatches: false,
+      searchResults:
+        active && results
+          ? { count: total, currentIndex: total > 0 ? effectiveOrdinal + 1 : 0 }
+          : undefined,
     }),
-    [handleSearch, handleNavigate, searchResults]
+    [active, results, total, effectiveOrdinal, handleSearch, handleNavigate]
   );
 
   if (currentMessageIndex != null) {
-    const messageId = messages[currentMessageIndex]?.id ?? null;
+    const messageId = indexMessages[currentMessageIndex]?.id ?? null;
     lastFocus.current = { sessionId, messageIndex: currentMessageIndex, messageId };
   }
   // Keep the last match window rendered after closing search, tracking its message by id.
   let retainedFocusIndex = currentMessageIndex;
-  const { messageIndex: candidate, messageId } = lastFocus.current;
-  if (retainedFocusIndex == null && messageId) {
-    if (candidate != null && messages[candidate]?.id === messageId) {
-      retainedFocusIndex = candidate;
-    } else {
-      const remapped = messages.findIndex((message) => message.id === messageId);
-      if (remapped === -1) lastFocus.current = { sessionId, messageIndex: null, messageId: null };
-      else {
-        retainedFocusIndex = remapped;
-        lastFocus.current = { sessionId, messageIndex: remapped, messageId };
-      }
-    }
+  const trackedId = lastFocus.current.messageId;
+  if (trackedId && messages[retainedFocusIndex ?? -1]?.id !== trackedId) {
+    const remapped = messages.findIndex((message) => message.id === trackedId);
+    retainedFocusIndex = remapped === -1 ? null : remapped;
+    const nextId = retainedFocusIndex == null ? null : trackedId;
+    lastFocus.current = { sessionId, messageIndex: retainedFocusIndex, messageId: nextId };
   }
-  return { searchViewProps, focusMessageIndex: retainedFocusIndex };
+  return { searchViewProps, focusMessageIndex: retainedFocusIndex, refreshHighlights };
 }

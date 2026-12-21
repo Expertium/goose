@@ -177,7 +177,7 @@ export default function BaseChat({
     onStreamFinish,
     isActive: isActiveSession,
   });
-  const { searchViewProps, focusMessageIndex } = useChatSearch({
+  const { searchViewProps, focusMessageIndex, refreshHighlights } = useChatSearch({
     messages,
     sessionId,
     containerRef: conversationRef,
@@ -569,6 +569,7 @@ export default function BaseChat({
                     <MessageList
                       messages={messages}
                       focusMessageIndex={focusMessageIndex}
+                      onRenderedWindowChange={refreshHighlights}
                       sessionId={sessionId}
                       toolCallNotifications={toolCallNotifications}
                       append={isSubagentSession ? undefined : appendToChat}

@@ -4,6 +4,18 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Message } from '../types/message';
 import { useChatSearch } from './useChatSearch';
 
+const { applySpy } = vi.hoisted(() => ({ applySpy: vi.fn() }));
+vi.mock('../utils/chatSearchHighlights', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../utils/chatSearchHighlights')>();
+  return {
+    ...actual,
+    applyChatSearchHighlights: (...args: Parameters<typeof actual.applyChatSearchHighlights>) => {
+      applySpy(...args);
+      return actual.applyChatSearchHighlights(...args);
+    },
+  };
+});
+
 const results = () => screen.getByTestId('results').textContent;
 const focus = () => screen.getByTestId('focus').textContent;
 const state = () => `${results()}|${focus()}`;
@@ -33,7 +45,7 @@ function Harness({
   isActiveSession?: boolean;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const { searchViewProps, focusMessageIndex } = useChatSearch({
+  const { searchViewProps, focusMessageIndex, refreshHighlights } = useChatSearch({
     messages: items,
     sessionId,
     isActiveSession,
@@ -47,14 +59,14 @@ function Harness({
           : 'none'}
       </output>
       <output data-testid="focus">{focusMessageIndex ?? 'none'}</output>
-      <output data-testid="highlight">{String(searchViewProps.highlightMatches)}</output>
       <button onClick={() => searchViewProps.onSearch('alpha', false)}>search</button>
       <button onClick={() => searchViewProps.onSearch('Alpha', true)}>sensitive</button>
       <button onClick={() => searchViewProps.onSearch('', false)}>clear</button>
       <button onClick={() => searchViewProps.onNavigate('next')}>next</button>
       <button onClick={() => searchViewProps.onNavigate('prev')}>prev</button>
+      <button onClick={refreshHighlights}>refresh</button>
       {items.length > 0 && (
-        <div ref={containerRef}>
+        <div ref={containerRef} data-testid="container">
           {items.map((item, index) => (
             <div key={item.id} data-message-index={index} data-chat-search-text="">
               {item.content[0]?.type === 'text' ? item.content[0].text : ''}
@@ -69,7 +81,6 @@ function Harness({
 describe('useChatSearch', () => {
   it('indexes messages, navigates matches and focuses the match message', () => {
     render(<Harness />);
-    expect(screen.getByTestId('highlight').textContent).toBe('false');
     expect(results()).toBe('none');
 
     fireEvent.click(screen.getByText('search'));
@@ -125,12 +136,28 @@ describe('useChatSearch', () => {
       const { rerender } = render(<Harness />);
       fireEvent.click(screen.getByText('search'));
       expect(results()).toBe('1/3');
-      rerender(<Harness items={[...messages, message('m3', 'assistant', 'alpha', 4)]} />);
-      expect(results()).toBe('1/3');
+      rerender(
+        <Harness
+          items={[
+            message('pre', 'user', '', 0),
+            ...messages,
+            message('m3', 'assistant', 'alpha', 4),
+          ]}
+        />
+      );
+      expect(state()).toBe('1/3|1');
       act(() => vi.advanceTimersByTime(150));
       expect(results()).toBe('1/4');
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('reapplies highlights when the rendered window changes', () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText('search'));
+    applySpy.mockClear();
+    fireEvent.click(screen.getByText('refresh'));
+    expect(applySpy).toHaveBeenCalledTimes(1);
   });
 });

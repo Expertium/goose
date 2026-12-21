@@ -5,11 +5,10 @@ let highlightOwner: symbol | null = null;
 
 export type ChatSearchRange = ReturnType<typeof document.createRange>;
 
-interface HighlightRegistryLike {
-  set(name: string, highlight: unknown): void;
+type HighlightRegistryLike = {
+  set(name: string, value: unknown): void;
   delete(name: string): void;
-}
-
+};
 type HighlightConstructor = new (...ranges: ChatSearchRange[]) => unknown;
 
 function getHighlightApi() {
@@ -31,12 +30,7 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-interface TextPiece {
-  node: Text;
-  start: number;
-  end: number;
-  text: string;
-}
+type TextPiece = { node: Text; start: number; end: number; text: string };
 
 function collectTextPieces(scope: HTMLElement): TextPiece[] {
   const pieces: TextPiece[] = [];
@@ -57,10 +51,10 @@ function collectTextPieces(scope: HTMLElement): TextPiece[] {
 function pointAt(pieces: TextPiece[], offset: number, isEnd: boolean) {
   for (let i = 0; i < pieces.length; i += 1) {
     const piece = pieces[i];
-    if (offset < piece.end) return { node: piece.node, offset: Math.max(0, offset - piece.start) };
-    if (offset === piece.end) {
-      if (isEnd || i === pieces.length - 1) return { node: piece.node, offset: piece.text.length };
-      return { node: pieces[i + 1].node, offset: 0 };
+    if (offset <= piece.end) {
+      if (offset === piece.end && !isEnd && i < pieces.length - 1)
+        return { node: pieces[i + 1].node, offset: 0 };
+      return { node: piece.node, offset: offset - piece.start };
     }
   }
   return null;
@@ -147,8 +141,8 @@ export function scrollToChatSearchMatch(
   range: ChatSearchRange | null
 ): void {
   const target =
-    range?.startContainer.parentElement ??
-    container.querySelector<HTMLElement>(`[data-message-index="${messageIndex}"]`);
+    container.querySelector<HTMLElement>(`[data-message-index="${messageIndex}"]`) ??
+    range?.startContainer.parentElement;
   if (target && typeof target.scrollIntoView === 'function') {
     target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
   }

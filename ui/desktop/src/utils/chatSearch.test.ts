@@ -66,7 +66,7 @@ describe('chat search index', () => {
     expect(getChatSearchText(notification('Not rendered', 'progressMessage'))).toBe('');
   });
 
-  it('matches rendered text for markdown, fallback and agent messages', () => {
+  it('matches rendered text for fallback and agent messages', () => {
     const link = message('link', [text('See [the guide](https://hidden.example) and `code`')]);
     expect(getChatSearchText(link)).toBe('See the guide and code');
 
@@ -93,9 +93,7 @@ describe('chat search index', () => {
     expect(resolveChatMatch(insensitive, 3)).toEqual({ messageIndex: 2, localIndex: 0 });
     expect(resolveChatMatch(insensitive, 4)).toEqual({ messageIndex: 2, localIndex: 1 });
     expect(resolveChatMatch(insensitive, 5)).toBeNull();
-    expect(resolveChatMatch(searchChatIndex(index, 'Alpha', true), 0)).toEqual({
-      messageIndex: 2,
-      localIndex: 0,
-    });
+    const sensitive = searchChatIndex(index, 'Alpha', true);
+    expect(resolveChatMatch(sensitive, 0)).toEqual({ messageIndex: 2, localIndex: 0 });
   });
 });

@@ -7,10 +7,7 @@ import remarkRehype from 'remark-rehype';
 import { getTextAndImageContent, type Message } from '../types/message';
 import { wrapHTMLInCodeBlock } from './htmlSecurity';
 
-export interface ChatSearchIndex {
-  texts: readonly string[];
-  lowerTexts: readonly string[];
-}
+export type ChatSearchIndex = { texts: readonly string[]; lowerTexts: readonly string[] };
 
 export interface ChatSearchResults {
   index: ChatSearchIndex;
@@ -20,10 +17,7 @@ export interface ChatSearchResults {
   total: number;
 }
 
-export interface ChatSearchMatch {
-  messageIndex: number;
-  localIndex: number;
-}
+export type ChatSearchMatch = { messageIndex: number; localIndex: number };
 
 const markdownProcessor = unified()
   .use(remarkParse)
@@ -68,12 +62,11 @@ function markdownToSearchText(markdown: string): string {
 
 export function getChatSearchText(message: Message): string {
   if (!message.metadata?.userVisible) return '';
-  const content = message.content;
   const notification =
-    content.find(
+    message.content.find(
       (item) => item.type === 'systemNotification' && item.notificationType === 'creditsExhausted'
     ) ??
-    content.find(
+    message.content.find(
       (item) => item.type === 'systemNotification' && item.notificationType === 'inlineMessage'
     );
   if (notification?.type === 'systemNotification') return notification.msg;
@@ -114,8 +107,11 @@ export function searchChatIndex(
 }
 
 export function messageHasChatMatches(results: ChatSearchResults, messageIndex: number): boolean {
-  if (messageIndex < 0 || messageIndex + 1 >= results.prefix.length) return false;
-  return results.prefix[messageIndex + 1] > results.prefix[messageIndex];
+  return (
+    messageIndex >= 0 &&
+    messageIndex + 1 < results.prefix.length &&
+    results.prefix[messageIndex + 1] > results.prefix[messageIndex]
+  );
 }
 
 export function resolveChatMatch(

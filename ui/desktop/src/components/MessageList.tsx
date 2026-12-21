@@ -176,6 +176,7 @@ interface MessageListProps {
     userData: Record<string, unknown>
   ) => Promise<boolean>;
   focusMessageIndex?: number | null;
+  onRenderedWindowChange?: () => void;
 }
 
 type DisplayItem =
@@ -193,35 +194,25 @@ function buildDisplayItems(
 
   const headEnd = HEAD_MESSAGE_COUNT;
   const tailStart = visibleMessages.length - TAIL_MESSAGE_COUNT;
-  const focusPosition =
-    focusMessageIndex == null
-      ? -1
-      : visibleMessages.findIndex((entry) => entry.index === focusMessageIndex);
-
-  const slices: Array<[number, number]> = [[0, headEnd]];
-  if (focusPosition >= headEnd && focusPosition < tailStart) {
-    slices.push([
-      Math.max(headEnd, focusPosition - FOCUS_MESSAGE_RADIUS),
-      Math.min(tailStart, focusPosition + FOCUS_MESSAGE_RADIUS + 1),
-    ]);
-  }
-  slices.push([tailStart, visibleMessages.length]);
-
+  const focusPosition = visibleMessages.findIndex((entry) => entry.index === focusMessageIndex);
   const items: DisplayItem[] = [];
   let previousEnd = 0;
-  for (const [start, end] of slices) {
-    if (start < previousEnd || start >= end) {
-      continue;
-    }
-    if (start > previousEnd) {
+  const addSlice = (start: number, end: number) => {
+    if (start < previousEnd || start >= end) return;
+    if (start > previousEnd)
       items.push({ kind: 'hidden', key: `hidden-${previousEnd}`, count: start - previousEnd });
-    }
-    for (let position = start; position < end; position += 1) {
-      const entry = visibleMessages[position];
-      items.push({ kind: 'message', message: entry.message, index: entry.index });
+    for (const { message, index } of visibleMessages.slice(start, end)) {
+      items.push({ kind: 'message', message, index });
     }
     previousEnd = end;
-  }
+  };
+  addSlice(0, headEnd);
+  if (focusPosition >= headEnd && focusPosition < tailStart)
+    addSlice(
+      Math.max(headEnd, focusPosition - FOCUS_MESSAGE_RADIUS),
+      Math.min(tailStart, focusPosition + FOCUS_MESSAGE_RADIUS + 1)
+    );
+  addSlice(tailStart, visibleMessages.length);
   return items;
 }
 
@@ -236,9 +227,14 @@ export default function MessageList({
   onRenderingComplete,
   submitElicitationResponse,
   focusMessageIndex = null,
+  onRenderedWindowChange,
 }: MessageListProps) {
   const intl = useIntl();
   const [showAllMessages, setShowAllMessages] = useState(false);
+  const revealAllMessages = () => {
+    setShowAllMessages(true);
+    onRenderedWindowChange?.();
+  };
   const visibleMessages = useMemo(
     () =>
       messages.flatMap((message, index) =>
@@ -273,7 +269,7 @@ export default function MessageList({
           <button
             type="button"
             className="underline underline-offset-2 hover:text-text-primary"
-            onClick={() => setShowAllMessages(true)}
+            onClick={revealAllMessages}
           >
             {intl.formatMessage(i18n.showAllMessages)}
           </button>

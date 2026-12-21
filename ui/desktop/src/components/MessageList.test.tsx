@@ -86,7 +86,11 @@ function toolResponse(id: string): MessageContent {
   };
 }
 
-function renderList(messages: Message[], focusMessageIndex: number | null = null) {
+function renderList(
+  messages: Message[],
+  focusMessageIndex: number | null = null,
+  onRenderedWindowChange?: () => void
+) {
   return render(
     <MessageList
       messages={messages}
@@ -94,6 +98,7 @@ function renderList(messages: Message[], focusMessageIndex: number | null = null
       append={append}
       isUserMessage={isUserMessage}
       focusMessageIndex={focusMessageIndex}
+      onRenderedWindowChange={onRenderedWindowChange}
     />,
     { wrapper: IntlTestWrapper }
   );
@@ -313,12 +318,14 @@ describe('MessageList transcript window', () => {
   });
 
   it('renders the full conversation when requested', () => {
-    renderList(messages(221));
+    const onRenderedWindowChange = vi.fn();
+    renderList(messages(221), null, onRenderedWindowChange);
 
     expect(screen.queryByText('assistant-20')).toBeNull();
 
     act(() => screen.getByRole('button', { name: 'Show all' }).click());
 
+    expect(onRenderedWindowChange).toHaveBeenCalled();
     expect(screen.queryByText('assistant-20')).not.toBeNull();
     expect(screen.queryByText(/message hidden/)).toBeNull();
   });
