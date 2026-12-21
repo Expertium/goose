@@ -213,6 +213,100 @@ fn console(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
     Ok(JsValue::undefined())
 }
 
+fn has_top_level_run_call(code: &str) -> bool {
+    let chars: Vec<char> = code.chars().collect();
+    let mut position = 0;
+    let mut brace_depth = 0usize;
+    let mut previous = String::new();
+    let mut previous_punctuation = '\0';
+
+    while position < chars.len() {
+        let character = chars[position];
+        if character == '"' || character == '\'' || character == '`' {
+            position += 1;
+            while position < chars.len() {
+                let next = chars[position];
+                position += 1;
+                if next == '\\' {
+                    position += 1;
+                } else if next == character {
+                    break;
+                }
+            }
+            previous.clear();
+            previous_punctuation = character;
+            continue;
+        }
+        if character == '/' && position + 1 < chars.len() {
+            if chars[position + 1] == '/' {
+                position += 2;
+                while position < chars.len() && chars[position] != '\n' {
+                    position += 1;
+                }
+                continue;
+            }
+            if chars[position + 1] == '*' {
+                position += 2;
+                while position + 1 < chars.len()
+                    && !(chars[position] == '*' && chars[position + 1] == '/')
+                {
+                    position += 1;
+                }
+                position = (position + 2).min(chars.len());
+                continue;
+            }
+        }
+        if character.is_alphabetic() || character == '_' || character == '$' {
+            let start = position;
+            position += 1;
+            while position < chars.len()
+                && (chars[position].is_alphanumeric()
+                    || chars[position] == '_'
+                    || chars[position] == '$')
+            {
+                position += 1;
+            }
+            let word: String = chars[start..position].iter().collect();
+            if word == "run"
+                && brace_depth == 0
+                && previous != "function"
+                && previous_punctuation != '.'
+            {
+                let mut next = position;
+                while next < chars.len() && chars[next].is_whitespace() {
+                    next += 1;
+                }
+                if next < chars.len() && chars[next] == '(' {
+                    return true;
+                }
+            }
+            previous = word;
+            previous_punctuation = '\0';
+            continue;
+        }
+        if character == '{' {
+            brace_depth += 1;
+            previous.clear();
+            previous_punctuation = '\0';
+            position += 1;
+            continue;
+        }
+        if character == '}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            previous.clear();
+            previous_punctuation = '\0';
+            position += 1;
+            continue;
+        }
+        if !character.is_whitespace() {
+            previous.clear();
+            previous_punctuation = character;
+        }
+        position += 1;
+    }
+    false
+}
+
 async fn evaluate(
     code: &str,
     callback: ToolCallback,
@@ -255,7 +349,11 @@ async fn evaluate(
         .register_global_property(js_string!("console"), console_object, Attribute::READONLY)
         .map_err(|e| e.to_string())?;
 
-    let source = format!("{code}\n;run();");
+    let source = if has_top_level_run_call(code) {
+        code.to_string()
+    } else {
+        format!("{code}\n;run();")
+    };
     let script = Script::parse(
         Source::from_bytes(&source).with_path(std::path::Path::new("code_mode.js")),
         None,
@@ -645,6 +743,32 @@ mod tests {
             result.contains(r#"Result: [{"value":2},{"value":3}]"#),
             "{result}"
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_entry_call_does_not_run_twice() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback: ToolCallback = Arc::new({
+            let calls = calls.clone();
+            move |_, _| {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!(true))
+                })
+            }
+        });
+        let result = execute(
+            "async function run() { return await tools.call('once', {}); }\nrun();".into(),
+            callback,
+            Duration::from_secs(2),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(result.contains("Result: true"), "{result}");
     }
 
     #[tokio::test]
