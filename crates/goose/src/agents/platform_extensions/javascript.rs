@@ -279,6 +279,11 @@ struct DestructuredSite {
     keyword: &'static str,
 }
 
+struct DestructuredAssignment {
+    span: Span,
+    hits: Vec<(Span, bool)>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_function(
     name: Identifier,
@@ -412,6 +417,32 @@ fn collect_pattern_hits(pattern: &Pattern, run_sym: Sym, hits: &mut Vec<(Span, b
                 }
             }
         }
+    }
+}
+
+#[rustfmt::skip]
+fn collect_pattern_default_refs(pattern: &Pattern, run_sym: Sym, out: &mut Vec<(Span, bool)>) {
+    match pattern {
+        Pattern::Object(object) => for element in object.bindings() {
+            match element {
+                ObjectPatternElement::SingleName { default_init: Some(init), .. } => out.extend(collect_run_references(init, run_sym)),
+                ObjectPatternElement::Pattern { pattern, default_init, .. } => {
+                    if let Some(init) = default_init { out.extend(collect_run_references(init, run_sym)); }
+                    collect_pattern_default_refs(pattern, run_sym, out);
+                }
+                _ => {}
+            }
+        },
+        Pattern::Array(array) => for element in array.bindings() {
+            match element {
+                ArrayPatternElement::SingleName { default_init: Some(init), .. } => out.extend(collect_run_references(init, run_sym)),
+                ArrayPatternElement::Pattern { pattern, default_init } => {
+                    if let Some(init) = default_init { out.extend(collect_run_references(init, run_sym)); }
+                    collect_pattern_default_refs(pattern, run_sym, out);
+                }
+                _ => {}
+            }
+        },
     }
 }
 
@@ -551,6 +582,8 @@ struct RunAssignmentFinder {
     collect_references: bool,
     references: Vec<(Span, bool)>,
     initializer_references: Vec<(Span, bool)>,
+    destructured_assignments: Vec<DestructuredAssignment>,
+    in_for_init: bool,
 }
 
 impl RunAssignmentFinder {
@@ -569,6 +602,8 @@ impl RunAssignmentFinder {
             collect_references: false,
             references: Vec::new(),
             initializer_references: Vec::new(),
+            destructured_assignments: Vec::new(),
+            in_for_init: false,
         }
     }
 
@@ -613,7 +648,7 @@ impl RunAssignmentFinder {
     }
 }
 
-macro_rules! visit_function_parts {
+macro_rules! visit_arrow_parts {
     ($name:ident, $ty:ty) => {
         fn $name(&mut self, function: &'ast $ty) -> ControlFlow<()> {
             function.parameters().visit_with(self)?;
@@ -622,179 +657,140 @@ macro_rules! visit_function_parts {
     };
 }
 
+macro_rules! visit_named_parts {
+    ($name:ident, $ty:ty) => {
+        fn $name(&mut self, function: &'ast $ty) -> ControlFlow<()> {
+            let shadow = self.is_shadowed()
+                || function
+                    .name()
+                    .is_some_and(|name| name.sym() == self.run_sym);
+            self.shadowed.push(shadow);
+            function.parameters().visit_with(self)?;
+            let flow = function.body().visit_with(self);
+            self.shadowed.pop();
+            flow
+        }
+    };
+}
+
+#[rustfmt::skip]
 impl<'ast> Visitor<'ast> for RunAssignmentFinder {
     type BreakTy = ();
-
-    visit_function_parts!(visit_arrow_function, ArrowFunction);
-    visit_function_parts!(visit_async_arrow_function, AsyncArrowFunction);
-    visit_function_parts!(visit_function_expression, FunctionExpression);
-    visit_function_parts!(visit_generator_expression, GeneratorExpression);
-    visit_function_parts!(visit_async_function_expression, AsyncFunctionExpression);
-    visit_function_parts!(visit_async_generator_expression, AsyncGeneratorExpression);
+    visit_arrow_parts!(visit_arrow_function, ArrowFunction);
+    visit_arrow_parts!(visit_async_arrow_function, AsyncArrowFunction);
+    visit_named_parts!(visit_function_expression, FunctionExpression);
+    visit_named_parts!(visit_generator_expression, GeneratorExpression);
+    visit_named_parts!(visit_async_function_expression, AsyncFunctionExpression);
+    visit_named_parts!(visit_async_generator_expression, AsyncGeneratorExpression);
 
     fn visit_identifier(&mut self, identifier: &'ast Identifier) -> ControlFlow<()> {
-        if self.collect_references && identifier.sym() == self.run_sym && !self.is_shadowed() {
-            self.references.push((identifier.span(), false));
-        }
+        if self.collect_references && identifier.sym() == self.run_sym && !self.is_shadowed() { self.references.push((identifier.span(), false)); }
         identifier.visit_with(self)
     }
-
-    fn visit_property_definition(
-        &mut self,
-        definition: &'ast PropertyDefinition,
-    ) -> ControlFlow<()> {
-        let PropertyDefinition::IdentifierReference(identifier) = definition else {
-            return definition.visit_with(self);
-        };
-        if self.collect_references && identifier.sym() == self.run_sym && !self.is_shadowed() {
-            self.references.push((identifier.span(), true));
-        }
+    fn visit_property_definition(&mut self, definition: &'ast PropertyDefinition) -> ControlFlow<()> {
+        let PropertyDefinition::IdentifierReference(identifier) = definition else { return definition.visit_with(self); };
+        if self.collect_references && identifier.sym() == self.run_sym && !self.is_shadowed() { self.references.push((identifier.span(), true)); }
         ControlFlow::Continue(())
     }
-
-    fn visit_statement_list(
-        &mut self,
-        list: &'ast boa_engine::ast::StatementList,
-    ) -> ControlFlow<()> {
+    fn visit_statement_list(&mut self, list: &'ast boa_engine::ast::StatementList) -> ControlFlow<()> {
         let shadow = self.is_shadowed() || declares_run(list, self.run_sym, false);
         self.scoped(list, shadow)
     }
-
     fn visit_formal_parameter_list(&mut self, list: &'ast FormalParameterList) -> ControlFlow<()> {
         let shadow = self.is_shadowed() || parameters_bind_run(list, self.run_sym);
         self.pending_params.push(shadow);
         self.scoped(list, shadow)
     }
-
     fn visit_function_body(&mut self, body: &'ast FunctionBody) -> ControlFlow<()> {
         let param_shadow = self.pending_params.pop().unwrap_or(false);
         let shadow = param_shadow || declares_run(body.statement_list(), self.run_sym, true);
         self.scoped(body, shadow)
     }
-
     fn visit_catch(&mut self, catch: &'ast Catch) -> ControlFlow<()> {
-        let shadow = self.is_shadowed()
-            || catch
-                .parameter()
-                .is_some_and(|binding| bound_names(binding).contains(&self.run_sym));
+        let shadow = self.is_shadowed() || catch.parameter().is_some_and(|binding| bound_names(binding).contains(&self.run_sym));
         self.scoped(catch, shadow)
     }
-
     fn visit_var_declaration(&mut self, declaration: &'ast VarDeclaration) -> ControlFlow<()> {
         if !self.is_shadowed() {
-            let mut hits = Vec::new();
-            let mut end = None;
-            let mut declarator_end = None;
+            let (mut hits, mut end, mut declarator_end) = (Vec::new(), None, None);
             for variable in declaration.0.as_ref() {
                 let before = hits.len();
                 collect_binding_hits(variable.binding(), self.run_sym, &mut hits);
                 if hits.len() > before {
+                    if let Binding::Pattern(pattern) = variable.binding() { collect_pattern_default_refs(pattern, self.run_sym, &mut hits); }
                     declarator_end = Some(variable_end(variable));
                 }
                 end = Some(variable_end(variable));
                 let site = run_variable_init(variable, self.run_sym);
                 if let Some(init) = variable.init() {
                     collect_reference_syms(init, &mut self.referenced_syms);
-                    if site.is_some_and(|site| site.function_like) {
-                        self.initializer_references
-                            .extend(collect_run_references(init, self.run_sym));
-                    }
+                    if site.is_some_and(|site| site.function_like) { self.initializer_references.extend(collect_run_references(init, self.run_sym)); }
                 }
                 self.var_initializers.extend(site);
             }
-            if !hits.is_empty() {
-                self.destructured.push(DestructuredSite {
-                    end: end.unwrap(),
-                    declarator_end: declarator_end.unwrap(),
-                    hits,
-                    keyword: "var",
-                });
+            if !hits.is_empty() && !self.in_for_init {
+                self.destructured.push(DestructuredSite { end: end.unwrap(), declarator_end: declarator_end.unwrap(), hits, keyword: "var" });
             }
         }
         declaration.visit_with(self)
     }
-
+    fn visit_for_loop_initializer(&mut self, init: &'ast ForLoopInitializer) -> ControlFlow<()> {
+        let previous = self.in_for_init; self.in_for_init = true;
+        let flow = init.visit_with(self);
+        self.in_for_init = previous; flow
+    }
     fn visit_for_loop(&mut self, loop_: &'ast ForLoop) -> ControlFlow<()> {
-        let shadow = self.is_shadowed()
-            || loop_
-                .init()
-                .is_some_and(|init| for_loop_binds_run(init, self.run_sym));
+        let shadow = self.is_shadowed() || loop_.init().is_some_and(|init| for_loop_binds_run(init, self.run_sym));
         self.scoped(loop_, shadow)
     }
-
     fn visit_for_in_loop(&mut self, loop_: &'ast ForInLoop) -> ControlFlow<()> {
-        let shadow =
-            self.is_shadowed() || iterable_loop_binds_run(loop_.initializer(), self.run_sym);
-        if !shadow && iterable_loop_writes_run(loop_.initializer(), self.run_sym) {
-            self.writes_run = true;
-        }
+        let shadow = self.is_shadowed() || iterable_loop_binds_run(loop_.initializer(), self.run_sym);
+        if !shadow && iterable_loop_writes_run(loop_.initializer(), self.run_sym) { self.writes_run = true; }
         self.scoped(loop_, shadow)
     }
-
     fn visit_for_of_loop(&mut self, loop_: &'ast ForOfLoop) -> ControlFlow<()> {
-        let shadow =
-            self.is_shadowed() || iterable_loop_binds_run(loop_.initializer(), self.run_sym);
+        let shadow = self.is_shadowed() || iterable_loop_binds_run(loop_.initializer(), self.run_sym);
         if !shadow {
             match loop_.initializer() {
                 IterableLoopInitializer::Var(variable) => {
                     if let Binding::Identifier(identifier) = variable.binding() {
-                        if identifier.sym() == self.run_sym {
-                            self.for_of_sites
-                                .push((identifier.span(), loop_.iterable().span()));
-                        }
+                        if identifier.sym() == self.run_sym { self.for_of_sites.push((identifier.span(), loop_.iterable().span())); }
                     }
                 }
-                IterableLoopInitializer::Identifier(identifier)
-                    if identifier.sym() == self.run_sym =>
-                {
+                IterableLoopInitializer::Identifier(identifier) if identifier.sym() == self.run_sym => {
                     self.writes_run = true;
-                    self.for_of_sites
-                        .push((identifier.span(), loop_.iterable().span()));
+                    self.for_of_sites.push((identifier.span(), loop_.iterable().span()));
                 }
-                other if iterable_loop_writes_run(other, self.run_sym) => {
-                    self.writes_run = true;
-                }
+                other if iterable_loop_writes_run(other, self.run_sym) => self.writes_run = true,
                 _ => {}
             }
         }
         self.scoped(loop_, shadow)
     }
-
     fn visit_assign(&mut self, assign: &'ast Assign) -> ControlFlow<()> {
-        let supported = matches!(
-            assign.op(),
-            AssignOp::Assign | AssignOp::BoolAnd | AssignOp::BoolOr | AssignOp::Coalesce
-        );
+        let supported = matches!(assign.op(), AssignOp::Assign | AssignOp::BoolAnd | AssignOp::BoolOr | AssignOp::Coalesce);
         if supported && !self.is_shadowed() {
             if let Some(anchor) = self.assignment_anchor(assign.lhs()) {
                 let function_like = is_function_like_expression(assign.rhs());
                 self.writes_run = true;
-                if function_like {
-                    self.initializer_references
-                        .extend(collect_run_references(assign.rhs(), self.run_sym));
-                }
-                self.spans.push(InitializerSite {
-                    anchor,
-                    end: assign.rhs().span(),
-                    function_like,
-                });
+                if function_like { self.initializer_references.extend(collect_run_references(assign.rhs(), self.run_sym)); }
+                self.spans.push(InitializerSite { anchor, end: assign.rhs().span(), function_like });
                 collect_reference_syms(assign.rhs(), &mut self.referenced_syms);
             } else if let AssignTarget::Pattern(pattern) = assign.lhs() {
                 let mut hits = Vec::new();
                 collect_pattern_hits(pattern, self.run_sym, &mut hits);
-                self.writes_run |= !hits.is_empty();
+                if !hits.is_empty() {
+                    collect_pattern_default_refs(pattern, self.run_sym, &mut hits);
+                    self.writes_run = true;
+                    self.destructured_assignments.push(DestructuredAssignment { span: assign.span(), hits });
+                }
             }
         }
         assign.lhs().visit_with(self)?;
         assign.rhs().visit_with(self)
     }
-
     fn visit_update(&mut self, update: &'ast Update) -> ControlFlow<()> {
-        if !self.is_shadowed() {
-            if let UpdateTarget::Identifier(identifier) = update.target() {
-                self.writes_run |= identifier.sym() == self.run_sym;
-            }
-        }
+        if !self.is_shadowed() { if let UpdateTarget::Identifier(identifier) = update.target() { self.writes_run |= identifier.sym() == self.run_sym; } }
         update.visit_with(self)
     }
 }
@@ -888,6 +884,9 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
                 let before = declaration_hits.len();
                 collect_binding_hits(variable.binding(), run_sym, &mut declaration_hits);
                 if declaration_hits.len() > before {
+                    if let Binding::Pattern(pattern) = variable.binding() {
+                        collect_pattern_default_refs(pattern, run_sym, &mut declaration_hits);
+                    }
                     declarator_end = Some(variable_end(variable));
                 }
                 if let Some(init) = variable.init() {
@@ -931,10 +930,12 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
     initializers.extend(finder.spans);
     initializers.extend(finder.var_initializers);
     destructured.extend(finder.destructured);
+    let destructured_assignments = finder.destructured_assignments;
     let for_of_sites = finder.for_of_sites;
     if names.is_empty()
         && initializers.is_empty()
         && destructured.is_empty()
+        && destructured_assignments.is_empty()
         && for_of_sites.is_empty()
     {
         return Ok(code.to_string());
@@ -1081,6 +1082,23 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
             ));
         }
     }
+    for (index, site) in destructured_assignments.into_iter().enumerate() {
+        let slot = format!("globalThis.{tag}RunSlot{index}");
+        for (span, shorthand) in site.hits {
+            let start = offset(span.start()).ok_or("Invalid destructured assignment start")?;
+            let end = offset(span.end()).ok_or("Invalid destructured assignment end")?;
+            let text = if shorthand {
+                format!("run: {slot}")
+            } else {
+                slot.clone()
+            };
+            edits.push((start, end, text));
+        }
+        let start = offset(site.span.start()).ok_or("Invalid destructured assignment start")?;
+        let end = offset(site.span.end()).ok_or("Invalid destructured assignment end")?;
+        edits.push((start, start, "(".to_string()));
+        edits.push((end, end, format!(", run = {wrap_run}({slot}))")));
+    }
     edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
     let mut output = code.to_string();
     for (start, end, text) in edits {
@@ -1166,7 +1184,7 @@ globalThis.__gooseWrapIterable = function* (iterable) { for (const value of iter
         .map_err(|e| e.to_string())?
         .evaluate(&mut context)
         .map_err(|e| e.to_string())?;
-    let fallback = ";globalThis.__gooseEntryCalled ? globalThis.__gooseEntryPromise : Promise.resolve().then(() => globalThis.__gooseEntryCalled ? globalThis.__gooseEntryPromise : (typeof run === \"function\" ? run : globalThis.run)());"
+    let fallback = ";globalThis.__gooseEntryCalled ? globalThis.__gooseEntryPromise : Promise.resolve((typeof run === \"function\" ? run() : globalThis.run()));"
         .replace("__goose", &tag);
     let source = format!("{instrumented}\n{fallback}");
     let script = Script::parse(
@@ -1560,35 +1578,21 @@ mod tests {
         );
     }
 
+    #[rustfmt::skip]
     async fn assert_once(code: &str) {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
-        let callback: ToolCallback = Arc::new(move |_, _| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(json!(true)) })
-        });
-        let result = execute(
-            code.to_string(),
-            callback,
-            Duration::from_secs(2),
-            CancellationToken::new(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_or_else(|error| panic!("{code}: {error}"));
+        let callback: ToolCallback = Arc::new(move |_, _| { counter.fetch_add(1, Ordering::SeqCst); Box::pin(async { Ok(json!(true)) }) });
+        let result = execute(code.to_string(), callback, Duration::from_secs(2), CancellationToken::new(), CancellationToken::new())
+            .await.unwrap_or_else(|error| panic!("{code}: {error}"));
         assert_eq!(calls.load(Ordering::SeqCst), 1, "{code}");
         assert_eq!(result, "Result: true", "{code}");
     }
     #[tokio::test]
+    #[rustfmt::skip]
     async fn entry_wrapping_runs_once_and_preserves_semantics() {
         let prefix = "async function run() { return await tools.call('once', {}); }\n";
-        for body in [
-            "run();\nrun();",
-            "function helper() { return run(); }\nrun();\nhelper();",
-            "Promise.resolve().then(() => run());",
-        ] {
-            assert_once(&format!("{prefix}{body}")).await;
-        }
+        for body in ["run();\nrun();", "function helper() { return run(); }\nrun();\nhelper();", "Promise.resolve().then(() => run());"] { assert_once(&format!("{prefix}{body}")).await; }
         for code in [
             "let run;\nif (true) { run = async () => { return await tools.call('once', {}); }; run(); }",
             "const { run } = { run: async () => tools.call('once', {}) }, x = run();",
@@ -1602,9 +1606,8 @@ mod tests {
             "const x = 1;\rasync function run() { return await tools.call('once', {}); }",
             "const x = 1;\u{2028}async function run() { return await tools.call('once', {}); }",
             "let run;\nfor (run of [async () => tools.call('once', {})]) { run(); }",
-        ] {
-            assert_once(code).await;
-        }
+            "let run;\n({ run } = { run: async () => tools.call('once', {}) });\nrun();",
+        ] { assert_once(code).await; }
         for code in [
             "async function run(n = 0, self = run) {\n  await Promise.resolve();\n  if (n < 2) return await self(n + 1);\n  return n;\n}",
             "async function run(n = 0) {\n  function unused() { let run; run = 1; }\n  await Promise.resolve();\n  if (n < 2) return await run(n + 1);\n  return n;\n}",
@@ -1612,9 +1615,7 @@ mod tests {
             "const helper = async (n) => {\n  await Promise.resolve();\n  if (n < 2) return await run(n + 1);\n  return n;\n};\nasync function run(n = 0) { return await helper(n); }",
             "function makeRun() {\n  return async function f(n = 0) {\n    await Promise.resolve();\n    if (n < 2) return await run(n + 1);\n    return n;\n  };\n}\nconst run = makeRun();",
             "const factory = { makeRun() { return async function f(n = 0) { await Promise.resolve(); if (n < 2) return await run(n + 1); return n; }; } };\nconst run = factory.makeRun();",
-        ] {
-            assert_eq!(run(code).await.unwrap(), "Result: 2", "{code}");
-        }
+        ] { assert_eq!(run(code).await.unwrap(), "Result: 2", "{code}"); }
         for code in [
             "async function run() {\n  const f = (run) => run();\n  return f(() => 1);\n}",
             "function* source() { yield async () => 1; throw new Error(\"too many\"); }\nasync function run() { for (const fn of source()) return await fn(); }",
@@ -1622,9 +1623,7 @@ mod tests {
             "async function run() { ({ run } = { run: null }); return 1; }",
             "async function run() { for (run of [() => 1]) {} return 1; }",
             "async function run() { for (run in { a: 1 }) {} return 1; }",
-        ] {
-            assert_eq!(run(code).await.unwrap(), "Result: 1", "{code}");
-        }
+        ] { assert_eq!(run(code).await.unwrap(), "Result: 1", "{code}"); }
         let property = "const obj = { run: 42 };\nasync function run(x = obj.run) { return x; }";
         assert_eq!(run(property).await.unwrap(), "Result: 42");
         let shorthand = "async function run(x = typeof { run }.run) { return x; }";
@@ -1632,15 +1631,17 @@ mod tests {
         for code in [
             "globalThis.read = () => run;\nconst helper = () => { run = null; return globalThis.read() === null; };\nlet run = async () => helper();",
             "globalThis.read = () => run;\nlet run = async () => { run = null; return globalThis.read() === null; };",
-        ] {
-            assert_eq!(run(code).await.unwrap(), "Result: true", "{code}");
+            "async function run() { return x() === x; }\nconst x = function run() { return run; };",
+        ] { assert_eq!(run(code).await.unwrap(), "Result: true", "{code}"); }
+        let for_decl = "for (var { run } = { run: async () => 7 }; false; ) {}";
+        assert_eq!(run(for_decl).await.unwrap(), "Result: 7");
+        for keyword in ["let", "const", "var"] {
+            let code = format!("{keyword} {{ run, x = run }} = {{ run: async () => 42 }};");
+            assert_eq!(run(&code).await.unwrap(), "Result: 42", "{code}");
         }
-        assert_eq!(
-            run("\"use strict\";\nasync function run() { return 42; }")
-                .await
-                .unwrap(),
-            "Result: 42"
-        );
+        let order = "let order = []; async function run() { order.push(\"run\"); return order; } Promise.resolve().then(() => order.push(\"microtask\"));";
+        assert_eq!(run(order).await.unwrap(), "Result: [\"run\",\"microtask\"]");
+        assert_eq!(run("\"use strict\";\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
     }
 
     #[tokio::test]
