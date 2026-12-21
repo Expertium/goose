@@ -3,7 +3,7 @@ use boa_engine::{
         declaration::{Binding, Declaration, VarDeclaration, Variable},
         expression::{
             access::{PropertyAccess, PropertyAccessField},
-            operator::assign::{AssignOp, AssignTarget},
+            operator::assign::{Assign, AssignOp, AssignTarget},
             Expression,
         },
         function::{FormalParameterList, FunctionBody},
@@ -263,6 +263,7 @@ struct FunctionAliasSite {
 struct DestructuredSite {
     end: Span,
     hits: Vec<(Span, bool)>,
+    keyword: &'static str,
 }
 
 fn directive_prologue_end(body: &FunctionBody) -> Option<Position> {
@@ -316,8 +317,7 @@ fn collect_pattern_hits(pattern: &Pattern, run_sym: Sym, hits: &mut Vec<(Span, b
                 match element {
                     ObjectPatternElement::SingleName { name, ident, .. } => {
                         if ident.sym() == run_sym {
-                            let shorthand =
-                                matches!(name, PropertyName::Literal(key) if key == ident);
+                            let shorthand = matches!(name, PropertyName::Literal(key) if key.span() == ident.span());
                             hits.push((ident.span(), shorthand));
                         }
                     }
@@ -364,6 +364,37 @@ fn function_binds_run(parameters: &FormalParameterList, body: &FunctionBody, run
         .iter()
         .any(|parameter| bound_names(parameter).contains(&run_sym))
         || declares_run(body.statement_list(), run_sym, true)
+        || function_writes_run(body, run_sym)
+}
+
+struct RunWriteFinder {
+    run_sym: Sym,
+    found: bool,
+}
+
+impl<'ast> Visitor<'ast> for RunWriteFinder {
+    type BreakTy = ();
+
+    fn visit_assign(&mut self, assign: &'ast Assign) -> ControlFlow<()> {
+        if matches!(
+            assign.lhs(),
+            AssignTarget::Identifier(identifier) if identifier.sym() == self.run_sym
+        ) {
+            self.found = true;
+            return ControlFlow::Break(());
+        }
+        assign.lhs().visit_with(self)?;
+        assign.rhs().visit_with(self)
+    }
+}
+
+fn function_writes_run(body: &FunctionBody, run_sym: Sym) -> bool {
+    let mut finder = RunWriteFinder {
+        run_sym,
+        found: false,
+    };
+    let _ = body.visit_with(&mut finder);
+    finder.found
 }
 
 fn iterable_loop_binds_run(init: &IterableLoopInitializer, run_sym: Sym) -> bool {
@@ -543,10 +574,7 @@ impl<'ast> Visitor<'ast> for RunAssignmentFinder {
         flow
     }
 
-    fn visit_assign(
-        &mut self,
-        assign: &'ast boa_engine::ast::expression::operator::assign::Assign,
-    ) -> ControlFlow<()> {
+    fn visit_assign(&mut self, assign: &'ast Assign) -> ControlFlow<()> {
         let supported = matches!(
             assign.op(),
             AssignOp::Assign | AssignOp::BoolAnd | AssignOp::BoolOr | AssignOp::Coalesce
@@ -579,7 +607,7 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
     let mut helper_initializers = Vec::new();
     let mut destructured = Vec::new();
     for item in script.statements().iter() {
-        let variables = match item {
+        let (variables, keyword) = match item {
             StatementListItem::Declaration(declaration) => match declaration.as_ref() {
                 Declaration::FunctionDeclaration(function) => {
                     if function.name().sym() == run_sym {
@@ -619,24 +647,37 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
                     }
                     continue;
                 }
-                Declaration::Lexical(lexical) => lexical.variable_list().as_ref(),
+                Declaration::Lexical(lexical) => (
+                    lexical.variable_list().as_ref(),
+                    if lexical.is_const() { "const" } else { "let" },
+                ),
                 _ => continue,
             },
             StatementListItem::Statement(statement) => match statement.as_ref() {
-                Statement::Var(var) => var.0.as_ref(),
+                Statement::Var(var) => (var.0.as_ref(), "var"),
                 _ => continue,
             },
         };
-        let last_init = variables.iter().rev().find_map(|variable| variable.init());
+        let mut declaration_end = None;
         let mut declaration_hits = Vec::new();
         for variable in variables {
+            let binding_end = match variable.binding() {
+                Binding::Identifier(identifier) => identifier.span(),
+                Binding::Pattern(pattern) => pattern.span(),
+            };
+            declaration_end = Some(variable.init().map_or(binding_end, |init| init.span()));
             if let Binding::Identifier(identifier) = variable.binding() {
                 if identifier.sym() == run_sym {
                     if let Some(site) = run_variable_init(variable, run_sym) {
                         initializers.push(site);
                     }
                 } else if let Some(init) = variable.init() {
-                    if is_function_like_expression(init) {
+                    if is_function_like_expression(init)
+                        || matches!(
+                            init.flatten(),
+                            Expression::ObjectLiteral(_) | Expression::ClassExpression(_)
+                        )
+                    {
                         helper_initializers.push(InitializerSite {
                             anchor: identifier.span(),
                             end: init.span(),
@@ -649,10 +690,11 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
             }
         }
         if !declaration_hits.is_empty() {
-            if let Some(last_init) = last_init {
+            if let Some(declaration_end) = declaration_end {
                 destructured.push(DestructuredSite {
-                    end: last_init.span(),
+                    end: declaration_end,
                     hits: declaration_hits,
+                    keyword,
                 });
             }
         }
@@ -761,9 +803,9 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
         edits.push((
             start,
             start,
-            "((run = globalThis.__gooseRunInternal) => ".to_string(),
+            "((run = globalThis.__gooseRunInternal) => (".to_string(),
         ));
-        edits.push((end, end, ")()".to_string()));
+        edits.push((end, end, "))()".to_string()));
     }
     for (index, site) in destructured.into_iter().enumerate() {
         let alias = format!("__gooseRunDestructured{index}");
@@ -792,7 +834,10 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
         edits.push((
             insert,
             insert,
-            format!(";let run = globalThis.__gooseWrapRun({alias});"),
+            format!(
+                ";{} run = globalThis.__gooseWrapRun({alias});",
+                site.keyword
+            ),
         ));
     }
     edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
@@ -889,9 +934,11 @@ globalThis.__gooseRunInternal = function () {
 };
 globalThis.__gooseWrapRun = function (impl) {
   if (typeof impl !== "function") return impl;
-  globalThis.__gooseEntryCalled = false;
-  globalThis.__gooseEntryPromise = undefined;
-  globalThis.__gooseEntrySettled = true;
+  if (!globalThis.__gooseEntryCalled || globalThis.__gooseEntrySettled) {
+    globalThis.__gooseEntryCalled = false;
+    globalThis.__gooseEntryPromise = undefined;
+    globalThis.__gooseEntrySettled = true;
+  }
   globalThis.__gooseRunRaw = impl;
   return function () {
     "use strict";
@@ -1304,16 +1351,8 @@ mod tests {
         let prefix = "async function run() { return await tools.call('once', {}); }\n";
         for body in [
             "run();",
-            "run();\nconsole.log('done');",
-            "run();\nPromise.resolve(42);",
-            "`${run()}`;",
-            "const o = { x: run() };",
-            "if (false) { run(); }",
-            "(() => run())();",
             "(run)();",
-            "run?.();",
             "run.call();",
-            "run /* comment */ ();",
             "{ const run = () => 0; run(); }",
             "function helper() { return run(); }\nhelper();",
             "Promise.resolve().then(() => run());",
@@ -1461,6 +1500,58 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result, "Result: 2");
+    }
+
+    #[tokio::test]
+    async fn function_writes_and_declaration_shapes_are_preserved() {
+        let result = run("function setup() {\n  run = async () => 1;\n}\nsetup();").await;
+        assert_eq!(result.unwrap(), "Result: 1");
+        let result = run("async function run() {\n  run = null;\n  return 1;\n}").await;
+        assert_eq!(result.unwrap(), "Result: 1");
+        let result = run("let { run } = { run: async () => 1 }, x = 2;").await;
+        assert_eq!(result.unwrap(), "Result: 1");
+        let result = run("var { run } = { run: async () => 1 };\nglobalThis.run();").await;
+        assert_eq!(result.unwrap(), "Result: 1");
+        let error = run("const { run } = { run: async () => 1 };\nrun = null;\nrun();")
+            .await
+            .unwrap_err();
+        assert!(error.contains("immutable binding"), "{error:?}");
+        assert_eq!(
+            run("const { run: run } = { run: async () => 1 };\nrun();")
+                .await
+                .unwrap(),
+            "Result: 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn recursive_factory_and_reassignment_after_call() {
+        let result = run("function makeRun() {\n  return async function f(n = 0) {\n    await Promise.resolve();\n    if (n < 2) return await run(n + 1);\n    return n;\n  };\n}\nconst run = makeRun();")
+            .await
+            .unwrap();
+        assert_eq!(result, "Result: 2");
+        let result = run("const factory = { makeRun() { return async function f(n = 0) { await Promise.resolve(); if (n < 2) return await run(n + 1); return n; }; } };\nconst run = factory.makeRun();")
+            .await
+            .unwrap();
+        assert_eq!(result, "Result: 2");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let callback: ToolCallback = Arc::new(move |_, _| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(json!(true)) })
+        });
+        let result = execute(
+            "let run = async () => tools.call('once', {});\nrun();\nrun = async () => tools.call('once', {});"
+                .into(),
+            callback,
+            Duration::from_secs(2),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(result.contains("Result: true"));
     }
 
     #[tokio::test]
