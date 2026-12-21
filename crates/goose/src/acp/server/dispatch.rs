@@ -55,6 +55,7 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                                         Ok((session, totals, context_limit)) => {
                                             send_session_setup_notifications(
                                                 &cx_clone,
+                                                connection.session_manager(),
                                                 &session,
                                                 &totals,
                                                 context_limit,
@@ -97,6 +98,7 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                                         Ok((session, totals, context_limit)) => {
                                             send_session_setup_notifications(
                                                 &cx_clone,
+                                                connection.session_manager(),
                                                 &session,
                                                 &totals,
                                                 context_limit,
@@ -455,6 +457,7 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                                         Ok((session, totals, context_limit)) => {
                                             send_session_setup_notifications(
                                                 &cx_spawn,
+                                                connection.session_manager(),
                                                 &session,
                                                 &totals,
                                                 context_limit,

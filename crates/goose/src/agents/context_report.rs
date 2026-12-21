@@ -1068,22 +1068,31 @@ Finish the regression test
         );
 
         let orphan = Conversation::new_unvalidated(vec![messages[2].clone()]);
+        assert!(crate::context_mgmt::unreported_trailing_tool_tokens(&orphan, &token_counter) > 50);
+
+        let mut hidden_request = messages[1].clone();
+        hidden_request.metadata.agent_visible = false;
+        let boundary = Conversation::new_unvalidated(vec![
+            messages[0].clone(),
+            hidden_request,
+            messages[2].clone(),
+        ]);
         assert_eq!(
-            crate::context_mgmt::unreported_trailing_tool_tokens(&orphan, &token_counter),
-            0
+            crate::context_mgmt::unreported_trailing_tool_tokens(&boundary, &token_counter),
+            tokens
         );
 
-        let mut agent_invisible = Message::user().with_text("hidden");
-        agent_invisible.metadata.agent_visible = false;
+        let mut hidden_assistant = Message::assistant().with_text("hidden");
+        hidden_assistant.metadata.agent_visible = false;
         let mut with_invisible = messages;
-        with_invisible.push(agent_invisible);
+        with_invisible.push(hidden_assistant);
         let invisible_conversation = Conversation::new_unvalidated(with_invisible);
         assert_eq!(
             crate::context_mgmt::unreported_trailing_tool_tokens(
                 &invisible_conversation,
                 &token_counter
             ),
-            tokens
+            0
         );
     }
 }

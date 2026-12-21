@@ -6534,5 +6534,13 @@ mod tests {
         .unwrap();
         let tokens = crate::context_mgmt::estimate_session_unreported_tool_tokens(&sm, &id).await;
         assert!(tokens > 50, "expected trailing tool tokens, got {tokens}");
+
+        let mut hidden_assistant = Message::assistant().with_text("hidden follow-up");
+        hidden_assistant.metadata.agent_visible = false;
+        sm.add_message(&id, &hidden_assistant).await.unwrap();
+        assert_eq!(
+            crate::context_mgmt::estimate_session_unreported_tool_tokens(&sm, &id).await,
+            0
+        );
     }
 }

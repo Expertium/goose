@@ -547,18 +547,16 @@ fn available_commands_update(working_dir: &std::path::Path) -> AvailableCommands
 
 pub(super) async fn send_session_setup_notifications(
     cx: &ConnectionTo<Client>,
+    session_manager: &crate::session::SessionManager,
     session: &Session,
     totals: &SessionUsageTotals,
     context_limit: usize,
     supports_goose_custom_notifications: bool,
 ) -> Result<(), agent_client_protocol::Error> {
     let session_id = SessionId::new(session.id.clone());
-    let unreported_tool_tokens = match session.conversation.as_ref() {
-        Some(conversation) => {
-            crate::context_mgmt::estimate_unreported_trailing_tool_tokens(conversation).await
-        }
-        None => 0,
-    };
+    let unreported_tool_tokens =
+        crate::context_mgmt::estimate_session_unreported_tool_tokens(session_manager, &session.id)
+            .await;
     let updates = build_usage_updates(session, totals, context_limit, unreported_tool_tokens);
     if supports_goose_custom_notifications {
         cx.send_notification(updates.custom)?;

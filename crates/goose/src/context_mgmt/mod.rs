@@ -104,7 +104,7 @@ pub(crate) fn unreported_trailing_tool_tokens(
     conversation: &Conversation,
     token_counter: &TokenCounter,
 ) -> u64 {
-    let messages = conversation.agent_visible_messages();
+    let messages = conversation.messages();
     if !messages
         .last()
         .is_some_and(|message| effective_role(message) == EffectiveRole::Tool)
@@ -114,8 +114,12 @@ pub(crate) fn unreported_trailing_tool_tokens(
     let after_request = messages
         .iter()
         .rposition(Message::is_tool_call)
-        .map_or(messages.len(), |index| index + 1);
-    let trailing = messages[after_request..].to_vec();
+        .map_or(0, |index| index + 1);
+    let trailing: Vec<_> = messages[after_request..]
+        .iter()
+        .filter(|message| message.is_agent_visible())
+        .cloned()
+        .collect();
     if trailing.is_empty() {
         return 0;
     }
@@ -123,13 +127,6 @@ pub(crate) fn unreported_trailing_tool_tokens(
 }
 
 pub(crate) async fn estimate_unreported_trailing_tool_tokens(conversation: &Conversation) -> u64 {
-    let messages = conversation.agent_visible_messages();
-    if !messages
-        .last()
-        .is_some_and(|message| effective_role(message) == EffectiveRole::Tool)
-    {
-        return 0;
-    }
     let Ok(token_counter) = shared_token_counter().await else {
         return 0;
     };
@@ -157,10 +154,13 @@ pub(crate) async fn estimate_session_unreported_tool_tokens(
         combined.append(&mut accumulated);
         accumulated = combined;
 
-        if accumulated
-            .iter()
-            .any(|message| message.is_tool_call() && message.is_agent_visible())
-        {
+        let ends_with_tool_result = accumulated
+            .last()
+            .is_some_and(|message| effective_role(message) == EffectiveRole::Tool);
+        if !ends_with_tool_result {
+            return 0;
+        }
+        if exhausted || accumulated.iter().any(Message::is_tool_call) {
             let Ok(token_counter) = shared_token_counter().await else {
                 return 0;
             };
@@ -168,15 +168,6 @@ pub(crate) async fn estimate_session_unreported_tool_tokens(
                 &Conversation::new_unvalidated(accumulated),
                 &token_counter,
             );
-        }
-        let last_visible = accumulated
-            .iter()
-            .rev()
-            .find(|message| message.is_agent_visible());
-        if last_visible.is_none_or(|message| effective_role(message) != EffectiveRole::Tool)
-            || exhausted
-        {
-            return 0;
         }
         before = cursor;
     }

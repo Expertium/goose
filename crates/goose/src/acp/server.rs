@@ -939,6 +939,10 @@ impl AcpConnection {
             .unwrap_or(false)
     }
 
+    pub(super) fn session_manager(&self) -> &crate::session::SessionManager {
+        &self.services.session_manager
+    }
+
     pub(super) async fn prepare_session_setup_by_id(
         &self,
         session_id: &str,
@@ -971,7 +975,7 @@ impl AcpConnection {
             let session = self
                 .services
                 .session_manager
-                .get_session(session_id, true)
+                .get_session(session_id, false)
                 .await
                 .internal_err_ctx("Failed to refresh session for setup notifications")?;
             let current_provider = self
