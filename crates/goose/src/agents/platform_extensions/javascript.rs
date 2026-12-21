@@ -276,10 +276,36 @@ fn declares_run(list: &boa_engine::ast::StatementList, run_sym: Sym, include_var
                 .any(|declaration| declaration.bound_names().contains(&run_sym)))
 }
 
+fn skip_js_trivia(code: &str, mut index: usize, end: usize) -> Option<usize> {
+    loop {
+        let rest = code.get(index..end)?;
+        let trimmed = rest.trim_start();
+        index += rest.len() - trimmed.len();
+        let rest = code.get(index..end)?;
+        if rest.starts_with("//") {
+            let body = rest.get(2..)?;
+            let skipped = body
+                .char_indices()
+                .find(|(_, character)| matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+                .map_or(body.len(), |(offset, _)| offset);
+            index += 2 + skipped;
+            continue;
+        }
+        if rest.starts_with("/*") {
+            let body = rest.get(2..)?;
+            let close = body.find("*/")?;
+            index += 2 + close + 2;
+            continue;
+        }
+        return Some(index);
+    }
+}
+
 struct RunAssignmentFinder {
     run_sym: Sym,
     spans: Vec<(Span, Span)>,
     var_initializers: Vec<(Span, Span)>,
+    run_calls: Vec<Span>,
     shadowed: Vec<bool>,
     pending_params: Vec<bool>,
 }
@@ -394,6 +420,21 @@ impl<'ast> Visitor<'ast> for RunAssignmentFinder {
         assign.lhs().visit_with(self)?;
         assign.rhs().visit_with(self)
     }
+
+    fn visit_call(&mut self, call: &'ast boa_engine::ast::expression::Call) -> ControlFlow<()> {
+        if !self.is_shadowed() {
+            if let boa_engine::ast::Expression::Identifier(identifier) = call.function() {
+                if identifier.sym() == self.run_sym {
+                    self.run_calls.push(identifier.span());
+                }
+            }
+        }
+        call.function().visit_with(self)?;
+        for argument in call.args() {
+            argument.visit_with(self)?;
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 fn instrument_entry_calls(code: &str) -> Result<String, String> {
@@ -405,17 +446,20 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
         return Ok(code.to_string());
     };
     let mut names = Vec::new();
+    let mut function_bodies = Vec::new();
     let mut initializers = Vec::new();
     for item in script.statements().iter() {
         match item {
             StatementListItem::Declaration(declaration) => match declaration.as_ref() {
                 Declaration::FunctionDeclaration(function) if function.name().sym() == run_sym => {
                     names.push(function.name().span());
+                    function_bodies.push(function.body().span());
                 }
                 Declaration::AsyncFunctionDeclaration(function)
                     if function.name().sym() == run_sym =>
                 {
                     names.push(function.name().span());
+                    function_bodies.push(function.body().span());
                 }
                 Declaration::Lexical(lexical) => initializers.extend(
                     lexical
@@ -433,6 +477,7 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
         run_sym,
         spans: Vec::new(),
         var_initializers: Vec::new(),
+        run_calls: Vec::new(),
         shadowed: vec![false],
         pending_params: Vec::new(),
     };
@@ -444,34 +489,58 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
     if names.is_empty() && initializers.is_empty() {
         return Ok(code.to_string());
     }
-    let lines: Vec<&str> = code.split('\n').collect();
-    let mut line_starts = Vec::with_capacity(lines.len());
-    let mut next_start = 0;
-    for line in &lines {
-        line_starts.push(next_start);
-        next_start += line.len() + 1;
+    let mut line_ranges = Vec::new();
+    let mut line_start = 0;
+    let mut characters = code.char_indices().peekable();
+    while let Some((index, character)) = characters.next() {
+        let next_line = match character {
+            '\r' => {
+                if let Some(&(next_index, '\n')) = characters.peek() {
+                    characters.next();
+                    Some(next_index + 1)
+                } else {
+                    Some(index + 1)
+                }
+            }
+            '\n' => Some(index + 1),
+            '\u{2028}' | '\u{2029}' => Some(index + character.len_utf8()),
+            _ => None,
+        };
+        if let Some(next_line) = next_line {
+            line_ranges.push((line_start, index));
+            line_start = next_line;
+        }
     }
+    line_ranges.push((line_start, code.len()));
     let offset = |position: Position| -> Option<usize> {
-        let line_index = position.line_number() as usize - 1;
-        let line = *lines.get(line_index)?;
+        let (line_start, line_end) = *line_ranges.get(position.line_number() as usize - 1)?;
+        let line = code.get(line_start..line_end)?;
         let byte_in_line = line
             .char_indices()
             .nth(position.column_number() as usize - 1)
             .map_or(line.len(), |(index, _)| index);
-        Some(line_starts[line_index] + byte_in_line)
+        Some(line_start + byte_in_line)
     };
     let span_bounds = |(anchor, end): (Span, Span)| -> Option<(usize, usize)> {
         let anchor_end = offset(anchor.end())?;
         let end = offset(end.end())?;
-        let between = code.get(anchor_end..end)?;
-        let equals = between.find('=')?;
-        let rest = between.get(equals + 1..)?;
-        let start = end - rest.trim_start().len();
+        let equals = skip_js_trivia(code, anchor_end, end)?;
+        let remainder = code.get(equals..end)?;
+        if !remainder.starts_with('=') {
+            return None;
+        }
+        let start = skip_js_trivia(code, equals + 1, end)?;
         Some((start, end))
     };
     let mut edits = Vec::new();
+    let mut impl_ranges = Vec::new();
     if !names.is_empty() {
         edits.push((code.len(), code.len(), RUN_WRAPPER.to_string()));
+    }
+    for body in function_bodies {
+        let start = offset(body.start()).ok_or("Invalid function body start")?;
+        let end = offset(body.end()).ok_or("Invalid function body end")?;
+        impl_ranges.push((start, end));
     }
     for span in names {
         let start = offset(span.start()).ok_or("Invalid function name start")?;
@@ -480,8 +549,23 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
     }
     for span in initializers {
         let (start, end) = span_bounds(span).ok_or("Invalid initializer span")?;
+        impl_ranges.push((start, end));
         edits.push((start, start, "globalThis.__gooseWrapRun(".to_string()));
         edits.push((end, end, ")".to_string()));
+    }
+    for call in finder.run_calls {
+        let Some(start) = offset(call.start()) else {
+            continue;
+        };
+        let Some(end) = offset(call.end()) else {
+            continue;
+        };
+        if impl_ranges
+            .iter()
+            .any(|(range_start, range_end)| start >= *range_start && end <= *range_end)
+        {
+            edits.push((start, end, "__gooseRunRaw".to_string()));
+        }
     }
     edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
     let mut output = code.to_string();
@@ -537,7 +621,9 @@ async fn evaluate(
     let setup = r#"globalThis.__gooseEntryCalled = false;
 globalThis.__gooseEntryActive = 0;
 globalThis.__gooseEntryPromise = undefined;
+globalThis.__gooseRunRaw = undefined;
 globalThis.__gooseInvokeRun = function (impl, thisArg, args) {
+  globalThis.__gooseRunRaw = impl;
   if (globalThis.__gooseEntryActive > 0) return impl.apply(thisArg, args);
   if (globalThis.__gooseEntryCalled) return globalThis.__gooseEntryPromise;
   globalThis.__gooseEntryCalled = true;
@@ -1046,18 +1132,43 @@ mod tests {
     #[tokio::test]
     async fn recursive_entry_point_runs_normally() {
         let callback: ToolCallback = Arc::new(|_, _| Box::pin(async { Ok(json!(true)) }));
-        let code =
-            "async function run(n = 0) {\n  if (n < 2) return await run(n + 1);\n  return n;\n}";
-        let result = execute(
-            code.to_string(),
-            callback,
-            Duration::from_secs(2),
-            CancellationToken::new(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result, "Result: 2");
+        for code in [
+            "async function run(n = 0) {\n  if (n < 2) return await run(n + 1);\n  return n;\n}",
+            "async function run(n = 0) {\n  await Promise.resolve();\n  if (n < 2) return await run(n + 1);\n  return n;\n}",
+        ] {
+            let result = execute(
+                code.to_string(),
+                callback.clone(),
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, "Result: 2", "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn line_terminators_and_comments_do_not_break_instrumentation() {
+        let callback: ToolCallback = Arc::new(|_, _| Box::pin(async { Ok(json!(true)) }));
+        for code in [
+            "const x = 1;\r async function run() { return await tools.call('once', {}); }",
+            "const x = 1;\u{2028}async function run() { return await tools.call('once', {}); }",
+            "const x = 1;\u{2029}async function run() { return await tools.call('once', {}); }",
+            "let run;\nrun /* = */ = async () => tools.call('once', {});",
+        ] {
+            let result = execute(
+                code.to_string(),
+                callback.clone(),
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{code}: {error}"));
+            assert!(result.contains("Result: true"), "{code}: {result}");
+        }
     }
 
     #[test]
