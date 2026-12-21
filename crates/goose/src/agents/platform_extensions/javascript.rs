@@ -390,7 +390,9 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
         shadowed: vec![false],
         pending_params: Vec::new(),
     };
-    let _ = script.statements().visit_with(&mut finder);
+    for item in script.statements().iter() {
+        let _ = item.visit_with(&mut finder);
+    }
     initializers.extend(finder.spans);
     if names.is_empty() && initializers.is_empty() {
         return Ok(code.to_string());
@@ -945,29 +947,34 @@ mod tests {
 
     #[tokio::test]
     async fn nested_entry_assignment_does_not_run_twice() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let callback: ToolCallback = Arc::new({
-            let calls = calls.clone();
-            move |_, _| {
+        for code in [
+            "let run;\nif (true) { run = async () => { return await tools.call('once', {}); }; run(); }",
+            "let run;\nif (true) { run = async () => { return await tools.call('once', {}); }; }\nrun();",
+            "const f = (run) => (run = async () => 99, run());\nf(() => {});\nasync function run() { return await tools.call('once', {}); }",
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let callback: ToolCallback = Arc::new({
                 let calls = calls.clone();
-                Box::pin(async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(json!(true))
-                })
-            }
-        });
-        let code = "let run;\nif (true) { run = async () => { return await tools.call('once', {}); }; run(); }";
-        let result = execute(
-            code.to_string(),
-            callback,
-            Duration::from_secs(2),
-            CancellationToken::new(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(result.contains("Result: true"), "{result}");
+                move |_, _| {
+                    let calls = calls.clone();
+                    Box::pin(async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!(true))
+                    })
+                }
+            });
+            let result = execute(
+                code.to_string(),
+                callback,
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{code}");
+            assert!(result.contains("Result: true"), "{code}: {result}");
+        }
     }
 
     #[tokio::test]
