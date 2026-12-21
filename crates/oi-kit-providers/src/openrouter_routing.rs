@@ -1050,6 +1050,30 @@ mod tests {
     }
 
     #[test]
+    fn quantization_exceptions_do_not_bypass_known_disallowed_precision() {
+        let mut allowed = endpoint("allowed/fp8", "Allowed", 90.0e-9, 3.0e-9, 300.0e-9);
+        allowed.quantization = Some("fp8".to_string());
+        let mut cloudflare_fp16 = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
+        cloudflare_fp16.quantization = Some("fp16".to_string());
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let block = routing
+            .decide_provider_block(
+                "disallowed-exception",
+                "model",
+                &[allowed, cloudflare_fp16],
+                None,
+                fixed_time(),
+            )
+            .unwrap()
+            .provider;
+        assert_eq!(block["order"], json!(["allowed/fp8"]));
+        assert!(!block["quantizations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("fp16")));
+    }
+
+    #[test]
     fn explicit_provider_constraints_disable_automatic_routing() {
         let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
         let endpoints = vec![endpoint("a", "A", 10.0e-9, 0.0, 20.0e-9)];
