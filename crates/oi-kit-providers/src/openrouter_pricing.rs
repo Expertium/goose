@@ -108,11 +108,12 @@ pub fn filter_endpoints<'a>(
     if available.is_empty() {
         return (Vec::new(), false);
     }
-    let has_known_quantization = endpoints.iter().any(|endpoint| {
-        endpoint
-            .quantization
-            .as_deref()
-            .is_some_and(|quantization| !quantization.is_empty() && quantization != "unknown")
+    let has_known_quantization = available.iter().any(|endpoint| {
+        is_quantization_exception(endpoint)
+            || endpoint
+                .quantization
+                .as_deref()
+                .is_some_and(|quantization| !quantization.is_empty() && quantization != "unknown")
     });
     let quantization_matches: Vec<&EndpointOption> = available
         .iter()

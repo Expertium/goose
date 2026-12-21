@@ -1104,6 +1104,32 @@ mod tests {
     }
 
     #[test]
+    fn quantization_exceptions_apply_when_all_endpoints_are_unknown() {
+        let mut cloudflare = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
+        cloudflare.quantization = Some("unknown".to_string());
+        let mut relace = endpoint("relace/prime", "Relace", 80.0e-9, 0.0, 300.0e-9);
+        relace.quantization = Some("unknown".to_string());
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let block = routing
+            .decide_provider_block(
+                "all-unknown",
+                "model",
+                &[cloudflare, relace],
+                None,
+                fixed_time(),
+            )
+            .unwrap()
+            .provider;
+        assert_eq!(block["order"], json!(["cloudflare"]));
+        assert_eq!(block["ignore"], json!(["relace/prime"]));
+        assert_eq!(block["allow_fallbacks"], json!(false));
+        assert!(block["quantizations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("unknown")));
+    }
+
+    #[test]
     fn explicit_provider_constraints_disable_automatic_routing() {
         let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
         let endpoints = vec![endpoint("a", "A", 10.0e-9, 0.0, 20.0e-9)];
