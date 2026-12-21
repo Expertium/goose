@@ -106,9 +106,12 @@ pub fn filter_endpoints<'a>(
     if available.is_empty() {
         return (Vec::new(), false);
     }
-    let has_known_quantization = available
+    let has_known_quantization = endpoints
         .iter()
-        .any(|endpoint| !is_unknown_quantization(endpoint) || is_quantization_exception(endpoint));
+        .any(|endpoint| !is_unknown_quantization(endpoint))
+        || available
+            .iter()
+            .any(|endpoint| is_quantization_exception(endpoint));
     let quantization_matches: Vec<&EndpointOption> = available
         .iter()
         .copied()
@@ -460,6 +463,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn filter_keeps_unknown_when_known_endpoint_is_unavailable() {
+        let mut known = endpoint("known/fp8", "Known", 10.0e-9, 0.0, 300.0e-9);
+        known.quantization = Some("fp8".to_string());
+        known.status = -1;
+        let mut relace = endpoint("relace/prime", "Relace", 80.0e-9, 0.0, 300.0e-9);
+        relace.quantization = None;
+        let allowed = vec!["unknown".to_string()];
+        let endpoints = [known, relace];
+        let (filtered, use_quantization_filter) =
+            filter_endpoints(&endpoints, Some(100_000), &allowed);
+        assert!(use_quantization_filter);
+        assert_eq!(filtered[0].tag, "relace/prime");
+    }
     #[test]
     fn parses_endpoint_pricing_and_overrides() {
         let value = json!({

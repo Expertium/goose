@@ -554,18 +554,24 @@ impl OpenRouterRouting {
                         .iter()
                         .any(|endpoint| endpoint.tag == tag && is_quantization_exception(endpoint))
             };
+            let home_tag = ordered_tags.first().cloned();
             let exception_count = ordered_tags
                 .iter()
-                .filter(|tag| is_exception(tag))
+                .filter(|tag| is_exception(tag) && Some(*tag) != home_tag.as_ref())
                 .count()
-                .min(self.config.max_order_endpoints);
+                .min(self.config.max_order_endpoints.saturating_sub(1));
             let mut kept_exceptions = 0;
             let mut regular_slots = self
                 .config
                 .max_order_endpoints
+                .saturating_sub(1)
                 .saturating_sub(exception_count);
+            let mut kept_home = false;
             ordered_tags.retain(|tag| {
-                if is_exception(tag) {
+                if !kept_home {
+                    kept_home = true;
+                    true
+                } else if is_exception(tag) {
                     let keep = kept_exceptions < exception_count;
                     kept_exceptions += usize::from(keep);
                     keep
@@ -1124,6 +1130,33 @@ mod tests {
         assert_eq!(block["allow_fallbacks"], json!(true));
     }
 
+    #[test]
+    fn quantization_exceptions_keep_home_endpoint_in_order() {
+        let mut home = endpoint("home/fp8", "Home", 5.0e-9, 0.0, 300.0e-9);
+        home.quantization = Some("fp8".to_string());
+        let mut cloudflare = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
+        cloudflare.quantization = Some("unknown".to_string());
+        let endpoints = [home, cloudflare];
+        let mut config = OpenRouterRoutingConfig::default();
+        config.max_order_endpoints = 1;
+        let routing = OpenRouterRouting::new(config, None);
+        let time = fixed_time();
+        {
+            let mut state = routing.state.lock().unwrap();
+            state.sessions.insert(
+                route_key("home-retained", "model"),
+                SessionRoute {
+                    home_tag: Some("home/fp8".to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+        let block = routing
+            .decide_provider_block("home-retained", "model", &endpoints, None, time)
+            .unwrap()
+            .provider;
+        assert_eq!(block["order"], json!(["home/fp8"]));
+    }
     #[test]
     fn quantization_exceptions_do_not_reserve_slots_when_degraded() {
         let mut endpoints = Vec::new();
