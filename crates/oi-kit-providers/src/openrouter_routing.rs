@@ -548,13 +548,15 @@ impl OpenRouterRouting {
         if !has_extra_quantization {
             ordered_tags.truncate(self.config.max_order_endpoints);
         } else {
+            let is_exception = |tag: &str| {
+                !is_degraded(tag)
+                    && pool
+                        .iter()
+                        .any(|endpoint| endpoint.tag == tag && is_quantization_exception(endpoint))
+            };
             let exception_count = ordered_tags
                 .iter()
-                .filter(|tag| {
-                    pool.iter().any(|endpoint| {
-                        endpoint.tag == **tag && is_quantization_exception(endpoint)
-                    })
-                })
+                .filter(|tag| is_exception(tag))
                 .count()
                 .min(self.config.max_order_endpoints);
             let mut kept_exceptions = 0;
@@ -563,10 +565,7 @@ impl OpenRouterRouting {
                 .max_order_endpoints
                 .saturating_sub(exception_count);
             ordered_tags.retain(|tag| {
-                let is_exception = pool
-                    .iter()
-                    .any(|endpoint| endpoint.tag == *tag && is_quantization_exception(endpoint));
-                if is_exception {
+                if is_exception(tag) {
                     let keep = kept_exceptions < exception_count;
                     kept_exceptions += usize::from(keep);
                     keep
@@ -614,7 +613,12 @@ impl OpenRouterRouting {
                 .map(String::as_str)
                 .collect();
             if !extra_quantizations.is_empty() {
-                block.insert("allow_fallbacks".to_string(), json!(false));
+                if !pool
+                    .iter()
+                    .any(|endpoint| has_allowed_quantization(endpoint, &self.config.quantizations))
+                {
+                    block.insert("allow_fallbacks".to_string(), json!(false));
+                }
                 let ignored: Vec<String> = endpoints
                     .iter()
                     .filter(|endpoint| {
@@ -1084,7 +1088,7 @@ mod tests {
         let quantizations = block["quantizations"].as_array().unwrap();
         assert!(quantizations.contains(&json!("unknown")));
         assert_eq!(block["ignore"], json!(["relace/prime", "fireworks/spot"]));
-        assert_eq!(block["allow_fallbacks"], json!(false));
+        assert_eq!(block["allow_fallbacks"], json!(true));
     }
 
     #[test]
@@ -1117,6 +1121,53 @@ mod tests {
                 "cloudflare"
             ])
         );
+        assert_eq!(block["allow_fallbacks"], json!(true));
+    }
+
+    #[test]
+    fn quantization_exceptions_do_not_reserve_slots_when_degraded() {
+        let mut endpoints = Vec::new();
+        for (index, price) in [10.0e-9, 20.0e-9, 30.0e-9, 40.0e-9, 50.0e-9]
+            .into_iter()
+            .enumerate()
+        {
+            let mut allowed =
+                endpoint(&format!("allowed/{index}"), "Allowed", price, 0.0, 100.0e-9);
+            allowed.quantization = Some("fp8".to_string());
+            endpoints.push(allowed);
+        }
+        let mut cloudflare = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
+        cloudflare.quantization = Some("unknown".to_string());
+        endpoints.push(cloudflare);
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let time = fixed_time();
+        {
+            let mut state = routing.state.lock().unwrap();
+            state.sessions.insert(
+                route_key("degraded-exception", "model"),
+                SessionRoute {
+                    degraded_until: [("cloudflare".to_string(), time.timestamp() as u64 + 60)]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+        }
+        let block = routing
+            .decide_provider_block("degraded-exception", "model", &endpoints, None, time)
+            .unwrap()
+            .provider;
+        assert_eq!(
+            block["order"],
+            json!([
+                "allowed/0",
+                "allowed/1",
+                "allowed/2",
+                "allowed/3",
+                "allowed/4"
+            ])
+        );
+        assert_eq!(block["allow_fallbacks"], json!(true));
     }
 
     #[test]

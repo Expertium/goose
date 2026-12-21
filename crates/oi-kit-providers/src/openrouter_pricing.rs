@@ -59,12 +59,10 @@ pub(crate) fn has_allowed_quantization(
     endpoint: &EndpointOption,
     quantizations: &[String],
 ) -> bool {
-    endpoint
-        .quantization
-        .as_deref()
-        .is_some_and(|quantization| {
-            !quantization.is_empty() && quantizations.iter().any(|allowed| allowed == quantization)
-        })
+    let quantization = effective_quantization(endpoint);
+    quantizations
+        .iter()
+        .any(|allowed| allowed.trim().eq_ignore_ascii_case(quantization))
 }
 
 pub(crate) fn effective_quantization(endpoint: &EndpointOption) -> &str {
@@ -108,13 +106,9 @@ pub fn filter_endpoints<'a>(
     if available.is_empty() {
         return (Vec::new(), false);
     }
-    let has_known_quantization = available.iter().any(|endpoint| {
-        is_quantization_exception(endpoint)
-            || endpoint
-                .quantization
-                .as_deref()
-                .is_some_and(|quantization| !quantization.is_empty() && quantization != "unknown")
-    });
+    let has_known_quantization = available
+        .iter()
+        .any(|endpoint| !is_unknown_quantization(endpoint) || is_quantization_exception(endpoint));
     let quantization_matches: Vec<&EndpointOption> = available
         .iter()
         .copied()
@@ -443,6 +437,26 @@ mod tests {
         assert_eq!(
             tags,
             vec!["allowed/fp8", "fireworks/spot/flex", "cloudflare"]
+        );
+    }
+
+    #[test]
+    fn filter_allows_unknown_when_explicitly_configured() {
+        let mut cloudflare = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
+        cloudflare.quantization = None;
+        let mut relace = endpoint("relace/prime", "Relace", 80.0e-9, 0.0, 300.0e-9);
+        relace.quantization = Some("   ".to_string());
+        let allowed = vec!["unknown".to_string()];
+        let endpoints = [cloudflare, relace];
+        let (filtered, use_quantization_filter) =
+            filter_endpoints(&endpoints, Some(100_000), &allowed);
+        assert!(use_quantization_filter);
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|endpoint| endpoint.tag.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cloudflare", "relace/prime"]
         );
     }
 
