@@ -228,6 +228,7 @@ impl StateMachineServices {
             &persisted,
             None,
             &session,
+            session.usage_estimated.then_some(request_tokens as usize),
         )
         .await?;
 
@@ -283,7 +284,6 @@ impl StateMachineServices {
             }
         }
 
-        // Provider usage counts trailing tool results; local estimates cover the conversation.
         let unreported_tool_tokens = if session.usage_estimated {
             0
         } else {
@@ -338,22 +338,19 @@ fn apply_placeholders_for_next_request(
     apply_tool_call_placeholders(messages, &state);
     state
 }
-/// Compute total context size; local estimates already cover the visible conversation.
 fn reported_total_tokens(
     session_tokens: Option<i64>,
     usage_estimated: bool,
     request_tokens: u64,
     unreported_tool_tokens: u64,
 ) -> u64 {
-    match session_tokens.filter(|&tokens| tokens > 0) {
-        Some(tokens) if usage_estimated => tokens as u64,
+    match session_tokens.filter(|&tokens| tokens > 0 && !usage_estimated) {
         Some(tokens) if request_tokens > 0 => {
             (tokens as u64).saturating_add(unreported_tool_tokens)
         }
         _ => request_tokens,
     }
 }
-/// Scale segments and parts proportionally to sum to `total`.
 fn rescale_segments(segments: &mut [ContextSegment], total: u64) {
     let current: u64 = segments.iter().map(|segment| segment.token_count).sum();
     let scaled_tokens: Vec<u64> = if current == total {
@@ -775,8 +772,8 @@ mod tests {
     const RENDERED_SUMMARY: &str = "# Conversation Summary\n## User Intent\n- Fix the parser bug\n## Files + Code\n### src/parser.rs\nFixed off-by-one in scan loop\n````\n## heading inside a fence\nfn scan() {}\n````\n## Next Step\nFinish the regression test\n";
 
     #[test]
-    fn estimated_usage_uses_stored_estimate_without_trailing_tokens() {
-        assert_eq!(reported_total_tokens(Some(500), true, 900, 40), 500);
+    fn estimated_usage_uses_request_estimate_without_trailing_tokens() {
+        assert_eq!(reported_total_tokens(Some(500), true, 900, 40), 900);
         assert_eq!(reported_total_tokens(Some(0), true, 900, 40), 900);
         assert_eq!(reported_total_tokens(Some(500), false, 900, 40), 540);
     }

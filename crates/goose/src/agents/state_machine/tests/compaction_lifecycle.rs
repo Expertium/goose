@@ -130,7 +130,6 @@ async fn proactive_and_manual_compaction_continue_with_replaced_usage() -> Resul
     let recounted = pipeline.session().await?.usage.total_tokens;
     assert!(recounted.is_some_and(|tokens| tokens > 0 && tokens < 100));
     assert!(pipeline.session().await?.usage_estimated);
-
     apply(vec![Message::assistant()
         .with_text("appended after estimate")
         .into()])

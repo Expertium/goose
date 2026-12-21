@@ -83,6 +83,15 @@ pub fn is_compaction_summary(message: &Message) -> bool {
             }))
 }
 
+pub(crate) fn count_context_message_tokens(counter: &TokenCounter, message: &Message) -> usize {
+    let visible = message.agent_visible_content();
+    if !message.is_agent_visible() || visible.content.is_empty() {
+        0
+    } else {
+        counter.count_message_tokens(&visible)
+    }
+}
+
 /// Estimate the tokens of the agent-visible messages, counted the same way
 /// as the fallback estimation in `check_if_compaction_needed`.
 pub(crate) async fn count_context_tokens(messages: &[Message]) -> Result<i64> {
@@ -91,15 +100,11 @@ pub(crate) async fn count_context_tokens(messages: &[Message]) -> Result<i64> {
         .map_err(|error| anyhow::anyhow!("Failed to create token counter: {error}"))?;
     let total: usize = messages
         .iter()
-        .filter(|message| message.is_agent_visible())
-        .map(Message::agent_visible_content)
-        .filter(|message| !message.content.is_empty())
-        .map(|message| counter.count_message_tokens(&message))
+        .map(|message| count_context_message_tokens(&counter, message))
         .sum();
     Ok(total.try_into()?)
 }
 
-/// Count trailing tool results ahead of the next request for compaction and reports.
 pub(crate) fn unreported_trailing_tool_tokens(
     conversation: &Conversation,
     token_counter: &TokenCounter,
@@ -182,6 +187,7 @@ pub async fn check_if_compaction_needed(
     conversation: &Conversation,
     threshold_override: Option<f64>,
     session: &crate::session::Session,
+    estimated_tokens: Option<usize>,
 ) -> Result<bool> {
     if provider.manages_own_context() {
         return Ok(false);
@@ -198,7 +204,9 @@ pub async fn check_if_compaction_needed(
     let threshold = threshold_override.unwrap_or_else(|| auto_compact_threshold(context_limit));
 
     let reported_tokens = session.usage.total_tokens.filter(|&tokens| tokens > 0);
-    let (current_tokens, _token_source) = if let Some(tokens) = reported_tokens {
+    let (current_tokens, _token_source) = if let Some(tokens) = estimated_tokens {
+        (tokens, "local estimate")
+    } else if let Some(tokens) = reported_tokens {
         let reported = tokens as usize;
         let unreported = if session.usage_estimated {
             0
@@ -621,10 +629,6 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let page = vec![
-            Message::assistant().with_tool_request(
-                "call_1",
-                Ok(rmcp::model::CallToolRequestParams::new("read_file")),
-            ),
             Message::user().with_tool_response(
                 "call_1",
                 Ok(rmcp::model::CallToolResult::success(vec![

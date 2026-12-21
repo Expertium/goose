@@ -831,6 +831,9 @@ pub(super) fn build_usage_updates(
     local_request_tokens: Option<u64>,
 ) -> UsageUpdates {
     let used = match session.usage.total_tokens {
+        _ if session.usage_estimated && local_request_tokens.is_some() => {
+            local_request_tokens.unwrap_or(0)
+        }
         Some(tokens) if tokens > 0 => (tokens as u64).saturating_add(unreported_tool_tokens),
         Some(_) if local_request_tokens.is_none() => unreported_tool_tokens,
         _ => local_request_tokens.unwrap_or(0),
@@ -2102,8 +2105,8 @@ impl AcpConnection {
                 limit
             }
         };
-        let use_local = session.usage.total_tokens.unwrap_or(0) <= 0;
-        let unreported_tool_tokens = if use_local || session.usage_estimated {
+        let use_local = session.usage_estimated || session.usage.total_tokens.unwrap_or(0) <= 0;
+        let unreported_tool_tokens = if use_local {
             0
         } else {
             crate::context_mgmt::estimate_session_unreported_tool_tokens(
@@ -3783,14 +3786,14 @@ print(\"hello, world\")
         assert_eq!(usage.context_limit, 258_000);
         assert_eq!(updates.standard.used, 0);
         assert_eq!(updates.standard.size, 258_000);
-
         let with_trailing = build_usage_updates(&session, &totals, 258_000, 40, None);
         assert_eq!(with_trailing.standard.used, 40);
-
         session.usage = TokenUsage::new(Some(500), Some(10), Some(500));
         session.usage_estimated = true;
-        let estimated = build_usage_updates(&session, &totals, 258_000, 0, None);
-        assert_eq!(estimated.standard.used, 500);
+        let estimated = build_usage_updates(&session, &totals, 258_000, 0, Some(900));
+        assert_eq!(estimated.standard.used, 900);
+        let estimate_fallback = build_usage_updates(&session, &totals, 258_000, 0, None);
+        assert_eq!(estimate_fallback.standard.used, 500);
         session.usage = TokenUsage::new(Some(0), Some(0), Some(0));
         let with_local = build_usage_updates(&session, &totals, 258_000, 0, Some(900));
         assert_eq!(with_local.standard.used, 900);

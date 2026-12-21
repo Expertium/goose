@@ -122,7 +122,6 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                 }) => {
                     self.update_tool_request_meta(&session.id, tool_call_id, patch.clone())
                         .await?;
-                    stale |= estimated;
                 }
                 GooseEffect::Conversation(ConversationEffect::SetMessageOperationNote {
                     message_id,
@@ -135,7 +134,6 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         metadata
                     })
                     .await?;
-                    stale |= estimated;
                 }
                 GooseEffect::Conversation(ConversationEffect::SetMessageVisibility {
                     message_id,
