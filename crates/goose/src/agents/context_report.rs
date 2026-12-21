@@ -78,6 +78,14 @@ fn text_segment(
 }
 
 impl StateMachineServices {
+    pub(crate) async fn estimate_context_tokens(self: &Arc<Self>, session_id: &str) -> Option<u64> {
+        let token_counter = crate::token_counter::create_token_counter().await.ok()?;
+        self.build_context_report(session_id, &token_counter)
+            .await
+            .ok()
+            .map(|report| report.total_tokens)
+    }
+
     pub async fn build_context_report(
         self: &Arc<Self>,
         session_id: &str,
@@ -106,13 +114,6 @@ impl StateMachineServices {
             .conversation
             .clone()
             .unwrap_or_else(Conversation::empty);
-        let auto_compaction_pending = crate::context_mgmt::check_if_compaction_needed(
-            provider.as_ref(),
-            &persisted,
-            None,
-            &session,
-        )
-        .await?;
 
         let (session, lease) = self.current_session_snapshot(&session).await?;
         let code_execution_active = {
@@ -222,6 +223,14 @@ impl StateMachineServices {
             request_messages.messages(),
             &request_tools,
         ) as u64;
+        let auto_compaction_pending = crate::context_mgmt::check_if_compaction_needed(
+            provider.as_ref(),
+            &persisted,
+            None,
+            &session,
+            Some(request_tokens as usize),
+        )
+        .await?;
 
         let mut segments = Vec::new();
         segments.push(text_segment(
@@ -337,14 +346,12 @@ fn reported_total_tokens(
     request_tokens: u64,
     unreported_tool_tokens: u64,
 ) -> u64 {
+    if usage_estimated {
+        return request_tokens;
+    }
     match session_tokens.filter(|&tokens| tokens > 0) {
         Some(tokens) if request_tokens > 0 => {
-            let trailing = if usage_estimated {
-                0
-            } else {
-                unreported_tool_tokens
-            };
-            (tokens as u64).saturating_add(trailing)
+            (tokens as u64).saturating_add(unreported_tool_tokens)
         }
         _ => request_tokens,
     }
@@ -801,7 +808,8 @@ Finish the regression test
 
     #[test]
     fn estimated_usage_does_not_add_trailing_tokens() {
-        assert_eq!(reported_total_tokens(Some(500), true, 900, 40), 500);
+        assert_eq!(reported_total_tokens(Some(500), true, 900, 40), 900);
+        assert_eq!(reported_total_tokens(Some(0), true, 900, 40), 900);
         assert_eq!(reported_total_tokens(Some(500), false, 900, 40), 540);
     }
 

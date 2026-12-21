@@ -19,7 +19,9 @@ use oi_kit_context_management::{
 use oi_kit_provider_types::conversation::message::{
     Message, MessageContent, MessageErrorKind, MessageMetadata, SystemNotificationType,
 };
-use oi_kit_provider_types::conversation::{unanswered_tool_requests, Conversation, EffectiveRole};
+use oi_kit_provider_types::conversation::{
+    effective_role, unanswered_tool_requests, Conversation, EffectiveRole,
+};
 use oi_kit_provider_types::errors::ProviderError;
 use rmcp::model::Role;
 
@@ -88,21 +90,21 @@ async fn agent_visible_tokens(estimator: &dyn TokenEstimator, messages: &[Messag
     estimator.count_chat_tokens("", &visible).await as i64
 }
 
-/// Reported usage stops at the inference that requested the tools; their results
-/// are not counted until the next request.
-async fn unreported_tool_tokens(
+/// Reported usage stops at the last assistant reply; later visible messages are
+/// not counted until the next request.
+async fn unreported_trailing_tokens(
     conversation: &Conversation,
     estimator: &dyn TokenEstimator,
 ) -> Result<i64> {
-    let messages = conversation.messages();
-    if last_effective_role(messages)? != EffectiveRole::Tool {
+    let visible = conversation.agent_visible_messages();
+    let start = visible
+        .iter()
+        .rposition(|message| effective_role(message) == EffectiveRole::Assistant)
+        .map_or(0, |index| index + 1);
+    if start >= visible.len() {
         return Ok(0);
     }
-    let after_request = messages
-        .iter()
-        .rposition(Message::is_tool_call)
-        .map_or(0, |index| index + 1);
-    Ok(agent_visible_tokens(estimator, &messages[after_request..]).await)
+    Ok(agent_visible_tokens(estimator, &visible[start..]).await)
 }
 
 pub async fn proactive_compaction_tokens<S: MachineSession + ?Sized>(
@@ -121,7 +123,7 @@ pub async fn proactive_compaction_tokens<S: MachineSession + ?Sized>(
     let tokens = match session.reported_context_tokens() {
         Some(reported) if session.reported_context_tokens_include_trailing() => reported,
         Some(reported) => {
-            reported.saturating_add(unreported_tool_tokens(conversation, estimator).await?)
+            reported.saturating_add(unreported_trailing_tokens(conversation, estimator).await?)
         }
         None => agent_visible_tokens(estimator, conversation.messages()).await,
     };
@@ -606,5 +608,30 @@ impl<S: MachineSession, E: CompactionEffect> Operation<S, E> for CompactionOpera
                 .await
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct WordEstimator;
+    #[async_trait]
+    impl TokenEstimator for WordEstimator {
+        async fn count_chat_tokens(&self, _system: &str, messages: &[Message]) -> usize {
+            messages.len()
+        }
+        async fn count_text_tokens(&self, text: &str) -> usize {
+            text.len()
+        }
+    }
+    #[tokio::test]
+    async fn unreported_trailing_tokens_includes_steering_text() {
+        let conversation = Conversation::new_unvalidated(vec![
+            Message::assistant().with_text("old"),
+            Message::user().with_text("steer now"),
+        ]);
+        let future = unreported_trailing_tokens(&conversation, &WordEstimator);
+        let tokens = future.await.unwrap();
+        assert!(tokens > 0);
     }
 }

@@ -828,14 +828,20 @@ pub(super) fn build_usage_updates(
     totals: &SessionUsageTotals,
     context_limit: usize,
     unreported_tool_tokens: u64,
+    local_request_tokens: Option<u64>,
 ) -> UsageUpdates {
-    let trailing_tool_tokens = if session.usage_estimated {
-        0
+    let used = if session.usage_estimated {
+        local_request_tokens
+            .unwrap_or_else(|| session.usage.total_tokens.unwrap_or(0).max(0) as u64)
+    } else if let Some(tokens) = session.usage.total_tokens {
+        if tokens > 0 || local_request_tokens.is_none() {
+            (tokens.max(0) as u64).saturating_add(unreported_tool_tokens)
+        } else {
+            local_request_tokens.unwrap_or(0)
+        }
     } else {
-        unreported_tool_tokens
+        local_request_tokens.unwrap_or(0)
     };
-    let used = (session.usage.total_tokens.unwrap_or(0).max(0) as u64)
-        .saturating_add(trailing_tool_tokens);
     let ctx_limit = context_limit as u64;
     let accumulated_input_tokens =
         to_nonnegative_u64(totals.accumulated_usage.input_tokens).unwrap_or(0);
@@ -944,8 +950,8 @@ impl AcpConnection {
             .unwrap_or(false)
     }
 
-    pub(super) fn session_manager(&self) -> &crate::session::SessionManager {
-        &self.services.session_manager
+    pub(super) fn state_machine_services(&self) -> &Arc<StateMachineServices> {
+        &self.services
     }
 
     pub(super) async fn prepare_session_setup_by_id(
@@ -2102,12 +2108,28 @@ impl AcpConnection {
                 limit
             }
         };
-        let unreported_tool_tokens = crate::context_mgmt::estimate_session_unreported_tool_tokens(
-            &self.services.session_manager,
-            session_id,
-        )
-        .await;
-        let updates = build_usage_updates(&session, &totals, context_limit, unreported_tool_tokens);
+        let use_local = session.usage_estimated || session.usage.total_tokens.unwrap_or(0) <= 0;
+        let unreported_tool_tokens = if use_local {
+            0
+        } else {
+            crate::context_mgmt::estimate_session_unreported_tool_tokens(
+                &self.services.session_manager,
+                session_id,
+            )
+            .await
+        };
+        let local_request_tokens = if use_local {
+            self.services.estimate_context_tokens(session_id).await
+        } else {
+            None
+        };
+        let updates = build_usage_updates(
+            &session,
+            &totals,
+            context_limit,
+            unreported_tool_tokens,
+            local_request_tokens,
+        );
         if self.supports_goose_custom_notifications() {
             cx.send_notification(updates.custom)?;
         }
@@ -3744,7 +3766,7 @@ print(\"hello, world\")
             accumulated_usage: session.accumulated_usage,
             accumulated_cost: session.accumulated_cost,
         };
-        let updates = build_usage_updates(&session, &totals, 258_000, 0);
+        let updates = build_usage_updates(&session, &totals, 258_000, 0, None);
         assert_eq!(updates.custom.session_id, "session-1");
         let usage = match updates.custom.update {
             GooseSessionUpdate::UsageUpdate(usage) => usage,
@@ -3755,13 +3777,15 @@ print(\"hello, world\")
         assert_eq!(updates.standard.used, 0);
         assert_eq!(updates.standard.size, 258_000);
 
-        let with_trailing = build_usage_updates(&session, &totals, 258_000, 40);
+        let with_trailing = build_usage_updates(&session, &totals, 258_000, 40, None);
         assert_eq!(with_trailing.standard.used, 40);
 
         session.usage = TokenUsage::new(Some(500), Some(10), Some(500));
         session.usage_estimated = true;
-        let estimated = build_usage_updates(&session, &totals, 258_000, 40);
+        let estimated = build_usage_updates(&session, &totals, 258_000, 40, None);
         assert_eq!(estimated.standard.used, 500);
+        let with_local = build_usage_updates(&session, &totals, 258_000, 40, Some(900));
+        assert_eq!(with_local.standard.used, 900);
     }
 
     #[test]

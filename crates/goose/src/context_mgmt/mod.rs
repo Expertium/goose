@@ -186,6 +186,7 @@ pub async fn check_if_compaction_needed(
     conversation: &Conversation,
     threshold_override: Option<f64>,
     session: &crate::session::Session,
+    local_request_tokens: Option<usize>,
 ) -> Result<bool> {
     if provider.manages_own_context() {
         return Ok(false);
@@ -201,29 +202,29 @@ pub async fn check_if_compaction_needed(
         crate::context_limit::get_context_limit(provider, &model_config.model_name).await?;
     let threshold = threshold_override.unwrap_or_else(|| auto_compact_threshold(context_limit));
 
-    let (current_tokens, _token_source) = match session.usage.total_tokens {
-        Some(tokens) => {
-            let reported = tokens.max(0) as usize;
-            let unreported = if session.usage_estimated {
-                0
-            } else {
-                estimate_unreported_trailing_tool_tokens(conversation).await as usize
-            };
-            (reported.saturating_add(unreported), "session metadata")
-        }
-        None => {
-            let token_counter = create_token_counter()
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to create token counter: {}", e))?;
+    let reported_tokens = if session.usage_estimated {
+        None
+    } else {
+        session.usage.total_tokens
+    };
+    let (current_tokens, _token_source) = if let Some(tokens) = reported_tokens {
+        let reported = tokens.max(0) as usize;
+        let unreported = estimate_unreported_trailing_tool_tokens(conversation).await as usize;
+        (reported.saturating_add(unreported), "session metadata")
+    } else if let Some(tokens) = local_request_tokens {
+        (tokens, "estimated")
+    } else {
+        let token_counter = create_token_counter()
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to create token counter: {}", e))?;
 
-            let estimated: usize = messages
-                .iter()
-                .filter(|message| message.is_agent_visible())
-                .map(|message| token_counter.count_message_tokens(message))
-                .sum();
+        let estimated: usize = messages
+            .iter()
+            .filter(|message| message.is_agent_visible())
+            .map(|message| token_counter.count_message_tokens(message))
+            .sum();
 
-            (estimated, "estimated")
-        }
+        (estimated, "estimated")
     };
 
     let usage_ratio = current_tokens as f64 / context_limit as f64;
