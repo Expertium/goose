@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::api_client::ApiClient;
 use crate::conversation::token_usage::ProviderUsage;
 use crate::openrouter_pricing::{
-    cold_switch_penalty, effective_cost_per_token, filter_endpoints, parse_endpoints,
-    EndpointOption,
+    cold_switch_penalty, effective_cost_per_token, effective_quantization, filter_endpoints,
+    has_allowed_quantization, is_quantization_exception, parse_endpoints, EndpointOption,
 };
 
 pub const DEFAULT_HIT_RATE: f64 = 0.96;
@@ -560,10 +560,39 @@ impl OpenRouterRouting {
         block.insert("sort".to_string(), json!("price"));
         block.insert("allow_fallbacks".to_string(), json!(true));
         if use_quantization_filter {
-            block.insert(
-                "quantizations".to_string(),
-                json!(self.config.quantizations),
-            );
+            let mut requested_quantizations = self.config.quantizations.clone();
+            for endpoint in &pool {
+                if !has_allowed_quantization(endpoint, &self.config.quantizations) {
+                    let quantization = effective_quantization(endpoint);
+                    if !requested_quantizations
+                        .iter()
+                        .any(|value| value == quantization)
+                    {
+                        requested_quantizations.push(quantization.to_string());
+                    }
+                }
+            }
+            let extra_quantizations: Vec<&str> = requested_quantizations
+                .iter()
+                .filter(|quantization| !self.config.quantizations.contains(*quantization))
+                .map(String::as_str)
+                .collect();
+            if !extra_quantizations.is_empty() {
+                let ignored: Vec<String> = endpoints
+                    .iter()
+                    .filter(|endpoint| {
+                        !is_quantization_exception(endpoint)
+                            && extra_quantizations.iter().any(|quantization| {
+                                *quantization == effective_quantization(endpoint)
+                            })
+                    })
+                    .map(|endpoint| endpoint.tag.clone())
+                    .collect();
+                if !ignored.is_empty() {
+                    block.insert("ignore".to_string(), json!(ignored));
+                }
+            }
+            block.insert("quantizations".to_string(), json!(requested_quantizations));
         }
         let max_completion_tokens = match (
             home_endpoint.max_completion_tokens,
@@ -986,6 +1015,38 @@ mod tests {
             Some("a"),
             "a served completion must reset the failure streak"
         );
+    }
+
+    #[test]
+    fn quantization_exceptions_allow_only_listed_unknown_endpoints() {
+        let mut allowed = endpoint("allowed/fp8", "Allowed", 90.0e-9, 3.0e-9, 300.0e-9);
+        allowed.quantization = Some("fp8".to_string());
+        let mut relace = endpoint("relace/prime", "Relace", 20.0e-9, 0.0, 100.0e-9);
+        relace.quantization = Some("unknown".to_string());
+        let mut other_fireworks = endpoint("fireworks/spot", "Fireworks", 10.0e-9, 0.0, 100.0e-9);
+        other_fireworks.quantization = Some("unknown".to_string());
+        let mut spot_flex = endpoint("fireworks/spot/flex", "Fireworks", 37.5e-9, 0.0, 300.0e-9);
+        spot_flex.quantization = Some("unknown".to_string());
+        let mut cloudflare = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
+        cloudflare.quantization = None;
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let block = routing
+            .decide_provider_block(
+                "exception-session",
+                "model",
+                &[allowed, relace, other_fireworks, spot_flex, cloudflare],
+                None,
+                fixed_time(),
+            )
+            .unwrap()
+            .provider;
+        assert_eq!(
+            block["order"],
+            json!(["fireworks/spot/flex", "cloudflare", "allowed/fp8"])
+        );
+        let quantizations = block["quantizations"].as_array().unwrap();
+        assert!(quantizations.contains(&json!("unknown")));
+        assert_eq!(block["ignore"], json!(["relace/prime", "fireworks/spot"]));
     }
 
     #[test]
