@@ -5,7 +5,11 @@ use boa_engine::{
             operator::assign::{AssignOp, AssignTarget},
             Expression,
         },
+        function::{FormalParameterList, FunctionBody},
+        operations::{bound_names, lexically_scoped_declarations, var_scoped_declarations},
         scope::Scope,
+        statement::Catch,
+        visitor::{VisitWith, Visitor},
         Span, Spanned, Statement, StatementListItem,
     },
     builtins::promise::PromiseState,
@@ -25,6 +29,7 @@ use std::{
     collections::{HashSet, VecDeque},
     future::Future,
     io::{self, Write},
+    ops::ControlFlow,
     pin::Pin,
     rc::Rc,
     sync::Arc,
@@ -250,6 +255,92 @@ fn run_variable_init(variable: &Variable, run_sym: Sym) -> Option<Span> {
     function_like(expression).then(|| expression.span())
 }
 
+fn declares_run(list: &boa_engine::ast::StatementList, run_sym: Sym, include_var: bool) -> bool {
+    let lexical = lexically_scoped_declarations(list)
+        .iter()
+        .any(|declaration| declaration.bound_names().contains(&run_sym));
+    lexical
+        || (include_var
+            && var_scoped_declarations(list)
+                .iter()
+                .any(|declaration| declaration.bound_names().contains(&run_sym)))
+}
+
+struct RunAssignmentFinder {
+    run_sym: Sym,
+    spans: Vec<Span>,
+    shadowed: Vec<bool>,
+    pending_params: Vec<bool>,
+}
+
+impl RunAssignmentFinder {
+    fn is_shadowed(&self) -> bool {
+        self.shadowed.last().copied().unwrap_or(false)
+    }
+}
+
+impl<'ast> Visitor<'ast> for RunAssignmentFinder {
+    type BreakTy = ();
+
+    fn visit_statement_list(
+        &mut self,
+        list: &'ast boa_engine::ast::StatementList,
+    ) -> ControlFlow<()> {
+        let shadow = self.is_shadowed() || declares_run(list, self.run_sym, false);
+        self.shadowed.push(shadow);
+        for item in list.iter() {
+            item.visit_with(self)?;
+        }
+        self.shadowed.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn visit_formal_parameter_list(&mut self, list: &'ast FormalParameterList) -> ControlFlow<()> {
+        let shadow = self.is_shadowed()
+            || list
+                .as_ref()
+                .iter()
+                .any(|parameter| bound_names(parameter).contains(&self.run_sym));
+        self.pending_params.push(shadow);
+        list.visit_with(self)
+    }
+
+    fn visit_function_body(&mut self, body: &'ast FunctionBody) -> ControlFlow<()> {
+        let param_shadow = self.pending_params.pop().unwrap_or(false);
+        let shadow = param_shadow || declares_run(body.statement_list(), self.run_sym, true);
+        self.shadowed.push(shadow);
+        let flow = body.visit_with(self);
+        self.shadowed.pop();
+        flow
+    }
+
+    fn visit_catch(&mut self, catch: &'ast Catch) -> ControlFlow<()> {
+        let shadow = self.is_shadowed()
+            || catch
+                .parameter()
+                .is_some_and(|binding| bound_names(binding).contains(&self.run_sym));
+        self.shadowed.push(shadow);
+        let flow = catch.visit_with(self);
+        self.shadowed.pop();
+        flow
+    }
+
+    fn visit_assign(
+        &mut self,
+        assign: &'ast boa_engine::ast::expression::operator::assign::Assign,
+    ) -> ControlFlow<()> {
+        if assign.op() == AssignOp::Assign && !self.is_shadowed() {
+            if let AssignTarget::Identifier(identifier) = assign.lhs() {
+                if identifier.sym() == self.run_sym && function_like(assign.rhs()) {
+                    self.spans.push(assign.rhs().span());
+                }
+            }
+        }
+        assign.lhs().visit_with(self)?;
+        assign.rhs().visit_with(self)
+    }
+}
+
 fn instrument_entry_calls(code: &str) -> Result<String, String> {
     let mut interner = Interner::default();
     let script = Parser::new(Source::from_bytes(code))
@@ -280,25 +371,27 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
                 ),
                 _ => {}
             },
-            StatementListItem::Statement(statement) => match statement.as_ref() {
-                Statement::Var(variables) => initializers.extend(
-                    variables
-                        .0
-                        .as_ref()
-                        .iter()
-                        .filter_map(|variable| run_variable_init(variable, run_sym)),
-                ),
-                Statement::Expression(Expression::Assign(assign))
-                    if assign.op() == AssignOp::Assign
-                        && matches!(assign.lhs(), AssignTarget::Identifier(id) if id.sym() == run_sym)
-                        && function_like(assign.rhs()) =>
-                {
-                    initializers.push(assign.rhs().span());
+            StatementListItem::Statement(statement) => {
+                if let Statement::Var(variables) = statement.as_ref() {
+                    initializers.extend(
+                        variables
+                            .0
+                            .as_ref()
+                            .iter()
+                            .filter_map(|variable| run_variable_init(variable, run_sym)),
+                    );
                 }
-                _ => {}
-            },
+            }
         }
     }
+    let mut finder = RunAssignmentFinder {
+        run_sym,
+        spans: Vec::new(),
+        shadowed: vec![false],
+        pending_params: Vec::new(),
+    };
+    let _ = script.statements().visit_with(&mut finder);
+    initializers.extend(finder.spans);
     if names.is_empty() && initializers.is_empty() {
         return Ok(code.to_string());
     }
@@ -387,7 +480,7 @@ async fn evaluate(
     let setup = r#"globalThis.__gooseEntryCalled = false;
 globalThis.__gooseEntryPromise = undefined;
 globalThis.__gooseInvokeRun = function (impl, thisArg, args) {
-  if (globalThis.__gooseEntryCalled) return globalThis.__gooseEntryPromise;
+  if (globalThis.__gooseEntryCalled) return impl.apply(thisArg, args);
   globalThis.__gooseEntryCalled = true;
   try {
     return globalThis.__gooseEntryPromise = Promise.resolve(impl.apply(thisArg, args));
@@ -407,7 +500,9 @@ globalThis.__gooseWrapRun = function (impl) {
         .map_err(|e| e.to_string())?;
     let source = format!(
         "{instrumented}\n\
-         ;globalThis.__gooseEntryCalled ? globalThis.__gooseEntryPromise : run();"
+         ;globalThis.__gooseEntryCalled ? globalThis.__gooseEntryPromise : \
+         Promise.resolve().then(() => globalThis.__gooseEntryCalled ? \
+         globalThis.__gooseEntryPromise : run());"
     );
     let script = Script::parse(
         Source::from_bytes(&source).with_path(std::path::Path::new("code_mode.js")),
@@ -848,6 +943,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn nested_entry_assignment_does_not_run_twice() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback: ToolCallback = Arc::new({
+            let calls = calls.clone();
+            move |_, _| {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!(true))
+                })
+            }
+        });
+        let code = "let run;\nif (true) { run = async () => { return await tools.call('once', {}); }; run(); }";
+        let result = execute(
+            code.to_string(),
+            callback,
+            Duration::from_secs(2),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(result.contains("Result: true"), "{result}");
+    }
+
+    #[tokio::test]
+    async fn recursive_entry_point_runs_normally() {
+        let callback: ToolCallback = Arc::new(|_, _| Box::pin(async { Ok(json!(true)) }));
+        let code =
+            "async function run(n = 0) {\n  if (n < 2) return await run(n + 1);\n  return n;\n}";
+        let result = execute(
+            code.to_string(),
+            callback,
+            Duration::from_secs(2),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "Result: 2");
+    }
+
     #[test]
     fn instruments_top_level_run_declarations() {
         for code in [
@@ -856,6 +995,7 @@ mod tests {
             "const run = async () => { return 1; };",
             "const run = async () => 1;",
             "var run = function () { return Promise.resolve(1); };",
+            "let run;\nif (true) { run = async () => 1; }",
         ] {
             assert!(
                 instrument_entry_calls(code).unwrap().contains("__goose"),
@@ -867,6 +1007,7 @@ mod tests {
             "async function example() { run(); }",
             "function helper() { async function run() {} }",
             "{ async function run() {} }",
+            "{ let run; run = async () => 1; }",
         ] {
             assert!(
                 !instrument_entry_calls(code).unwrap().contains("__goose"),
