@@ -895,12 +895,10 @@ pre:has(> code.bg-inline-code) {
   background-color: var(--highlight-color);
   color: var(--color-text-primary);
 }
-
 ::highlight(chat-search-current) {
   background-color: var(--highlight-current);
   color: var(--color-text-primary);
 }
-
 .message-row {
   content-visibility: auto;
   contain-intrinsic-size: auto 160px;

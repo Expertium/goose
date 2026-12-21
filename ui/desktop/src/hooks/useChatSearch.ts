@@ -35,30 +35,29 @@ export function useChatSearch({
   const [deferredMessages, setDeferredMessages] = useState(messages);
   const scrolledKeyRef = useRef('');
   const previousSessionRef = useRef(sessionId);
-  const searchingRef = useRef(false);
-  const appliedRef = useRef<[HTMLElement, object, string] | null>(null);
+  const debounceRef = useRef<number | null>(null);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   const owner = useMemo(() => Symbol('chat-search'), []);
 
   const active = term.length > 0;
-  const indexMessages = active && searchingRef.current ? deferredMessages : messages;
+  const indexMessages = active ? deferredMessages : messages;
   const lastFocus = useRef<Focus>({ sessionId, messageIndex: null, messageId: null });
   if (lastFocus.current.sessionId !== sessionId) {
     lastFocus.current = { sessionId, messageIndex: null, messageId: null };
   }
-  // Debounce index rebuilds while a response streams in, so search work does not run per chunk.
+  // Throttle index rebuilds while a response streams in, so search work does not starve per chunk.
   useLayoutEffect(() => {
     if (!active) {
-      searchingRef.current = false;
+      if (debounceRef.current != null) window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
       return;
     }
-    if (!searchingRef.current) {
-      searchingRef.current = true;
-      if (deferredMessages !== messages) setDeferredMessages(messages);
-      return;
-    }
-    if (deferredMessages === messages) return;
-    const timer = window.setTimeout(() => setDeferredMessages(messages), 120);
-    return () => window.clearTimeout(timer);
+    if (deferredMessages === messages || debounceRef.current != null) return;
+    debounceRef.current = window.setTimeout(() => {
+      debounceRef.current = null;
+      setDeferredMessages(messagesRef.current);
+    }, 120);
   }, [active, deferredMessages, messages]);
   const index = useMemo(
     () => (active ? chatSearch.buildChatSearchIndex(indexMessages) : null),
@@ -78,11 +77,16 @@ export function useChatSearch({
   const currentMessageIndex = currentMatch?.messageIndex ?? null;
   const currentLocalIndex = currentMatch?.localIndex ?? null;
 
-  const handleSearch = useCallback((nextTerm: string, nextCaseSensitive: boolean) => {
-    setTerm(nextTerm);
-    setCaseSensitive(nextCaseSensitive);
-    setCurrentOrdinal(0);
-  }, []);
+  const handleSearch = useCallback(
+    (nextTerm: string, nextCaseSensitive: boolean) => {
+      if (nextTerm && deferredMessages !== messagesRef.current)
+        setDeferredMessages(messagesRef.current);
+      setTerm(nextTerm);
+      setCaseSensitive(nextCaseSensitive);
+      setCurrentOrdinal(0);
+    },
+    [deferredMessages]
+  );
 
   const handleNavigate = useCallback(
     (direction: 'next' | 'prev') => {
@@ -106,7 +110,6 @@ export function useChatSearch({
     const reset = () => {
       highlights.clearChatSearchHighlights(owner);
       scrolledKeyRef.current = '';
-      appliedRef.current = null;
     };
     // Inactive sessions keep their query so the hidden search bar stays in sync, but release highlights.
     if (!container || !isActiveSession || sessionChanged) {
@@ -123,9 +126,10 @@ export function useChatSearch({
       reset();
       return;
     }
-    const applied = appliedRef.current;
-    if (applied?.[0] === container && applied[1] === results && applied[2] === scrollKey) return;
-    appliedRef.current = [container, results, scrollKey];
+    if (indexMessages !== messages) {
+      reset();
+      return;
+    }
 
     const range = highlights.applyChatSearchHighlights(container, {
       owner,
@@ -148,6 +152,7 @@ export function useChatSearch({
     caseSensitive,
     currentMessageIndex,
     currentLocalIndex,
+    indexMessages,
     messages,
     scrollKey,
     isActiveSession,
@@ -156,7 +161,13 @@ export function useChatSearch({
     currentOrdinal,
   ]);
 
-  useLayoutEffect(() => () => highlights.clearChatSearchHighlights(owner), [owner]);
+  useLayoutEffect(
+    () => () => {
+      if (debounceRef.current != null) window.clearTimeout(debounceRef.current);
+      highlights.clearChatSearchHighlights(owner);
+    },
+    [owner]
+  );
 
   const searchViewProps = useMemo<ChatSearchViewProps>(
     () => ({

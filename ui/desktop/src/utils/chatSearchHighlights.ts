@@ -140,9 +140,11 @@ export function scrollToChatSearchMatch(
   messageIndex: number,
   range: ChatSearchRange | null
 ): void {
-  const target =
-    container.querySelector<HTMLElement>(`[data-message-index="${messageIndex}"]`) ??
-    range?.startContainer.parentElement;
+  const row = container.querySelector<HTMLElement>(`[data-message-index="${messageIndex}"]`);
+  const target = range?.startContainer.parentElement ?? row;
+  if (row && row !== target && typeof row.scrollIntoView === 'function') {
+    row.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'auto' });
+  }
   if (target && typeof target.scrollIntoView === 'function') {
     target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
   }

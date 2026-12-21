@@ -18,7 +18,6 @@ export interface ChatSearchResults {
 }
 
 export type ChatSearchMatch = { messageIndex: number; localIndex: number };
-
 const markdownProcessor = unified()
   .use(remarkParse)
   .use(remarkGfm)
@@ -105,7 +104,6 @@ export function searchChatIndex(
   }
   return { index, term, caseSensitive, prefix, total: prefix[prefix.length - 1] };
 }
-
 export function messageHasChatMatches(results: ChatSearchResults, messageIndex: number): boolean {
   return (
     messageIndex >= 0 &&

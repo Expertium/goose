@@ -98,7 +98,6 @@ describe('useChatSearch', () => {
     fireEvent.click(screen.getByText('prev'));
     expect(state()).toBe('3/3|2');
   });
-
   it('honors case sensitivity, retains focus and remaps it after a prepend', () => {
     const { rerender } = render(<Harness />);
     fireEvent.click(screen.getByText('sensitive'));
@@ -110,7 +109,6 @@ describe('useChatSearch', () => {
     rerender(<Harness items={[message('pre', 'user', '', 0), ...messages]} />);
     expect(focus()).toBe('3');
   });
-
   it('resets search state when the conversation empties or the session changes', () => {
     const { rerender } = render(<Harness />);
     fireEvent.click(screen.getByText('sensitive'));
@@ -122,37 +120,35 @@ describe('useChatSearch', () => {
     rerender(<Harness sessionId="session-2" />);
     expect(results()).toBe('none');
   });
-
   it('keeps search state while the session is inactive', () => {
     const { rerender } = render(<Harness />);
     fireEvent.click(screen.getByText('search'));
     rerender(<Harness isActiveSession={false} />);
     expect(results()).toBe('1/3');
   });
-
-  it('debounces message updates while search is active', () => {
+  it('throttles message updates and reapplies highlights once indices catch up', () => {
     vi.useFakeTimers();
     try {
       const { rerender } = render(<Harness />);
       fireEvent.click(screen.getByText('search'));
-      expect(results()).toBe('1/3');
-      rerender(
-        <Harness
-          items={[
-            message('pre', 'user', '', 0),
-            ...messages,
-            message('m3', 'assistant', 'alpha', 4),
-          ]}
-        />
-      );
+      applySpy.mockClear();
+      const updated = [
+        message('pre', 'user', '', 0),
+        ...messages,
+        message('m3', 'assistant', 'alpha', 4),
+      ];
+      rerender(<Harness items={updated} />);
       expect(state()).toBe('1/3|1');
-      act(() => vi.advanceTimersByTime(150));
-      expect(results()).toBe('1/4');
+      expect(applySpy).not.toHaveBeenCalled();
+      act(() => vi.advanceTimersByTime(80));
+      rerender(<Harness items={[...updated, message('m4', 'assistant', 'alpha', 5)]} />);
+      act(() => vi.advanceTimersByTime(50));
+      expect(state()).toBe('1/5|1');
+      expect(applySpy).toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
   });
-
   it('reapplies highlights when the rendered window changes', () => {
     render(<Harness />);
     fireEvent.click(screen.getByText('search'));

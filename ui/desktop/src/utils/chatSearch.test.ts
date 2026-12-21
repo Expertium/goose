@@ -58,14 +58,12 @@ describe('chat search index', () => {
     ]);
     expect(getChatSearchText(extra)).toBe('*not italic* & ref\nline1\nline2');
   });
-
   it('includes rendered system notification text only', () => {
     expect(getChatSearchText(notification('Credits exhausted', 'creditsExhausted'))).toBe(
       'Credits exhausted'
     );
     expect(getChatSearchText(notification('Not rendered', 'progressMessage'))).toBe('');
   });
-
   it('matches rendered text for fallback and agent messages', () => {
     const link = message('link', [text('See [the guide](https://hidden.example) and `code`')]);
     expect(getChatSearchText(link)).toBe('See the guide and code');
@@ -79,13 +77,11 @@ describe('chat search index', () => {
     agent.metadata.agentMessage = { fromSessionId: 's', fromTitle: 'Agent', body: 'received body' };
     expect(getChatSearchText(agent)).toBe('received body');
   });
-
   it('counts matches per message and resolves ordinals across messages', () => {
     const first = message('first', [text('alpha ALPHA alpha')]);
     const second = message('second', [text('nothing here')]);
     const third = message('third', [text('Alpha and alpha')]);
     const index = buildChatSearchIndex([first, second, third]);
-
     const insensitive = searchChatIndex(index, 'alpha', false);
     expect(insensitive.total).toBe(5);
     expect(resolveChatMatch(insensitive, 0)).toEqual({ messageIndex: 0, localIndex: 0 });
