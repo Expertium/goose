@@ -743,8 +743,7 @@ export type ContextReportRequest_unstable = {
 export type ContextReportResponse_unstable = {
     model: ContextReportModel;
     /**
-     * Provider-reported usage plus trailing tool results not yet reported, or a
-     * local estimate when usage is absent; always the sum of the segments.
+     * Provider usage plus trailing tool results or a local estimate, summing segments.
      */
     totalTokens: number;
     /**
