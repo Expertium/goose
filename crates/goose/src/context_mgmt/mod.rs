@@ -117,9 +117,7 @@ pub(crate) fn unreported_trailing_tool_tokens(
         .map_or(0, |index| index + 1);
     let trailing: Vec<_> = messages[after_request..]
         .iter()
-        .filter(|message| {
-            message.is_agent_visible() && effective_role(message) == EffectiveRole::Tool
-        })
+        .filter(|message| message.is_agent_visible())
         .cloned()
         .collect();
     if trailing.is_empty() {

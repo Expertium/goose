@@ -329,14 +329,15 @@ fn apply_placeholders_for_next_request(
 /// `total`, using the largest-remainder method for an exact, stable split.
 fn rescale_segments(segments: &mut [ContextSegment], total: u64) {
     let current: u64 = segments.iter().map(|segment| segment.token_count).sum();
-    if current == 0 || current == total {
-        return;
-    }
-    let weights: Vec<u64> = segments.iter().map(|segment| segment.token_count).collect();
-    for (segment, scaled) in segments
-        .iter_mut()
-        .zip(allocate_proportionally(&weights, total))
-    {
+    let scaled_tokens: Vec<u64> = if current == 0 {
+        vec![0; segments.len()]
+    } else if current == total {
+        segments.iter().map(|segment| segment.token_count).collect()
+    } else {
+        let weights: Vec<u64> = segments.iter().map(|segment| segment.token_count).collect();
+        allocate_proportionally(&weights, total)
+    };
+    for (segment, scaled) in segments.iter_mut().zip(scaled_tokens) {
         let old_tokens = segment.token_count;
         segment.token_count = scaled;
         if segment.parts.is_empty() {
@@ -1025,6 +1026,26 @@ Finish the regression test
         }
     }
 
+    #[tokio::test]
+    async fn matching_total_rescaling_clamps_segment_parts() {
+        let token_counter = TokenCounter::new().await.unwrap();
+        let messages = vec![
+            Message::user().with_text("hello world ".repeat(50)),
+            Message::assistant().with_text("reply text ".repeat(50)),
+        ];
+        let mut segments = message_segments(&messages, &messages, &token_counter);
+        segments[0].token_count = 0;
+        let total: u64 = segments.iter().map(|segment| segment.token_count).sum();
+        assert!(total > 0);
+
+        rescale_segments(&mut segments, total);
+
+        assert!(segments[0].parts.iter().all(|part| part.token_count == 0));
+        for segment in &segments {
+            assert!(part_total(segment) <= segment.token_count);
+        }
+    }
+
     #[test]
     fn proportional_allocation_sums_to_the_target() {
         let allocation = allocate_proportionally(&[3, 1, 0, 6], 10);
@@ -1073,9 +1094,9 @@ Finish the regression test
         let steering = Message::user().with_text("lots of steering text ".repeat(200));
         let with_steering =
             Conversation::new_unvalidated(vec![messages[1].clone(), steering, messages[2].clone()]);
-        assert_eq!(
-            crate::context_mgmt::unreported_trailing_tool_tokens(&with_steering, &token_counter),
-            tokens
+        assert!(
+            crate::context_mgmt::unreported_trailing_tool_tokens(&with_steering, &token_counter)
+                > tokens + 100
         );
 
         let mut hidden_request = messages[1].clone();

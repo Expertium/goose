@@ -6543,4 +6543,62 @@ mod tests {
             0
         );
     }
+
+    #[tokio::test]
+    async fn test_unreported_tool_tokens_span_message_pages() {
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let single_id = sm
+            .create_session(
+                PathBuf::from("/tmp/tool-usage-pages"),
+                "Tools".to_string(),
+                SessionType::User,
+                GooseMode::default(),
+            )
+            .await
+            .unwrap()
+            .id;
+        let paged_id = sm
+            .create_session(
+                PathBuf::from("/tmp/tool-usage-pages"),
+                "Tools".to_string(),
+                SessionType::User,
+                GooseMode::default(),
+            )
+            .await
+            .unwrap()
+            .id;
+        let tool_request = Message::assistant().with_tool_request(
+            "call_1",
+            Ok(rmcp::model::CallToolRequestParams::new("read_file")),
+        );
+        let tool_response = Message::user().with_tool_response(
+            "call_1",
+            Ok(rmcp::model::CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text("tool output ".repeat(100)),
+            ])),
+        );
+        sm.add_message(&single_id, &Message::user().with_text("run"))
+            .await
+            .unwrap();
+        sm.add_message(&single_id, &tool_request).await.unwrap();
+        sm.add_message(&single_id, &tool_response).await.unwrap();
+        sm.add_message(&paged_id, &Message::user().with_text("run"))
+            .await
+            .unwrap();
+        sm.add_message(&paged_id, &tool_request).await.unwrap();
+        let mut hidden = Message::assistant().with_text("filler");
+        hidden.metadata.agent_visible = false;
+        for _ in 0..70 {
+            sm.add_message(&paged_id, &hidden).await.unwrap();
+        }
+        sm.add_message(&paged_id, &tool_response).await.unwrap();
+
+        let single =
+            crate::context_mgmt::estimate_session_unreported_tool_tokens(&sm, &single_id).await;
+        let paged =
+            crate::context_mgmt::estimate_session_unreported_tool_tokens(&sm, &paged_id).await;
+        assert!(single > 50);
+        assert_eq!(paged, single);
+    }
 }
