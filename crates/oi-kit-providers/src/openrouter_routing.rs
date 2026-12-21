@@ -1137,8 +1137,10 @@ mod tests {
         let mut cloudflare = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
         cloudflare.quantization = Some("unknown".to_string());
         let endpoints = [home, cloudflare];
-        let mut config = OpenRouterRoutingConfig::default();
-        config.max_order_endpoints = 1;
+        let config = OpenRouterRoutingConfig {
+            max_order_endpoints: 1,
+            ..Default::default()
+        };
         let routing = OpenRouterRouting::new(config, None);
         let time = fixed_time();
         {
