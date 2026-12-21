@@ -61,7 +61,6 @@ impl MachineSession for Session {
     fn reported_context_tokens(&self) -> Option<i64> {
         self.usage.total_tokens
     }
-
     fn reported_context_tokens_include_trailing(&self) -> bool {
         self.usage_estimated
     }

@@ -18,7 +18,6 @@ async fn send_setup_notifications_for(
     )
     .await
 }
-
 impl HandleDispatchFrom<Client> for AcpConnectionHandler {
     fn describe_chain(&self) -> impl std::fmt::Debug {
         "goose-acp"

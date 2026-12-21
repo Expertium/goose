@@ -612,7 +612,6 @@ impl<S: MachineSession, E: CompactionEffect> Operation<S, E> for CompactionOpera
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

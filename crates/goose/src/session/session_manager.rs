@@ -290,7 +290,6 @@ impl<'a> SessionUpdateBuilder<'a> {
         self.usage_estimated = Some(estimated);
         self
     }
-
     pub fn accumulated_usage(mut self, usage: Usage) -> Self {
         self.accumulated_usage = Some(usage);
         self
@@ -3221,7 +3220,6 @@ impl SessionStorage {
         tx.commit().await?;
         Ok(())
     }
-
     async fn refresh_usage_in_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -6601,7 +6599,6 @@ mod tests {
         let (empty, exhausted, cursor) = sm.get_recent_messages(&id, 0, None).await.unwrap();
         assert!(empty.is_empty() && exhausted && cursor.is_none());
     }
-
     #[tokio::test]
     async fn test_recent_messages_include_unreported_trailing_tool_tokens() {
         use crate::context_mgmt::estimate_session_unreported_tool_tokens as unreported;
@@ -6634,13 +6631,11 @@ mod tests {
         .unwrap();
         let tokens = unreported(&sm, &id).await;
         assert!(tokens > 50, "expected trailing tool tokens, got {tokens}");
-
         let mut hidden_assistant = Message::assistant().with_text("hidden follow-up");
         hidden_assistant.metadata.agent_visible = false;
         sm.add_message(&id, &hidden_assistant).await.unwrap();
         assert_eq!(unreported(&sm, &id).await, tokens);
     }
-
     #[tokio::test]
     async fn test_unreported_tool_tokens_span_message_pages() {
         use crate::context_mgmt::estimate_session_unreported_tool_tokens as unreported;
@@ -6673,7 +6668,6 @@ mod tests {
             sm.add_message(&paged_id, &hidden).await.unwrap();
         }
         sm.add_message(&paged_id, &tool_response).await.unwrap();
-
         let single = unreported(&sm, &single_id).await;
         let paged = unreported(&sm, &paged_id).await;
         assert!(single > 50);

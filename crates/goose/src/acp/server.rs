@@ -818,6 +818,9 @@ fn update_output_token_limit_reached(output_token_limit_reached: &mut bool, mess
     }
 }
 
+fn cache_local_estimate(cache: &mut Option<u64>, estimate: Option<u64>) {
+    *cache = cache.or(estimate);
+}
 pub(super) struct UsageUpdates {
     pub(super) custom: GooseSessionNotification,
     pub(super) standard: UsageUpdate,
@@ -949,7 +952,6 @@ impl AcpConnection {
     pub(super) fn state_machine_services(&self) -> &Arc<StateMachineServices> {
         &self.services
     }
-
     pub(super) async fn prepare_session_setup_by_id(
         &self,
         session_id: &str,
@@ -2117,12 +2119,8 @@ impl AcpConnection {
         };
         let local_request_tokens = if use_local {
             if cached_local_tokens.is_none() {
-                *cached_local_tokens = Some(
-                    self.services
-                        .estimate_context_tokens(session_id)
-                        .await
-                        .unwrap_or(0),
-                );
+                let estimate = self.services.estimate_context_tokens(session_id).await;
+                cache_local_estimate(cached_local_tokens, estimate);
             }
             *cached_local_tokens
         } else {
@@ -3797,6 +3795,10 @@ print(\"hello, world\")
         session.usage = TokenUsage::new(Some(0), Some(0), Some(0));
         let with_local = build_usage_updates(&session, &totals, 258_000, 0, Some(900));
         assert_eq!(with_local.standard.used, 900);
+        let mut cache = None;
+        cache_local_estimate(&mut cache, None);
+        cache_local_estimate(&mut cache, Some(900));
+        assert_eq!(cache, Some(900));
     }
 
     #[test]

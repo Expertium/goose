@@ -91,7 +91,6 @@ pub(crate) fn count_context_message_tokens(counter: &TokenCounter, message: &Mes
         counter.count_message_tokens(&visible)
     }
 }
-
 /// Estimate the tokens of the agent-visible messages, counted the same way
 /// as the fallback estimation in `check_if_compaction_needed`.
 pub(crate) async fn count_context_tokens(messages: &[Message]) -> Result<i64> {
@@ -123,16 +122,13 @@ pub(crate) fn unreported_trailing_tool_tokens(
     }
     token_counter.count_chat_tokens("", trailing, &[]) as u64
 }
-
 pub(crate) async fn estimate_unreported_trailing_tool_tokens(conversation: &Conversation) -> u64 {
     let Ok(token_counter) = shared_token_counter().await else {
         return 0;
     };
     unreported_trailing_tool_tokens(conversation, &token_counter)
 }
-
 type MessagePage = (Vec<Message>, bool, Option<(i64, i64)>);
-
 async fn unreported_tokens_from_pages<F, Fut>(mut load_page: F) -> u64
 where
     F: FnMut(Option<(i64, i64)>) -> Fut,
@@ -149,7 +145,6 @@ where
         }
         chunk.append(&mut accumulated);
         accumulated = chunk;
-
         let has_visible_assistant = accumulated.iter().any(|message| {
             message.is_agent_visible() && effective_role(message) == EffectiveRole::Assistant
         });
@@ -166,7 +161,6 @@ where
     };
     unreported_trailing_tool_tokens(&Conversation::new_unvalidated(accumulated), &token_counter)
 }
-
 pub(crate) async fn estimate_session_unreported_tool_tokens(
     session_manager: &SessionManager,
     session_id: &str,
@@ -180,7 +174,6 @@ pub(crate) async fn estimate_session_unreported_tool_tokens(
     })
     .await
 }
-
 /// Check if messages exceed the auto-compaction threshold
 pub async fn check_if_compaction_needed(
     provider: &dyn Provider,
@@ -627,7 +620,6 @@ mod tests {
     #[tokio::test]
     async fn empty_page_after_accumulated_messages_keeps_trailing_tokens() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-
         let page = vec![
             Message::user().with_tool_response(
                 "call_1",
@@ -649,7 +641,6 @@ mod tests {
             assert!(tokens > 50, "expected trailing tool tokens, got {tokens}");
         }
     }
-
     #[tokio::test]
     async fn tool_pair_summary_rejects_agent_hidden_response() {
         let provider = MockProvider::new(Message::assistant().with_text("summary"), 1000);

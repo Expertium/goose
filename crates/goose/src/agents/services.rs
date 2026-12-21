@@ -971,7 +971,6 @@ impl StateMachineServices {
             None => TurnSettings::from_config(provider, model_config).tool_call_placeholders,
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn create_state_machine_with_lease(
         self: &Arc<Self>,

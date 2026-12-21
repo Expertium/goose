@@ -287,11 +287,11 @@ impl StateMachineServices {
         let unreported_tool_tokens = if session.usage_estimated {
             0
         } else {
-            let mut placeholdered = persisted.clone();
-            if let Some(state) = &placeholder_state {
-                apply_tool_call_placeholders(placeholdered.messages_mut(), state);
-            }
-            crate::context_mgmt::unreported_trailing_tool_tokens(&placeholdered, token_counter)
+            placeholdered_trailing_tool_tokens(
+                &persisted,
+                placeholder_state.as_ref(),
+                token_counter,
+            )
         };
         let total_tokens = reported_total_tokens(
             session.usage.total_tokens,
@@ -337,6 +337,17 @@ fn apply_placeholders_for_next_request(
     apply_tool_call_placeholders(request_messages, &state);
     apply_tool_call_placeholders(messages, &state);
     state
+}
+fn placeholdered_trailing_tool_tokens(
+    persisted: &Conversation,
+    state: Option<&ToolCallPlaceholderState>,
+    counter: &TokenCounter,
+) -> u64 {
+    let mut placeholdered = Conversation::new_unvalidated(persisted.agent_visible_messages());
+    if let Some(state) = state {
+        apply_tool_call_placeholders(placeholdered.messages_mut(), state);
+    }
+    crate::context_mgmt::unreported_trailing_tool_tokens(&placeholdered, counter)
 }
 fn reported_total_tokens(
     session_tokens: Option<i64>,
@@ -410,7 +421,6 @@ fn allocate_proportionally(weights: &[u64], total: u64) -> Vec<u64> {
     }
     allocations
 }
-
 fn extra_descriptor(key: &str) -> (ContextCategory, String, Option<String>) {
     if key == "hints" {
         (
@@ -925,7 +935,6 @@ mod tests {
             [MessageContent::Text(text)] if text.text == "interrupted before a reply"
         ));
     }
-
     #[tokio::test]
     async fn next_request_report_applies_tool_call_placeholders_without_persisting() {
         let token_counter = TokenCounter::new().await.unwrap();
@@ -1004,7 +1013,6 @@ mod tests {
             .iter()
             .any(|segment| segment.token_count == 0 && !segment.parts.is_empty()));
     }
-
     #[test]
     fn proportional_allocation_sums_to_the_target() {
         let allocation = allocate_proportionally(&[3, 1, 0, 6], 10);
@@ -1058,8 +1066,16 @@ mod tests {
         assert!(trailing(invisible) > tokens);
         let mut hidden_assistant = Message::assistant().with_text("hidden");
         hidden_assistant.metadata.agent_visible = false;
-        let mut with_invisible = messages;
+        let mut with_invisible = messages.clone();
         with_invisible.push(hidden_assistant);
         assert_eq!(trailing(with_invisible), tokens);
+        let mut hidden_response = messages[2].clone();
+        hidden_response.metadata.agent_visible = false;
+        let conversation =
+            Conversation::new_unvalidated(vec![messages[2].clone(), hidden_response]);
+        assert_eq!(
+            placeholdered_trailing_tool_tokens(&conversation, None, &token_counter),
+            orphan_tokens
+        );
     }
 }
