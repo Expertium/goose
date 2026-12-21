@@ -1070,7 +1070,7 @@ Finish the regression test
         let orphan = Conversation::new_unvalidated(vec![messages[2].clone()]);
         assert!(crate::context_mgmt::unreported_trailing_tool_tokens(&orphan, &token_counter) > 50);
 
-        let steering = Message::user().with_text(&"lots of steering text ".repeat(200));
+        let steering = Message::user().with_text("lots of steering text ".repeat(200));
         let with_steering =
             Conversation::new_unvalidated(vec![messages[1].clone(), steering, messages[2].clone()]);
         assert_eq!(
