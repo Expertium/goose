@@ -1932,11 +1932,20 @@ impl SessionStorage {
                 Self::create_session_tags_table(tx).await?;
             }
             19 => {
-                sqlx::query(
-                    "ALTER TABLE sessions ADD COLUMN usage_estimated BOOLEAN NOT NULL DEFAULT FALSE",
+                let has_column = sqlx::query_scalar::<_, i32>(
+                    "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = ?",
                 )
-                .execute(&mut **tx)
-                .await?;
+                .bind("usage_estimated")
+                .fetch_one(&mut **tx)
+                .await?
+                    > 0;
+                if !has_column {
+                    sqlx::query(
+                        "ALTER TABLE sessions ADD COLUMN usage_estimated BOOLEAN NOT NULL DEFAULT FALSE",
+                    )
+                    .execute(&mut **tx)
+                    .await?;
+                }
             }
             _ => {
                 anyhow::bail!("Unknown migration version: {}", version);
