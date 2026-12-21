@@ -1,15 +1,21 @@
 use boa_engine::{
     ast::{
         declaration::{Binding, Declaration, VarDeclaration, Variable},
-        expression::operator::assign::{AssignOp, AssignTarget},
+        expression::{
+            access::{PropertyAccess, PropertyAccessField},
+            operator::assign::{AssignOp, AssignTarget},
+            Expression,
+        },
         function::{FormalParameterList, FunctionBody},
         operations::{bound_names, lexically_scoped_declarations, var_scoped_declarations},
+        pattern::{ArrayPatternElement, ObjectPatternElement, Pattern},
+        property::PropertyName,
         scope::Scope,
         statement::{
             iteration::{
                 ForInLoop, ForLoop, ForLoopInitializer, ForOfLoop, IterableLoopInitializer,
             },
-            Catch,
+            Catch, Statement,
         },
         visitor::{VisitWith, Visitor},
         Position, Span, Spanned, StatementListItem,
@@ -234,14 +240,130 @@ fn console(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
 const RUN_WRAPPER: &str = "\nfunction run() {\n\"use strict\";\n\
 return globalThis.__gooseInvokeRun(__gooseRunEntryImpl, this, arguments);\n}\n";
 
-fn run_variable_init(variable: &Variable, run_sym: Sym) -> Option<(Span, Span)> {
+#[derive(Clone, Copy)]
+struct InitializerSite {
+    anchor: Span,
+    end: Span,
+    function_like: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FunctionAliasKind {
+    Entry,
+    Helper,
+}
+
+#[derive(Clone, Copy)]
+struct FunctionAliasSite {
+    body: Span,
+    directive_end: Option<Position>,
+    kind: FunctionAliasKind,
+}
+
+struct DestructuredSite {
+    end: Span,
+    hits: Vec<(Span, bool)>,
+}
+
+fn directive_prologue_end(body: &FunctionBody) -> Option<Position> {
+    let mut end = None;
+    for item in body.statements().iter() {
+        let StatementListItem::Statement(statement) = item else {
+            break;
+        };
+        let Statement::Expression(expression) = statement.as_ref() else {
+            break;
+        };
+        if matches!(expression, Expression::Literal(literal) if literal.as_string().is_some()) {
+            end = Some(expression.span().end());
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn is_function_like_expression(expression: &Expression) -> bool {
+    matches!(
+        expression.flatten(),
+        Expression::FunctionExpression(_)
+            | Expression::ArrowFunction(_)
+            | Expression::AsyncArrowFunction(_)
+            | Expression::GeneratorExpression(_)
+            | Expression::AsyncFunctionExpression(_)
+            | Expression::AsyncGeneratorExpression(_)
+    )
+}
+
+fn run_variable_init(variable: &Variable, run_sym: Sym) -> Option<InitializerSite> {
     let Binding::Identifier(identifier) = variable.binding() else {
         return None;
     };
     if identifier.sym() != run_sym {
         return None;
     }
-    variable.init().map(|init| (identifier.span(), init.span()))
+    variable.init().map(|init| InitializerSite {
+        anchor: identifier.span(),
+        end: init.span(),
+        function_like: is_function_like_expression(init),
+    })
+}
+
+fn collect_pattern_hits(pattern: &Pattern, run_sym: Sym, hits: &mut Vec<(Span, bool)>) {
+    match pattern {
+        Pattern::Object(object) => {
+            for element in object.bindings() {
+                match element {
+                    ObjectPatternElement::SingleName { name, ident, .. } => {
+                        if ident.sym() == run_sym {
+                            let shorthand =
+                                matches!(name, PropertyName::Literal(key) if key == ident);
+                            hits.push((ident.span(), shorthand));
+                        }
+                    }
+                    ObjectPatternElement::RestProperty { ident } => {
+                        if ident.sym() == run_sym {
+                            hits.push((ident.span(), false));
+                        }
+                    }
+                    ObjectPatternElement::Pattern { pattern, .. } => {
+                        collect_pattern_hits(pattern, run_sym, hits);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Pattern::Array(array) => {
+            for element in array.bindings() {
+                match element {
+                    ArrayPatternElement::SingleName { ident, .. }
+                    | ArrayPatternElement::SingleNameRest { ident } => {
+                        if ident.sym() == run_sym {
+                            hits.push((ident.span(), false));
+                        }
+                    }
+                    ArrayPatternElement::Pattern { pattern, .. } => {
+                        collect_pattern_hits(pattern, run_sym, hits);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn collect_binding_hits(binding: &Binding, run_sym: Sym, hits: &mut Vec<(Span, bool)>) {
+    if let Binding::Pattern(pattern) = binding {
+        collect_pattern_hits(pattern, run_sym, hits);
+    }
+}
+
+fn function_binds_run(parameters: &FormalParameterList, body: &FunctionBody, run_sym: Sym) -> bool {
+    parameters
+        .as_ref()
+        .iter()
+        .any(|parameter| bound_names(parameter).contains(&run_sym))
+        || declares_run(body.statement_list(), run_sym, true)
 }
 
 fn iterable_loop_binds_run(init: &IterableLoopInitializer, run_sym: Sym) -> bool {
@@ -303,9 +425,9 @@ fn skip_js_trivia(code: &str, mut index: usize, end: usize) -> Option<usize> {
 
 struct RunAssignmentFinder {
     run_sym: Sym,
-    spans: Vec<(Span, Span)>,
-    var_initializers: Vec<(Span, Span)>,
-    run_calls: Vec<Span>,
+    global_syms: Vec<Sym>,
+    spans: Vec<InitializerSite>,
+    var_initializers: Vec<InitializerSite>,
     shadowed: Vec<bool>,
     pending_params: Vec<bool>,
 }
@@ -313,6 +435,25 @@ struct RunAssignmentFinder {
 impl RunAssignmentFinder {
     fn is_shadowed(&self) -> bool {
         self.shadowed.last().copied().unwrap_or(false)
+    }
+
+    fn assignment_anchor(&self, target: &AssignTarget) -> Option<Span> {
+        match target {
+            AssignTarget::Identifier(identifier) if identifier.sym() == self.run_sym => {
+                Some(identifier.span())
+            }
+            AssignTarget::Access(PropertyAccess::Simple(access)) => {
+                let Expression::Identifier(object) = access.target() else {
+                    return None;
+                };
+                let PropertyAccessField::Const(field) = access.field() else {
+                    return None;
+                };
+                (self.global_syms.contains(&object.sym()) && field.sym() == self.run_sym)
+                    .then(|| field.span())
+            }
+            _ => None,
+        }
     }
 }
 
@@ -365,12 +506,8 @@ impl<'ast> Visitor<'ast> for RunAssignmentFinder {
     fn visit_var_declaration(&mut self, declaration: &'ast VarDeclaration) -> ControlFlow<()> {
         if !self.is_shadowed() {
             for variable in declaration.0.as_ref() {
-                if let (Binding::Identifier(identifier), Some(init)) =
-                    (variable.binding(), variable.init())
-                {
-                    if identifier.sym() == self.run_sym {
-                        self.var_initializers.push((identifier.span(), init.span()));
-                    }
+                if let Some(site) = run_variable_init(variable, self.run_sym) {
+                    self.var_initializers.push(site);
                 }
             }
         }
@@ -410,30 +547,21 @@ impl<'ast> Visitor<'ast> for RunAssignmentFinder {
         &mut self,
         assign: &'ast boa_engine::ast::expression::operator::assign::Assign,
     ) -> ControlFlow<()> {
-        if assign.op() == AssignOp::Assign && !self.is_shadowed() {
-            if let AssignTarget::Identifier(identifier) = assign.lhs() {
-                if identifier.sym() == self.run_sym {
-                    self.spans.push((identifier.span(), assign.rhs().span()));
-                }
+        let supported = matches!(
+            assign.op(),
+            AssignOp::Assign | AssignOp::BoolAnd | AssignOp::BoolOr | AssignOp::Coalesce
+        );
+        if supported && !self.is_shadowed() {
+            if let Some(anchor) = self.assignment_anchor(assign.lhs()) {
+                self.spans.push(InitializerSite {
+                    anchor,
+                    end: assign.rhs().span(),
+                    function_like: is_function_like_expression(assign.rhs()),
+                });
             }
         }
         assign.lhs().visit_with(self)?;
         assign.rhs().visit_with(self)
-    }
-
-    fn visit_call(&mut self, call: &'ast boa_engine::ast::expression::Call) -> ControlFlow<()> {
-        if !self.is_shadowed() {
-            if let boa_engine::ast::Expression::Identifier(identifier) = call.function() {
-                if identifier.sym() == self.run_sym {
-                    self.run_calls.push(identifier.span());
-                }
-            }
-        }
-        call.function().visit_with(self)?;
-        for argument in call.args() {
-            argument.visit_with(self)?;
-        }
-        ControlFlow::Continue(())
     }
 }
 
@@ -446,38 +574,98 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
         return Ok(code.to_string());
     };
     let mut names = Vec::new();
-    let mut function_bodies = Vec::new();
+    let mut function_aliases = Vec::new();
     let mut initializers = Vec::new();
+    let mut helper_initializers = Vec::new();
+    let mut destructured = Vec::new();
     for item in script.statements().iter() {
-        match item {
+        let variables = match item {
             StatementListItem::Declaration(declaration) => match declaration.as_ref() {
-                Declaration::FunctionDeclaration(function) if function.name().sym() == run_sym => {
-                    names.push(function.name().span());
-                    function_bodies.push(function.body().span());
+                Declaration::FunctionDeclaration(function) => {
+                    if function.name().sym() == run_sym {
+                        names.push(function.name().span());
+                        if !function_binds_run(function.parameters(), function.body(), run_sym) {
+                            function_aliases.push(FunctionAliasSite {
+                                body: function.body().span(),
+                                directive_end: directive_prologue_end(function.body()),
+                                kind: FunctionAliasKind::Entry,
+                            });
+                        }
+                    } else if !function_binds_run(function.parameters(), function.body(), run_sym) {
+                        function_aliases.push(FunctionAliasSite {
+                            body: function.body().span(),
+                            directive_end: directive_prologue_end(function.body()),
+                            kind: FunctionAliasKind::Helper,
+                        });
+                    }
+                    continue;
                 }
-                Declaration::AsyncFunctionDeclaration(function)
-                    if function.name().sym() == run_sym =>
-                {
-                    names.push(function.name().span());
-                    function_bodies.push(function.body().span());
+                Declaration::AsyncFunctionDeclaration(function) => {
+                    if function.name().sym() == run_sym {
+                        names.push(function.name().span());
+                        if !function_binds_run(function.parameters(), function.body(), run_sym) {
+                            function_aliases.push(FunctionAliasSite {
+                                body: function.body().span(),
+                                directive_end: directive_prologue_end(function.body()),
+                                kind: FunctionAliasKind::Entry,
+                            });
+                        }
+                    } else if !function_binds_run(function.parameters(), function.body(), run_sym) {
+                        function_aliases.push(FunctionAliasSite {
+                            body: function.body().span(),
+                            directive_end: directive_prologue_end(function.body()),
+                            kind: FunctionAliasKind::Helper,
+                        });
+                    }
+                    continue;
                 }
-                Declaration::Lexical(lexical) => initializers.extend(
-                    lexical
-                        .variable_list()
-                        .as_ref()
-                        .iter()
-                        .filter_map(|variable| run_variable_init(variable, run_sym)),
-                ),
-                _ => {}
+                Declaration::Lexical(lexical) => lexical.variable_list().as_ref(),
+                _ => continue,
             },
-            StatementListItem::Statement(_) => {}
+            StatementListItem::Statement(statement) => match statement.as_ref() {
+                Statement::Var(var) => var.0.as_ref(),
+                _ => continue,
+            },
+        };
+        let last_init = variables.iter().rev().find_map(|variable| variable.init());
+        let mut declaration_hits = Vec::new();
+        for variable in variables {
+            if let Binding::Identifier(identifier) = variable.binding() {
+                if identifier.sym() == run_sym {
+                    if let Some(site) = run_variable_init(variable, run_sym) {
+                        initializers.push(site);
+                    }
+                } else if let Some(init) = variable.init() {
+                    if is_function_like_expression(init) {
+                        helper_initializers.push(InitializerSite {
+                            anchor: identifier.span(),
+                            end: init.span(),
+                            function_like: true,
+                        });
+                    }
+                }
+            } else {
+                collect_binding_hits(variable.binding(), run_sym, &mut declaration_hits);
+            }
+        }
+        if !declaration_hits.is_empty() {
+            if let Some(last_init) = last_init {
+                destructured.push(DestructuredSite {
+                    end: last_init.span(),
+                    hits: declaration_hits,
+                });
+            }
         }
     }
+    let global_syms = ["globalThis", "window", "self"]
+        .into_iter()
+        .filter_map(|name| interner.get(name))
+        .collect();
     let mut finder = RunAssignmentFinder {
         run_sym,
+        global_syms,
         spans: Vec::new(),
         var_initializers: Vec::new(),
-        run_calls: Vec::new(),
         shadowed: vec![false],
         pending_params: Vec::new(),
     };
@@ -486,7 +674,7 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
     }
     initializers.extend(finder.spans);
     initializers.extend(finder.var_initializers);
-    if names.is_empty() && initializers.is_empty() {
+    if names.is_empty() && initializers.is_empty() && destructured.is_empty() {
         return Ok(code.to_string());
     }
     let mut line_ranges = Vec::new();
@@ -521,51 +709,91 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
             .map_or(line.len(), |(index, _)| index);
         Some(line_start + byte_in_line)
     };
-    let span_bounds = |(anchor, end): (Span, Span)| -> Option<(usize, usize)> {
-        let anchor_end = offset(anchor.end())?;
-        let end = offset(end.end())?;
-        let equals = skip_js_trivia(code, anchor_end, end)?;
-        let remainder = code.get(equals..end)?;
-        if !remainder.starts_with('=') {
-            return None;
-        }
-        let start = skip_js_trivia(code, equals + 1, end)?;
+    let span_bounds = |site: InitializerSite| -> Option<(usize, usize)> {
+        let anchor_end = offset(site.anchor.end())?;
+        let end = offset(site.end.end())?;
+        let operator = skip_js_trivia(code, anchor_end, end)?;
+        let equals = code.get(operator..end)?.find('=')?;
+        let start = skip_js_trivia(code, operator + equals + 1, end)?;
         Some((start, end))
     };
+    let function_alias_offset = |site: FunctionAliasSite| -> Option<usize> {
+        match site.directive_end {
+            Some(position) => offset(position),
+            None => {
+                let body_start = offset(site.body.start())?;
+                Some(code.get(body_start..)?.find('{')? + body_start + 1)
+            }
+        }
+    };
     let mut edits = Vec::new();
-    let mut impl_ranges = Vec::new();
     if !names.is_empty() {
         edits.push((code.len(), code.len(), RUN_WRAPPER.to_string()));
-    }
-    for body in function_bodies {
-        let start = offset(body.start()).ok_or("Invalid function body start")?;
-        let end = offset(body.end()).ok_or("Invalid function body end")?;
-        impl_ranges.push((start, end));
     }
     for span in names {
         let start = offset(span.start()).ok_or("Invalid function name start")?;
         let end = offset(span.end()).ok_or("Invalid function name end")?;
         edits.push((start, end, "__gooseRunEntryImpl".to_string()));
     }
-    for span in initializers {
-        let (start, end) = span_bounds(span).ok_or("Invalid initializer span")?;
-        impl_ranges.push((start, end));
-        edits.push((start, start, "globalThis.__gooseWrapRun(".to_string()));
-        edits.push((end, end, ")".to_string()));
+    for site in function_aliases {
+        let insert = function_alias_offset(site).ok_or("Invalid function body start")?;
+        let alias = match site.kind {
+            FunctionAliasKind::Entry => "__gooseRunEntryImpl",
+            FunctionAliasKind::Helper => "globalThis.__gooseRunInternal",
+        };
+        edits.push((insert, insert, format!(";const run = {alias};")));
     }
-    for call in finder.run_calls {
-        let Some(start) = offset(call.start()) else {
-            continue;
+    for site in initializers {
+        let (start, end) = span_bounds(site).ok_or("Invalid initializer span")?;
+        let (prefix, suffix) = if site.function_like {
+            (
+                "((run = globalThis.__gooseRunInternal) => globalThis.__gooseWrapRun(",
+                "))()",
+            )
+        } else {
+            ("globalThis.__gooseWrapRun(", ")")
         };
-        let Some(end) = offset(call.end()) else {
-            continue;
-        };
-        if impl_ranges
-            .iter()
-            .any(|(range_start, range_end)| start >= *range_start && end <= *range_end)
-        {
-            edits.push((start, end, "__gooseRunRaw".to_string()));
+        edits.push((start, start, prefix.to_string()));
+        edits.push((end, end, suffix.to_string()));
+    }
+    for site in helper_initializers {
+        let (start, end) = span_bounds(site).ok_or("Invalid initializer span")?;
+        edits.push((
+            start,
+            start,
+            "((run = globalThis.__gooseRunInternal) => ".to_string(),
+        ));
+        edits.push((end, end, ")()".to_string()));
+    }
+    for (index, site) in destructured.into_iter().enumerate() {
+        let alias = format!("__gooseRunDestructured{index}");
+        for (span, shorthand) in site.hits {
+            let start = offset(span.start()).ok_or("Invalid destructured binding start")?;
+            let end = offset(span.end()).ok_or("Invalid destructured binding end")?;
+            let replacement = if shorthand {
+                format!("run: {alias}")
+            } else {
+                alias.clone()
+            };
+            edits.push((start, end, replacement));
         }
+        let mut insert = offset(site.end.end()).ok_or("Invalid destructured declaration end")?;
+        let rest = code.get(insert..).unwrap_or_default();
+        for character in rest.chars() {
+            match character {
+                ' ' | '\t' => insert += character.len_utf8(),
+                ';' => {
+                    insert += 1;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        edits.push((
+            insert,
+            insert,
+            format!(";let run = globalThis.__gooseWrapRun({alias});"),
+        ));
     }
     edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
     let mut output = code.to_string();
@@ -620,6 +848,7 @@ async fn evaluate(
     let instrumented = instrument_entry_calls(code)?;
     let setup = r#"globalThis.__gooseEntryCalled = false;
 globalThis.__gooseEntryActive = 0;
+globalThis.__gooseEntrySettled = true;
 globalThis.__gooseEntryPromise = undefined;
 globalThis.__gooseRunRaw = undefined;
 globalThis.__gooseInvokeRun = function (impl, thisArg, args) {
@@ -627,17 +856,43 @@ globalThis.__gooseInvokeRun = function (impl, thisArg, args) {
   if (globalThis.__gooseEntryActive > 0) return impl.apply(thisArg, args);
   if (globalThis.__gooseEntryCalled) return globalThis.__gooseEntryPromise;
   globalThis.__gooseEntryCalled = true;
+  globalThis.__gooseEntrySettled = false;
   globalThis.__gooseEntryActive++;
   try {
-    return globalThis.__gooseEntryPromise = Promise.resolve(impl.apply(thisArg, args));
+    const result = impl.apply(thisArg, args);
+    globalThis.__gooseEntryPromise = Promise.resolve(result);
+    if (result === null || (typeof result !== "object" && typeof result !== "function") || typeof result.then !== "function") {
+      globalThis.__gooseEntrySettled = true;
+    } else {
+      const promise = globalThis.__gooseEntryPromise;
+      promise.then(() => { globalThis.__gooseEntrySettled = true; }, () => { globalThis.__gooseEntrySettled = true; });
+    }
+    return result;
   } catch (error) {
-    return globalThis.__gooseEntryPromise = Promise.reject(error);
+    globalThis.__gooseEntryPromise = Promise.reject(error);
+    globalThis.__gooseEntrySettled = true;
+    throw error;
   } finally {
     globalThis.__gooseEntryActive--;
   }
 };
+globalThis.__gooseRunInternal = function () {
+  "use strict";
+  const impl = globalThis.__gooseRunRaw;
+  if (impl === undefined) {
+    const wrapper = globalThis.run;
+    if (typeof wrapper === "function" && wrapper !== globalThis.__gooseRunInternal) return wrapper.apply(this, arguments);
+    throw new TypeError("run is not defined");
+  }
+  if (globalThis.__gooseEntryCalled && !globalThis.__gooseEntrySettled) return impl.apply(this, arguments);
+  return globalThis.__gooseInvokeRun(impl, this, arguments);
+};
 globalThis.__gooseWrapRun = function (impl) {
   if (typeof impl !== "function") return impl;
+  globalThis.__gooseEntryCalled = false;
+  globalThis.__gooseEntryPromise = undefined;
+  globalThis.__gooseEntrySettled = true;
+  globalThis.__gooseRunRaw = impl;
   return function () {
     "use strict";
     return globalThis.__gooseInvokeRun(impl, this, arguments);
@@ -651,7 +906,7 @@ globalThis.__gooseWrapRun = function (impl) {
         "{instrumented}\n\
          ;globalThis.__gooseEntryCalled ? globalThis.__gooseEntryPromise : \
          Promise.resolve().then(() => globalThis.__gooseEntryCalled ? \
-         globalThis.__gooseEntryPromise : run());"
+         globalThis.__gooseEntryPromise : (typeof run === \"function\" ? run : globalThis.run)());"
     );
     let script = Script::parse(
         Source::from_bytes(&source).with_path(std::path::Path::new("code_mode.js")),
@@ -1168,6 +1423,77 @@ mod tests {
             .await
             .unwrap_or_else(|error| panic!("{code}: {error}"));
             assert!(result.contains("Result: true"), "{code}: {result}");
+        }
+    }
+
+    #[tokio::test]
+    async fn arrow_parameters_shadow_entry_references_inside_bodies() {
+        let result =
+            run("async function run() {\n  const f = (run) => run();\n  return f(() => 42);\n}")
+                .await
+                .unwrap();
+        assert_eq!(result, "Result: 42");
+    }
+
+    #[tokio::test]
+    async fn recursion_works_through_aliases_helpers_and_call_after_await() {
+        let result = run(
+            "async function run(n = 0) {\n  await Promise.resolve();\n  if (n < 2) return await run.call(null, n + 1);\n  return n;\n}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "Result: 2");
+        let result = run(
+            "async function run(n = 0) {\n  const self = run;\n  await Promise.resolve();\n  if (n < 2) return await self(n + 1);\n  return n;\n}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "Result: 2");
+        let result = run(
+            "async function helper(n) {\n  await Promise.resolve();\n  if (n < 2) return await run(n + 1);\n  return n;\n}\nasync function run(n = 0) { return await helper(n); }",
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "Result: 2");
+        let result = run(
+            "const helper = async (n) => {\n  await Promise.resolve();\n  if (n < 2) return await run(n + 1);\n  return n;\n};\nasync function run(n = 0) { return await helper(n); }",
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "Result: 2");
+    }
+
+    #[tokio::test]
+    async fn initializer_rhs_is_not_rewritten_to_raw_entry() {
+        let result = run("let run = () => () => 1;\nrun = run();").await.unwrap();
+        assert_eq!(result, "Result: 1");
+    }
+
+    #[tokio::test]
+    async fn destructured_logical_and_global_entries_run_once() {
+        let codes = [
+            "const { run } = { run: async () => tools.call('once', {}) };\nrun();",
+            "let run;\nrun ||= async () => tools.call('once', {});\nrun();",
+            "globalThis.run = async () => {\n  return await tools.call('once', {});\n};\nrun();",
+        ];
+        for code in codes {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_clone = calls.clone();
+            let callback: ToolCallback = Arc::new(move |_, _| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(json!(true)) })
+            });
+            let result = execute(
+                code.into(),
+                callback.clone(),
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{code}");
+            assert_eq!(result, "Result: true", "{code}");
         }
     }
 
