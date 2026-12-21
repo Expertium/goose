@@ -1,9 +1,20 @@
 use boa_engine::{
+    ast::{
+        expression::{
+            access::{PropertyAccess, PropertyAccessField},
+            Call, Expression, Optional, OptionalOperation, OptionalOperationKind,
+        },
+        function::{ClassDeclaration, ClassExpression, FormalParameterList, FunctionBody},
+        scope::Scope,
+        visitor::{VisitWith, Visitor},
+    },
     builtins::promise::PromiseState,
+    interner::{Interner, Sym},
     job::{Job, JobExecutor},
     js_string,
     module::IdleModuleLoader,
     object::{builtins::JsPromise, ObjectInitializer},
+    parser::Parser,
     property::{Attribute, PropertyKey},
     Context, JsArgs, JsError, JsNativeError, JsResult, JsValue, NativeFunction, Script, Source,
 };
@@ -14,6 +25,7 @@ use std::{
     collections::{HashSet, VecDeque},
     future::Future,
     io::{self, Write},
+    ops::ControlFlow,
     pin::Pin,
     rc::Rc,
     sync::Arc,
@@ -213,98 +225,140 @@ fn console(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
     Ok(JsValue::undefined())
 }
 
-fn has_top_level_run_call(code: &str) -> bool {
-    let chars: Vec<char> = code.chars().collect();
-    let mut position = 0;
-    let mut brace_depth = 0usize;
-    let mut previous = String::new();
-    let mut previous_punctuation = '\0';
+struct RunCallFinder {
+    run_sym: Sym,
+    call_sym: Option<Sym>,
+    apply_sym: Option<Sym>,
+    found: bool,
+}
 
-    while position < chars.len() {
-        let character = chars[position];
-        if character == '"' || character == '\'' || character == '`' {
-            position += 1;
-            while position < chars.len() {
-                let next = chars[position];
-                position += 1;
-                if next == '\\' {
-                    position += 1;
-                } else if next == character {
-                    break;
-                }
+impl RunCallFinder {
+    fn is_run_reference(&self, expression: &Expression) -> bool {
+        match expression {
+            Expression::Identifier(identifier) => identifier.sym() == self.run_sym,
+            Expression::Parenthesized(parenthesized) => {
+                self.is_run_reference(parenthesized.expression())
             }
-            previous.clear();
-            previous_punctuation = character;
-            continue;
+            _ => false,
         }
-        if character == '/' && position + 1 < chars.len() {
-            if chars[position + 1] == '/' {
-                position += 2;
-                while position < chars.len() && chars[position] != '\n' {
-                    position += 1;
-                }
-                continue;
-            }
-            if chars[position + 1] == '*' {
-                position += 2;
-                while position + 1 < chars.len()
-                    && !(chars[position] == '*' && chars[position + 1] == '/')
-                {
-                    position += 1;
-                }
-                position = (position + 2).min(chars.len());
-                continue;
-            }
-        }
-        if character.is_alphabetic() || character == '_' || character == '$' {
-            let start = position;
-            position += 1;
-            while position < chars.len()
-                && (chars[position].is_alphanumeric()
-                    || chars[position] == '_'
-                    || chars[position] == '$')
-            {
-                position += 1;
-            }
-            let word: String = chars[start..position].iter().collect();
-            if word == "run"
-                && brace_depth == 0
-                && previous != "function"
-                && previous_punctuation != '.'
-            {
-                let mut next = position;
-                while next < chars.len() && chars[next].is_whitespace() {
-                    next += 1;
-                }
-                if next < chars.len() && chars[next] == '(' {
-                    return true;
-                }
-            }
-            previous = word;
-            previous_punctuation = '\0';
-            continue;
-        }
-        if character == '{' {
-            brace_depth += 1;
-            previous.clear();
-            previous_punctuation = '\0';
-            position += 1;
-            continue;
-        }
-        if character == '}' {
-            brace_depth = brace_depth.saturating_sub(1);
-            previous.clear();
-            previous_punctuation = '\0';
-            position += 1;
-            continue;
-        }
-        if !character.is_whitespace() {
-            previous.clear();
-            previous_punctuation = character;
-        }
-        position += 1;
     }
-    false
+
+    fn is_invoked_method(&self, expression: &Expression) -> bool {
+        let Expression::PropertyAccess(PropertyAccess::Simple(access)) = expression else {
+            return false;
+        };
+        let PropertyAccessField::Const(field) = access.field() else {
+            return false;
+        };
+        let sym = field.sym();
+        (Some(sym) == self.call_sym || Some(sym) == self.apply_sym)
+            && self.is_run_reference(access.target())
+    }
+
+    fn is_entry_call_target(&self, expression: &Expression) -> bool {
+        self.is_run_reference(expression) || self.is_invoked_method(expression)
+    }
+
+    fn is_call_or_apply(&self, operation: &OptionalOperation) -> bool {
+        let OptionalOperationKind::SimplePropertyAccess {
+            field: PropertyAccessField::Const(field),
+        } = operation.kind()
+        else {
+            return false;
+        };
+        Some(field.sym()) == self.call_sym || Some(field.sym()) == self.apply_sym
+    }
+}
+
+fn immediate_function_body(expression: &Expression) -> Option<&FunctionBody> {
+    match expression {
+        Expression::Parenthesized(parenthesized) => {
+            immediate_function_body(parenthesized.expression())
+        }
+        Expression::FunctionExpression(function) => Some(function.body()),
+        Expression::GeneratorExpression(function) => Some(function.body()),
+        Expression::AsyncFunctionExpression(function) => Some(function.body()),
+        Expression::AsyncGeneratorExpression(function) => Some(function.body()),
+        Expression::ArrowFunction(function) => Some(function.body()),
+        Expression::AsyncArrowFunction(function) => Some(function.body()),
+        _ => None,
+    }
+}
+
+impl<'ast> Visitor<'ast> for RunCallFinder {
+    type BreakTy = ();
+
+    fn visit_call(&mut self, call: &'ast Call) -> ControlFlow<()> {
+        if self.is_entry_call_target(call.function()) {
+            self.found = true;
+            return ControlFlow::Break(());
+        }
+        if let Some(body) = immediate_function_body(call.function()) {
+            for statement in body.statements() {
+                statement.visit_with(self)?;
+            }
+        } else {
+            call.function().visit_with(self)?;
+        }
+        for argument in call.args() {
+            argument.visit_with(self)?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn visit_optional(&mut self, optional: &'ast Optional) -> ControlFlow<()> {
+        if self.is_run_reference(optional.target()) {
+            let chain = optional.chain();
+            let invokes_run = matches!(
+                chain.first().map(OptionalOperation::kind),
+                Some(OptionalOperationKind::Call { .. })
+            ) || (chain
+                .first()
+                .is_some_and(|operation| self.is_call_or_apply(operation))
+                && chain.iter().skip(1).any(|operation| {
+                    matches!(operation.kind(), OptionalOperationKind::Call { .. })
+                }));
+            if invokes_run {
+                self.found = true;
+                return ControlFlow::Break(());
+            }
+        }
+        optional.visit_with(self)
+    }
+
+    fn visit_function_body(&mut self, _: &'ast FunctionBody) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
+    fn visit_formal_parameter_list(&mut self, _: &'ast FormalParameterList) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
+    fn visit_class_declaration(&mut self, _: &'ast ClassDeclaration) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
+    fn visit_class_expression(&mut self, _: &'ast ClassExpression) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+}
+
+fn has_top_level_run_call(code: &str) -> Result<bool, String> {
+    let mut interner = Interner::default();
+    let script = Parser::new(Source::from_bytes(code))
+        .parse_script(&Scope::default(), &mut interner)
+        .map_err(|e| format!("JavaScript syntax error: {e}. {RUN_ENTRYPOINT_HELP}"))?;
+    let Some(run_sym) = interner.get("run") else {
+        return Ok(false);
+    };
+    let mut finder = RunCallFinder {
+        run_sym,
+        call_sym: interner.get("call"),
+        apply_sym: interner.get("apply"),
+        found: false,
+    };
+    let _ = script.visit_with(&mut finder);
+    Ok(finder.found)
 }
 
 async fn evaluate(
@@ -349,7 +403,7 @@ async fn evaluate(
         .register_global_property(js_string!("console"), console_object, Attribute::READONLY)
         .map_err(|e| e.to_string())?;
 
-    let source = if has_top_level_run_call(code) {
+    let source = if has_top_level_run_call(code)? {
         code.to_string()
     } else {
         format!("{code}\n;run();")
@@ -769,6 +823,32 @@ mod tests {
         .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(result.contains("Result: true"), "{result}");
+    }
+
+    #[test]
+    fn detects_entry_calls_through_js_syntax() {
+        for code in [
+            "async function run() {}\nrun();",
+            "async function run() {}\n`${run()}`;",
+            "async function run() {}\nconst o = { x: run() };",
+            "async function run() {}\nif (true) { run(); }",
+            "async function run() {}\ntry { run(); } finally {}",
+            "async function run() {}\n(() => run())();",
+            "async function run() {}\n(run)();",
+            "async function run() {}\nrun?.();",
+            "async function run() {}\nrun.call();",
+            "async function run() {}\nrun /* comment */ ();",
+        ] {
+            assert!(has_top_level_run_call(code).unwrap(), "{code}");
+        }
+        for code in [
+            "async function run() { return 1; }\nconst re = /run()/;",
+            "async function run() { return 1; }\nconst f = () => run();",
+            "async function run() { return 1; }\nfunction f(x = run()) {}",
+            "async function run() { return 1; }\nasync function example() { run(); }",
+        ] {
+            assert!(!has_top_level_run_call(code).unwrap(), "{code}");
+        }
     }
 
     #[tokio::test]
