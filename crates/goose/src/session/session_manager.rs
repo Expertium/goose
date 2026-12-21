@@ -536,22 +536,7 @@ impl SessionManager {
     }
 
     pub async fn add_message(&self, id: &str, message: &Message) -> Result<()> {
-        self.storage.add_message(id, message).await?;
-        self.refresh_estimated_usage(id).await
-    }
-
-    pub(crate) async fn refresh_estimated_usage(&self, id: &str) -> Result<()> {
-        let session = self.storage.get_session(id, true).await?;
-        if !session.usage_estimated {
-            return Ok(());
-        }
-        let conversation = session.conversation.unwrap_or_else(Conversation::empty);
-        let tokens = crate::context_mgmt::count_context_tokens(conversation.messages()).await?;
-        self.update(id)
-            .usage(Usage::new(Some(tokens), None, Some(tokens)))
-            .usage_estimated(true)
-            .apply()
-            .await
+        self.storage.add_message(id, message).await
     }
 
     pub async fn replace_conversation(&self, id: &str, conversation: &Conversation) -> Result<()> {
@@ -2492,6 +2477,8 @@ impl SessionStorage {
             .execute(&mut *tx)
             .await?;
 
+        self.refresh_estimated_usage_in_tx(&mut tx, session_id)
+            .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -3188,18 +3175,46 @@ impl SessionStorage {
     async fn truncate_conversation(&self, session_id: &str, timestamp: i64) -> Result<()> {
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("DELETE FROM messages WHERE session_id = ? AND created_timestamp >= ?")
-            .bind(session_id)
-            .bind(timestamp)
-            .execute(&mut *tx)
-            .await?;
-        self.refresh_usage_after_truncation(&mut tx, session_id)
+        let deleted =
+            sqlx::query("DELETE FROM messages WHERE session_id = ? AND created_timestamp >= ?")
+                .bind(session_id)
+                .bind(timestamp)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        if deleted > 0 {
+            self.refresh_usage_in_tx(&mut tx, session_id).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn refresh_estimated_usage(&self, session_id: &str) -> Result<()> {
+        let pool = self.pool().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        self.refresh_estimated_usage_in_tx(&mut tx, session_id)
             .await?;
         tx.commit().await?;
         Ok(())
     }
 
-    async fn refresh_usage_after_truncation(
+    async fn refresh_estimated_usage_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        session_id: &str,
+    ) -> Result<()> {
+        let estimated: Option<bool> =
+            sqlx::query_scalar("SELECT usage_estimated FROM sessions WHERE id = ?")
+                .bind(session_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if estimated.unwrap_or(false) {
+            self.refresh_usage_in_tx(tx, session_id).await?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_usage_in_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         session_id: &str,
@@ -3210,12 +3225,8 @@ impl SessionStorage {
         .bind(session_id)
         .fetch_all(&mut **tx)
         .await?;
-        let Ok(messages) = parse_stored_messages(rows) else {
-            return Ok(());
-        };
-        let Ok(total_tokens) = crate::context_mgmt::count_context_tokens(&messages).await else {
-            return Ok(());
-        };
+        let messages = parse_stored_messages(rows)?;
+        let total_tokens = crate::context_mgmt::count_context_tokens(&messages).await?;
         sqlx::query(
             "UPDATE sessions SET total_tokens = ?, input_tokens = NULL, output_tokens = NULL, \
              cache_read_tokens = NULL, cache_write_tokens = NULL, usage_estimated = TRUE WHERE id = ?",
@@ -3244,7 +3255,7 @@ impl SessionStorage {
         .await?;
 
         if let Some((boundary_id, boundary_timestamp)) = boundary {
-            sqlx::query(
+            let deleted = sqlx::query(
                 "DELETE FROM messages WHERE session_id = ? AND (created_timestamp > ? OR (created_timestamp = ? AND id >= ?))",
             )
             .bind(session_id)
@@ -3252,11 +3263,12 @@ impl SessionStorage {
             .bind(boundary_timestamp)
             .bind(boundary_id)
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .rows_affected();
+            if deleted > 0 {
+                self.refresh_usage_in_tx(&mut tx, session_id).await?;
+            }
         }
-
-        self.refresh_usage_after_truncation(&mut tx, session_id)
-            .await?;
         tx.commit().await?;
         Ok(())
     }

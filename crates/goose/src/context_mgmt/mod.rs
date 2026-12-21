@@ -187,6 +187,7 @@ pub async fn check_if_compaction_needed(
     conversation: &Conversation,
     threshold_override: Option<f64>,
     session: &crate::session::Session,
+    reported_tokens_override: Option<i64>,
 ) -> Result<bool> {
     if provider.manages_own_context() {
         return Ok(false);
@@ -202,7 +203,11 @@ pub async fn check_if_compaction_needed(
         crate::context_limit::get_context_limit(provider, &model_config.model_name).await?;
     let threshold = threshold_override.unwrap_or_else(|| auto_compact_threshold(context_limit));
 
-    let reported_tokens = session.usage.total_tokens.filter(|&tokens| tokens > 0);
+    let reported_tokens = if session.usage_estimated {
+        reported_tokens_override.or(session.usage.total_tokens.filter(|&tokens| tokens > 0))
+    } else {
+        session.usage.total_tokens.filter(|&tokens| tokens > 0)
+    };
     let (current_tokens, _token_source) = if let Some(tokens) = reported_tokens {
         let reported = tokens as usize;
         let unreported = if session.usage_estimated {

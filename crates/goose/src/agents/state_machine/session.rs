@@ -94,7 +94,6 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
             match effect {
                 GooseEffect::Conversation(ConversationEffect::AppendMessage(message)) => {
                     self.storage().add_message(&session.id, message).await?;
-                    stale |= estimated;
                 }
                 GooseEffect::Conversation(ConversationEffect::ReplaceConversation(
                     conversation,
@@ -172,7 +171,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
             }
         }
         if stale && estimated {
-            self.refresh_estimated_usage(&session.id).await?;
+            self.storage().refresh_estimated_usage(&session.id).await?;
         }
 
         for (index, effect) in effects.iter().enumerate() {

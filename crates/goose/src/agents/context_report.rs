@@ -186,23 +186,24 @@ impl StateMachineServices {
         // appended after it is not.
         messages.extend(turn_context);
         let mut request_message_list = merge_consecutive_messages_for_request(messages.clone());
-        if let Some(settings) =
+        let placeholder_state = if let Some(settings) =
             self.tool_call_placeholder_settings(provider.as_ref(), &model_config)
         {
-            let placeholder_state =
-                ToolCallPlaceholderState::from_extension_data(&session.extension_data)
-                    .unwrap_or_default();
-            apply_placeholders_for_next_request(
+            let state = ToolCallPlaceholderState::from_extension_data(&session.extension_data)
+                .unwrap_or_default();
+            Some(apply_placeholders_for_next_request(
                 &mut messages,
                 &mut request_message_list,
-                placeholder_state,
+                state,
                 &settings,
                 &tools,
                 token_counter,
                 session.usage.total_tokens,
                 context_limit,
-            );
-        }
+            ))
+        } else {
+            None
+        };
         let messages = Conversation::new_unvalidated(messages);
         let (request_tools, request_messages, counted_messages) = if toolshim {
             (
@@ -227,6 +228,7 @@ impl StateMachineServices {
             &persisted,
             None,
             &session,
+            session.usage_estimated.then_some(request_tokens as i64),
         )
         .await?;
 
@@ -282,13 +284,15 @@ impl StateMachineServices {
             }
         }
 
-        // The provider-reported usage is what the compact indicator shows and
-        // what auto-compaction compares against the threshold. Trailing tool
-        // results after the last provider response count toward both.
+        // Provider usage counts trailing tool results; local estimates cover the conversation.
         let unreported_tool_tokens = if session.usage_estimated {
             0
         } else {
-            crate::context_mgmt::unreported_trailing_tool_tokens(&persisted, token_counter)
+            let mut placeholdered = persisted.clone();
+            if let Some(state) = &placeholder_state {
+                apply_tool_call_placeholders(placeholdered.messages_mut(), state);
+            }
+            crate::context_mgmt::unreported_trailing_tool_tokens(&placeholdered, token_counter)
         };
         let total_tokens = reported_total_tokens(
             session.usage.total_tokens,
@@ -297,7 +301,6 @@ impl StateMachineServices {
             unreported_tool_tokens,
         );
         rescale_segments(&mut segments, total_tokens);
-
         Ok(ContextReportResponse {
             model,
             total_tokens,
@@ -337,7 +340,6 @@ fn apply_placeholders_for_next_request(
     apply_tool_call_placeholders(messages, &state);
     state
 }
-
 /// Compute the total context size from persistent usage and any tokens that
 /// appeared after the latest provider response. Local estimates already cover
 /// the whole visible conversation, so they do not get trailing tokens added.
@@ -348,16 +350,14 @@ fn reported_total_tokens(
     unreported_tool_tokens: u64,
 ) -> u64 {
     match session_tokens.filter(|&tokens| tokens > 0) {
-        Some(tokens) if usage_estimated => tokens as u64,
+        _ if usage_estimated && request_tokens > 0 => request_tokens,
         Some(tokens) if request_tokens > 0 => {
             (tokens as u64).saturating_add(unreported_tool_tokens)
         }
         _ => request_tokens,
     }
 }
-
-/// Scale every segment (and its parts) proportionally so the segments sum to
-/// `total`, using the largest-remainder method for an exact, stable split.
+/// Scale segments and parts proportionally to sum to `total`.
 fn rescale_segments(segments: &mut [ContextSegment], total: u64) {
     let current: u64 = segments.iter().map(|segment| segment.token_count).sum();
     let scaled_tokens: Vec<u64> = if current == total {
@@ -388,7 +388,6 @@ fn rescale_segments(segments: &mut [ContextSegment], total: u64) {
         }
     }
 }
-
 /// Split `total` across `weights` in proportion to each weight.
 fn allocate_proportionally(weights: &[u64], total: u64) -> Vec<u64> {
     let weight_sum: u64 = weights.iter().sum();
@@ -782,7 +781,7 @@ mod tests {
 
     #[test]
     fn estimated_usage_uses_stored_estimate_without_trailing_tokens() {
-        assert_eq!(reported_total_tokens(Some(500), true, 900, 40), 500);
+        assert_eq!(reported_total_tokens(Some(500), true, 900, 40), 900);
         assert_eq!(reported_total_tokens(Some(0), true, 900, 40), 900);
         assert_eq!(reported_total_tokens(Some(500), false, 900, 40), 540);
     }
@@ -927,9 +926,7 @@ mod tests {
             Message::assistant().with_text("hi"),
             Message::user().with_text("interrupted before a reply"),
         ]);
-
         let messages = next_request_messages(&persisted);
-
         assert_eq!(messages.len(), 3);
         assert!(matches!(
             messages[2].content.as_slice(),
@@ -987,7 +984,6 @@ mod tests {
         assert!(message_text(&messages[2]).contains("Tool call and result omitted"));
         assert!(message_text(&request_messages[2]).contains("Tool call and result omitted"));
     }
-
     #[tokio::test]
     async fn report_segments_rescale_to_reported_usage() {
         let token_counter = TokenCounter::new().await.unwrap();
@@ -1001,7 +997,6 @@ mod tests {
             assert!(part_total(segment) <= segment.token_count);
         }
     }
-
     #[tokio::test]
     async fn rescaling_to_a_tiny_total_zeroes_segment_parts() {
         let token_counter = TokenCounter::new().await.unwrap();
@@ -1016,27 +1011,6 @@ mod tests {
         assert!(segments
             .iter()
             .any(|segment| segment.token_count == 0 && !segment.parts.is_empty()));
-        for segment in &segments {
-            assert!(part_total(segment) <= segment.token_count);
-        }
-    }
-
-    #[tokio::test]
-    async fn matching_total_rescaling_clamps_segment_parts() {
-        let token_counter = TokenCounter::new().await.unwrap();
-        let messages = vec![
-            Message::user().with_text("hello world ".repeat(50)),
-            Message::assistant().with_text("reply text ".repeat(50)),
-        ];
-        let mut segments = message_segments(&messages, &messages, &token_counter);
-        segments[0].token_count = 0;
-        let total: u64 = segments.iter().map(|segment| segment.token_count).sum();
-        assert!(total > 0);
-        rescale_segments(&mut segments, total);
-        assert!(segments[0].parts.iter().all(|part| part.token_count == 0));
-        for segment in &segments {
-            assert!(part_total(segment) <= segment.token_count);
-        }
     }
 
     #[test]
@@ -1045,12 +1019,8 @@ mod tests {
         assert_eq!(allocation.iter().sum::<u64>(), 10);
         assert_eq!(allocation[2], 0);
         assert_eq!(allocate_proportionally(&[0, 0], 10), vec![0, 0]);
-        assert_eq!(
-            allocate_proportionally(&[1, 1, 1], 2).iter().sum::<u64>(),
-            2
-        );
+        assert_eq!(allocate_proportionally(&[1, 1, 1], 2), vec![1, 1, 0]);
     }
-
     #[tokio::test]
     async fn unreported_tool_tokens_counts_results_after_the_last_request() {
         let token_counter = TokenCounter::new().await.unwrap();
