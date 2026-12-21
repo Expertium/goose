@@ -104,26 +104,24 @@ pub(crate) fn unreported_trailing_tool_tokens(
     conversation: &Conversation,
     token_counter: &TokenCounter,
 ) -> u64 {
-    let messages: Vec<&Message> = conversation
+    let visible: Vec<Message> = conversation
         .messages()
         .iter()
         .filter(|message| message.is_agent_visible())
+        .cloned()
         .collect();
-    let after_response = messages
+    let after_response = visible
         .iter()
         .rposition(|message| effective_role(message) == EffectiveRole::Assistant)
         .map_or(0, |index| index + 1);
-    let trailing: Vec<Message> = messages[after_response..]
-        .iter()
-        .map(|message| (*message).clone())
-        .collect();
+    let trailing = &visible[after_response..];
     if !trailing
         .iter()
         .any(|message| effective_role(message) == EffectiveRole::Tool)
     {
         return 0;
     }
-    token_counter.count_chat_tokens("", &trailing, &[]) as u64
+    token_counter.count_chat_tokens("", trailing, &[]) as u64
 }
 
 pub(crate) async fn estimate_unreported_trailing_tool_tokens(conversation: &Conversation) -> u64 {

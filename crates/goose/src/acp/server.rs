@@ -2080,6 +2080,7 @@ impl AcpConnection {
         acp_session_id: &SessionId,
         session_id: &str,
         cached_context_limit: &mut Option<usize>,
+        cached_local_tokens: &mut Option<u64>,
     ) -> Result<Session, agent_client_protocol::Error> {
         let session = self
             .services
@@ -2112,7 +2113,15 @@ impl AcpConnection {
             .await
         };
         let local_request_tokens = if use_local {
-            self.services.estimate_context_tokens(session_id).await
+            if cached_local_tokens.is_none() {
+                *cached_local_tokens = Some(
+                    self.services
+                        .estimate_context_tokens(session_id)
+                        .await
+                        .unwrap_or(0),
+                );
+            }
+            *cached_local_tokens
         } else {
             None
         };
@@ -2148,6 +2157,7 @@ impl AcpConnection {
         let mut chain_tracker = ToolChainTracker::default();
         let mut last_message_was_error = false;
         let mut context_limit = None;
+        let mut local_tokens = None;
         let target = SessionTarget {
             session_id: session_id.to_string(),
             cancel_token: Some(cancel_token.clone()),
@@ -2160,6 +2170,7 @@ impl AcpConnection {
 
             match event {
                 Ok(crate::agents::AgentEvent::Message(mut message)) => {
+                    local_tokens = None;
                     update_output_token_limit_reached(&mut output_token_limit_reached, &message);
 
                     if !self.has_session(session_id) {
@@ -2233,6 +2244,7 @@ impl AcpConnection {
                             acp_session_id,
                             session_id,
                             &mut context_limit,
+                            &mut local_tokens,
                         )
                         .await
                     {
@@ -2241,12 +2253,14 @@ impl AcpConnection {
                 }
                 Ok(crate::agents::AgentEvent::HistoryReplaced(_)) => {
                     output_limit.reset();
+                    local_tokens = None;
                     if let Err(error) = self
                         .send_session_usage_updates(
                             cx,
                             acp_session_id,
                             session_id,
                             &mut context_limit,
+                            &mut local_tokens,
                         )
                         .await
                     {
@@ -2398,7 +2412,7 @@ impl AcpConnection {
         self.clear_active_run(&session_id, &run_id).await;
         Self::send_active_run_update(cx, &args.session_id, None)?;
         let usage_result = self
-            .send_session_usage_updates(cx, &args.session_id, &session_id, &mut None)
+            .send_session_usage_updates(cx, &args.session_id, &session_id, &mut None, &mut None)
             .await;
         let outcome = stream_result?;
         let session = usage_result?;

@@ -536,7 +536,22 @@ impl SessionManager {
     }
 
     pub async fn add_message(&self, id: &str, message: &Message) -> Result<()> {
-        self.storage.add_message(id, message).await
+        self.storage.add_message(id, message).await?;
+        self.refresh_estimated_usage(id).await
+    }
+
+    pub(crate) async fn refresh_estimated_usage(&self, id: &str) -> Result<()> {
+        let session = self.storage.get_session(id, true).await?;
+        if !session.usage_estimated {
+            return Ok(());
+        }
+        let conversation = session.conversation.unwrap_or_else(Conversation::empty);
+        let tokens = crate::context_mgmt::count_context_tokens(conversation.messages()).await?;
+        self.update(id)
+            .usage(Usage::new(Some(tokens), None, Some(tokens)))
+            .usage_estimated(true)
+            .apply()
+            .await
     }
 
     pub async fn replace_conversation(&self, id: &str, conversation: &Conversation) -> Result<()> {
@@ -2436,7 +2451,7 @@ impl SessionStorage {
         }
     }
 
-    async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {
+    pub(crate) async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
@@ -3172,39 +3187,42 @@ impl SessionStorage {
 
     async fn truncate_conversation(&self, session_id: &str, timestamp: i64) -> Result<()> {
         let pool = self.pool().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM messages WHERE session_id = ? AND created_timestamp >= ?")
             .bind(session_id)
             .bind(timestamp)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-        self.refresh_usage_after_truncation(session_id).await?;
-
+        self.refresh_usage_after_truncation(&mut tx, session_id)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
-    async fn refresh_usage_after_truncation(&self, session_id: &str) -> Result<()> {
-        let pool = self.pool().await?;
-        let total_tokens = match self.get_session(session_id, true).await {
-            Ok(session) => {
-                let messages = session
-                    .conversation
-                    .map(|conversation| conversation.messages().to_vec())
-                    .unwrap_or_default();
-                crate::context_mgmt::count_context_tokens(&messages)
-                    .await
-                    .ok()
-            }
-            Err(_) => None,
+    async fn refresh_usage_after_truncation(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        session_id: &str,
+    ) -> Result<()> {
+        let rows = sqlx::query_as::<_, StoredMessageRow>(
+            "SELECT role, content_json, created_timestamp, metadata_json, message_id FROM messages WHERE session_id = ? ORDER BY created_timestamp, id",
+        )
+        .bind(session_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let Ok(messages) = parse_stored_messages(rows) else {
+            return Ok(());
         };
-        let usage_estimated = total_tokens.is_some();
+        let Ok(total_tokens) = crate::context_mgmt::count_context_tokens(&messages).await else {
+            return Ok(());
+        };
         sqlx::query(
             "UPDATE sessions SET total_tokens = ?, input_tokens = NULL, output_tokens = NULL, \
-             cache_read_tokens = NULL, cache_write_tokens = NULL, usage_estimated = ? WHERE id = ?",
+             cache_read_tokens = NULL, cache_write_tokens = NULL, usage_estimated = TRUE WHERE id = ?",
         )
         .bind(total_tokens)
-        .bind(usage_estimated)
         .bind(session_id)
-        .execute(pool)
+        .execute(&mut **tx)
         .await?;
         Ok(())
     }
@@ -3237,8 +3255,9 @@ impl SessionStorage {
             .await?;
         }
 
+        self.refresh_usage_after_truncation(&mut tx, session_id)
+            .await?;
         tx.commit().await?;
-        self.refresh_usage_after_truncation(session_id).await?;
         Ok(())
     }
 
@@ -6565,6 +6584,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_recent_messages_include_unreported_trailing_tool_tokens() {
+        use crate::context_mgmt::estimate_session_unreported_tool_tokens as unreported;
         let temp_dir = TempDir::new().unwrap();
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
         let id = new_session(&sm).await;
@@ -6580,10 +6600,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            crate::context_mgmt::estimate_session_unreported_tool_tokens(&sm, &id).await,
-            0
-        );
+        assert_eq!(unreported(&sm, &id).await, 0);
         sm.add_message(
             &id,
             &Message::user().with_tool_response(
@@ -6595,20 +6612,18 @@ mod tests {
         )
         .await
         .unwrap();
-        let tokens = crate::context_mgmt::estimate_session_unreported_tool_tokens(&sm, &id).await;
+        let tokens = unreported(&sm, &id).await;
         assert!(tokens > 50, "expected trailing tool tokens, got {tokens}");
 
         let mut hidden_assistant = Message::assistant().with_text("hidden follow-up");
         hidden_assistant.metadata.agent_visible = false;
         sm.add_message(&id, &hidden_assistant).await.unwrap();
-        assert_eq!(
-            crate::context_mgmt::estimate_session_unreported_tool_tokens(&sm, &id).await,
-            tokens
-        );
+        assert_eq!(unreported(&sm, &id).await, tokens);
     }
 
     #[tokio::test]
     async fn test_unreported_tool_tokens_span_message_pages() {
+        use crate::context_mgmt::estimate_session_unreported_tool_tokens as unreported;
         let temp_dir = TempDir::new().unwrap();
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
         let single_id = new_session(&sm).await;
@@ -6639,10 +6654,8 @@ mod tests {
         }
         sm.add_message(&paged_id, &tool_response).await.unwrap();
 
-        let single =
-            crate::context_mgmt::estimate_session_unreported_tool_tokens(&sm, &single_id).await;
-        let paged =
-            crate::context_mgmt::estimate_session_unreported_tool_tokens(&sm, &paged_id).await;
+        let single = unreported(&sm, &single_id).await;
+        let paged = unreported(&sm, &paged_id).await;
         assert!(single > 50);
         assert_eq!(paged, single);
     }

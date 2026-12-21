@@ -87,22 +87,14 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
         }
         let compaction = usage::is_compaction(session, effects);
         usage::enrich(session, effects, compaction);
-        let mut local = session.usage_estimated.then(|| {
-            session
-                .conversation
-                .clone()
-                .unwrap_or_else(Conversation::empty)
-        });
+        let mut estimated = session.usage_estimated;
         let mut stale = false;
 
         for effect in effects.iter_mut() {
             match effect {
                 GooseEffect::Conversation(ConversationEffect::AppendMessage(message)) => {
-                    self.add_message(&session.id, message).await?;
-                    if let Some(conversation) = &mut local {
-                        conversation.messages_mut().push(message.clone());
-                        stale = true;
-                    }
+                    self.storage().add_message(&session.id, message).await?;
+                    stale |= estimated;
                 }
                 GooseEffect::Conversation(ConversationEffect::ReplaceConversation(
                     conversation,
@@ -113,7 +105,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         .usage_estimated(true)
                         .apply()
                         .await?;
-                    (local, stale) = (Some(conversation.clone()), false);
+                    (estimated, stale) = (true, false);
                 }
                 GooseEffect::CompactConversation(conversation) => {
                     self.save_compacted_conversation(&session.id, conversation)
@@ -123,7 +115,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         .usage_estimated(true)
                         .apply()
                         .await?;
-                    (local, stale) = (Some(conversation.clone()), false);
+                    (estimated, stale) = (true, false);
                 }
                 GooseEffect::Conversation(ConversationEffect::PatchToolRequestMeta {
                     tool_call_id,
@@ -131,6 +123,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                 }) => {
                     self.update_tool_request_meta(&session.id, tool_call_id, patch.clone())
                         .await?;
+                    stale |= estimated;
                 }
                 GooseEffect::Conversation(ConversationEffect::SetMessageOperationNote {
                     message_id,
@@ -143,6 +136,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         metadata
                     })
                     .await?;
+                    stale |= estimated;
                 }
                 GooseEffect::Conversation(ConversationEffect::SetMessageVisibility {
                     message_id,
@@ -155,6 +149,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         metadata
                     })
                     .await?;
+                    stale |= estimated;
                 }
                 GooseEffect::SetRecipe(recipe) => {
                     self.update(&session.id)
@@ -172,16 +167,12 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                 }
                 GooseEffect::RecordUsage(provider_usage) => {
                     usage::record(self, session, provider_usage, compaction).await?;
-                    (local, stale) = (None, false);
+                    (estimated, stale) = (false, false);
                 }
             }
         }
-        if let (true, Some(conversation)) = (stale, &local) {
-            self.update(&session.id)
-                .usage(usage::estimate_context(conversation).await?)
-                .usage_estimated(true)
-                .apply()
-                .await?;
+        if stale && estimated {
+            self.refresh_estimated_usage(&session.id).await?;
         }
 
         for (index, effect) in effects.iter().enumerate() {

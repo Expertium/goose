@@ -324,11 +324,14 @@ fn apply_placeholders_for_next_request(
     let mut state = state;
     let compaction_threshold = crate::context_mgmt::auto_compact_threshold(context_limit);
     if !is_near_compaction(reported_tokens, context_limit, compaction_threshold) {
-        if let Some(next) =
-            advance_tool_call_placeholders(&state, request_messages, tools, settings, token_counter)
-        {
-            state = next;
-        }
+        state = advance_tool_call_placeholders(
+            &state,
+            request_messages,
+            tools,
+            settings,
+            token_counter,
+        )
+        .unwrap_or(state);
     }
     apply_tool_call_placeholders(request_messages, &state);
     apply_tool_call_placeholders(messages, &state);
@@ -357,9 +360,7 @@ fn reported_total_tokens(
 /// `total`, using the largest-remainder method for an exact, stable split.
 fn rescale_segments(segments: &mut [ContextSegment], total: u64) {
     let current: u64 = segments.iter().map(|segment| segment.token_count).sum();
-    let scaled_tokens: Vec<u64> = if current == 0 {
-        vec![0; segments.len()]
-    } else if current == total {
+    let scaled_tokens: Vec<u64> = if current == total {
         segments.iter().map(|segment| segment.token_count).collect()
     } else {
         let weights: Vec<u64> = segments.iter().map(|segment| segment.token_count).collect();
@@ -371,16 +372,13 @@ fn rescale_segments(segments: &mut [ContextSegment], total: u64) {
         if segment.parts.is_empty() {
             continue;
         }
-        if old_tokens == 0 || scaled == 0 {
-            for part in &mut segment.parts {
-                part.token_count = 0;
-            }
-            continue;
-        }
         let part_weights: Vec<u64> = segment.parts.iter().map(|part| part.token_count).collect();
         let part_total: u64 = part_weights.iter().sum();
-        let part_target =
-            ((part_total as f64 * scaled as f64 / old_tokens as f64).round() as u64).min(scaled);
+        let part_target = if old_tokens == 0 || scaled == 0 {
+            0
+        } else {
+            ((part_total as f64 * scaled as f64 / old_tokens as f64).round() as u64).min(scaled)
+        };
         for (part, tokens) in segment
             .parts
             .iter_mut()
@@ -407,12 +405,7 @@ fn allocate_proportionally(weights: &[u64], total: u64) -> Vec<u64> {
         allocations.push(floor);
         remainders.push((index, exact - floor as f64));
     }
-    remainders.sort_by(|left, right| {
-        right
-            .1
-            .partial_cmp(&left.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    remainders.sort_by(|left, right| right.1.total_cmp(&left.1));
     let mut leftover = total.saturating_sub(assigned);
     for (index, _) in remainders {
         if leftover == 0 {
@@ -968,7 +961,6 @@ mod tests {
             .iter()
             .map(|segment| segment.token_count)
             .sum();
-
         let state = apply_placeholders_for_next_request(
             &mut messages,
             &mut request_messages,
@@ -982,7 +974,6 @@ mod tests {
             None,
             1_000_000,
         );
-
         assert!(!state.placeholders.is_empty());
         let after: u64 = message_segments(&messages, &messages, &token_counter)
             .iter()
@@ -1003,17 +994,9 @@ mod tests {
         let messages = vec![Message::user().with_text("hello world ".repeat(200))];
         let mut segments = message_segments(&messages, &messages, &token_counter);
         let raw: u64 = segments.iter().map(|segment| segment.token_count).sum();
-
         rescale_segments(&mut segments, 221_000);
-
         assert!(raw < 221_000);
-        assert_eq!(
-            segments
-                .iter()
-                .map(|segment| segment.token_count)
-                .sum::<u64>(),
-            221_000
-        );
+        assert_eq!(segments.iter().map(|s| s.token_count).sum::<u64>(), 221_000);
         for segment in &segments {
             assert!(part_total(segment) <= segment.token_count);
         }
@@ -1028,16 +1011,8 @@ mod tests {
         ];
         let mut segments = message_segments(&messages, &messages, &token_counter);
         assert!(segments.len() >= 2);
-
         rescale_segments(&mut segments, 1);
-
-        assert_eq!(
-            segments
-                .iter()
-                .map(|segment| segment.token_count)
-                .sum::<u64>(),
-            1
-        );
+        assert_eq!(segments.iter().map(|s| s.token_count).sum::<u64>(), 1);
         assert!(segments
             .iter()
             .any(|segment| segment.token_count == 0 && !segment.parts.is_empty()));
@@ -1057,9 +1032,7 @@ mod tests {
         segments[0].token_count = 0;
         let total: u64 = segments.iter().map(|segment| segment.token_count).sum();
         assert!(total > 0);
-
         rescale_segments(&mut segments, total);
-
         assert!(segments[0].parts.iter().all(|part| part.token_count == 0));
         for segment in &segments {
             assert!(part_total(segment) <= segment.token_count);
