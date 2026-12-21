@@ -90,21 +90,22 @@ async fn agent_visible_tokens(estimator: &dyn TokenEstimator, messages: &[Messag
     estimator.count_chat_tokens("", &visible).await as i64
 }
 
-/// Reported usage stops at the last assistant reply; later visible messages are
-/// not counted until the next request.
 async fn unreported_trailing_tokens(
     conversation: &Conversation,
     estimator: &dyn TokenEstimator,
 ) -> Result<i64> {
     let visible = conversation.agent_visible_messages();
-    let start = visible
+    if visible
+        .last()
+        .is_none_or(|message| effective_role(message) != EffectiveRole::Tool)
+    {
+        return Ok(0);
+    }
+    let after_response = visible
         .iter()
         .rposition(|message| effective_role(message) == EffectiveRole::Assistant)
         .map_or(0, |index| index + 1);
-    if start >= visible.len() {
-        return Ok(0);
-    }
-    Ok(agent_visible_tokens(estimator, &visible[start..]).await)
+    Ok(agent_visible_tokens(estimator, &visible[after_response..]).await)
 }
 
 pub async fn proactive_compaction_tokens<S: MachineSession + ?Sized>(
@@ -625,13 +626,16 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn unreported_trailing_tokens_includes_steering_text() {
+    async fn unreported_tool_tokens_ignores_plain_steering() {
         let conversation = Conversation::new_unvalidated(vec![
             Message::assistant().with_text("old"),
             Message::user().with_text("steer now"),
         ]);
-        let future = unreported_trailing_tokens(&conversation, &WordEstimator);
-        let tokens = future.await.unwrap();
-        assert!(tokens > 0);
+        assert_eq!(
+            unreported_trailing_tokens(&conversation, &WordEstimator)
+                .await
+                .unwrap(),
+            0
+        );
     }
 }

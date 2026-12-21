@@ -109,6 +109,12 @@ pub(crate) fn unreported_trailing_tool_tokens(
         .iter()
         .filter(|message| message.is_agent_visible())
         .collect();
+    if messages
+        .last()
+        .is_none_or(|message| effective_role(message) != EffectiveRole::Tool)
+    {
+        return 0;
+    }
     let after_response = messages
         .iter()
         .rposition(|message| effective_role(message) == EffectiveRole::Assistant)
@@ -141,7 +147,7 @@ where
     let mut before = None;
     loop {
         let Some((mut chunk, exhausted, cursor)) = load_page(before).await else {
-            return 0;
+            break;
         };
         if chunk.is_empty() {
             break;
@@ -639,16 +645,17 @@ mod tests {
                 ])),
             ),
         ];
-        let pages = [(page, false, Some((1, 1))), (Vec::new(), false, None)];
-        let calls = AtomicUsize::new(0);
-        let tokens = unreported_tokens_from_pages(|_| {
-            let index = calls.fetch_add(1, Ordering::SeqCst);
-            let page = pages.get(index).cloned();
-            async move { page }
-        })
-        .await;
-
-        assert!(tokens > 50, "expected trailing tool tokens, got {tokens}");
+        for second_page in [Some((Vec::new(), false, None)), None] {
+            let pages = [Some((page.clone(), false, Some((1, 1)))), second_page];
+            let calls = AtomicUsize::new(0);
+            let tokens = unreported_tokens_from_pages(|_| {
+                let index = calls.fetch_add(1, Ordering::SeqCst);
+                let page = pages.get(index).cloned().flatten();
+                async move { page }
+            })
+            .await;
+            assert!(tokens > 50, "expected trailing tool tokens, got {tokens}");
+        }
     }
 
     #[tokio::test]

@@ -85,7 +85,6 @@ impl StateMachineServices {
             .ok()
             .map(|report| report.total_tokens)
     }
-
     pub async fn build_context_report(
         self: &Arc<Self>,
         session_id: &str,
@@ -1118,7 +1117,6 @@ Finish the regression test
         let tokens =
             crate::context_mgmt::unreported_trailing_tool_tokens(&trailing, &token_counter);
         assert!(tokens > 50, "expected trailing tool tokens, got {tokens}");
-
         let mut answered_messages = messages.clone();
         answered_messages.push(Message::assistant().with_text("done"));
         let answered = Conversation::new_unvalidated(answered_messages);
@@ -1126,7 +1124,6 @@ Finish the regression test
             crate::context_mgmt::unreported_trailing_tool_tokens(&answered, &token_counter),
             0
         );
-
         let orphan = Conversation::new_unvalidated(vec![messages[2].clone()]);
         let orphan_tokens =
             crate::context_mgmt::unreported_trailing_tool_tokens(&orphan, &token_counter);
@@ -1143,15 +1140,13 @@ Finish the regression test
             ),
             orphan_tokens
         );
-
         let steering = Message::user().with_text("lots of steering text ".repeat(200));
         let with_steering =
             Conversation::new_unvalidated(vec![messages[1].clone(), messages[2].clone(), steering]);
-        assert!(
-            crate::context_mgmt::unreported_trailing_tool_tokens(&with_steering, &token_counter)
-                > tokens + 100
+        assert_eq!(
+            crate::context_mgmt::unreported_trailing_tool_tokens(&with_steering, &token_counter),
+            0
         );
-
         let mut hidden_request = messages[1].clone();
         hidden_request.metadata.agent_visible = false;
         let boundary = Conversation::new_unvalidated(vec![
@@ -1163,7 +1158,6 @@ Finish the regression test
             crate::context_mgmt::unreported_trailing_tool_tokens(&boundary, &token_counter)
                 > tokens
         );
-
         let mut hidden_assistant = Message::assistant().with_text("hidden");
         hidden_assistant.metadata.agent_visible = false;
         let mut with_invisible = messages;
