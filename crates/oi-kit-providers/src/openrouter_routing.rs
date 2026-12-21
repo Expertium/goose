@@ -578,7 +578,12 @@ impl OpenRouterRouting {
                 .map(String::as_str)
                 .collect();
             if !extra_quantizations.is_empty() {
-                block.insert("allow_fallbacks".to_string(), json!(false));
+                let has_allowed_endpoint = pool
+                    .iter()
+                    .any(|endpoint| has_allowed_quantization(endpoint, &self.config.quantizations));
+                if !has_allowed_endpoint {
+                    block.insert("allow_fallbacks".to_string(), json!(false));
+                }
                 let ignored: Vec<String> = endpoints
                     .iter()
                     .filter(|endpoint| {
@@ -1048,6 +1053,27 @@ mod tests {
         let quantizations = block["quantizations"].as_array().unwrap();
         assert!(quantizations.contains(&json!("unknown")));
         assert_eq!(block["ignore"], json!(["relace/prime", "fireworks/spot"]));
+        assert_eq!(block["allow_fallbacks"], json!(true));
+    }
+
+    #[test]
+    fn quantization_exceptions_disable_fallbacks_without_allowed_endpoints() {
+        let mut spot_flex = endpoint("fireworks/spot/flex", "Fireworks", 37.5e-9, 0.0, 300.0e-9);
+        spot_flex.quantization = Some("unknown".to_string());
+        let mut unavailable = endpoint("known/fp8", "Known", 90.0e-9, 0.0, 100.0e-9);
+        unavailable.quantization = Some("fp8".to_string());
+        unavailable.status = 1;
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let block = routing
+            .decide_provider_block(
+                "exceptions-only",
+                "model",
+                &[spot_flex, unavailable],
+                None,
+                fixed_time(),
+            )
+            .unwrap()
+            .provider;
         assert_eq!(block["allow_fallbacks"], json!(false));
     }
 
