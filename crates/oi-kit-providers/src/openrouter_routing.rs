@@ -578,6 +578,7 @@ impl OpenRouterRouting {
                 .map(String::as_str)
                 .collect();
             if !extra_quantizations.is_empty() {
+                block.insert("allow_fallbacks".to_string(), json!(false));
                 let ignored: Vec<String> = endpoints
                     .iter()
                     .filter(|endpoint| {
@@ -1047,6 +1048,7 @@ mod tests {
         let quantizations = block["quantizations"].as_array().unwrap();
         assert!(quantizations.contains(&json!("unknown")));
         assert_eq!(block["ignore"], json!(["relace/prime", "fireworks/spot"]));
+        assert_eq!(block["allow_fallbacks"], json!(false));
     }
 
     #[test]
@@ -1067,6 +1069,7 @@ mod tests {
             .unwrap()
             .provider;
         assert_eq!(block["order"], json!(["allowed/fp8"]));
+        assert_eq!(block["allow_fallbacks"], json!(true));
         assert!(!block["quantizations"]
             .as_array()
             .unwrap()
