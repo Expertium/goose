@@ -61,6 +61,10 @@ impl MachineSession for Session {
     fn reported_context_tokens(&self) -> Option<i64> {
         self.usage.total_tokens
     }
+
+    fn reported_context_tokens_include_trailing(&self) -> bool {
+        self.usage_estimated
+    }
 }
 
 #[async_trait]
@@ -95,6 +99,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                     self.replace_conversation(&session.id, conversation).await?;
                     self.update(&session.id)
                         .usage(usage::estimate_context(conversation).await?)
+                        .usage_estimated(true)
                         .apply()
                         .await?;
                 }
@@ -103,6 +108,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         .await?;
                     self.update(&session.id)
                         .usage(usage::estimate_context(conversation).await?)
+                        .usage_estimated(true)
                         .apply()
                         .await?;
                 }

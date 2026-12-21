@@ -829,8 +829,13 @@ pub(super) fn build_usage_updates(
     context_limit: usize,
     unreported_tool_tokens: u64,
 ) -> UsageUpdates {
+    let trailing_tool_tokens = if session.usage_estimated {
+        0
+    } else {
+        unreported_tool_tokens
+    };
     let used = (session.usage.total_tokens.unwrap_or(0).max(0) as u64)
-        .saturating_add(unreported_tool_tokens);
+        .saturating_add(trailing_tool_tokens);
     let ctx_limit = context_limit as u64;
     let accumulated_input_tokens =
         to_nonnegative_u64(totals.accumulated_usage.input_tokens).unwrap_or(0);
@@ -3752,6 +3757,11 @@ print(\"hello, world\")
 
         let with_trailing = build_usage_updates(&session, &totals, 258_000, 40);
         assert_eq!(with_trailing.standard.used, 40);
+
+        session.usage = TokenUsage::new(Some(500), Some(10), Some(500));
+        session.usage_estimated = true;
+        let estimated = build_usage_updates(&session, &totals, 258_000, 40);
+        assert_eq!(estimated.standard.used, 500);
     }
 
     #[test]

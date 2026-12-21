@@ -130,41 +130,54 @@ pub(crate) async fn estimate_unreported_trailing_tool_tokens(conversation: &Conv
     unreported_trailing_tool_tokens(conversation, &token_counter)
 }
 
-pub(crate) async fn estimate_session_unreported_tool_tokens(
-    session_manager: &SessionManager,
-    session_id: &str,
-) -> u64 {
-    const PAGE_SIZE: usize = 64;
+type MessagePage = (Vec<Message>, bool, Option<(i64, i64)>);
+
+async fn unreported_tokens_from_pages<F, Fut>(mut load_page: F) -> u64
+where
+    F: FnMut(Option<(i64, i64)>) -> Fut,
+    Fut: std::future::Future<Output = Option<MessagePage>>,
+{
     let mut accumulated = Vec::new();
     let mut before = None;
     loop {
-        let Ok((chunk, exhausted, cursor)) = session_manager
-            .get_recent_messages(session_id, PAGE_SIZE, before)
-            .await
-        else {
+        let Some((mut chunk, exhausted, cursor)) = load_page(before).await else {
             return 0;
         };
         if chunk.is_empty() {
-            return 0;
+            break;
         }
-        let mut combined = chunk;
-        combined.append(&mut accumulated);
-        accumulated = combined;
+        chunk.append(&mut accumulated);
+        accumulated = chunk;
 
         let has_visible_assistant = accumulated.iter().any(|message| {
             message.is_agent_visible() && effective_role(message) == EffectiveRole::Assistant
         });
         if exhausted || has_visible_assistant {
-            let Ok(token_counter) = shared_token_counter().await else {
-                return 0;
-            };
-            return unreported_trailing_tool_tokens(
-                &Conversation::new_unvalidated(accumulated),
-                &token_counter,
-            );
+            break;
         }
         before = cursor;
     }
+    if accumulated.is_empty() {
+        return 0;
+    }
+    let Ok(token_counter) = shared_token_counter().await else {
+        return 0;
+    };
+    unreported_trailing_tool_tokens(&Conversation::new_unvalidated(accumulated), &token_counter)
+}
+
+pub(crate) async fn estimate_session_unreported_tool_tokens(
+    session_manager: &SessionManager,
+    session_id: &str,
+) -> u64 {
+    const PAGE_SIZE: usize = 64;
+    unreported_tokens_from_pages(|before| async move {
+        session_manager
+            .get_recent_messages(session_id, PAGE_SIZE, before)
+            .await
+            .ok()
+    })
+    .await
 }
 
 /// Check if messages exceed the auto-compaction threshold
@@ -191,7 +204,11 @@ pub async fn check_if_compaction_needed(
     let (current_tokens, _token_source) = match session.usage.total_tokens {
         Some(tokens) => {
             let reported = tokens.max(0) as usize;
-            let unreported = estimate_unreported_trailing_tool_tokens(conversation).await as usize;
+            let unreported = if session.usage_estimated {
+                0
+            } else {
+                estimate_unreported_trailing_tool_tokens(conversation).await as usize
+            };
             (reported.saturating_add(unreported), "session metadata")
         }
         None => {
@@ -603,6 +620,34 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_page_after_accumulated_messages_keeps_trailing_tokens() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let page = vec![
+            Message::assistant().with_tool_request(
+                "call_1",
+                Ok(rmcp::model::CallToolRequestParams::new("read_file")),
+            ),
+            Message::user().with_tool_response(
+                "call_1",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("tool output ".repeat(100)),
+                ])),
+            ),
+        ];
+        let pages = [(page, false, Some((1, 1))), (Vec::new(), false, None)];
+        let calls = AtomicUsize::new(0);
+        let tokens = unreported_tokens_from_pages(|_| {
+            let index = calls.fetch_add(1, Ordering::SeqCst);
+            let page = pages.get(index).cloned();
+            async move { page }
+        })
+        .await;
+
+        assert!(tokens > 50, "expected trailing tool tokens, got {tokens}");
     }
 
     #[tokio::test]

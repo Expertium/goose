@@ -278,14 +278,17 @@ impl StateMachineServices {
         // The provider-reported usage is what the compact indicator shows and
         // what auto-compaction compares against the threshold. Trailing tool
         // results after the last provider response count toward both.
-        let unreported_tool_tokens =
-            crate::context_mgmt::unreported_trailing_tool_tokens(&persisted, token_counter);
-        let total_tokens = match session.usage.total_tokens.filter(|&tokens| tokens > 0) {
-            Some(tokens) if request_tokens > 0 => {
-                (tokens as u64).saturating_add(unreported_tool_tokens)
-            }
-            _ => request_tokens,
+        let unreported_tool_tokens = if session.usage_estimated {
+            0
+        } else {
+            crate::context_mgmt::unreported_trailing_tool_tokens(&persisted, token_counter)
         };
+        let total_tokens = reported_total_tokens(
+            session.usage.total_tokens,
+            session.usage_estimated,
+            request_tokens,
+            unreported_tool_tokens,
+        );
         rescale_segments(&mut segments, total_tokens);
 
         Ok(ContextReportResponse {
@@ -323,6 +326,28 @@ fn apply_placeholders_for_next_request(
     apply_tool_call_placeholders(request_messages, &state);
     apply_tool_call_placeholders(messages, &state);
     state
+}
+
+/// Compute the total context size from persistent usage and any tokens that
+/// appeared after the latest provider response. Local estimates already cover
+/// the whole visible conversation, so they do not get trailing tokens added.
+fn reported_total_tokens(
+    session_tokens: Option<i64>,
+    usage_estimated: bool,
+    request_tokens: u64,
+    unreported_tool_tokens: u64,
+) -> u64 {
+    match session_tokens.filter(|&tokens| tokens > 0) {
+        Some(tokens) if request_tokens > 0 => {
+            let trailing = if usage_estimated {
+                0
+            } else {
+                unreported_tool_tokens
+            };
+            (tokens as u64).saturating_add(trailing)
+        }
+        _ => request_tokens,
+    }
 }
 
 /// Scale every segment (and its parts) proportionally so the segments sum to
@@ -773,6 +798,12 @@ fn scan() {}
 ## Next Step
 Finish the regression test
 ";
+
+    #[test]
+    fn estimated_usage_does_not_add_trailing_tokens() {
+        assert_eq!(reported_total_tokens(Some(500), true, 900, 40), 500);
+        assert_eq!(reported_total_tokens(Some(500), false, 900, 40), 540);
+    }
 
     #[test]
     fn extension_extras_report_as_extension_instructions() {

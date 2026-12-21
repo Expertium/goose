@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use tracing::{info, warn};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 18;
+pub const CURRENT_SCHEMA_VERSION: i32 = 19;
 pub const SESSIONS_FOLDER: &str = "sessions";
 pub const DB_NAME: &str = "sessions.db";
 const MILLISECOND_TIMESTAMP_THRESHOLD: i64 = 10_000_000_000;
@@ -94,6 +94,8 @@ pub struct Session {
     pub extension_data: ExtensionData,
     #[serde(default)]
     pub usage: Usage,
+    #[serde(default)]
+    pub usage_estimated: bool,
     #[serde(default)]
     pub accumulated_usage: Usage,
     pub accumulated_cost: Option<f64>,
@@ -182,6 +184,7 @@ pub struct SessionUpdateBuilder<'a> {
     working_dir: Option<PathBuf>,
     extension_data: Option<ExtensionData>,
     usage: Option<Usage>,
+    usage_estimated: Option<bool>,
     accumulated_usage: Option<Usage>,
     accumulated_cost: Option<Option<f64>>,
     schedule_id: Option<Option<String>>,
@@ -223,6 +226,7 @@ impl<'a> SessionUpdateBuilder<'a> {
             working_dir: None,
             extension_data: None,
             usage: None,
+            usage_estimated: None,
             accumulated_usage: None,
             accumulated_cost: None,
             schedule_id: None,
@@ -279,6 +283,11 @@ impl<'a> SessionUpdateBuilder<'a> {
 
     pub fn usage(mut self, usage: Usage) -> Self {
         self.usage = Some(usage);
+        self
+    }
+
+    pub fn usage_estimated(mut self, estimated: bool) -> Self {
+        self.usage_estimated = Some(estimated);
         self
     }
 
@@ -1003,6 +1012,7 @@ impl Default for Session {
             updated_at: Default::default(),
             extension_data: ExtensionData::default(),
             usage: Usage::default(),
+            usage_estimated: false,
             accumulated_usage: Usage::default(),
             accumulated_cost: None,
             schedule_id: None,
@@ -1109,6 +1119,7 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Session {
                 cache_read_input_tokens: row.try_get("cache_read_tokens").ok().flatten(),
                 cache_write_input_tokens: row.try_get("cache_write_tokens").ok().flatten(),
             },
+            usage_estimated: row.try_get("usage_estimated").unwrap_or(false),
             accumulated_usage: Usage {
                 input_tokens: row.try_get("accumulated_input_tokens")?,
                 output_tokens: row.try_get("accumulated_output_tokens")?,
@@ -1319,6 +1330,7 @@ impl SessionStorage {
                 total_tokens INTEGER,
                 input_tokens INTEGER,
                 output_tokens INTEGER,
+                usage_estimated BOOLEAN NOT NULL DEFAULT FALSE,
                 cache_read_tokens INTEGER,
                 cache_write_tokens INTEGER,
                 accumulated_total_tokens INTEGER,
@@ -1919,6 +1931,13 @@ impl SessionStorage {
             18 => {
                 Self::create_session_tags_table(tx).await?;
             }
+            19 => {
+                sqlx::query(
+                    "ALTER TABLE sessions ADD COLUMN usage_estimated BOOLEAN NOT NULL DEFAULT FALSE",
+                )
+                .execute(&mut **tx)
+                .await?;
+            }
             _ => {
                 anyhow::bail!("Unknown migration version: {}", version);
             }
@@ -2014,7 +2033,7 @@ impl SessionStorage {
                 )
                 RETURNING id, working_dir, name, description, user_set_name, session_type,
                           created_at, updated_at, extension_data,
-                          total_tokens, input_tokens, output_tokens,
+                          total_tokens, input_tokens, output_tokens, usage_estimated,
                           cache_read_tokens, cache_write_tokens,
                           accumulated_total_tokens, accumulated_input_tokens, accumulated_output_tokens,
                           accumulated_cache_read_tokens, accumulated_cache_write_tokens,
@@ -2055,7 +2074,7 @@ impl SessionStorage {
         let mut session = sqlx::query_as::<_, Session>(
             r#"
         SELECT id, working_dir, name, description, user_set_name, session_type, created_at, updated_at, extension_data,
-               total_tokens, input_tokens, output_tokens,
+               total_tokens, input_tokens, output_tokens, usage_estimated,
                cache_read_tokens, cache_write_tokens,
                accumulated_total_tokens, accumulated_input_tokens, accumulated_output_tokens,
                accumulated_cache_read_tokens, accumulated_cache_write_tokens,
@@ -2133,6 +2152,7 @@ impl SessionStorage {
         add_update!(builder.usage, "output_tokens");
         add_update!(builder.usage, "cache_read_tokens");
         add_update!(builder.usage, "cache_write_tokens");
+        add_update!(builder.usage_estimated, "usage_estimated");
         add_update!(builder.accumulated_usage, "accumulated_total_tokens");
         add_update!(builder.accumulated_usage, "accumulated_input_tokens");
         add_update!(builder.accumulated_usage, "accumulated_output_tokens");
@@ -2184,6 +2204,9 @@ impl SessionStorage {
                 .bind(u.output_tokens)
                 .bind(u.cache_read_input_tokens)
                 .bind(u.cache_write_input_tokens);
+        }
+        if let Some(usage_estimated) = builder.usage_estimated {
+            q = q.bind(usage_estimated);
         }
         if let Some(u) = builder.accumulated_usage {
             q = q
@@ -2617,7 +2640,7 @@ impl SessionStorage {
         let sql = format!(
             r#"
             SELECT s.id, s.working_dir, s.name, s.description, s.user_set_name, s.session_type, s.created_at, s.updated_at, s.extension_data,
-                   s.total_tokens, s.input_tokens, s.output_tokens,
+                   s.total_tokens, s.input_tokens, s.output_tokens, s.usage_estimated,
                    s.cache_read_tokens, s.cache_write_tokens,
                    s.accumulated_total_tokens, s.accumulated_input_tokens, s.accumulated_output_tokens,
                    s.accumulated_cache_read_tokens, s.accumulated_cache_write_tokens,
@@ -2910,6 +2933,7 @@ impl SessionStorage {
                 schedule_id = ?,
                 total_tokens = ?, input_tokens = ?, output_tokens = ?,
                 cache_read_tokens = ?, cache_write_tokens = ?,
+                usage_estimated = FALSE,
                 accumulated_total_tokens = COALESCE(accumulated_total_tokens, 0) + ?,
                 accumulated_input_tokens = COALESCE(accumulated_input_tokens, 0) + ?,
                 accumulated_output_tokens = COALESCE(accumulated_output_tokens, 0) + ?,
@@ -3062,6 +3086,7 @@ impl SessionStorage {
             .update(&session.id)
             .extension_data(extension_data)
             .usage(import.usage)
+            .usage_estimated(import.usage_estimated)
             .accumulated_usage(import.accumulated_usage)
             .accumulated_cost(import.accumulated_cost)
             .schedule_id(import.schedule_id)
@@ -3143,7 +3168,35 @@ impl SessionStorage {
             .bind(timestamp)
             .execute(pool)
             .await?;
+        self.refresh_usage_after_truncation(session_id).await?;
 
+        Ok(())
+    }
+
+    async fn refresh_usage_after_truncation(&self, session_id: &str) -> Result<()> {
+        let pool = self.pool().await?;
+        let total_tokens = match self.get_session(session_id, true).await {
+            Ok(session) => {
+                let messages = session
+                    .conversation
+                    .map(|conversation| conversation.messages().to_vec())
+                    .unwrap_or_default();
+                crate::context_mgmt::count_context_tokens(&messages)
+                    .await
+                    .ok()
+            }
+            Err(_) => None,
+        };
+        let usage_estimated = total_tokens.is_some();
+        sqlx::query(
+            "UPDATE sessions SET total_tokens = ?, input_tokens = NULL, output_tokens = NULL, \
+             cache_read_tokens = NULL, cache_write_tokens = NULL, usage_estimated = ? WHERE id = ?",
+        )
+        .bind(total_tokens)
+        .bind(usage_estimated)
+        .bind(session_id)
+        .execute(pool)
+        .await?;
         Ok(())
     }
 
@@ -3176,6 +3229,7 @@ impl SessionStorage {
         }
 
         tx.commit().await?;
+        self.refresh_usage_after_truncation(session_id).await?;
         Ok(())
     }
 
@@ -3971,6 +4025,11 @@ mod tests {
         .await
         .unwrap();
         set_message_timestamp(&sm, &session.id, "next-prompt", timestamp).await;
+        sm.update(&session.id)
+            .usage(Usage::new(Some(100), Some(10), Some(999)))
+            .apply()
+            .await
+            .unwrap();
 
         sm.truncate_conversation_from_message(&session.id, "terminal-history")
             .await
@@ -3981,6 +4040,10 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id.as_deref(), Some("assistant"));
         assert_eq!(messages[0].as_concat_text(), "assistant reply");
+        assert!(reloaded.usage_estimated);
+        assert!(reloaded.usage.output_tokens.is_none());
+        let total = reloaded.usage.total_tokens.unwrap();
+        assert!(total > 0 && total != 999);
     }
 
     #[tokio::test]

@@ -119,6 +119,7 @@ pub async fn proactive_compaction_tokens<S: MachineSession + ?Sized>(
         return Ok(None);
     }
     let tokens = match session.reported_context_tokens() {
+        Some(reported) if session.reported_context_tokens_include_trailing() => reported,
         Some(reported) => {
             reported.saturating_add(unreported_tool_tokens(conversation, estimator).await?)
         }
