@@ -104,21 +104,18 @@ pub(crate) fn unreported_trailing_tool_tokens(
     conversation: &Conversation,
     token_counter: &TokenCounter,
 ) -> u64 {
-    let messages = conversation.messages();
-    if !messages
-        .last()
-        .is_some_and(|message| effective_role(message) == EffectiveRole::Tool)
-    {
-        return 0;
-    }
-    let after_request = messages
-        .iter()
-        .rposition(Message::is_tool_call)
-        .map_or(0, |index| index + 1);
-    let trailing: Vec<_> = messages[after_request..]
+    let messages: Vec<&Message> = conversation
+        .messages()
         .iter()
         .filter(|message| message.is_agent_visible())
-        .cloned()
+        .collect();
+    let after_response = messages
+        .iter()
+        .rposition(|message| effective_role(message) == EffectiveRole::Assistant)
+        .map_or(0, |index| index + 1);
+    let trailing: Vec<Message> = messages[after_response..]
+        .iter()
+        .map(|message| (*message).clone())
         .collect();
     if trailing.is_empty() {
         return 0;
@@ -154,13 +151,10 @@ pub(crate) async fn estimate_session_unreported_tool_tokens(
         combined.append(&mut accumulated);
         accumulated = combined;
 
-        let ends_with_tool_result = accumulated
-            .last()
-            .is_some_and(|message| effective_role(message) == EffectiveRole::Tool);
-        if !ends_with_tool_result {
-            return 0;
-        }
-        if exhausted || accumulated.iter().any(Message::is_tool_call) {
+        let has_visible_assistant = accumulated.iter().any(|message| {
+            message.is_agent_visible() && effective_role(message) == EffectiveRole::Assistant
+        });
+        if exhausted || has_visible_assistant {
             let Ok(token_counter) = shared_token_counter().await else {
                 return 0;
             };

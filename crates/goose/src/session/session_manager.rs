@@ -6540,7 +6540,7 @@ mod tests {
         sm.add_message(&id, &hidden_assistant).await.unwrap();
         assert_eq!(
             crate::context_mgmt::estimate_session_unreported_tool_tokens(&sm, &id).await,
-            0
+            tokens
         );
     }
 

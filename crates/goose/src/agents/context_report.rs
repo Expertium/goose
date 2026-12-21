@@ -1089,11 +1089,25 @@ Finish the regression test
         );
 
         let orphan = Conversation::new_unvalidated(vec![messages[2].clone()]);
-        assert!(crate::context_mgmt::unreported_trailing_tool_tokens(&orphan, &token_counter) > 50);
+        let orphan_tokens =
+            crate::context_mgmt::unreported_trailing_tool_tokens(&orphan, &token_counter);
+        assert!(orphan_tokens > 50);
+        let orphan_with_history = Conversation::new_unvalidated(vec![
+            Message::user().with_text("user context ".repeat(200)),
+            Message::assistant().with_text("assistant response ".repeat(200)),
+            messages[2].clone(),
+        ]);
+        assert_eq!(
+            crate::context_mgmt::unreported_trailing_tool_tokens(
+                &orphan_with_history,
+                &token_counter
+            ),
+            orphan_tokens
+        );
 
         let steering = Message::user().with_text("lots of steering text ".repeat(200));
         let with_steering =
-            Conversation::new_unvalidated(vec![messages[1].clone(), steering, messages[2].clone()]);
+            Conversation::new_unvalidated(vec![messages[1].clone(), messages[2].clone(), steering]);
         assert!(
             crate::context_mgmt::unreported_trailing_tool_tokens(&with_steering, &token_counter)
                 > tokens + 100
@@ -1106,9 +1120,9 @@ Finish the regression test
             hidden_request,
             messages[2].clone(),
         ]);
-        assert_eq!(
-            crate::context_mgmt::unreported_trailing_tool_tokens(&boundary, &token_counter),
-            tokens
+        assert!(
+            crate::context_mgmt::unreported_trailing_tool_tokens(&boundary, &token_counter)
+                > tokens
         );
 
         let mut hidden_assistant = Message::assistant().with_text("hidden");
@@ -1121,7 +1135,7 @@ Finish the regression test
                 &invisible_conversation,
                 &token_counter
             ),
-            0
+            tokens
         );
     }
 }
