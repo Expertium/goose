@@ -893,6 +893,8 @@ mod tests {
         let prefix = "async function run() { return await tools.call('once', {}); }\n";
         for body in [
             "run();",
+            "run();\nconsole.log('done');",
+            "run();\nPromise.resolve(42);",
             "`${run()}`;",
             "const o = { x: run() };",
             "if (false) { run(); }",
