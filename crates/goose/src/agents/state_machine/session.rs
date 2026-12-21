@@ -87,11 +87,22 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
         }
         let compaction = usage::is_compaction(session, effects);
         usage::enrich(session, effects, compaction);
+        let mut local = session.usage_estimated.then(|| {
+            session
+                .conversation
+                .clone()
+                .unwrap_or_else(Conversation::empty)
+        });
+        let mut stale = false;
 
         for effect in effects.iter_mut() {
             match effect {
                 GooseEffect::Conversation(ConversationEffect::AppendMessage(message)) => {
                     self.add_message(&session.id, message).await?;
+                    if let Some(conversation) = &mut local {
+                        conversation.messages_mut().push(message.clone());
+                        stale = true;
+                    }
                 }
                 GooseEffect::Conversation(ConversationEffect::ReplaceConversation(
                     conversation,
@@ -102,6 +113,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         .usage_estimated(true)
                         .apply()
                         .await?;
+                    (local, stale) = (Some(conversation.clone()), false);
                 }
                 GooseEffect::CompactConversation(conversation) => {
                     self.save_compacted_conversation(&session.id, conversation)
@@ -111,6 +123,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         .usage_estimated(true)
                         .apply()
                         .await?;
+                    (local, stale) = (Some(conversation.clone()), false);
                 }
                 GooseEffect::Conversation(ConversationEffect::PatchToolRequestMeta {
                     tool_call_id,
@@ -159,8 +172,16 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                 }
                 GooseEffect::RecordUsage(provider_usage) => {
                     usage::record(self, session, provider_usage, compaction).await?;
+                    (local, stale) = (None, false);
                 }
             }
+        }
+        if let (true, Some(conversation)) = (stale, &local) {
+            self.update(&session.id)
+                .usage(usage::estimate_context(conversation).await?)
+                .usage_estimated(true)
+                .apply()
+                .await?;
         }
 
         for (index, effect) in effects.iter().enumerate() {

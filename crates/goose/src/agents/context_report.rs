@@ -227,7 +227,6 @@ impl StateMachineServices {
             &persisted,
             None,
             &session,
-            Some(request_tokens as usize),
         )
         .await?;
 
@@ -345,10 +344,8 @@ fn reported_total_tokens(
     request_tokens: u64,
     unreported_tool_tokens: u64,
 ) -> u64 {
-    if usage_estimated {
-        return request_tokens;
-    }
     match session_tokens.filter(|&tokens| tokens > 0) {
+        Some(tokens) if usage_estimated => tokens as u64,
         Some(tokens) if request_tokens > 0 => {
             (tokens as u64).saturating_add(unreported_tool_tokens)
         }
@@ -788,26 +785,11 @@ mod tests {
         );
     }
 
-    const RENDERED_SUMMARY: &str = "# Conversation Summary
-
-## User Intent
-- Fix the parser bug
-
-## Files + Code
-### src/parser.rs
-Fixed off-by-one in scan loop
-````
-## heading inside a fence
-fn scan() {}
-````
-
-## Next Step
-Finish the regression test
-";
+    const RENDERED_SUMMARY: &str = "# Conversation Summary\n## User Intent\n- Fix the parser bug\n## Files + Code\n### src/parser.rs\nFixed off-by-one in scan loop\n````\n## heading inside a fence\nfn scan() {}\n````\n## Next Step\nFinish the regression test\n";
 
     #[test]
-    fn estimated_usage_does_not_add_trailing_tokens() {
-        assert_eq!(reported_total_tokens(Some(500), true, 900, 40), 900);
+    fn estimated_usage_uses_stored_estimate_without_trailing_tokens() {
+        assert_eq!(reported_total_tokens(Some(500), true, 900, 40), 500);
         assert_eq!(reported_total_tokens(Some(0), true, 900, 40), 900);
         assert_eq!(reported_total_tokens(Some(500), false, 900, 40), 540);
     }
@@ -1100,6 +1082,13 @@ Finish the regression test
     async fn unreported_tool_tokens_counts_results_after_the_last_request() {
         let token_counter = TokenCounter::new().await.unwrap();
         let tool_output = "tool output ".repeat(100);
+        use crate::context_mgmt::unreported_trailing_tool_tokens;
+        let trailing = |messages| {
+            unreported_trailing_tool_tokens(
+                &Conversation::new_unvalidated(messages),
+                &token_counter,
+            )
+        };
         let messages = vec![
             Message::user().with_text("run"),
             Message::assistant().with_tool_request(
@@ -1113,62 +1102,29 @@ Finish the regression test
                 ])),
             ),
         ];
-        let trailing = Conversation::new_unvalidated(messages.clone());
-        let tokens =
-            crate::context_mgmt::unreported_trailing_tool_tokens(&trailing, &token_counter);
+        let tokens = trailing(messages.clone());
         assert!(tokens > 50, "expected trailing tool tokens, got {tokens}");
         let mut answered_messages = messages.clone();
         answered_messages.push(Message::assistant().with_text("done"));
-        let answered = Conversation::new_unvalidated(answered_messages);
-        assert_eq!(
-            crate::context_mgmt::unreported_trailing_tool_tokens(&answered, &token_counter),
-            0
-        );
-        let orphan = Conversation::new_unvalidated(vec![messages[2].clone()]);
-        let orphan_tokens =
-            crate::context_mgmt::unreported_trailing_tool_tokens(&orphan, &token_counter);
+        assert_eq!(trailing(answered_messages), 0);
+        let orphan_tokens = trailing(vec![messages[2].clone()]);
         assert!(orphan_tokens > 50);
-        let orphan_with_history = Conversation::new_unvalidated(vec![
+        let with_context = vec![
             Message::user().with_text("user context ".repeat(200)),
             Message::assistant().with_text("assistant response ".repeat(200)),
             messages[2].clone(),
-        ]);
-        assert_eq!(
-            crate::context_mgmt::unreported_trailing_tool_tokens(
-                &orphan_with_history,
-                &token_counter
-            ),
-            orphan_tokens
-        );
+        ];
+        assert_eq!(trailing(with_context), orphan_tokens);
         let steering = Message::user().with_text("lots of steering text ".repeat(200));
-        let with_steering =
-            Conversation::new_unvalidated(vec![messages[1].clone(), messages[2].clone(), steering]);
-        assert_eq!(
-            crate::context_mgmt::unreported_trailing_tool_tokens(&with_steering, &token_counter),
-            0
-        );
+        assert!(trailing(vec![messages[1].clone(), messages[2].clone(), steering]) > tokens);
         let mut hidden_request = messages[1].clone();
         hidden_request.metadata.agent_visible = false;
-        let boundary = Conversation::new_unvalidated(vec![
-            messages[0].clone(),
-            hidden_request,
-            messages[2].clone(),
-        ]);
-        assert!(
-            crate::context_mgmt::unreported_trailing_tool_tokens(&boundary, &token_counter)
-                > tokens
-        );
+        let invisible = vec![messages[0].clone(), hidden_request, messages[2].clone()];
+        assert!(trailing(invisible) > tokens);
         let mut hidden_assistant = Message::assistant().with_text("hidden");
         hidden_assistant.metadata.agent_visible = false;
         let mut with_invisible = messages;
         with_invisible.push(hidden_assistant);
-        let invisible_conversation = Conversation::new_unvalidated(with_invisible);
-        assert_eq!(
-            crate::context_mgmt::unreported_trailing_tool_tokens(
-                &invisible_conversation,
-                &token_counter
-            ),
-            tokens
-        );
+        assert_eq!(trailing(with_invisible), tokens);
     }
 }

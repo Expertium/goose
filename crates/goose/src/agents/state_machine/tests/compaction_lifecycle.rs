@@ -131,6 +131,14 @@ async fn proactive_and_manual_compaction_continue_with_replaced_usage() -> Resul
     assert!(recounted.is_some_and(|tokens| tokens > 0 && tokens < 100));
     assert!(pipeline.session().await?.usage_estimated);
 
+    apply(vec![Message::assistant()
+        .with_text("appended after estimate")
+        .into()])
+    .await?;
+    let appended = pipeline.session().await?;
+    assert!(appended.usage_estimated);
+    assert!(appended.usage.total_tokens > recounted);
+
     let replacement = Conversation::new_unvalidated([Message::user().with_text("new context")]);
     let usage = ProviderUsage::new(
         "scripted-model".to_string(),

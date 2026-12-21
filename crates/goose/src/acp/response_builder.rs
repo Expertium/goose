@@ -554,8 +554,8 @@ pub(super) async fn send_session_setup_notifications(
     supports_goose_custom_notifications: bool,
 ) -> Result<(), agent_client_protocol::Error> {
     let session_id = SessionId::new(session.id.clone());
-    let use_local = session.usage_estimated || session.usage.total_tokens.unwrap_or(0) <= 0;
-    let unreported_tool_tokens = if use_local {
+    let use_local = session.usage.total_tokens.unwrap_or(0) <= 0;
+    let unreported_tool_tokens = if use_local || session.usage_estimated {
         0
     } else {
         crate::context_mgmt::estimate_session_unreported_tool_tokens(

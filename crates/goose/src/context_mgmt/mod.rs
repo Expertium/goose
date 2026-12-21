@@ -109,12 +109,6 @@ pub(crate) fn unreported_trailing_tool_tokens(
         .iter()
         .filter(|message| message.is_agent_visible())
         .collect();
-    if messages
-        .last()
-        .is_none_or(|message| effective_role(message) != EffectiveRole::Tool)
-    {
-        return 0;
-    }
     let after_response = messages
         .iter()
         .rposition(|message| effective_role(message) == EffectiveRole::Assistant)
@@ -123,7 +117,10 @@ pub(crate) fn unreported_trailing_tool_tokens(
         .iter()
         .map(|message| (*message).clone())
         .collect();
-    if trailing.is_empty() {
+    if !trailing
+        .iter()
+        .any(|message| effective_role(message) == EffectiveRole::Tool)
+    {
         return 0;
     }
     token_counter.count_chat_tokens("", &trailing, &[]) as u64
@@ -192,7 +189,6 @@ pub async fn check_if_compaction_needed(
     conversation: &Conversation,
     threshold_override: Option<f64>,
     session: &crate::session::Session,
-    local_request_tokens: Option<usize>,
 ) -> Result<bool> {
     if provider.manages_own_context() {
         return Ok(false);
@@ -208,17 +204,15 @@ pub async fn check_if_compaction_needed(
         crate::context_limit::get_context_limit(provider, &model_config.model_name).await?;
     let threshold = threshold_override.unwrap_or_else(|| auto_compact_threshold(context_limit));
 
-    let reported_tokens = if session.usage_estimated {
-        None
-    } else {
-        session.usage.total_tokens
-    };
+    let reported_tokens = session.usage.total_tokens.filter(|&tokens| tokens > 0);
     let (current_tokens, _token_source) = if let Some(tokens) = reported_tokens {
-        let reported = tokens.max(0) as usize;
-        let unreported = estimate_unreported_trailing_tool_tokens(conversation).await as usize;
+        let reported = tokens as usize;
+        let unreported = if session.usage_estimated {
+            0
+        } else {
+            estimate_unreported_trailing_tool_tokens(conversation).await as usize
+        };
         (reported.saturating_add(unreported), "session metadata")
-    } else if let Some(tokens) = local_request_tokens {
-        (tokens, "estimated")
     } else {
         let token_counter = create_token_counter()
             .await
@@ -644,6 +638,7 @@ mod tests {
                     rmcp::model::ContentBlock::text("tool output ".repeat(100)),
                 ])),
             ),
+            Message::user().with_text("steering after tool output"),
         ];
         for second_page in [Some((Vec::new(), false, None)), None] {
             let pages = [Some((page.clone(), false, Some((1, 1)))), second_page];

@@ -6567,16 +6567,7 @@ mod tests {
     async fn test_recent_messages_include_unreported_trailing_tool_tokens() {
         let temp_dir = TempDir::new().unwrap();
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        let session = sm
-            .create_session(
-                PathBuf::from("/tmp/tool-usage"),
-                "Tools".to_string(),
-                SessionType::User,
-                GooseMode::default(),
-            )
-            .await
-            .unwrap();
-        let id = session.id;
+        let id = new_session(&sm).await;
         sm.add_message(&id, &Message::user().with_text("run"))
             .await
             .unwrap();
@@ -6620,26 +6611,8 @@ mod tests {
     async fn test_unreported_tool_tokens_span_message_pages() {
         let temp_dir = TempDir::new().unwrap();
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        let single_id = sm
-            .create_session(
-                PathBuf::from("/tmp/tool-usage-pages"),
-                "Tools".to_string(),
-                SessionType::User,
-                GooseMode::default(),
-            )
-            .await
-            .unwrap()
-            .id;
-        let paged_id = sm
-            .create_session(
-                PathBuf::from("/tmp/tool-usage-pages"),
-                "Tools".to_string(),
-                SessionType::User,
-                GooseMode::default(),
-            )
-            .await
-            .unwrap()
-            .id;
+        let single_id = new_session(&sm).await;
+        let paged_id = new_session(&sm).await;
         let tool_request = Message::assistant().with_tool_request(
             "call_1",
             Ok(rmcp::model::CallToolRequestParams::new("read_file")),

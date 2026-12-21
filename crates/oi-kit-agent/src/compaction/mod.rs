@@ -95,17 +95,18 @@ async fn unreported_trailing_tokens(
     estimator: &dyn TokenEstimator,
 ) -> Result<i64> {
     let visible = conversation.agent_visible_messages();
-    if visible
-        .last()
-        .is_none_or(|message| effective_role(message) != EffectiveRole::Tool)
-    {
-        return Ok(0);
-    }
     let after_response = visible
         .iter()
         .rposition(|message| effective_role(message) == EffectiveRole::Assistant)
         .map_or(0, |index| index + 1);
-    Ok(agent_visible_tokens(estimator, &visible[after_response..]).await)
+    let trailing: Vec<Message> = visible[after_response..].to_vec();
+    if !trailing
+        .iter()
+        .any(|message| effective_role(message) == EffectiveRole::Tool)
+    {
+        return Ok(0);
+    }
+    Ok(agent_visible_tokens(estimator, &trailing).await)
 }
 
 pub async fn proactive_compaction_tokens<S: MachineSession + ?Sized>(
@@ -626,7 +627,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn unreported_tool_tokens_ignores_plain_steering() {
+    async fn unreported_tool_tokens_counts_results_before_steering() {
         let conversation = Conversation::new_unvalidated(vec![
             Message::assistant().with_text("old"),
             Message::user().with_text("steer now"),
@@ -636,6 +637,22 @@ mod tests {
                 .await
                 .unwrap(),
             0
+        );
+        let with_tool = Conversation::new_unvalidated(vec![
+            Message::assistant().with_text("old"),
+            Message::user().with_tool_response(
+                "call_1",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("out"),
+                ])),
+            ),
+            Message::user().with_text("steer now"),
+        ]);
+        assert_eq!(
+            unreported_trailing_tokens(&with_tool, &WordEstimator)
+                .await
+                .unwrap(),
+            2
         );
     }
 }

@@ -830,17 +830,10 @@ pub(super) fn build_usage_updates(
     unreported_tool_tokens: u64,
     local_request_tokens: Option<u64>,
 ) -> UsageUpdates {
-    let used = if session.usage_estimated {
-        local_request_tokens
-            .unwrap_or_else(|| session.usage.total_tokens.unwrap_or(0).max(0) as u64)
-    } else if let Some(tokens) = session.usage.total_tokens {
-        if tokens > 0 || local_request_tokens.is_none() {
-            (tokens.max(0) as u64).saturating_add(unreported_tool_tokens)
-        } else {
-            local_request_tokens.unwrap_or(0)
-        }
-    } else {
-        local_request_tokens.unwrap_or(0)
+    let used = match session.usage.total_tokens {
+        Some(tokens) if tokens > 0 => (tokens as u64).saturating_add(unreported_tool_tokens),
+        Some(_) if local_request_tokens.is_none() => unreported_tool_tokens,
+        _ => local_request_tokens.unwrap_or(0),
     };
     let ctx_limit = context_limit as u64;
     let accumulated_input_tokens =
@@ -2108,8 +2101,8 @@ impl AcpConnection {
                 limit
             }
         };
-        let use_local = session.usage_estimated || session.usage.total_tokens.unwrap_or(0) <= 0;
-        let unreported_tool_tokens = if use_local {
+        let use_local = session.usage.total_tokens.unwrap_or(0) <= 0;
+        let unreported_tool_tokens = if use_local || session.usage_estimated {
             0
         } else {
             crate::context_mgmt::estimate_session_unreported_tool_tokens(
@@ -3782,9 +3775,10 @@ print(\"hello, world\")
 
         session.usage = TokenUsage::new(Some(500), Some(10), Some(500));
         session.usage_estimated = true;
-        let estimated = build_usage_updates(&session, &totals, 258_000, 40, None);
+        let estimated = build_usage_updates(&session, &totals, 258_000, 0, None);
         assert_eq!(estimated.standard.used, 500);
-        let with_local = build_usage_updates(&session, &totals, 258_000, 40, Some(900));
+        session.usage = TokenUsage::new(Some(0), Some(0), Some(0));
+        let with_local = build_usage_updates(&session, &totals, 258_000, 0, Some(900));
         assert_eq!(with_local.standard.used, 900);
     }
 
