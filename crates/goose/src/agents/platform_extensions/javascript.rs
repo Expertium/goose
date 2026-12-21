@@ -282,7 +282,7 @@ impl RunCallFinder {
         }
     }
 
-    fn visit_function_scope<'ast>(&mut self, body: &'ast FunctionBody) -> ControlFlow<()> {
+    fn visit_function_scope(&mut self, body: &FunctionBody) -> ControlFlow<()> {
         let shadow = self.is_shadowed() || declares_run(body.statement_list(), self.run_sym, true);
         self.shadowed.push(shadow);
         let flow = body.statement_list().visit_with(self);
@@ -440,7 +440,7 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
         ));
         inserts.push((end, "))"));
     }
-    inserts.sort_by(|left, right| right.0.cmp(&left.0));
+    inserts.sort_by_key(|left| std::cmp::Reverse(left.0));
     let mut output = code.to_string();
     for (index, text) in inserts {
         output.insert_str(index, text);
