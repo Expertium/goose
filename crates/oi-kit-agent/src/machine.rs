@@ -29,6 +29,10 @@ pub trait MachineSession: MaybeSend + MaybeSync {
     fn reported_context_tokens(&self) -> Option<i64> {
         None
     }
+    /// Whether `reported_context_tokens` includes trailing tool results.
+    fn reported_context_tokens_include_trailing(&self) -> bool {
+        false
+    }
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]

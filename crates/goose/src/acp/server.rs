@@ -818,6 +818,9 @@ fn update_output_token_limit_reached(output_token_limit_reached: &mut bool, mess
     }
 }
 
+fn cache_local_estimate(cache: &mut Option<u64>, estimate: Option<u64>) {
+    *cache = cache.or(estimate);
+}
 pub(super) struct UsageUpdates {
     pub(super) custom: GooseSessionNotification,
     pub(super) standard: UsageUpdate,
@@ -827,8 +830,17 @@ pub(super) fn build_usage_updates(
     session: &Session,
     totals: &SessionUsageTotals,
     context_limit: usize,
+    unreported_tool_tokens: u64,
+    local_request_tokens: Option<u64>,
 ) -> UsageUpdates {
-    let used = session.usage.total_tokens.unwrap_or(0).max(0) as u64;
+    let used = match session.usage.total_tokens {
+        _ if session.usage_estimated && local_request_tokens.is_some() => {
+            local_request_tokens.unwrap_or(0)
+        }
+        Some(tokens) if tokens > 0 => (tokens as u64).saturating_add(unreported_tool_tokens),
+        Some(_) if local_request_tokens.is_none() => unreported_tool_tokens,
+        _ => local_request_tokens.unwrap_or(0),
+    };
     let ctx_limit = context_limit as u64;
     let accumulated_input_tokens =
         to_nonnegative_u64(totals.accumulated_usage.input_tokens).unwrap_or(0);
@@ -937,6 +949,9 @@ impl AcpConnection {
             .unwrap_or(false)
     }
 
+    pub(super) fn state_machine_services(&self) -> &Arc<StateMachineServices> {
+        &self.services
+    }
     pub(super) async fn prepare_session_setup_by_id(
         &self,
         session_id: &str,
@@ -2070,6 +2085,7 @@ impl AcpConnection {
         acp_session_id: &SessionId,
         session_id: &str,
         cached_context_limit: &mut Option<usize>,
+        cached_local_tokens: &mut Option<u64>,
     ) -> Result<Session, agent_client_protocol::Error> {
         let session = self
             .services
@@ -2091,7 +2107,32 @@ impl AcpConnection {
                 limit
             }
         };
-        let updates = build_usage_updates(&session, &totals, context_limit);
+        let use_local = session.usage_estimated || session.usage.total_tokens.unwrap_or(0) <= 0;
+        let unreported_tool_tokens = if use_local {
+            0
+        } else {
+            crate::context_mgmt::estimate_session_unreported_tool_tokens(
+                &self.services.session_manager,
+                session_id,
+            )
+            .await
+        };
+        let local_request_tokens = if use_local {
+            if cached_local_tokens.is_none() {
+                let estimate = self.services.estimate_context_tokens(session_id).await;
+                cache_local_estimate(cached_local_tokens, estimate);
+            }
+            *cached_local_tokens
+        } else {
+            None
+        };
+        let updates = build_usage_updates(
+            &session,
+            &totals,
+            context_limit,
+            unreported_tool_tokens,
+            local_request_tokens,
+        );
         if self.supports_goose_custom_notifications() {
             cx.send_notification(updates.custom)?;
         }
@@ -2117,6 +2158,7 @@ impl AcpConnection {
         let mut chain_tracker = ToolChainTracker::default();
         let mut last_message_was_error = false;
         let mut context_limit = None;
+        let mut local_tokens = None;
         let target = SessionTarget {
             session_id: session_id.to_string(),
             cancel_token: Some(cancel_token.clone()),
@@ -2129,6 +2171,7 @@ impl AcpConnection {
 
             match event {
                 Ok(crate::agents::AgentEvent::Message(mut message)) => {
+                    local_tokens = None;
                     update_output_token_limit_reached(&mut output_token_limit_reached, &message);
 
                     if !self.has_session(session_id) {
@@ -2202,6 +2245,7 @@ impl AcpConnection {
                             acp_session_id,
                             session_id,
                             &mut context_limit,
+                            &mut local_tokens,
                         )
                         .await
                     {
@@ -2210,12 +2254,14 @@ impl AcpConnection {
                 }
                 Ok(crate::agents::AgentEvent::HistoryReplaced(_)) => {
                     output_limit.reset();
+                    local_tokens = None;
                     if let Err(error) = self
                         .send_session_usage_updates(
                             cx,
                             acp_session_id,
                             session_id,
                             &mut context_limit,
+                            &mut local_tokens,
                         )
                         .await
                     {
@@ -2367,7 +2413,7 @@ impl AcpConnection {
         self.clear_active_run(&session_id, &run_id).await;
         Self::send_active_run_update(cx, &args.session_id, None)?;
         let usage_result = self
-            .send_session_usage_updates(cx, &args.session_id, &session_id, &mut None)
+            .send_session_usage_updates(cx, &args.session_id, &session_id, &mut None, &mut None)
             .await;
         let outcome = stream_result?;
         let session = usage_result?;
@@ -3728,7 +3774,7 @@ print(\"hello, world\")
             accumulated_usage: session.accumulated_usage,
             accumulated_cost: session.accumulated_cost,
         };
-        let updates = build_usage_updates(&session, &totals, 258_000);
+        let updates = build_usage_updates(&session, &totals, 258_000, 0, None);
         assert_eq!(updates.custom.session_id, "session-1");
         let usage = match updates.custom.update {
             GooseSessionUpdate::UsageUpdate(usage) => usage,
@@ -3738,6 +3784,21 @@ print(\"hello, world\")
         assert_eq!(usage.context_limit, 258_000);
         assert_eq!(updates.standard.used, 0);
         assert_eq!(updates.standard.size, 258_000);
+        let with_trailing = build_usage_updates(&session, &totals, 258_000, 40, None);
+        assert_eq!(with_trailing.standard.used, 40);
+        session.usage = TokenUsage::new(Some(500), Some(10), Some(500));
+        session.usage_estimated = true;
+        let estimated = build_usage_updates(&session, &totals, 258_000, 0, Some(900));
+        assert_eq!(estimated.standard.used, 900);
+        let estimate_fallback = build_usage_updates(&session, &totals, 258_000, 0, None);
+        assert_eq!(estimate_fallback.standard.used, 500);
+        session.usage = TokenUsage::new(Some(0), Some(0), Some(0));
+        let with_local = build_usage_updates(&session, &totals, 258_000, 0, Some(900));
+        assert_eq!(with_local.standard.used, 900);
+        let mut cache = None;
+        cache_local_estimate(&mut cache, None);
+        cache_local_estimate(&mut cache, Some(900));
+        assert_eq!(cache, Some(900));
     }
 
     #[test]

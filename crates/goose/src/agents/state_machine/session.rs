@@ -61,6 +61,9 @@ impl MachineSession for Session {
     fn reported_context_tokens(&self) -> Option<i64> {
         self.usage.total_tokens
     }
+    fn reported_context_tokens_include_trailing(&self) -> bool {
+        self.usage_estimated
+    }
 }
 
 #[async_trait]
@@ -83,11 +86,13 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
         }
         let compaction = usage::is_compaction(session, effects);
         usage::enrich(session, effects, compaction);
+        let mut estimated = session.usage_estimated;
+        let mut stale = false;
 
         for effect in effects.iter_mut() {
             match effect {
                 GooseEffect::Conversation(ConversationEffect::AppendMessage(message)) => {
-                    self.add_message(&session.id, message).await?;
+                    self.storage().add_message(&session.id, message).await?;
                 }
                 GooseEffect::Conversation(ConversationEffect::ReplaceConversation(
                     conversation,
@@ -95,16 +100,20 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                     self.replace_conversation(&session.id, conversation).await?;
                     self.update(&session.id)
                         .usage(usage::estimate_context(conversation).await?)
+                        .usage_estimated(true)
                         .apply()
                         .await?;
+                    (estimated, stale) = (true, false);
                 }
                 GooseEffect::CompactConversation(conversation) => {
                     self.save_compacted_conversation(&session.id, conversation)
                         .await?;
                     self.update(&session.id)
                         .usage(usage::estimate_context(conversation).await?)
+                        .usage_estimated(true)
                         .apply()
                         .await?;
+                    (estimated, stale) = (true, false);
                 }
                 GooseEffect::Conversation(ConversationEffect::PatchToolRequestMeta {
                     tool_call_id,
@@ -130,12 +139,15 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                     user_visible,
                     agent_visible,
                 }) => {
+                    let mut changed = false;
                     self.update_message_metadata(&session.id, message_id, |mut metadata| {
+                        changed = metadata.agent_visible != *agent_visible;
                         metadata.user_visible = *user_visible;
                         metadata.agent_visible = *agent_visible;
                         metadata
                     })
                     .await?;
+                    stale |= estimated && changed;
                 }
                 GooseEffect::SetRecipe(recipe) => {
                     self.update(&session.id)
@@ -153,8 +165,12 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                 }
                 GooseEffect::RecordUsage(provider_usage) => {
                     usage::record(self, session, provider_usage, compaction).await?;
+                    (estimated, stale) = (false, false);
                 }
             }
+        }
+        if stale && estimated {
+            self.storage().refresh_estimated_usage(&session.id).await?;
         }
 
         for (index, effect) in effects.iter().enumerate() {

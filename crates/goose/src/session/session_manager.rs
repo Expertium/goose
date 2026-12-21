@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use tracing::{info, warn};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 18;
+pub const CURRENT_SCHEMA_VERSION: i32 = 19;
 pub const SESSIONS_FOLDER: &str = "sessions";
 pub const DB_NAME: &str = "sessions.db";
 const MILLISECOND_TIMESTAMP_THRESHOLD: i64 = 10_000_000_000;
@@ -94,6 +94,8 @@ pub struct Session {
     pub extension_data: ExtensionData,
     #[serde(default)]
     pub usage: Usage,
+    #[serde(default)]
+    pub usage_estimated: bool,
     #[serde(default)]
     pub accumulated_usage: Usage,
     pub accumulated_cost: Option<f64>,
@@ -182,6 +184,7 @@ pub struct SessionUpdateBuilder<'a> {
     working_dir: Option<PathBuf>,
     extension_data: Option<ExtensionData>,
     usage: Option<Usage>,
+    usage_estimated: Option<bool>,
     accumulated_usage: Option<Usage>,
     accumulated_cost: Option<Option<f64>>,
     schedule_id: Option<Option<String>>,
@@ -223,6 +226,7 @@ impl<'a> SessionUpdateBuilder<'a> {
             working_dir: None,
             extension_data: None,
             usage: None,
+            usage_estimated: None,
             accumulated_usage: None,
             accumulated_cost: None,
             schedule_id: None,
@@ -282,6 +286,10 @@ impl<'a> SessionUpdateBuilder<'a> {
         self
     }
 
+    pub fn usage_estimated(mut self, estimated: bool) -> Self {
+        self.usage_estimated = Some(estimated);
+        self
+    }
     pub fn accumulated_usage(mut self, usage: Usage) -> Self {
         self.accumulated_usage = Some(usage);
         self
@@ -1013,6 +1021,7 @@ impl Default for Session {
             updated_at: Default::default(),
             extension_data: ExtensionData::default(),
             usage: Usage::default(),
+            usage_estimated: false,
             accumulated_usage: Usage::default(),
             accumulated_cost: None,
             schedule_id: None,
@@ -1119,6 +1128,7 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Session {
                 cache_read_input_tokens: row.try_get("cache_read_tokens").ok().flatten(),
                 cache_write_input_tokens: row.try_get("cache_write_tokens").ok().flatten(),
             },
+            usage_estimated: row.try_get("usage_estimated").unwrap_or(false),
             accumulated_usage: Usage {
                 input_tokens: row.try_get("accumulated_input_tokens")?,
                 output_tokens: row.try_get("accumulated_output_tokens")?,
@@ -1329,6 +1339,7 @@ impl SessionStorage {
                 total_tokens INTEGER,
                 input_tokens INTEGER,
                 output_tokens INTEGER,
+                usage_estimated BOOLEAN NOT NULL DEFAULT FALSE,
                 cache_read_tokens INTEGER,
                 cache_write_tokens INTEGER,
                 accumulated_total_tokens INTEGER,
@@ -1929,6 +1940,22 @@ impl SessionStorage {
             18 => {
                 Self::create_session_tags_table(tx).await?;
             }
+            19 => {
+                let has_column = sqlx::query_scalar::<_, i32>(
+                    "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = ?",
+                )
+                .bind("usage_estimated")
+                .fetch_one(&mut **tx)
+                .await?
+                    > 0;
+                if !has_column {
+                    sqlx::query(
+                        "ALTER TABLE sessions ADD COLUMN usage_estimated BOOLEAN NOT NULL DEFAULT FALSE",
+                    )
+                    .execute(&mut **tx)
+                    .await?;
+                }
+            }
             _ => {
                 anyhow::bail!("Unknown migration version: {}", version);
             }
@@ -2024,7 +2051,7 @@ impl SessionStorage {
                 )
                 RETURNING id, working_dir, name, description, user_set_name, session_type,
                           created_at, updated_at, extension_data,
-                          total_tokens, input_tokens, output_tokens,
+                          total_tokens, input_tokens, output_tokens, usage_estimated,
                           cache_read_tokens, cache_write_tokens,
                           accumulated_total_tokens, accumulated_input_tokens, accumulated_output_tokens,
                           accumulated_cache_read_tokens, accumulated_cache_write_tokens,
@@ -2065,7 +2092,7 @@ impl SessionStorage {
         let mut session = sqlx::query_as::<_, Session>(
             r#"
         SELECT id, working_dir, name, description, user_set_name, session_type, created_at, updated_at, extension_data,
-               total_tokens, input_tokens, output_tokens,
+               total_tokens, input_tokens, output_tokens, usage_estimated,
                cache_read_tokens, cache_write_tokens,
                accumulated_total_tokens, accumulated_input_tokens, accumulated_output_tokens,
                accumulated_cache_read_tokens, accumulated_cache_write_tokens,
@@ -2143,6 +2170,7 @@ impl SessionStorage {
         add_update!(builder.usage, "output_tokens");
         add_update!(builder.usage, "cache_read_tokens");
         add_update!(builder.usage, "cache_write_tokens");
+        add_update!(builder.usage_estimated, "usage_estimated");
         add_update!(builder.accumulated_usage, "accumulated_total_tokens");
         add_update!(builder.accumulated_usage, "accumulated_input_tokens");
         add_update!(builder.accumulated_usage, "accumulated_output_tokens");
@@ -2194,6 +2222,9 @@ impl SessionStorage {
                 .bind(u.output_tokens)
                 .bind(u.cache_read_input_tokens)
                 .bind(u.cache_write_input_tokens);
+        }
+        if let Some(usage_estimated) = builder.usage_estimated {
+            q = q.bind(usage_estimated);
         }
         if let Some(u) = builder.accumulated_usage {
             q = q
@@ -2430,7 +2461,7 @@ impl SessionStorage {
         }
     }
 
-    async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {
+    pub(crate) async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
@@ -2471,6 +2502,26 @@ impl SessionStorage {
             .execute(&mut *tx)
             .await?;
 
+        let estimated: Option<bool> =
+            sqlx::query_scalar("SELECT usage_estimated FROM sessions WHERE id = ?")
+                .bind(session_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if estimated.unwrap_or(false) && message.is_agent_visible() {
+            if let Ok(counter) = crate::token_counter::shared_token_counter().await {
+                let delta =
+                    crate::context_mgmt::count_context_message_tokens(&counter, message) as i64;
+                sqlx::query(
+                    "UPDATE sessions SET total_tokens = COALESCE(total_tokens, 0) + ?, \
+                     input_tokens = NULL, output_tokens = NULL, cache_read_tokens = NULL, \
+                     cache_write_tokens = NULL WHERE id = ?",
+                )
+                .bind(delta)
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -2643,7 +2694,7 @@ impl SessionStorage {
         let sql = format!(
             r#"
             SELECT s.id, s.working_dir, s.name, s.description, s.user_set_name, s.session_type, s.created_at, s.updated_at, s.extension_data,
-                   s.total_tokens, s.input_tokens, s.output_tokens,
+                   s.total_tokens, s.input_tokens, s.output_tokens, s.usage_estimated,
                    s.cache_read_tokens, s.cache_write_tokens,
                    s.accumulated_total_tokens, s.accumulated_input_tokens, s.accumulated_output_tokens,
                    s.accumulated_cache_read_tokens, s.accumulated_cache_write_tokens,
@@ -2936,6 +2987,7 @@ impl SessionStorage {
                 schedule_id = ?,
                 total_tokens = ?, input_tokens = ?, output_tokens = ?,
                 cache_read_tokens = ?, cache_write_tokens = ?,
+                usage_estimated = FALSE,
                 accumulated_total_tokens = COALESCE(accumulated_total_tokens, 0) + ?,
                 accumulated_input_tokens = COALESCE(accumulated_input_tokens, 0) + ?,
                 accumulated_output_tokens = COALESCE(accumulated_output_tokens, 0) + ?,
@@ -3088,6 +3140,7 @@ impl SessionStorage {
             .update(&session.id)
             .extension_data(extension_data)
             .usage(import.usage)
+            .usage_estimated(import.usage_estimated)
             .accumulated_usage(import.accumulated_usage)
             .accumulated_cost(import.accumulated_cost)
             .schedule_id(import.schedule_id)
@@ -3164,12 +3217,56 @@ impl SessionStorage {
 
     async fn truncate_conversation(&self, session_id: &str, timestamp: i64) -> Result<()> {
         let pool = self.pool().await?;
-        sqlx::query("DELETE FROM messages WHERE session_id = ? AND created_timestamp >= ?")
-            .bind(session_id)
-            .bind(timestamp)
-            .execute(pool)
-            .await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let deleted =
+            sqlx::query("DELETE FROM messages WHERE session_id = ? AND created_timestamp >= ?")
+                .bind(session_id)
+                .bind(timestamp)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        if deleted > 0 {
+            self.refresh_usage_in_tx(&mut tx, session_id).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
 
+    pub(crate) async fn refresh_estimated_usage(&self, session_id: &str) -> Result<()> {
+        let pool = self.pool().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let estimated: Option<bool> =
+            sqlx::query_scalar("SELECT usage_estimated FROM sessions WHERE id = ?")
+                .bind(session_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if estimated.unwrap_or(false) {
+            self.refresh_usage_in_tx(&mut tx, session_id).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn refresh_usage_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        session_id: &str,
+    ) -> Result<()> {
+        let rows = sqlx::query_as::<_, StoredMessageRow>(
+            "SELECT role, content_json, created_timestamp, metadata_json, message_id FROM messages WHERE session_id = ? ORDER BY created_timestamp, id",
+        )
+        .bind(session_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let messages = parse_stored_messages(rows)?;
+        let total_tokens = crate::context_mgmt::count_context_tokens(&messages).await?;
+        sqlx::query(
+            "UPDATE sessions SET total_tokens = ?, input_tokens = NULL, output_tokens = NULL, \
+             cache_read_tokens = NULL, cache_write_tokens = NULL, usage_estimated = TRUE WHERE id = ?",
+        )
+        .bind(total_tokens)
+        .bind(session_id)
+        .execute(&mut **tx)
+        .await?;
         Ok(())
     }
 
@@ -3190,7 +3287,7 @@ impl SessionStorage {
         .await?;
 
         if let Some((boundary_id, boundary_timestamp)) = boundary {
-            sqlx::query(
+            let deleted = sqlx::query(
                 "DELETE FROM messages WHERE session_id = ? AND (created_timestamp > ? OR (created_timestamp = ? AND id >= ?))",
             )
             .bind(session_id)
@@ -3198,9 +3295,12 @@ impl SessionStorage {
             .bind(boundary_timestamp)
             .bind(boundary_id)
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .rows_affected();
+            if deleted > 0 {
+                self.refresh_usage_in_tx(&mut tx, session_id).await?;
+            }
         }
-
         tx.commit().await?;
         Ok(())
     }
@@ -3997,6 +4097,11 @@ mod tests {
         .await
         .unwrap();
         set_message_timestamp(&sm, &session.id, "next-prompt", timestamp).await;
+        sm.update(&session.id)
+            .usage(Usage::new(Some(100), Some(10), Some(999)))
+            .apply()
+            .await
+            .unwrap();
 
         sm.truncate_conversation_from_message(&session.id, "terminal-history")
             .await
@@ -4007,6 +4112,10 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id.as_deref(), Some("assistant"));
         assert_eq!(messages[0].as_concat_text(), "assistant reply");
+        assert!(reloaded.usage_estimated);
+        assert!(reloaded.usage.output_tokens.is_none());
+        let total = reloaded.usage.total_tokens.unwrap();
+        assert!(total > 0 && total != 999);
     }
 
     #[tokio::test]
@@ -6515,5 +6624,79 @@ mod tests {
         assert_eq!(inference.provider_session_id.as_deref(), Some("s2"));
         let (empty, exhausted, cursor) = sm.get_recent_messages(&id, 0, None).await.unwrap();
         assert!(empty.is_empty() && exhausted && cursor.is_none());
+    }
+    #[tokio::test]
+    async fn test_recent_messages_include_unreported_trailing_tool_tokens() {
+        use crate::context_mgmt::estimate_session_unreported_tool_tokens as unreported;
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let id = new_session(&sm).await;
+        sm.add_message(&id, &Message::user().with_text("run"))
+            .await
+            .unwrap();
+        sm.add_message(
+            &id,
+            &Message::assistant().with_tool_request(
+                "call_1",
+                Ok(rmcp::model::CallToolRequestParams::new("read_file")),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unreported(&sm, &id).await, 0);
+        sm.add_message(
+            &id,
+            &Message::user().with_tool_response(
+                "call_1",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("tool output ".repeat(100)),
+                ])),
+            ),
+        )
+        .await
+        .unwrap();
+        let tokens = unreported(&sm, &id).await;
+        assert!(tokens > 50, "expected trailing tool tokens, got {tokens}");
+        let mut hidden_assistant = Message::assistant().with_text("hidden follow-up");
+        hidden_assistant.metadata.agent_visible = false;
+        sm.add_message(&id, &hidden_assistant).await.unwrap();
+        assert_eq!(unreported(&sm, &id).await, tokens);
+    }
+    #[tokio::test]
+    async fn test_unreported_tool_tokens_span_message_pages() {
+        use crate::context_mgmt::estimate_session_unreported_tool_tokens as unreported;
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let single_id = new_session(&sm).await;
+        let paged_id = new_session(&sm).await;
+        let tool_request = Message::assistant().with_tool_request(
+            "call_1",
+            Ok(rmcp::model::CallToolRequestParams::new("read_file")),
+        );
+        let tool_response = Message::user().with_tool_response(
+            "call_1",
+            Ok(rmcp::model::CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text("tool output ".repeat(100)),
+            ])),
+        );
+        sm.add_message(&single_id, &Message::user().with_text("run"))
+            .await
+            .unwrap();
+        sm.add_message(&single_id, &tool_request).await.unwrap();
+        sm.add_message(&single_id, &tool_response).await.unwrap();
+        sm.add_message(&paged_id, &Message::user().with_text("run"))
+            .await
+            .unwrap();
+        sm.add_message(&paged_id, &tool_request).await.unwrap();
+        let mut hidden = Message::assistant().with_text("filler");
+        hidden.metadata.agent_visible = false;
+        for _ in 0..70 {
+            sm.add_message(&paged_id, &hidden).await.unwrap();
+        }
+        sm.add_message(&paged_id, &tool_response).await.unwrap();
+        let single = unreported(&sm, &single_id).await;
+        let paged = unreported(&sm, &paged_id).await;
+        assert!(single > 50);
+        assert_eq!(paged, single);
     }
 }

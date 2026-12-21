@@ -102,6 +102,7 @@ async fn proactive_and_manual_compaction_continue_with_replaced_usage() -> Resul
         .iter()
         .all(|message| message.is_user_visible() && !message.is_agent_visible()));
     assert_eq!(cleared.session.usage.total_tokens, Some(0));
+    assert!(cleared.session.usage_estimated);
 
     let (pipeline, _api) = test_pipeline().await?;
     pipeline.set_total_tokens(100).await;
@@ -128,6 +129,14 @@ async fn proactive_and_manual_compaction_continue_with_replaced_usage() -> Resul
     apply(vec![replacement.into()]).await?;
     let recounted = pipeline.session().await?.usage.total_tokens;
     assert!(recounted.is_some_and(|tokens| tokens > 0 && tokens < 100));
+    assert!(pipeline.session().await?.usage_estimated);
+    apply(vec![Message::assistant()
+        .with_text("appended after estimate")
+        .into()])
+    .await?;
+    let appended = pipeline.session().await?;
+    assert!(appended.usage_estimated);
+    assert!(appended.usage.total_tokens > recounted);
 
     let replacement = Conversation::new_unvalidated([Message::user().with_text("new context")]);
     let usage = ProviderUsage::new(
@@ -145,6 +154,7 @@ async fn proactive_and_manual_compaction_continue_with_replaced_usage() -> Resul
 
     let reloaded = pipeline.session().await?;
     assert_eq!(reloaded.usage.total_tokens, Some(15));
+    assert!(!reloaded.usage_estimated);
     assert_eq!(
         reloaded
             .conversation

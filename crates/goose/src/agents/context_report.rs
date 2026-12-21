@@ -10,6 +10,10 @@ pub use goose_acp_types::custom_requests::{
 };
 
 use crate::agents::extension_manager::get_tool_owner;
+use crate::agents::tool_call_placeholders::{
+    advance_tool_call_placeholders, apply_tool_call_placeholders, is_near_compaction,
+    ToolCallPlaceholderSettings, ToolCallPlaceholderState,
+};
 use crate::agents::{PromptManager, SessionConfig, StateMachineServices};
 use crate::conversation::message::{Message, MessageContent};
 use crate::conversation::{
@@ -19,6 +23,7 @@ use crate::providers::toolshim::{
     convert_tool_messages_to_text, format_tool_info, modify_system_prompt_for_tool_json,
     toolshim_system_prompt_appendix,
 };
+use crate::session::extension_data::ExtensionState;
 use crate::token_counter::{TokenCounter, TOKENS_PER_MESSAGE};
 
 const MAX_PREVIEW_CHARS: usize = 2_000;
@@ -73,6 +78,13 @@ fn text_segment(
 }
 
 impl StateMachineServices {
+    pub(crate) async fn estimate_context_tokens(self: &Arc<Self>, session_id: &str) -> Option<u64> {
+        let token_counter = crate::token_counter::create_token_counter().await.ok()?;
+        self.build_context_report(session_id, &token_counter)
+            .await
+            .ok()
+            .map(|report| report.total_tokens)
+    }
     pub async fn build_context_report(
         self: &Arc<Self>,
         session_id: &str,
@@ -101,13 +113,6 @@ impl StateMachineServices {
             .conversation
             .clone()
             .unwrap_or_else(Conversation::empty);
-        let auto_compaction_pending = crate::context_mgmt::check_if_compaction_needed(
-            provider.as_ref(),
-            &persisted,
-            None,
-            &session,
-        )
-        .await?;
 
         let (session, lease) = self.current_session_snapshot(&session).await?;
         let code_execution_active = {
@@ -180,18 +185,36 @@ impl StateMachineServices {
         // The prompt that will follow is unknown, but the turn-context event
         // appended after it is not.
         messages.extend(turn_context);
+        let mut request_message_list = merge_consecutive_messages_for_request(messages.clone());
+        let placeholder_state = if let Some(settings) =
+            self.tool_call_placeholder_settings(provider.as_ref(), &model_config)
+        {
+            let state = ToolCallPlaceholderState::from_extension_data(&session.extension_data)
+                .unwrap_or_default();
+            Some(apply_placeholders_for_next_request(
+                &mut messages,
+                &mut request_message_list,
+                state,
+                &settings,
+                &tools,
+                token_counter,
+                session.usage.total_tokens,
+                context_limit,
+            ))
+        } else {
+            None
+        };
         let messages = Conversation::new_unvalidated(messages);
-        let request_messages = merge_consecutive_messages_for_request(messages.messages().clone());
         let (request_tools, request_messages, counted_messages) = if toolshim {
             (
                 Vec::new(),
-                convert_tool_messages_to_text(&request_messages),
+                convert_tool_messages_to_text(&request_message_list),
                 convert_tool_messages_to_text(messages.messages()),
             )
         } else {
             (
                 tools.clone(),
-                Conversation::new_unvalidated(request_messages),
+                Conversation::new_unvalidated(request_message_list),
                 messages.clone(),
             )
         };
@@ -200,6 +223,14 @@ impl StateMachineServices {
             request_messages.messages(),
             &request_tools,
         ) as u64;
+        let auto_compaction_pending = crate::context_mgmt::check_if_compaction_needed(
+            provider.as_ref(),
+            &persisted,
+            None,
+            &session,
+            session.usage_estimated.then_some(request_tokens as usize),
+        )
+        .await?;
 
         let mut segments = Vec::new();
         segments.push(text_segment(
@@ -253,9 +284,25 @@ impl StateMachineServices {
             }
         }
 
+        let unreported_tool_tokens = if session.usage_estimated {
+            0
+        } else {
+            placeholdered_trailing_tool_tokens(
+                &persisted,
+                placeholder_state.as_ref(),
+                token_counter,
+            )
+        };
+        let total_tokens = reported_total_tokens(
+            session.usage.total_tokens,
+            session.usage_estimated,
+            request_tokens,
+            unreported_tool_tokens,
+        );
+        rescale_segments(&mut segments, total_tokens);
         Ok(ContextReportResponse {
             model,
-            total_tokens: request_tokens,
+            total_tokens,
             segments,
             provider_manages_context: false,
             auto_compaction_pending,
@@ -263,6 +310,116 @@ impl StateMachineServices {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_placeholders_for_next_request(
+    messages: &mut [Message],
+    request_messages: &mut [Message],
+    state: ToolCallPlaceholderState,
+    settings: &ToolCallPlaceholderSettings,
+    tools: &[Tool],
+    token_counter: &TokenCounter,
+    reported_tokens: Option<i64>,
+    context_limit: usize,
+) -> ToolCallPlaceholderState {
+    let mut state = state;
+    let compaction_threshold = crate::context_mgmt::auto_compact_threshold(context_limit);
+    if !is_near_compaction(reported_tokens, context_limit, compaction_threshold) {
+        state = advance_tool_call_placeholders(
+            &state,
+            request_messages,
+            tools,
+            settings,
+            token_counter,
+        )
+        .unwrap_or(state);
+    }
+    apply_tool_call_placeholders(request_messages, &state);
+    apply_tool_call_placeholders(messages, &state);
+    state
+}
+fn placeholdered_trailing_tool_tokens(
+    persisted: &Conversation,
+    state: Option<&ToolCallPlaceholderState>,
+    counter: &TokenCounter,
+) -> u64 {
+    let mut placeholdered = Conversation::new_unvalidated(persisted.agent_visible_messages());
+    if let Some(state) = state {
+        apply_tool_call_placeholders(placeholdered.messages_mut(), state);
+    }
+    crate::context_mgmt::unreported_trailing_tool_tokens(&placeholdered, counter)
+}
+fn reported_total_tokens(
+    session_tokens: Option<i64>,
+    usage_estimated: bool,
+    request_tokens: u64,
+    unreported_tool_tokens: u64,
+) -> u64 {
+    match session_tokens.filter(|&tokens| tokens > 0 && !usage_estimated) {
+        Some(tokens) if request_tokens > 0 => {
+            (tokens as u64).saturating_add(unreported_tool_tokens)
+        }
+        _ => request_tokens,
+    }
+}
+fn rescale_segments(segments: &mut [ContextSegment], total: u64) {
+    let current: u64 = segments.iter().map(|segment| segment.token_count).sum();
+    let scaled_tokens: Vec<u64> = if current == total {
+        segments.iter().map(|segment| segment.token_count).collect()
+    } else {
+        let weights: Vec<u64> = segments.iter().map(|segment| segment.token_count).collect();
+        allocate_proportionally(&weights, total)
+    };
+    for (segment, scaled) in segments.iter_mut().zip(scaled_tokens) {
+        let old_tokens = segment.token_count;
+        segment.token_count = scaled;
+        if segment.parts.is_empty() {
+            continue;
+        }
+        let part_weights: Vec<u64> = segment.parts.iter().map(|part| part.token_count).collect();
+        let part_total: u64 = part_weights.iter().sum();
+        let part_target = if old_tokens == 0 || scaled == 0 {
+            0
+        } else {
+            ((part_total as f64 * scaled as f64 / old_tokens as f64).round() as u64).min(scaled)
+        };
+        for (part, tokens) in segment
+            .parts
+            .iter_mut()
+            .zip(allocate_proportionally(&part_weights, part_target))
+        {
+            part.token_count = tokens;
+        }
+    }
+}
+fn allocate_proportionally(weights: &[u64], total: u64) -> Vec<u64> {
+    let weight_sum: u64 = weights.iter().sum();
+    if weight_sum == 0 {
+        return vec![0; weights.len()];
+    }
+    let mut allocations = Vec::with_capacity(weights.len());
+    let mut remainders = Vec::with_capacity(weights.len());
+    let mut assigned = 0u64;
+    for (index, &weight) in weights.iter().enumerate() {
+        let exact = weight as f64 * total as f64 / weight_sum as f64;
+        let floor = exact.floor() as u64;
+        assigned += floor;
+        allocations.push(floor);
+        remainders.push((index, exact - floor as f64));
+    }
+    remainders.sort_by(|left, right| right.1.total_cmp(&left.1));
+    let mut leftover = total.saturating_sub(assigned);
+    for (index, _) in remainders {
+        if leftover == 0 {
+            break;
+        }
+        if weights[index] == 0 {
+            continue;
+        }
+        allocations[index] += 1;
+        leftover -= 1;
+    }
+    allocations
+}
 fn extra_descriptor(key: &str) -> (ContextCategory, String, Option<String>) {
     if key == "hints" {
         (
@@ -621,22 +778,14 @@ mod tests {
         );
     }
 
-    const RENDERED_SUMMARY: &str = "# Conversation Summary
+    const RENDERED_SUMMARY: &str = "# Conversation Summary\n## User Intent\n- Fix the parser bug\n## Files + Code\n### src/parser.rs\nFixed off-by-one in scan loop\n````\n## heading inside a fence\nfn scan() {}\n````\n## Next Step\nFinish the regression test\n";
 
-## User Intent
-- Fix the parser bug
-
-## Files + Code
-### src/parser.rs
-Fixed off-by-one in scan loop
-````
-## heading inside a fence
-fn scan() {}
-````
-
-## Next Step
-Finish the regression test
-";
+    #[test]
+    fn estimated_usage_uses_request_estimate_without_trailing_tokens() {
+        assert_eq!(reported_total_tokens(Some(500), true, 900, 40), 900);
+        assert_eq!(reported_total_tokens(Some(0), true, 900, 40), 900);
+        assert_eq!(reported_total_tokens(Some(500), false, 900, 40), 540);
+    }
 
     #[test]
     fn extension_extras_report_as_extension_instructions() {
@@ -778,13 +927,139 @@ Finish the regression test
             Message::assistant().with_text("hi"),
             Message::user().with_text("interrupted before a reply"),
         ]);
-
         let messages = next_request_messages(&persisted);
-
         assert_eq!(messages.len(), 3);
         assert!(matches!(
             messages[2].content.as_slice(),
             [MessageContent::Text(text)] if text.text == "interrupted before a reply"
         ));
+    }
+    #[tokio::test]
+    async fn next_request_report_applies_tool_call_placeholders_without_persisting() {
+        let token_counter = TokenCounter::new().await.unwrap();
+        let big = "lorem ipsum dolor sit amet ".repeat(2000);
+        let mut messages = vec![
+            Message::user().with_text("run it"),
+            Message::assistant().with_tool_request(
+                "call_1",
+                Ok(rmcp::model::CallToolRequestParams::new("read_file")
+                    .with_arguments(rmcp::object!({"path": "/a.txt", "extra": big}))),
+            ),
+            Message::user().with_tool_response(
+                "call_1",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text(big.clone()),
+                ])),
+            ),
+            Message::assistant().with_text("done"),
+        ];
+        let mut request_messages = merge_consecutive_messages_for_request(messages.clone());
+        let before: u64 = message_segments(&messages, &messages, &token_counter)
+            .iter()
+            .map(|segment| segment.token_count)
+            .sum();
+        let state = apply_placeholders_for_next_request(
+            &mut messages,
+            &mut request_messages,
+            ToolCallPlaceholderState::default(),
+            &ToolCallPlaceholderSettings {
+                keep: 0,
+                min_ratio: 0.0,
+            },
+            &[test_tool("read_file", None)],
+            &token_counter,
+            None,
+            1_000_000,
+        );
+        assert!(!state.placeholders.is_empty());
+        let after: u64 = message_segments(&messages, &messages, &token_counter)
+            .iter()
+            .map(|segment| segment.token_count)
+            .sum();
+        assert!(
+            after < before / 2,
+            "placeholders should shrink {before} -> {after}"
+        );
+        assert!(!message_text(&messages[1]).contains("lorem ipsum"));
+        assert!(message_text(&messages[2]).contains("Tool call and result omitted"));
+        assert!(message_text(&request_messages[2]).contains("Tool call and result omitted"));
+    }
+    #[tokio::test]
+    async fn report_segments_rescale_to_reported_usage() {
+        let token_counter = TokenCounter::new().await.unwrap();
+        let messages = vec![Message::user().with_text("hello world ".repeat(200))];
+        let mut segments = message_segments(&messages, &messages, &token_counter);
+        rescale_segments(&mut segments, 221_000);
+        assert_eq!(segments.iter().map(|s| s.token_count).sum::<u64>(), 221_000);
+        for segment in &segments {
+            assert!(part_total(segment) <= segment.token_count);
+        }
+    }
+    #[tokio::test]
+    async fn rescaling_to_a_tiny_total_zeroes_segment_parts() {
+        let token_counter = TokenCounter::new().await.unwrap();
+        let messages = vec![
+            Message::user().with_text("hello world ".repeat(50)),
+            Message::assistant().with_text("reply text ".repeat(50)),
+        ];
+        let mut segments = message_segments(&messages, &messages, &token_counter);
+        rescale_segments(&mut segments, 1);
+        assert_eq!(segments.iter().map(|s| s.token_count).sum::<u64>(), 1);
+        assert!(segments
+            .iter()
+            .any(|segment| segment.token_count == 0 && !segment.parts.is_empty()));
+    }
+    #[tokio::test]
+    async fn unreported_tool_tokens_counts_results_after_the_last_request() {
+        let token_counter = TokenCounter::new().await.unwrap();
+        let tool_output = "tool output ".repeat(100);
+        use crate::context_mgmt::unreported_trailing_tool_tokens;
+        let trailing = |messages| {
+            unreported_trailing_tool_tokens(
+                &Conversation::new_unvalidated(messages),
+                &token_counter,
+            )
+        };
+        let messages = vec![
+            Message::user().with_text("run"),
+            Message::assistant().with_tool_request(
+                "call_1",
+                Ok(rmcp::model::CallToolRequestParams::new("read_file")),
+            ),
+            Message::user().with_tool_response(
+                "call_1",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text(tool_output),
+                ])),
+            ),
+        ];
+        let tokens = trailing(messages.clone());
+        assert!(tokens > 50, "expected trailing tool tokens, got {tokens}");
+        let mut answered_messages = messages.clone();
+        answered_messages.push(Message::assistant().with_text("done"));
+        assert_eq!(trailing(answered_messages), 0);
+        let orphan_tokens = trailing(vec![messages[2].clone()]);
+        assert!(orphan_tokens > 50);
+        let with_context = vec![
+            Message::user().with_text("user context ".repeat(200)),
+            Message::assistant().with_text("assistant response ".repeat(200)),
+            messages[2].clone(),
+        ];
+        assert_eq!(trailing(with_context), orphan_tokens);
+        let steering = Message::user().with_text("lots of steering text ".repeat(200));
+        assert!(trailing(vec![messages[1].clone(), messages[2].clone(), steering]) > tokens);
+        let mut hidden_assistant = Message::assistant().with_text("hidden");
+        hidden_assistant.metadata.agent_visible = false;
+        let mut with_invisible = messages.clone();
+        with_invisible.push(hidden_assistant);
+        assert_eq!(trailing(with_invisible), tokens);
+        let mut hidden_response = messages[2].clone();
+        hidden_response.metadata.agent_visible = false;
+        let conversation =
+            Conversation::new_unvalidated(vec![messages[2].clone(), hidden_response]);
+        assert_eq!(
+            placeholdered_trailing_tool_tokens(&conversation, None, &token_counter),
+            orphan_tokens
+        );
     }
 }
