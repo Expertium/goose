@@ -91,16 +91,17 @@ pub(crate) fn count_context_message_tokens(counter: &TokenCounter, message: &Mes
         counter.count_message_tokens(&visible)
     }
 }
-/// Estimate the tokens of the agent-visible messages, counted the same way
-/// as the fallback estimation in `check_if_compaction_needed`.
+fn count_messages_tokens(counter: &TokenCounter, messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|m| count_context_message_tokens(counter, m))
+        .sum()
+}
 pub(crate) async fn count_context_tokens(messages: &[Message]) -> Result<i64> {
     let counter = create_token_counter()
         .await
         .map_err(|error| anyhow::anyhow!("Failed to create token counter: {error}"))?;
-    let total: usize = messages
-        .iter()
-        .map(|message| count_context_message_tokens(&counter, message))
-        .sum();
+    let total = count_messages_tokens(&counter, messages);
     Ok(total.try_into()?)
 }
 
@@ -114,10 +115,10 @@ pub(crate) fn unreported_trailing_tool_tokens(
         .rposition(|message| effective_role(message) == EffectiveRole::Assistant)
         .map_or(0, |index| index + 1);
     let trailing = &visible[after_response..];
-    if !trailing
+    let has_tool = trailing
         .iter()
-        .any(|message| effective_role(message) == EffectiveRole::Tool)
-    {
+        .any(|m| effective_role(m) == EffectiveRole::Tool);
+    if !has_tool {
         return 0;
     }
     token_counter.count_chat_tokens("", trailing, &[]) as u64
@@ -152,9 +153,6 @@ where
             break;
         }
         before = cursor;
-    }
-    if accumulated.is_empty() {
-        return 0;
     }
     let Ok(token_counter) = shared_token_counter().await else {
         return 0;
@@ -212,11 +210,7 @@ pub async fn check_if_compaction_needed(
             .await
             .map_err(|e| anyhow::anyhow!("Failed to create token counter: {}", e))?;
 
-        let estimated: usize = messages
-            .iter()
-            .filter(|message| message.is_agent_visible())
-            .map(|message| token_counter.count_message_tokens(message))
-            .sum();
+        let estimated = count_messages_tokens(&token_counter, messages);
 
         (estimated, "estimated")
     };
@@ -617,6 +611,22 @@ mod tests {
         .unwrap();
     }
 
+    #[tokio::test]
+    async fn count_messages_tokens_skips_non_agent_audience() {
+        let counter = create_token_counter().await.unwrap();
+        let mut message = Message::assistant().with_text("visible");
+        message.content.push(
+            ContentBlock::Text(
+                TextContent::new("secret")
+                    .with_annotations(Annotations::default().with_audience(vec![Role::User])),
+            )
+            .into(),
+        );
+        assert_eq!(
+            count_messages_tokens(&counter, &[message]),
+            count_messages_tokens(&counter, &[Message::assistant().with_text("visible")])
+        );
+    }
     #[tokio::test]
     async fn empty_page_after_accumulated_messages_keeps_trailing_tokens() {
         use std::sync::atomic::{AtomicUsize, Ordering};

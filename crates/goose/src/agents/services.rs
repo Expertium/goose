@@ -960,7 +960,6 @@ impl StateMachineServices {
         .await
     }
 
-    /// Turn settings for a report or preview, using configured knobs when injected.
     pub(super) fn tool_call_placeholder_settings(
         &self,
         provider: &dyn Provider,

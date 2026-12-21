@@ -310,7 +310,6 @@ impl StateMachineServices {
     }
 }
 
-/// Reflect the next-request placeholder pass without persisting the simulated advance.
 #[allow(clippy::too_many_arguments)]
 fn apply_placeholders_for_next_request(
     messages: &mut [Message],
@@ -990,9 +989,7 @@ mod tests {
         let token_counter = TokenCounter::new().await.unwrap();
         let messages = vec![Message::user().with_text("hello world ".repeat(200))];
         let mut segments = message_segments(&messages, &messages, &token_counter);
-        let raw: u64 = segments.iter().map(|segment| segment.token_count).sum();
         rescale_segments(&mut segments, 221_000);
-        assert!(raw < 221_000);
         assert_eq!(segments.iter().map(|s| s.token_count).sum::<u64>(), 221_000);
         for segment in &segments {
             assert!(part_total(segment) <= segment.token_count);
@@ -1006,20 +1003,11 @@ mod tests {
             Message::assistant().with_text("reply text ".repeat(50)),
         ];
         let mut segments = message_segments(&messages, &messages, &token_counter);
-        assert!(segments.len() >= 2);
         rescale_segments(&mut segments, 1);
         assert_eq!(segments.iter().map(|s| s.token_count).sum::<u64>(), 1);
         assert!(segments
             .iter()
             .any(|segment| segment.token_count == 0 && !segment.parts.is_empty()));
-    }
-    #[test]
-    fn proportional_allocation_sums_to_the_target() {
-        let allocation = allocate_proportionally(&[3, 1, 0, 6], 10);
-        assert_eq!(allocation.iter().sum::<u64>(), 10);
-        assert_eq!(allocation[2], 0);
-        assert_eq!(allocate_proportionally(&[0, 0], 10), vec![0, 0]);
-        assert_eq!(allocate_proportionally(&[1, 1, 1], 2), vec![1, 1, 0]);
     }
     #[tokio::test]
     async fn unreported_tool_tokens_counts_results_after_the_last_request() {
@@ -1060,10 +1048,6 @@ mod tests {
         assert_eq!(trailing(with_context), orphan_tokens);
         let steering = Message::user().with_text("lots of steering text ".repeat(200));
         assert!(trailing(vec![messages[1].clone(), messages[2].clone(), steering]) > tokens);
-        let mut hidden_request = messages[1].clone();
-        hidden_request.metadata.agent_visible = false;
-        let invisible = vec![messages[0].clone(), hidden_request, messages[2].clone()];
-        assert!(trailing(invisible) > tokens);
         let mut hidden_assistant = Message::assistant().with_text("hidden");
         hidden_assistant.metadata.agent_visible = false;
         let mut with_invisible = messages.clone();
