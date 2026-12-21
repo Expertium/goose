@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::api_client::ApiClient;
 use crate::conversation::token_usage::ProviderUsage;
 use crate::openrouter_pricing::{
-    cold_switch_penalty, effective_cost_per_token, filter_endpoints, parse_endpoints,
-    EndpointOption,
+    cold_switch_penalty, effective_cost_per_token, effective_quantization, filter_endpoints,
+    has_allowed_quantization, is_quantization_exception, parse_endpoints, EndpointOption,
 };
 
 pub const DEFAULT_HIT_RATE: f64 = 0.96;
@@ -541,7 +541,48 @@ impl OpenRouterRouting {
                 ordered_tags.push(endpoint.tag.clone());
             }
         }
-        ordered_tags.truncate(self.config.max_order_endpoints);
+        let has_extra_quantization = use_quantization_filter
+            && pool
+                .iter()
+                .any(|endpoint| !has_allowed_quantization(endpoint, &self.config.quantizations));
+        if !has_extra_quantization {
+            ordered_tags.truncate(self.config.max_order_endpoints);
+        } else {
+            let is_exception = |tag: &str| {
+                !is_degraded(tag)
+                    && pool
+                        .iter()
+                        .any(|endpoint| endpoint.tag == tag && is_quantization_exception(endpoint))
+            };
+            let home_tag = ordered_tags.first().cloned();
+            let exception_count = ordered_tags
+                .iter()
+                .filter(|tag| is_exception(tag) && Some(*tag) != home_tag.as_ref())
+                .count()
+                .min(self.config.max_order_endpoints.saturating_sub(1));
+            let mut kept_exceptions = 0;
+            let mut regular_slots = self
+                .config
+                .max_order_endpoints
+                .saturating_sub(1)
+                .saturating_sub(exception_count);
+            let mut kept_home = false;
+            ordered_tags.retain(|tag| {
+                if !kept_home {
+                    kept_home = true;
+                    true
+                } else if is_exception(tag) {
+                    let keep = kept_exceptions < exception_count;
+                    kept_exceptions += usize::from(keep);
+                    keep
+                } else if regular_slots > 0 {
+                    regular_slots -= 1;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
 
         route.last_decision = Some(
             json!({
@@ -560,10 +601,45 @@ impl OpenRouterRouting {
         block.insert("sort".to_string(), json!("price"));
         block.insert("allow_fallbacks".to_string(), json!(true));
         if use_quantization_filter {
-            block.insert(
-                "quantizations".to_string(),
-                json!(self.config.quantizations),
-            );
+            let mut requested_quantizations = self.config.quantizations.clone();
+            for endpoint in &pool {
+                if !has_allowed_quantization(endpoint, &self.config.quantizations) {
+                    let quantization = effective_quantization(endpoint);
+                    if !requested_quantizations
+                        .iter()
+                        .any(|value| value == quantization)
+                    {
+                        requested_quantizations.push(quantization.to_string());
+                    }
+                }
+            }
+            let extra_quantizations: Vec<&str> = requested_quantizations
+                .iter()
+                .filter(|quantization| !self.config.quantizations.contains(*quantization))
+                .map(String::as_str)
+                .collect();
+            if !extra_quantizations.is_empty() {
+                if !pool
+                    .iter()
+                    .any(|endpoint| has_allowed_quantization(endpoint, &self.config.quantizations))
+                {
+                    block.insert("allow_fallbacks".to_string(), json!(false));
+                }
+                let ignored: Vec<String> = endpoints
+                    .iter()
+                    .filter(|endpoint| {
+                        !is_quantization_exception(endpoint)
+                            && extra_quantizations.iter().any(|quantization| {
+                                *quantization == effective_quantization(endpoint)
+                            })
+                    })
+                    .map(|endpoint| endpoint.tag.clone())
+                    .collect();
+                if !ignored.is_empty() {
+                    block.insert("ignore".to_string(), json!(ignored));
+                }
+            }
+            block.insert("quantizations".to_string(), json!(requested_quantizations));
         }
         let max_completion_tokens = match (
             home_endpoint.max_completion_tokens,
@@ -986,6 +1062,219 @@ mod tests {
             Some("a"),
             "a served completion must reset the failure streak"
         );
+    }
+
+    #[test]
+    fn quantization_exceptions_allow_only_listed_unknown_endpoints() {
+        let mut allowed = endpoint("allowed/fp8", "Allowed", 90.0e-9, 3.0e-9, 300.0e-9);
+        allowed.quantization = Some("fp8".to_string());
+        let mut relace = endpoint("relace/prime", "Relace", 20.0e-9, 0.0, 100.0e-9);
+        relace.quantization = Some("unknown".to_string());
+        let mut other_fireworks = endpoint("fireworks/spot", "Fireworks", 10.0e-9, 0.0, 100.0e-9);
+        other_fireworks.quantization = Some("unknown".to_string());
+        let mut spot_flex = endpoint("fireworks/spot/flex", "Fireworks", 37.5e-9, 0.0, 300.0e-9);
+        spot_flex.quantization = Some("unknown".to_string());
+        let mut cloudflare = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
+        cloudflare.quantization = None;
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let block = routing
+            .decide_provider_block(
+                "exception-session",
+                "model",
+                &[allowed, relace, other_fireworks, spot_flex, cloudflare],
+                None,
+                fixed_time(),
+            )
+            .unwrap()
+            .provider;
+        assert_eq!(
+            block["order"],
+            json!(["fireworks/spot/flex", "cloudflare", "allowed/fp8"])
+        );
+        let quantizations = block["quantizations"].as_array().unwrap();
+        assert!(quantizations.contains(&json!("unknown")));
+        assert_eq!(block["ignore"], json!(["relace/prime", "fireworks/spot"]));
+        assert_eq!(block["allow_fallbacks"], json!(true));
+    }
+
+    #[test]
+    fn quantization_exceptions_keep_within_max_order_endpoints() {
+        let mut endpoints = Vec::new();
+        for (index, price) in [10.0e-9, 20.0e-9, 30.0e-9, 40.0e-9, 50.0e-9]
+            .into_iter()
+            .enumerate()
+        {
+            let mut allowed =
+                endpoint(&format!("allowed/{index}"), "Allowed", price, 0.0, 100.0e-9);
+            allowed.quantization = Some("fp8".to_string());
+            endpoints.push(allowed);
+        }
+        let mut cloudflare = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
+        cloudflare.quantization = Some("unknown".to_string());
+        endpoints.push(cloudflare);
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let block = routing
+            .decide_provider_block("capped-exceptions", "model", &endpoints, None, fixed_time())
+            .unwrap()
+            .provider;
+        assert_eq!(
+            block["order"],
+            json!([
+                "allowed/0",
+                "allowed/1",
+                "allowed/2",
+                "allowed/3",
+                "cloudflare"
+            ])
+        );
+        assert_eq!(block["allow_fallbacks"], json!(true));
+    }
+
+    #[test]
+    fn quantization_exceptions_keep_home_endpoint_in_order() {
+        let mut home = endpoint("home/fp8", "Home", 5.0e-9, 0.0, 300.0e-9);
+        home.quantization = Some("fp8".to_string());
+        let mut cloudflare = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
+        cloudflare.quantization = Some("unknown".to_string());
+        let endpoints = [home, cloudflare];
+        let config = OpenRouterRoutingConfig {
+            max_order_endpoints: 1,
+            ..Default::default()
+        };
+        let routing = OpenRouterRouting::new(config, None);
+        let time = fixed_time();
+        {
+            let mut state = routing.state.lock().unwrap();
+            state.sessions.insert(
+                route_key("home-retained", "model"),
+                SessionRoute {
+                    home_tag: Some("home/fp8".to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+        let block = routing
+            .decide_provider_block("home-retained", "model", &endpoints, None, time)
+            .unwrap()
+            .provider;
+        assert_eq!(block["order"], json!(["home/fp8"]));
+    }
+    #[test]
+    fn quantization_exceptions_do_not_reserve_slots_when_degraded() {
+        let mut endpoints = Vec::new();
+        for (index, price) in [10.0e-9, 20.0e-9, 30.0e-9, 40.0e-9, 50.0e-9]
+            .into_iter()
+            .enumerate()
+        {
+            let mut allowed =
+                endpoint(&format!("allowed/{index}"), "Allowed", price, 0.0, 100.0e-9);
+            allowed.quantization = Some("fp8".to_string());
+            endpoints.push(allowed);
+        }
+        let mut cloudflare = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
+        cloudflare.quantization = Some("unknown".to_string());
+        endpoints.push(cloudflare);
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let time = fixed_time();
+        {
+            let mut state = routing.state.lock().unwrap();
+            state.sessions.insert(
+                route_key("degraded-exception", "model"),
+                SessionRoute {
+                    degraded_until: [("cloudflare".to_string(), time.timestamp() as u64 + 60)]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+        }
+        let block = routing
+            .decide_provider_block("degraded-exception", "model", &endpoints, None, time)
+            .unwrap()
+            .provider;
+        assert_eq!(
+            block["order"],
+            json!([
+                "allowed/0",
+                "allowed/1",
+                "allowed/2",
+                "allowed/3",
+                "allowed/4"
+            ])
+        );
+        assert_eq!(block["allow_fallbacks"], json!(true));
+    }
+
+    #[test]
+    fn quantization_exceptions_disable_fallbacks_without_allowed_endpoints() {
+        let mut spot_flex = endpoint("fireworks/spot/flex", "Fireworks", 37.5e-9, 0.0, 300.0e-9);
+        spot_flex.quantization = Some("unknown".to_string());
+        let mut unavailable = endpoint("known/fp8", "Known", 90.0e-9, 0.0, 100.0e-9);
+        unavailable.quantization = Some("fp8".to_string());
+        unavailable.status = 1;
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let block = routing
+            .decide_provider_block(
+                "exceptions-only",
+                "model",
+                &[spot_flex, unavailable],
+                None,
+                fixed_time(),
+            )
+            .unwrap()
+            .provider;
+        assert_eq!(block["allow_fallbacks"], json!(false));
+    }
+
+    #[test]
+    fn quantization_exceptions_do_not_bypass_known_disallowed_precision() {
+        let mut allowed = endpoint("allowed/fp8", "Allowed", 90.0e-9, 3.0e-9, 300.0e-9);
+        allowed.quantization = Some("fp8".to_string());
+        let mut cloudflare_fp16 = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
+        cloudflare_fp16.quantization = Some("fp16".to_string());
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let block = routing
+            .decide_provider_block(
+                "disallowed-exception",
+                "model",
+                &[allowed, cloudflare_fp16],
+                None,
+                fixed_time(),
+            )
+            .unwrap()
+            .provider;
+        assert_eq!(block["order"], json!(["allowed/fp8"]));
+        assert_eq!(block["allow_fallbacks"], json!(true));
+        assert!(!block["quantizations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("fp16")));
+    }
+
+    #[test]
+    fn quantization_exceptions_apply_when_all_endpoints_are_unknown() {
+        let mut cloudflare = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
+        cloudflare.quantization = Some("unknown".to_string());
+        let mut relace = endpoint("relace/prime", "Relace", 80.0e-9, 0.0, 300.0e-9);
+        relace.quantization = Some("unknown".to_string());
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let block = routing
+            .decide_provider_block(
+                "all-unknown",
+                "model",
+                &[cloudflare, relace],
+                None,
+                fixed_time(),
+            )
+            .unwrap()
+            .provider;
+        assert_eq!(block["order"], json!(["cloudflare"]));
+        assert_eq!(block["ignore"], json!(["relace/prime"]));
+        assert_eq!(block["allow_fallbacks"], json!(false));
+        assert!(block["quantizations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("unknown")));
     }
 
     #[test]

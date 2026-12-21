@@ -36,6 +36,44 @@ pub fn parse_endpoints(value: &Value) -> Vec<EndpointOption> {
         .unwrap_or_default()
 }
 
+pub const QUANTIZATION_EXCEPTION_TAGS: &[&str] = &["fireworks/spot/flex", "cloudflare"];
+
+fn is_unknown_quantization(endpoint: &EndpointOption) -> bool {
+    endpoint
+        .quantization
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(|quantization| {
+            quantization.is_empty() || quantization.eq_ignore_ascii_case("unknown")
+        })
+}
+
+pub fn is_quantization_exception(endpoint: &EndpointOption) -> bool {
+    is_unknown_quantization(endpoint)
+        && QUANTIZATION_EXCEPTION_TAGS
+            .iter()
+            .any(|tag| endpoint.tag.eq_ignore_ascii_case(tag))
+}
+
+pub(crate) fn has_allowed_quantization(
+    endpoint: &EndpointOption,
+    quantizations: &[String],
+) -> bool {
+    let quantization = effective_quantization(endpoint);
+    quantizations
+        .iter()
+        .any(|allowed| allowed.trim().eq_ignore_ascii_case(quantization))
+}
+
+pub(crate) fn effective_quantization(endpoint: &EndpointOption) -> &str {
+    endpoint
+        .quantization
+        .as_deref()
+        .map(str::trim)
+        .filter(|quantization| !quantization.is_empty())
+        .unwrap_or("unknown")
+}
+
 pub fn filter_endpoints<'a>(
     endpoints: &'a [EndpointOption],
     prompt_tokens: Option<u64>,
@@ -68,19 +106,17 @@ pub fn filter_endpoints<'a>(
     if available.is_empty() {
         return (Vec::new(), false);
     }
-    let has_known_quantization = endpoints.iter().any(|endpoint| {
-        endpoint
-            .quantization
-            .as_deref()
-            .is_some_and(|quantization| !quantization.is_empty() && quantization != "unknown")
-    });
+    let has_known_quantization = endpoints
+        .iter()
+        .any(|endpoint| !is_unknown_quantization(endpoint))
+        || available
+            .iter()
+            .any(|endpoint| is_quantization_exception(endpoint));
     let quantization_matches: Vec<&EndpointOption> = available
         .iter()
         .copied()
         .filter(|endpoint| {
-            endpoint.quantization.as_ref().is_some_and(|quantization| {
-                quantizations.iter().any(|allowed| allowed == quantization)
-            })
+            is_quantization_exception(endpoint) || has_allowed_quantization(endpoint, quantizations)
         })
         .collect();
     if has_known_quantization && !quantization_matches.is_empty() {
@@ -210,7 +246,7 @@ fn parse_endpoint(value: &Value) -> Option<EndpointOption> {
         quantization: value
             .get("quantization")
             .and_then(Value::as_str)
-            .map(|quantization| quantization.to_ascii_lowercase()),
+            .map(|quantization| quantization.trim().to_ascii_lowercase()),
         prompt,
         completion,
         cache_read,
@@ -368,6 +404,80 @@ mod tests {
     }
 
     #[test]
+    fn filter_includes_quantization_exception_tags_with_unknown_precision() {
+        assert_eq!(
+            QUANTIZATION_EXCEPTION_TAGS,
+            &["fireworks/spot/flex", "cloudflare"]
+        );
+        let mut allowed = endpoint("allowed/fp8", "Allowed", 90.0e-9, 3.0e-9, 300.0e-9);
+        allowed.quantization = Some("fp8".to_string());
+        let mut relace = endpoint("relace/prime", "Relace", 20.0e-9, 0.0, 100.0e-9);
+        relace.quantization = Some("unknown".to_string());
+        let mut other_fireworks = endpoint("fireworks/spot", "Fireworks", 10.0e-9, 0.0, 100.0e-9);
+        other_fireworks.quantization = Some("unknown".to_string());
+        let mut spot_flex = endpoint("fireworks/spot/flex", "Fireworks", 37.5e-9, 0.0, 300.0e-9);
+        spot_flex.quantization = Some("unknown".to_string());
+        let mut cloudflare = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
+        cloudflare.quantization = None;
+        let mut cloudflare_fp16 = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
+        cloudflare_fp16.quantization = Some("fp16".to_string());
+        let endpoints = vec![
+            allowed,
+            relace,
+            other_fireworks,
+            spot_flex,
+            cloudflare,
+            cloudflare_fp16,
+        ];
+        let allowed_quantizations = vec!["fp8".to_string()];
+        let (filtered, use_quantization_filter) =
+            filter_endpoints(&endpoints, Some(100_000), &allowed_quantizations);
+        assert!(use_quantization_filter);
+        let tags: Vec<&str> = filtered
+            .iter()
+            .map(|endpoint| endpoint.tag.as_str())
+            .collect();
+        assert_eq!(
+            tags,
+            vec!["allowed/fp8", "fireworks/spot/flex", "cloudflare"]
+        );
+    }
+
+    #[test]
+    fn filter_allows_unknown_when_explicitly_configured() {
+        let mut cloudflare = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
+        cloudflare.quantization = None;
+        let mut relace = endpoint("relace/prime", "Relace", 80.0e-9, 0.0, 300.0e-9);
+        relace.quantization = Some("   ".to_string());
+        let allowed = vec!["unknown".to_string()];
+        let endpoints = [cloudflare, relace];
+        let (filtered, use_quantization_filter) =
+            filter_endpoints(&endpoints, Some(100_000), &allowed);
+        assert!(use_quantization_filter);
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|endpoint| endpoint.tag.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cloudflare", "relace/prime"]
+        );
+    }
+
+    #[test]
+    fn filter_keeps_unknown_when_known_endpoint_is_unavailable() {
+        let mut known = endpoint("known/fp8", "Known", 10.0e-9, 0.0, 300.0e-9);
+        known.quantization = Some("fp8".to_string());
+        known.status = -1;
+        let mut relace = endpoint("relace/prime", "Relace", 80.0e-9, 0.0, 300.0e-9);
+        relace.quantization = None;
+        let allowed = vec!["unknown".to_string()];
+        let endpoints = [known, relace];
+        let (filtered, use_quantization_filter) =
+            filter_endpoints(&endpoints, Some(100_000), &allowed);
+        assert!(use_quantization_filter);
+        assert_eq!(filtered[0].tag, "relace/prime");
+    }
+    #[test]
     fn parses_endpoint_pricing_and_overrides() {
         let value = json!({
             "data": {
@@ -375,7 +485,7 @@ mod tests {
                     {
                         "tag": "a/fp8",
                         "provider_name": "A",
-                        "quantization": "fp8",
+                        "quantization": " fp8 ",
                         "status": 0,
                         "pricing": {
                             "prompt": "0.00000005",
@@ -395,6 +505,7 @@ mod tests {
         });
         let parsed = parse_endpoints(&value);
         assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].quantization.as_deref(), Some("fp8"));
         let at_utc_midnight = chrono::DateTime::parse_from_rfc3339("2026-12-16T02:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
