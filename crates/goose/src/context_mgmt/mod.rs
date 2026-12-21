@@ -92,24 +92,19 @@ pub(crate) async fn count_context_tokens(messages: &[Message]) -> Result<i64> {
     let total: usize = messages
         .iter()
         .filter(|message| message.is_agent_visible())
-        .map(|message| counter.count_message_tokens(message))
+        .map(Message::agent_visible_content)
+        .filter(|message| !message.content.is_empty())
+        .map(|message| counter.count_message_tokens(&message))
         .sum();
     Ok(total.try_into()?)
 }
 
-/// Tool results that follow the most recent tool-call request are not in the
-/// provider-reported usage yet. Auto-compaction counts them ahead of the next
-/// request, so the context indicator and report must too.
+/// Count trailing tool results ahead of the next request for compaction and reports.
 pub(crate) fn unreported_trailing_tool_tokens(
     conversation: &Conversation,
     token_counter: &TokenCounter,
 ) -> u64 {
-    let visible: Vec<Message> = conversation
-        .messages()
-        .iter()
-        .filter(|message| message.is_agent_visible())
-        .cloned()
-        .collect();
+    let visible = conversation.agent_visible_messages();
     let after_response = visible
         .iter()
         .rposition(|message| effective_role(message) == EffectiveRole::Assistant)
@@ -187,7 +182,6 @@ pub async fn check_if_compaction_needed(
     conversation: &Conversation,
     threshold_override: Option<f64>,
     session: &crate::session::Session,
-    reported_tokens_override: Option<i64>,
 ) -> Result<bool> {
     if provider.manages_own_context() {
         return Ok(false);
@@ -203,11 +197,7 @@ pub async fn check_if_compaction_needed(
         crate::context_limit::get_context_limit(provider, &model_config.model_name).await?;
     let threshold = threshold_override.unwrap_or_else(|| auto_compact_threshold(context_limit));
 
-    let reported_tokens = if session.usage_estimated {
-        reported_tokens_override.or(session.usage.total_tokens.filter(|&tokens| tokens > 0))
-    } else {
-        session.usage.total_tokens.filter(|&tokens| tokens > 0)
-    };
+    let reported_tokens = session.usage.total_tokens.filter(|&tokens| tokens > 0);
     let (current_tokens, _token_source) = if let Some(tokens) = reported_tokens {
         let reported = tokens as usize;
         let unreported = if session.usage_estimated {

@@ -960,8 +960,7 @@ impl StateMachineServices {
         .await
     }
 
-    /// Turn settings for a report or preview, using the configured knobs when
-    /// no explicit settings were injected (as in tests).
+    /// Turn settings for a report or preview, using configured knobs when injected.
     pub(super) fn tool_call_placeholder_settings(
         &self,
         provider: &dyn Provider,

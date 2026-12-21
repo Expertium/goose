@@ -228,7 +228,6 @@ impl StateMachineServices {
             &persisted,
             None,
             &session,
-            session.usage_estimated.then_some(request_tokens as i64),
         )
         .await?;
 
@@ -311,8 +310,7 @@ impl StateMachineServices {
     }
 }
 
-/// Reflect the tool-call placeholder pass that `prepare_provider_messages` executes
-/// before the next request is sent, without persisting the simulated advance.
+/// Reflect the next-request placeholder pass without persisting the simulated advance.
 #[allow(clippy::too_many_arguments)]
 fn apply_placeholders_for_next_request(
     messages: &mut [Message],
@@ -340,9 +338,7 @@ fn apply_placeholders_for_next_request(
     apply_tool_call_placeholders(messages, &state);
     state
 }
-/// Compute the total context size from persistent usage and any tokens that
-/// appeared after the latest provider response. Local estimates already cover
-/// the whole visible conversation, so they do not get trailing tokens added.
+/// Compute total context size; local estimates already cover the visible conversation.
 fn reported_total_tokens(
     session_tokens: Option<i64>,
     usage_estimated: bool,
@@ -350,7 +346,7 @@ fn reported_total_tokens(
     unreported_tool_tokens: u64,
 ) -> u64 {
     match session_tokens.filter(|&tokens| tokens > 0) {
-        _ if usage_estimated && request_tokens > 0 => request_tokens,
+        Some(tokens) if usage_estimated => tokens as u64,
         Some(tokens) if request_tokens > 0 => {
             (tokens as u64).saturating_add(unreported_tool_tokens)
         }
@@ -388,7 +384,6 @@ fn rescale_segments(segments: &mut [ContextSegment], total: u64) {
         }
     }
 }
-/// Split `total` across `weights` in proportion to each weight.
 fn allocate_proportionally(weights: &[u64], total: u64) -> Vec<u64> {
     let weight_sum: u64 = weights.iter().sum();
     if weight_sum == 0 {
@@ -781,7 +776,7 @@ mod tests {
 
     #[test]
     fn estimated_usage_uses_stored_estimate_without_trailing_tokens() {
-        assert_eq!(reported_total_tokens(Some(500), true, 900, 40), 900);
+        assert_eq!(reported_total_tokens(Some(500), true, 900, 40), 500);
         assert_eq!(reported_total_tokens(Some(0), true, 900, 40), 900);
         assert_eq!(reported_total_tokens(Some(500), false, 900, 40), 540);
     }

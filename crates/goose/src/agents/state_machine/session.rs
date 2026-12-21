@@ -142,13 +142,15 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                     user_visible,
                     agent_visible,
                 }) => {
+                    let mut changed = false;
                     self.update_message_metadata(&session.id, message_id, |mut metadata| {
+                        changed = metadata.agent_visible != *agent_visible;
                         metadata.user_visible = *user_visible;
                         metadata.agent_visible = *agent_visible;
                         metadata
                     })
                     .await?;
-                    stale |= estimated;
+                    stale |= estimated && changed;
                 }
                 GooseEffect::SetRecipe(recipe) => {
                     self.update(&session.id)

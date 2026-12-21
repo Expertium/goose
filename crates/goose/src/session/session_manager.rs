@@ -2477,8 +2477,25 @@ impl SessionStorage {
             .execute(&mut *tx)
             .await?;
 
-        self.refresh_estimated_usage_in_tx(&mut tx, session_id)
-            .await?;
+        let estimated: Option<bool> =
+            sqlx::query_scalar("SELECT usage_estimated FROM sessions WHERE id = ?")
+                .bind(session_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if estimated.unwrap_or(false) && message.is_agent_visible() {
+            if let Ok(counter) = crate::token_counter::shared_token_counter().await {
+                let delta = counter.count_message_tokens(message) as i64;
+                sqlx::query(
+                    "UPDATE sessions SET total_tokens = COALESCE(total_tokens, 0) + ?, \
+                     input_tokens = NULL, output_tokens = NULL, cache_read_tokens = NULL, \
+                     cache_write_tokens = NULL WHERE id = ?",
+                )
+                .bind(delta)
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -3190,27 +3207,22 @@ impl SessionStorage {
     }
 
     pub(crate) async fn refresh_estimated_usage(&self, session_id: &str) -> Result<()> {
-        let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        self.refresh_estimated_usage_in_tx(&mut tx, session_id)
-            .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    async fn refresh_estimated_usage_in_tx(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        session_id: &str,
-    ) -> Result<()> {
-        let estimated: Option<bool> =
-            sqlx::query_scalar("SELECT usage_estimated FROM sessions WHERE id = ?")
-                .bind(session_id)
-                .fetch_optional(&mut **tx)
-                .await?;
-        if estimated.unwrap_or(false) {
-            self.refresh_usage_in_tx(tx, session_id).await?;
+        let session = self.get_session(session_id, false).await?;
+        if !session.usage_estimated {
+            return Ok(());
         }
+        let conversation = self.get_conversation(session_id).await?;
+        let total_tokens =
+            crate::context_mgmt::count_context_tokens(conversation.messages()).await?;
+        let pool = self.pool().await?;
+        sqlx::query(
+            "UPDATE sessions SET total_tokens = ?, input_tokens = NULL, output_tokens = NULL, \
+             cache_read_tokens = NULL, cache_write_tokens = NULL WHERE id = ? AND usage_estimated = TRUE",
+        )
+        .bind(total_tokens)
+        .bind(session_id)
+        .execute(pool)
+        .await?;
         Ok(())
     }
 
