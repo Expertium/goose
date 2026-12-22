@@ -293,7 +293,8 @@ fn record_function(name: Identifier, parameters: &FormalParameterList, body: &Fu
     if name.sym() == run_sym {
         names.push(name.span()); collect_reference_syms(parameters, internal_names); collect_reference_syms(body, internal_names);
         if !parameters_bind_run(parameters, run_sym) { for parameter in parameters.as_ref() { if let Some(init) = parameter.init() { parameter_rewrites.extend(collect_run_references(init, run_sym, global_syms)); } } }
-        if !function_binds_run(parameters, body, run_sym, global_syms) { aliases.push(FunctionAliasSite { body: body.span(), directive_end: directive_prologue_end(body), kind: FunctionAliasKind::Entry }); }
+        if function_binds_run(parameters, body, run_sym, global_syms) { if !parameters_bind_run(parameters, run_sym) && !declares_run(body.statement_list(), run_sym, true) { parameter_rewrites.extend(collect_read_references(body, run_sym, global_syms)); } }
+        else { aliases.push(FunctionAliasSite { body: body.span(), directive_end: directive_prologue_end(body), kind: FunctionAliasKind::Entry }); }
     } else if !function_binds_run(parameters, body, run_sym, global_syms) {
         pending_aliases.push((name.sym(), FunctionAliasSite { body: body.span(), directive_end: directive_prologue_end(body), kind: FunctionAliasKind::Helper }));
     }
@@ -412,6 +413,9 @@ fn collect_run_references(node: &Expression, run_sym: Sym, global_syms: &[Sym]) 
     let _ = node.visit_with(&mut finder);
     if finder.writes_run { Vec::new() } else { finder.references }
 }
+
+#[rustfmt::skip]
+fn collect_read_references(node: &FunctionBody, run_sym: Sym, global_syms: &[Sym]) -> Vec<(Span, bool)> { let mut finder = RunAssignmentFinder::new(run_sym, global_syms); finder.collect_references = true; let _ = node.visit_with(&mut finder); finder.references }
 
 #[rustfmt::skip]
 fn function_writes_run(body: &FunctionBody, run_sym: Sym, global_syms: &[Sym]) -> bool {
@@ -584,7 +588,7 @@ impl<'ast> Visitor<'ast> for RunAssignmentFinder {
     visit_named_parts!(visit_async_generator_expression, AsyncGeneratorExpression);
 
     fn visit_identifier(&mut self, identifier: &'ast Identifier) -> ControlFlow<()> {
-        if self.collect_references && identifier.sym() == self.run_sym && !self.is_shadowed() { self.references.push((identifier.span(), false)); }
+        if self.collect_references && identifier.sym() == self.run_sym && !self.is_shadowed() && !self.in_assign_target { self.references.push((identifier.span(), false)); }
         identifier.visit_with(self)
     }
     fn visit_property_definition(&mut self, definition: &'ast PropertyDefinition) -> ControlFlow<()> {
@@ -592,10 +596,8 @@ impl<'ast> Visitor<'ast> for RunAssignmentFinder {
         if self.collect_references && identifier.sym() == self.run_sym && !self.is_shadowed() { self.references.push((identifier.span(), true)); }
         ControlFlow::Continue(())
     }
-    fn visit_statement_list(&mut self, list: &'ast boa_engine::ast::StatementList) -> ControlFlow<()> {
-        let shadow = self.is_shadowed() || declares_run(list, self.run_sym, false);
-        self.scoped(list, shadow)
-    }
+    // Root script statements are visited directly, so top-level lexical run does not shadow the root.
+    fn visit_statement_list(&mut self, list: &'ast boa_engine::ast::StatementList) -> ControlFlow<()> { self.scoped(list, self.is_shadowed() || declares_run(list, self.run_sym, false)) }
     fn visit_formal_parameter_list(&mut self, list: &'ast FormalParameterList) -> ControlFlow<()> {
         let shadow = self.is_shadowed() || parameters_bind_run(list, self.run_sym);
         self.pending_params.push(shadow);
@@ -707,16 +709,11 @@ impl<'ast> Visitor<'ast> for RunAssignmentFinder {
                 }
             }
         }
-        let previous = self.in_assign_target;
-        self.in_assign_target = true;
-        let flow = assign.lhs().visit_with(self);
-        self.in_assign_target = previous;
-        flow?;
-        assign.rhs().visit_with(self)
+        let previous = self.in_assign_target; self.in_assign_target = true; let flow = assign.lhs().visit_with(self); self.in_assign_target = previous; flow?; assign.rhs().visit_with(self)
     }
     fn visit_update(&mut self, update: &'ast Update) -> ControlFlow<()> {
         if !self.is_shadowed() { if let UpdateTarget::Identifier(identifier) = update.target() { self.writes_run |= identifier.sym() == self.run_sym; } }
-        update.visit_with(self)
+        let previous = self.in_assign_target; self.in_assign_target = true; let flow = update.visit_with(self); self.in_assign_target = previous; flow
     }
 }
 
@@ -1078,8 +1075,12 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
         }
         let start = offset(site.span.start()).ok_or("Invalid destructured assignment start")?;
         let end = offset(site.span.end()).ok_or("Invalid destructured assignment end")?;
-        edits.push((start, start, "(".to_string()));
-        edits.push((end, end, format!(", run = {wrap_run}({slot}))")));
+        edits.push((
+            start,
+            start,
+            format!("(({tag}V) => (run = {wrap_run}({slot}), {tag}V))(("),
+        ));
+        edits.push((end, end, "))".to_string()));
     }
     edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
     let mut output = code.to_string();
@@ -1589,6 +1590,7 @@ mod tests {
             "const x = 1;\u{2028}async function run() { return await tools.call('once', {}); }",
             "let run;\nfor (run of [async () => tools.call('once', {})]) { run(); }",
             "let run;\n({ run } = { run: async () => tools.call('once', {}) });\nrun();",
+            "let run;\nrun = async () => tools.call('once', {});\nrun();",
             "let { run, x = run() } = { run: async () => tools.call('once', {}) };",
             "let run;\n({ run, x = run() } = { run: async () => tools.call('once', {}) });",
             "let { run, x = run } = { run: async () => tools.call('once', {}) };\nx();",
@@ -1604,6 +1606,7 @@ mod tests {
             "const helper = async (n) => {\n  await Promise.resolve();\n  if (n < 2) return await run(n + 1);\n  return n;\n};\nasync function run(n = 0) { return await helper(n); }",
             "function makeRun() {\n  return async function f(n = 0) {\n    await Promise.resolve();\n    if (n < 2) return await run(n + 1);\n    return n;\n  };\n}\nconst run = makeRun();",
             "const factory = { makeRun() { return async function f(n = 0) { await Promise.resolve(); if (n < 2) return await run(n + 1); return n; }; } };\nconst run = factory.makeRun();",
+            "async function run(n = 0) {\n  await Promise.resolve();\n  if (n < 2) return await run(n + 1);\n  run = null;\n  return n;\n}",
         ] { assert_eq!(run(code).await.unwrap_or_else(|error| panic!("{code:?}: {error}")), "Result: 2", "{code}"); }
         for code in [
             "async function run() {\n  const f = (run) => run();\n  return f(() => 1);\n}",
@@ -1624,6 +1627,7 @@ mod tests {
             "globalThis.read = () => run;\nconst helper = () => { run = null; return globalThis.read() === null; };\nlet run = async () => helper();",
             "globalThis.read = () => run;\nlet run = async () => { run = null; return globalThis.read() === null; };",
             "async function run() { return x() === x; }\nconst x = function run() { return run; };",
+            "let run;\nconst rhs = { run: async () => 1 };\nconst x = ({ run } = rhs);\nrun = async () => x === rhs;",
         ] { assert_eq!(run(code).await.unwrap(), "Result: true", "{code}"); }
         let for_decl = "for (var { run } = { run: async () => 7 }; false; ) {}";
         assert_eq!(run(for_decl).await.unwrap(), "Result: 7");
