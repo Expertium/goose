@@ -1265,8 +1265,8 @@ impl AcpClientLoop {
                             .as_ref()
                             .and_then(|g| g.as_ref())
                         {
-                            if let Some(text) = prompt_text_from_update(&notification.update) {
-                                let _ = tx.try_send(AcpUpdate::Text(TextContent::new(text)));
+                            if let Some(update) = prompt_text_update(&notification.update) {
+                                let _ = tx.try_send(update);
                             }
                             match notification.update {
                                 SessionUpdate::AgentThoughtChunk(ContentChunk {
@@ -2373,7 +2373,7 @@ fn permission_decision_from_mode(goose_mode: GooseMode) -> Option<PermissionDeci
     }
 }
 
-fn prompt_text_from_update(update: &SessionUpdate) -> Option<&str> {
+fn prompt_text_update(update: &SessionUpdate) -> Option<AcpUpdate> {
     let SessionUpdate::AgentMessageChunk(ContentChunk {
         content: ContentBlock::Text(text),
         meta,
@@ -2388,7 +2388,7 @@ fn prompt_text_from_update(update: &SessionUpdate) -> Option<&str> {
         .and_then(|g| g.get("contextFooter"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    (!is_context_footer).then_some(text.text.as_str())
+    (!is_context_footer).then(|| AcpUpdate::Text(text.clone()))
 }
 
 #[cfg(test)]
@@ -4721,8 +4721,36 @@ mod tests {
             TextContent::new("thinking"),
         )));
 
-        assert_eq!(prompt_text_from_update(&regular), Some("2"));
-        assert_eq!(prompt_text_from_update(&footer), None);
-        assert_eq!(prompt_text_from_update(&thought), None);
+        let Some(AcpUpdate::Text(forwarded)) = prompt_text_update(&regular) else {
+            panic!("expected forwarded text update");
+        };
+        assert_eq!(forwarded.text, "2");
+        assert!(prompt_text_update(&footer).is_none());
+        assert!(prompt_text_update(&thought).is_none());
+    }
+
+    #[test]
+    fn prompt_text_update_preserves_live_text_audience_annotations() {
+        let text = TextContent::new("assistant-only")
+            .annotations(AcpAnnotations::new().audience(vec![AcpRole::Assistant]));
+        let notification_update =
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(text)));
+
+        let Some(AcpUpdate::Text(forwarded)) = prompt_text_update(&notification_update) else {
+            panic!("expected notification text to be forwarded");
+        };
+        assert_eq!(forwarded.text, "assistant-only");
+
+        let message = acp_text_update_message(forwarded, "message-id".to_string(), 123);
+        let MessageContent::Text(text) = &message.content[0] else {
+            panic!("expected text content");
+        };
+        let audience = text
+            .annotations
+            .as_ref()
+            .and_then(|a| a.audience.as_ref())
+            .expect("audience annotation should survive notification handler");
+        assert!(audience.contains(&Role::Assistant));
+        assert!(!audience.contains(&Role::User));
     }
 }
