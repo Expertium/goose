@@ -1,8 +1,14 @@
 use boa_engine::{
     ast::{
+        declaration::Binding,
         expression::Call,
+        function::{
+            ArrowFunction, AsyncArrowFunction, AsyncFunctionDeclaration, AsyncFunctionExpression,
+            AsyncGeneratorDeclaration, AsyncGeneratorExpression, FunctionDeclaration,
+            FunctionExpression, GeneratorDeclaration, GeneratorExpression,
+        },
         scope::Scope,
-        statement::With,
+        statement::{Block, Catch, ForInLoop, ForLoop, ForOfLoop, Switch, With},
         visitor::{VisitWith, Visitor},
         Expression, Position, Span, Spanned,
     },
@@ -47,15 +53,27 @@ const RUN_ENTRYPOINT_HELP: &str =
 const MAX_INSTRUMENTED_SOURCE: usize = 2_000_000;
 const SETUP_SCRIPT: &str = r#""use strict";
 (function() {
+  const apply = Reflect.apply;
+  const then = Promise.prototype.then;
+  const mapSet = Map.prototype.set;
+  const mapHas = Map.prototype.has;
+  const mapGet = Map.prototype.get;
   const call = function(fn) {
     return function(...args) {
-      const top = __TAG__TopRun();
-      const result = fn.apply(this, args);
-      if (fn === top) { call.results.set(fn, result); call.topResult = result; call.hasTop = true; }
+      const result = apply(fn, this, args);
+      apply(mapSet, call.results, [fn, result]);
+      call.topResult = result;
+      call.hasTop = true;
       return result;
     };
   };
   call.results = new Map();
+  call.apply = apply;
+  call.then = then;
+  call.mapHas = mapHas;
+  call.mapGet = mapGet;
+  call.Promise = Promise;
+  call.Ref = ReferenceError;
   call.topResult = undefined;
   call.hasTop = false;
   globalThis.__TAG__Call = call;
@@ -239,11 +257,23 @@ fn console(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
     Ok(JsValue::undefined())
 }
 
+struct ScopeInfo {
+    has_run: bool,
+}
+
+struct RunCall {
+    span: Span,
+    scopes: Vec<usize>,
+    in_with: bool,
+}
+
 struct ScriptScan<'a> {
     interner: &'a Interner,
     identifiers: HashSet<String>,
-    run_calls: Vec<Span>,
-    has_with: bool,
+    run_calls: Vec<RunCall>,
+    scopes: Vec<ScopeInfo>,
+    active_scopes: Vec<usize>,
+    with_depth: u32,
 }
 
 impl<'a> ScriptScan<'a> {
@@ -252,6 +282,85 @@ impl<'a> ScriptScan<'a> {
             self.identifiers.insert(name.to_owned());
         }
     }
+
+    fn is_run(&self, sym: Sym) -> bool {
+        self.interner.resolve(sym).and_then(|s| s.utf8()) == Some("run")
+    }
+
+    fn push_scope(&mut self, has_run: bool) {
+        let id = self.scopes.len();
+        self.scopes.push(ScopeInfo { has_run });
+        self.active_scopes.push(id);
+    }
+
+    fn pop_scope(&mut self) {
+        self.active_scopes.pop();
+    }
+
+    fn mark_current_scope(&mut self) {
+        if let Some(&id) = self.active_scopes.last() {
+            if id != 0 {
+                self.scopes[id].has_run = true;
+            }
+        }
+    }
+}
+
+macro_rules! visit_function_decl {
+    ($method:ident, $ty:ty) => {
+        fn $method(&mut self, node: &'ast $ty) -> ControlFlow<()> {
+            let name = node.name();
+            self.record(name.sym());
+            if self.is_run(name.sym()) {
+                self.mark_current_scope();
+            }
+            self.push_scope(false);
+            let mut result = node.parameters().visit_with(self);
+            if result.is_continue() {
+                result = node.body().visit_with(self);
+            }
+            self.pop_scope();
+            result
+        }
+    };
+}
+
+macro_rules! visit_function_expr {
+    ($method:ident, $ty:ty) => {
+        fn $method(&mut self, node: &'ast $ty) -> ControlFlow<()> {
+            let name = node.name();
+            self.push_scope(false);
+            if let Some(id) = name {
+                self.record(id.sym());
+                if self.is_run(id.sym()) {
+                    self.mark_current_scope();
+                }
+            }
+            let mut result = node.parameters().visit_with(self);
+            if result.is_continue() {
+                result = node.body().visit_with(self);
+            }
+            self.pop_scope();
+            result
+        }
+    };
+}
+
+macro_rules! visit_arrow {
+    ($method:ident, $ty:ty) => {
+        fn $method(&mut self, node: &'ast $ty) -> ControlFlow<()> {
+            if let Some(id) = node.name() {
+                self.record(id.sym());
+            }
+            self.push_scope(false);
+            let mut result = node.parameters().visit_with(self);
+            if result.is_continue() {
+                result = node.body().visit_with(self);
+            }
+            self.pop_scope();
+            result
+        }
+    };
 }
 
 impl<'ast> Visitor<'ast> for ScriptScan<'_> {
@@ -264,17 +373,131 @@ impl<'ast> Visitor<'ast> for ScriptScan<'_> {
 
     fn visit_call(&mut self, node: &'ast Call) -> ControlFlow<()> {
         if let Expression::Identifier(callee) = node.function() {
-            if self.interner.resolve(callee.sym()).and_then(|s| s.utf8()) == Some("run") {
-                self.run_calls.push(callee.span());
+            if self.is_run(callee.sym()) {
+                self.run_calls.push(RunCall {
+                    span: callee.span(),
+                    scopes: self.active_scopes.clone(),
+                    in_with: self.with_depth > 0,
+                });
             }
         }
         node.visit_with(self)
     }
 
-    fn visit_with(&mut self, _node: &'ast With) -> ControlFlow<()> {
-        self.has_with = true;
-        ControlFlow::Break(())
+    fn visit_binding(&mut self, node: &'ast Binding) -> ControlFlow<()> {
+        if let Binding::Identifier(id) = node {
+            if self.is_run(id.sym()) {
+                self.mark_current_scope();
+            }
+        }
+        node.visit_with(self)
     }
+
+    fn visit_block(&mut self, node: &'ast Block) -> ControlFlow<()> {
+        self.push_scope(false);
+        let result = node.statement_list().visit_with(self);
+        self.pop_scope();
+        result
+    }
+
+    fn visit_catch(&mut self, node: &'ast Catch) -> ControlFlow<()> {
+        self.push_scope(false);
+        let mut result = ControlFlow::Continue(());
+        if let Some(parameter) = node.parameter() {
+            result = parameter.visit_with(self);
+        }
+        if result.is_continue() {
+            result = node.block().visit_with(self);
+        }
+        self.pop_scope();
+        result
+    }
+
+    fn visit_switch(&mut self, node: &'ast Switch) -> ControlFlow<()> {
+        let mut result = node.val().visit_with(self);
+        if result.is_continue() {
+            self.push_scope(false);
+            for case in node.cases() {
+                result = case.visit_with(self);
+                if result.is_break() {
+                    break;
+                }
+            }
+            self.pop_scope();
+        }
+        result
+    }
+
+    fn visit_for_loop(&mut self, node: &'ast ForLoop) -> ControlFlow<()> {
+        self.push_scope(false);
+        let mut result = ControlFlow::Continue(());
+        if let Some(init) = node.init() {
+            result = init.visit_with(self);
+        }
+        if result.is_continue() {
+            if let Some(condition) = node.condition() {
+                result = condition.visit_with(self);
+            }
+        }
+        if result.is_continue() {
+            if let Some(final_expr) = node.final_expr() {
+                result = final_expr.visit_with(self);
+            }
+        }
+        if result.is_continue() {
+            result = node.body().visit_with(self);
+        }
+        self.pop_scope();
+        result
+    }
+
+    fn visit_for_in_loop(&mut self, node: &'ast ForInLoop) -> ControlFlow<()> {
+        self.push_scope(false);
+        let mut result = node.initializer().visit_with(self);
+        if result.is_continue() {
+            result = node.target().visit_with(self);
+        }
+        if result.is_continue() {
+            result = node.body().visit_with(self);
+        }
+        self.pop_scope();
+        result
+    }
+
+    fn visit_for_of_loop(&mut self, node: &'ast ForOfLoop) -> ControlFlow<()> {
+        self.push_scope(false);
+        let mut result = node.initializer().visit_with(self);
+        if result.is_continue() {
+            result = node.iterable().visit_with(self);
+        }
+        if result.is_continue() {
+            result = node.body().visit_with(self);
+        }
+        self.pop_scope();
+        result
+    }
+
+    fn visit_with(&mut self, node: &'ast With) -> ControlFlow<()> {
+        let result = node.expression().visit_with(self);
+        if result.is_break() {
+            return result;
+        }
+        self.with_depth += 1;
+        let result = node.statement().visit_with(self);
+        self.with_depth -= 1;
+        result
+    }
+
+    visit_function_decl!(visit_function_declaration, FunctionDeclaration);
+    visit_function_decl!(visit_async_function_declaration, AsyncFunctionDeclaration);
+    visit_function_decl!(visit_generator_declaration, GeneratorDeclaration);
+    visit_function_decl!(visit_async_generator_declaration, AsyncGeneratorDeclaration);
+    visit_function_expr!(visit_function_expression, FunctionExpression);
+    visit_function_expr!(visit_async_function_expression, AsyncFunctionExpression);
+    visit_function_expr!(visit_generator_expression, GeneratorExpression);
+    visit_function_expr!(visit_async_generator_expression, AsyncGeneratorExpression);
+    visit_arrow!(visit_arrow_function, ArrowFunction);
+    visit_arrow!(visit_async_arrow_function, AsyncArrowFunction);
 }
 
 struct CharOffsets {
@@ -393,10 +616,11 @@ fn apply_edits(
     Ok(source)
 }
 
-// Only direct callee identifier `run(...)` calls executed synchronously during
-// script evaluation are observed, via `__tagCall(run)(...)`. Unobserved forms
-// (async continuations/callbacks, aliases, property calls, indirect calls) are
-// unsupported limitations and can coexist with the fallback call in `__tagFinish`.
+// Only direct callee identifier `run(...)` calls resolved to the top-level/global
+// `run` binding and executed synchronously during script evaluation are observed,
+// via `__tagCall(run)(...)`. Lexically shadowed calls are left untouched.
+// Unobserved forms (async continuations/callbacks, aliases, property calls,
+// indirect calls) remain unsupported limitations.
 fn instrument_script(code: &str, context: &mut Context) -> Result<(String, String), String> {
     if code.len() > MAX_INSTRUMENTED_SOURCE {
         return Err("JavaScript source is too large to instrument".into());
@@ -411,15 +635,15 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
         interner: context.interner(),
         identifiers: HashSet::new(),
         run_calls: Vec::new(),
-        has_with: false,
+        scopes: vec![ScopeInfo { has_run: false }],
+        active_scopes: vec![0],
+        with_depth: 0,
     };
     let _ = script.visit_with(&mut scan);
-    if scan.has_with {
-        return Err("`with` statements are not supported in code mode".into());
-    }
     let ScriptScan {
         identifiers,
         run_calls,
+        scopes,
         ..
     } = scan;
     let mut counter = 0usize;
@@ -427,21 +651,32 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
         let candidate = format!("__g{counter}");
         if !identifiers.contains(&format!("{candidate}Call"))
             && !identifiers.contains(&format!("{candidate}Finish"))
-            && !identifiers.contains(&format!("{candidate}TopRun"))
         {
             break candidate;
         }
         counter += 1;
     };
     let offsets = CharOffsets::new(code);
-    let mut edits: Vec<(usize, usize)> = run_calls
-        .into_iter()
-        .map(|span| Ok((offsets.offset(span.start())?, offsets.offset(span.end())?)))
-        .collect::<Result<_, String>>()?;
+    let mut edits = Vec::new();
+    for call in run_calls {
+        if call.scopes.iter().any(|&id| scopes[id].has_run) {
+            continue;
+        }
+        if call.in_with {
+            return Err(
+                "`with` statements containing direct run(...) calls are not supported in code mode"
+                    .into(),
+            );
+        }
+        edits.push((
+            offsets.offset(call.span.start())?,
+            offsets.offset(call.span.end())?,
+        ));
+    }
     edits.sort_unstable_by_key(|&(start, _)| start);
     let replacement = format!("{tag}Call(run)");
     let suffix = format!(
-        "\n;function {tag}TopRun(){{try{{return run}}catch(e){{if(!(e instanceof ReferenceError))throw e}}}}\n;function {tag}Finish(){{const state={tag}Call;let binding;try{{binding=run}}catch(e){{if(!(e instanceof ReferenceError))throw e}}if(typeof binding==='function')return state.results.has(binding)?state.results.get(binding):binding();if(state.hasTop)return state.topResult;throw new TypeError('run is not a function')}}\n;{tag}Finish();"
+        "\n;function {tag}Finish(){{const state={tag}Call,apply=state.apply;let binding;try{{binding=run}}catch(e){{if(!(e instanceof state.Ref))throw e}}if(typeof binding==='function'){{if(apply(state.mapHas,state.results,[binding])){{const result=apply(state.mapGet,state.results,[binding]);return result instanceof state.Promise?apply(state.then,result,[v=>v,()=>binding()]):result}}return binding()}}if(state.hasTop)return state.topResult;throw new TypeError('run is not a function')}}\n;{tag}Finish();"
     );
     let source = apply_edits(code, &edits, &replacement, &suffix)?;
     Ok((tag, source))
@@ -917,14 +1152,42 @@ mod tests {
 
     #[tokio::test]
     #[rustfmt::skip]
-    async fn with_statements_are_rejected() {
+    async fn with_statements_are_rejected_only_when_they_wrap_direct_run_calls() {
         let error = run("with ({ __g0Call: () => () => 1 }) { run(); }").await.unwrap_err();
-        assert!(error.contains("`with` statements are not supported"), "{error}");
+        assert!(error.contains("`with` statements containing direct run(...) calls are not supported"), "{error}");
+        assert_eq!(run("with ({}) { 1; }\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
+        assert_eq!(run("function helper(run) { with ({}) { return run(); } }\nhelper(async () => 99);\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
     }
 
     #[tokio::test]
     #[rustfmt::skip]
-    async fn toprun_rethrows_non_reference_errors() {
+    async fn captured_call_primitives_survive_user_mutation() {
+        let code = "Function.prototype.apply = () => { throw new Error('patched apply'); };\nReflect.apply = () => { throw new Error('patched reflect'); };\nPromise.prototype.then = () => { throw new Error('patched then'); };\nasync function run() { return 42; }\nrun();";
+        assert_eq!(run(code).await.unwrap(), "Result: 42");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn rejected_explicit_call_falls_back_to_entry() {
+        assert_eq!(run("let n = 0;\nasync function run() { if (n++ === 0) throw new Error('first'); return 42; }\nrun().catch(() => {});").await.unwrap(), "Result: 42");
+        assert_eq!(run("let n = 0;\nasync function run() { if (n++ === 0) throw new Error('first'); return 43; }\nrun();").await.unwrap(), "Result: 43");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn binding_reads_avoid_extra_probe_side_effects() {
+        assert_eq!(run("let reads = 0;\nObject.defineProperty(globalThis, 'run', { configurable: true, get() { if (++reads === 3) throw new Error('too many reads'); return async () => 42; } });\nrun();").await.unwrap(), "Result: 42");
+        assert_eq!(run("let reads = 0;\nObject.defineProperty(globalThis, 'run', { configurable: true, get() { if (++reads === 2) throw new Error('extra read'); return async () => 7; } });\nfunction helper(run) { return run(); }\nhelper(async () => 99);").await.unwrap(), "Result: 7");
+        assert_eq!(run("let reads = 0;\nObject.defineProperty(globalThis, 'run', { configurable: true, get() { if (++reads === 2) throw new Error('extra read'); return async () => 7; } });\nconst helper = (run) => run();\nhelper(async () => 99);").await.unwrap(), "Result: 7");
+        let error = run("async function run() { return 42; }\nfunction helper(run) { return run(); }\nhelper(async () => 99);\nrun = null;").await.unwrap_err();
+        assert!(error.contains("run is not a function"), "{error}");
+        let error = run("let run = async () => 42;\n{ let run = async () => 99; run(); }\nrun = null;").await.unwrap_err();
+        assert!(error.contains("run is not a function"), "{error}");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn binding_read_rethrows_non_reference_errors() {
         let error = run("let reads = 0;\nconst fn = async () => 42;\nObject.defineProperty(globalThis, 'run', { configurable: true, get() { if (++reads === 2) throw new Error('probe boom'); return fn; } });\nrun();").await.unwrap_err();
         assert!(error.contains("probe boom"), "{error}");
     }
