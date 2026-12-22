@@ -309,7 +309,7 @@ impl AcpConnection {
                     stream,
                 )
                 .await;
-            if let Err(error) = server
+            match server
                 .send_session_usage_updates(
                     &task_cx,
                     &task_acp_session_id,
@@ -318,11 +318,29 @@ impl AcpConnection {
                 )
                 .await
             {
-                warn!(
-                    session_id = task_session_id,
-                    ?error,
-                    "Failed to update usage after resumed ACP turn"
-                );
+                Ok((session, context_limit)) => {
+                    if result.is_ok() {
+                        if let Err(error) = server.send_context_footer_update(
+                            &task_cx,
+                            &task_acp_session_id,
+                            &session,
+                            context_limit,
+                        ) {
+                            warn!(
+                                session_id = task_session_id,
+                                ?error,
+                                "Failed to send context footer after resumed ACP turn"
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    warn!(
+                        session_id = task_session_id,
+                        ?error,
+                        "Failed to update usage after resumed ACP turn"
+                    );
+                }
             }
             server
                 .clear_active_run(&task_session_id, &task_run_id)

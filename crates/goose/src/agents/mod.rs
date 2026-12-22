@@ -1,4 +1,5 @@
 mod active_run;
+pub(crate) mod context_footer;
 pub mod context_report;
 pub mod execute_commands;
 pub mod extension;

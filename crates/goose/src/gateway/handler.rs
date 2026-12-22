@@ -779,6 +779,16 @@ impl GatewayHandler {
             "gateway stream: finished"
         );
 
+        // Append the context-window footer to the visible response without storing it.
+        if let Some(footer) = services.context_footer(session_id).await {
+            if pending_text.is_empty() {
+                pending_text = footer;
+            } else {
+                pending_text.push_str("\n\n");
+                pending_text.push_str(&footer);
+            }
+        }
+
         // Send any remaining buffered text (this is typically the final
         // assistant response after the last tool round-trip).
         if !pending_text.is_empty() {

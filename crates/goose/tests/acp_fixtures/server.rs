@@ -533,6 +533,16 @@ fn collect_agent_text(updates: &Arc<Mutex<Vec<SessionNotification>>>) -> String 
 
     for notification in guard.iter() {
         if let SessionUpdate::AgentMessageChunk(chunk) = &notification.update {
+            if chunk
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("goose"))
+                .and_then(|goose| goose.get("contextFooter"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
             if let ContentBlock::Text(t) = &chunk.content {
                 text.push_str(&t.text);
             }

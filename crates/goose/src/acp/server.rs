@@ -86,8 +86,8 @@ use url::Url;
 use uuid::Uuid;
 
 use self::message_meta::{
-    content_chunk_for_message, live_transcript_chunk, message_meta_without_steer,
-    populate_output_token_limit_content,
+    content_chunk_for_message, context_footer_chunk, live_transcript_chunk,
+    message_meta_without_steer, populate_output_token_limit_content,
 };
 use self::tool_calls::chain::{breaks_consecutive_tool_calls, ReadyToolChain, ToolChainTracker};
 use self::tool_calls::conversion::{
@@ -2058,7 +2058,7 @@ impl AcpConnection {
         acp_session_id: &SessionId,
         session_id: &str,
         cached_context_limit: &mut Option<usize>,
-    ) -> Result<Session, agent_client_protocol::Error> {
+    ) -> Result<(Session, usize), agent_client_protocol::Error> {
         let session = self
             .services
             .session_manager
@@ -2088,7 +2088,24 @@ impl AcpConnection {
             SessionUpdate::UsageUpdate(updates.standard),
         ))?;
 
-        Ok(session)
+        Ok((session, context_limit))
+    }
+
+    fn send_context_footer_update(
+        &self,
+        cx: &ConnectionTo<Client>,
+        acp_session_id: &SessionId,
+        session: &Session,
+        context_limit: usize,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let footer =
+            crate::agents::context_footer::format_session_context_footer(session, context_limit);
+        let chunk = context_footer_chunk(format!("\n\n{footer}"));
+        cx.send_notification(SessionNotification::new(
+            acp_session_id.clone(),
+            SessionUpdate::AgentMessageChunk(chunk),
+        ))?;
+        Ok(())
     }
 
     async fn forward_agent_stream(
@@ -2352,7 +2369,8 @@ impl AcpConnection {
             .send_session_usage_updates(cx, &args.session_id, &session_id, &mut None)
             .await;
         let outcome = stream_result?;
-        let session = usage_result?;
+        let (session, context_limit) = usage_result?;
+        self.send_context_footer_update(cx, &args.session_id, &session, context_limit)?;
 
         let stop_reason =
             prompt_stop_reason(outcome.was_cancelled, outcome.output_token_limit_reached);

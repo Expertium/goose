@@ -1,5 +1,5 @@
 use crate::conversation::message::{Message, MessageContent};
-use agent_client_protocol::schema::v1::{ContentBlock, ContentChunk, MessageId, Meta};
+use agent_client_protocol::schema::v1::{ContentBlock, ContentChunk, MessageId, Meta, TextContent};
 use serde::Serialize;
 
 const OUTPUT_TOKEN_LIMIT_TEXT: &str =
@@ -110,6 +110,15 @@ pub(super) fn live_transcript_chunk(message: &Message, content: ContentBlock) ->
         goose.insert("liveTranscript".into(), true.into());
     }
     chunk
+}
+
+pub(super) fn context_footer_chunk(text: String) -> ContentChunk {
+    let mut meta = Meta::new();
+    meta.insert(
+        "goose".to_string(),
+        serde_json::json!({ "contextFooter": true }),
+    );
+    ContentChunk::new(ContentBlock::Text(TextContent::new(text))).meta(meta)
 }
 
 pub(super) fn populate_output_token_limit_content(message: &mut Message) {

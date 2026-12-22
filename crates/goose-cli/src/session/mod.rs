@@ -1614,6 +1614,11 @@ impl CliSession {
 
         if !is_json_mode && !is_stream_json_mode {
             output::flush_markdown_buffer_current_theme(&mut markdown_buffer);
+            if terminal_error.is_none() {
+                if let Some(footer) = self.services.context_footer(&self.session_id).await {
+                    output::render_text(&footer, None, true);
+                }
+            }
         }
 
         if is_json_mode {
