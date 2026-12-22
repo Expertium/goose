@@ -8,7 +8,7 @@ use boa_engine::{
                 assign::{Assign, AssignOp, AssignTarget},
                 update::{Update, UpdateTarget},
             },
-            Expression, Identifier,
+            Call, Expression, Identifier,
         },
         function::*,
         operations::{bound_names, lexically_scoped_declarations, var_scoped_declarations},
@@ -259,17 +259,10 @@ struct InitializerSite {
     function_like: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FunctionAliasKind {
-    Entry,
-    Helper,
-}
-
 #[derive(Clone, Copy)]
 struct FunctionAliasSite {
     body: Span,
     directive_end: Option<Position>,
-    kind: FunctionAliasKind,
 }
 
 struct DestructuredSite {
@@ -289,14 +282,15 @@ struct DestructuredAssignment {
 
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments)]
-fn record_function(name: Identifier, parameters: &FormalParameterList, body: &FunctionBody, run_sym: Sym, global_syms: &[Sym], names: &mut Vec<Span>, internal_names: &mut Vec<Sym>, parameter_rewrites: &mut Vec<(Span, bool)>, aliases: &mut Vec<FunctionAliasSite>, pending_aliases: &mut Vec<(Sym, FunctionAliasSite)>) {
+fn record_function(name: Identifier, parameters: &FormalParameterList, body: &FunctionBody, run_sym: Sym, global_syms: &[Sym], names: &mut Vec<Span>, internal_names: &mut Vec<Sym>, parameter_rewrites: &mut Vec<(Span, bool)>, aliases: &mut Vec<FunctionAliasSite>, pending_aliases: &mut Vec<(Sym, FunctionAliasSite, Vec<Sym>)>) {
     if name.sym() == run_sym {
         names.push(name.span()); collect_reference_syms(parameters, internal_names); collect_reference_syms(body, internal_names);
         if !parameters_bind_run(parameters, run_sym) { for parameter in parameters.as_ref() { if let Some(init) = parameter.init() { parameter_rewrites.extend(collect_run_references(init, run_sym, global_syms)); } } }
         if function_binds_run(parameters, body, run_sym, global_syms) { if !parameters_bind_run(parameters, run_sym) && !declares_run(body.statement_list(), run_sym, true) { parameter_rewrites.extend(collect_read_references(body, run_sym, global_syms)); } }
-        else { aliases.push(FunctionAliasSite { body: body.span(), directive_end: directive_prologue_end(body), kind: FunctionAliasKind::Entry }); }
+        else { aliases.push(FunctionAliasSite { body: body.span(), directive_end: directive_prologue_end(body) }); }
     } else if !function_binds_run(parameters, body, run_sym, global_syms) {
-        pending_aliases.push((name.sym(), FunctionAliasSite { body: body.span(), directive_end: directive_prologue_end(body), kind: FunctionAliasKind::Helper }));
+        let mut refs = Vec::new(); collect_reference_syms(parameters, &mut refs); collect_reference_syms(body, &mut refs);
+        pending_aliases.push((name.sym(), FunctionAliasSite { body: body.span(), directive_end: directive_prologue_end(body) }, refs));
     }
 }
 
@@ -390,21 +384,15 @@ fn function_binds_run(parameters: &FormalParameterList, body: &FunctionBody, run
 struct ReferenceCollector {
     symbols: Vec<Sym>,
 }
-
 impl<'ast> Visitor<'ast> for ReferenceCollector {
     type BreakTy = ();
-
     fn visit_identifier(&mut self, identifier: &'ast Identifier) -> ControlFlow<()> {
         self.symbols.push(identifier.sym());
         identifier.visit_with(self)
     }
 }
-
 #[rustfmt::skip]
-fn collect_reference_syms<T: VisitWith>(node: &T, out: &mut Vec<Sym>) {
-    let mut collector = ReferenceCollector { symbols: Vec::new() };
-    let _ = node.visit_with(&mut collector); out.extend(collector.symbols);
-}
+fn collect_reference_syms<T: VisitWith>(node: &T, out: &mut Vec<Sym>) { let mut collector = ReferenceCollector { symbols: Vec::new() }; let _ = node.visit_with(&mut collector); out.extend(collector.symbols); }
 
 #[rustfmt::skip]
 fn collect_run_references(node: &Expression, run_sym: Sym, global_syms: &[Sym]) -> Vec<(Span, bool)> {
@@ -415,7 +403,7 @@ fn collect_run_references(node: &Expression, run_sym: Sym, global_syms: &[Sym]) 
 }
 
 #[rustfmt::skip]
-fn collect_read_references(node: &FunctionBody, run_sym: Sym, global_syms: &[Sym]) -> Vec<(Span, bool)> { let mut finder = RunAssignmentFinder::new(run_sym, global_syms); finder.collect_references = true; let _ = node.visit_with(&mut finder); finder.references }
+fn collect_read_references(node: &FunctionBody, run_sym: Sym, global_syms: &[Sym]) -> Vec<(Span, bool)> { let mut finder = RunAssignmentFinder::new(run_sym, global_syms); finder.collect_references = true; finder.calls_only = true; let _ = node.visit_with(&mut finder); finder.references }
 
 #[rustfmt::skip]
 fn function_writes_run(body: &FunctionBody, run_sym: Sym, global_syms: &[Sym]) -> bool {
@@ -476,33 +464,24 @@ fn skip_js_trivia(code: &str, mut index: usize, end: usize) -> Option<usize> {
 
 #[rustfmt::skip]
 fn for_of_body_end(code: &str, start: usize) -> Option<usize> {
-    let bytes = code.as_bytes();
-    let (mut index, mut depth) = (start, 0usize);
-    if bytes.get(index) == Some(&b'{') {
-        while index < bytes.len() {
-            match bytes[index] {
-                b'{' => depth += 1,
-                b'}' => { depth = depth.checked_sub(1)?; if depth == 0 { return Some(index + 1); } }
-                b'"' | b'\'' | b'`' => { let quote = bytes[index]; index += 1; while index < bytes.len() && bytes[index] != quote { if bytes[index] == b'\\' { index += 1; } index += 1; } }
-                b'/' if bytes.get(index + 1) == Some(&b'/') => { while index < bytes.len() && bytes[index] != b'\n' { index += 1; } continue; }
-                b'/' if bytes.get(index + 1) == Some(&b'*') => { index += 2; while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') { index += 1; } index += 1; }
-                _ => {}
-            }
-            index += 1;
-        }
-        return None;
-    }
+    let bytes = code.as_bytes(); let block = bytes.get(start) == Some(&b'{'); let (mut index, mut depth) = (start, 0usize);
+    let is_regex = |index: usize| { let mut j = index; while j > 0 && bytes[j - 1].is_ascii_whitespace() { j -= 1; } j == 0 || !matches!(bytes[j - 1], b')' | b']' | b'}' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'"' | b'\'' | b'`') };
     while index < bytes.len() {
         match bytes[index] {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => { if depth == 0 { return Some(index); } depth -= 1; }
-            b';' if depth == 0 => return Some(index + 1),
             b'"' | b'\'' | b'`' => { let quote = bytes[index]; index += 1; while index < bytes.len() && bytes[index] != quote { if bytes[index] == b'\\' { index += 1; } index += 1; } }
+            b'/' if bytes.get(index + 1) == Some(&b'/') => { while index < bytes.len() && bytes[index] != b'\n' { index += 1; } continue; }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => { index += 2; while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') { index += 1; } index += 1; }
+            b'/' if is_regex(index) => { index += 1; let mut class = false; while index < bytes.len() { match bytes[index] { b'\\' => index += 1, b'[' => class = true, b']' => class = false, b'/' if !class => break, b'\n' => break, _ => {} } index += 1; } }
+            b'{' if block => depth += 1,
+            b'}' if block => { depth = depth.checked_sub(1)?; if depth == 0 { return Some(index + 1); } }
+            b'(' | b'[' | b'{' if !block => depth += 1,
+            b')' | b']' | b'}' if !block => { if depth == 0 { return Some(index); } depth -= 1; }
+            b';' if !block && depth == 0 => return Some(index + 1),
             _ => {}
         }
         index += 1;
     }
-    Some(bytes.len())
+    if block { None } else { Some(bytes.len()) }
 }
 
 struct RunAssignmentFinder {
@@ -518,6 +497,7 @@ struct RunAssignmentFinder {
     pending_params: Vec<bool>,
     writes_run: bool,
     collect_references: bool,
+    calls_only: bool,
     references: Vec<(Span, bool)>,
     initializer_references: Vec<(Span, bool)>,
     destructured_assignments: Vec<DestructuredAssignment>,
@@ -529,7 +509,7 @@ struct RunAssignmentFinder {
 #[rustfmt::skip]
 impl RunAssignmentFinder {
     fn new(run_sym: Sym, global_syms: &[Sym]) -> Self {
-        Self { run_sym, global_syms: global_syms.to_vec(), spans: Vec::new(), var_initializers: Vec::new(), destructured: Vec::new(), global_references: Vec::new(), for_of_sites: Vec::new(), referenced_syms: Vec::new(), shadowed: vec![false], pending_params: Vec::new(), writes_run: false, collect_references: false, references: Vec::new(), initializer_references: Vec::new(), destructured_assignments: Vec::new(), in_for_init: false, function_depth: 0, in_assign_target: false }
+        Self { run_sym, global_syms: global_syms.to_vec(), spans: Vec::new(), var_initializers: Vec::new(), destructured: Vec::new(), global_references: Vec::new(), for_of_sites: Vec::new(), referenced_syms: Vec::new(), shadowed: vec![false], pending_params: Vec::new(), writes_run: false, collect_references: false, calls_only: false, references: Vec::new(), initializer_references: Vec::new(), destructured_assignments: Vec::new(), in_for_init: false, function_depth: 0, in_assign_target: false }
     }
     fn is_shadowed(&self) -> bool { self.shadowed.last().copied().unwrap_or(false) }
     fn scoped<T: VisitWith>(&mut self, node: &T, shadow: bool) -> ControlFlow<()> { self.shadowed.push(shadow); let flow = node.visit_with(self); self.shadowed.pop(); flow }
@@ -588,12 +568,17 @@ impl<'ast> Visitor<'ast> for RunAssignmentFinder {
     visit_named_parts!(visit_async_generator_expression, AsyncGeneratorExpression);
 
     fn visit_identifier(&mut self, identifier: &'ast Identifier) -> ControlFlow<()> {
-        if self.collect_references && identifier.sym() == self.run_sym && !self.is_shadowed() && !self.in_assign_target { self.references.push((identifier.span(), false)); }
+        if self.collect_references && !self.calls_only && identifier.sym() == self.run_sym && !self.is_shadowed() && !self.in_assign_target { self.references.push((identifier.span(), false)); }
         identifier.visit_with(self)
+    }
+    fn visit_call(&mut self, call: &'ast Call) -> ControlFlow<()> {
+        if self.collect_references && self.calls_only { if let Expression::Identifier(identifier) = call.function().flatten() { if identifier.sym() == self.run_sym && !self.is_shadowed() && !self.in_assign_target { self.references.push((identifier.span(), false)); } } }
+        if self.function_depth > 0 { if let Expression::PropertyAccess(PropertyAccess::Simple(access)) = call.function().flatten() { if !self.in_assign_target && self.is_global_run_access(access) { self.global_references.push(access.span()); } } }
+        call.visit_with(self)
     }
     fn visit_property_definition(&mut self, definition: &'ast PropertyDefinition) -> ControlFlow<()> {
         let PropertyDefinition::IdentifierReference(identifier) = definition else { return definition.visit_with(self); };
-        if self.collect_references && identifier.sym() == self.run_sym && !self.is_shadowed() { self.references.push((identifier.span(), true)); }
+        if self.collect_references && !self.calls_only && identifier.sym() == self.run_sym && !self.is_shadowed() { self.references.push((identifier.span(), true)); }
         ControlFlow::Continue(())
     }
     // Root script statements are visited directly, so top-level lexical run does not shadow the root.
@@ -610,14 +595,6 @@ impl<'ast> Visitor<'ast> for RunAssignmentFinder {
         let flow = self.scoped(body, shadow);
         self.function_depth -= 1;
         flow
-    }
-    fn visit_simple_property_access(&mut self, access: &'ast SimplePropertyAccess) -> ControlFlow<()> {
-        if !self.in_assign_target && self.is_global_run_access(access) {
-            let span = access.span();
-            if self.collect_references { self.references.push((span, false)); }
-            if self.function_depth > 0 { self.global_references.push(span); }
-        }
-        access.visit_with(self)
     }
     fn visit_catch(&mut self, catch: &'ast Catch) -> ControlFlow<()> {
         let shadow = self.is_shadowed() || catch.parameter().is_some_and(|binding| bound_names(binding).contains(&self.run_sym));
@@ -734,6 +711,7 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
         .filter_map(|name| interner.get(name))
         .collect();
     let mut names = Vec::new();
+    let mut internal_names = Vec::new();
     let mut function_aliases = Vec::new();
     let mut pending_aliases = Vec::new();
     let mut initializers = Vec::new();
@@ -741,7 +719,6 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
     let mut destructured = Vec::new();
     let mut parameter_rewrites = Vec::new();
     let mut reference_rewrites = Vec::new();
-    let mut internal_names = Vec::new();
     #[rustfmt::skip]
     macro_rules! record {
         ($function:expr) => { record_function($function.name(), $function.parameters(), $function.body(), run_sym, &global_syms, &mut names, &mut internal_names, &mut parameter_rewrites, &mut function_aliases, &mut pending_aliases); };
@@ -794,10 +771,13 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
                             Expression::ObjectLiteral(_) | Expression::ClassExpression(_)
                         )
                     {
-                        let references = collect_run_references(init, run_sym, &global_syms);
-                        if !references.is_empty() {
-                            pending_initializers.push((identifier.sym(), references));
-                        }
+                        let mut refs = Vec::new();
+                        collect_reference_syms(init, &mut refs);
+                        pending_initializers.push((
+                            identifier.sym(),
+                            collect_run_references(init, run_sym, &global_syms),
+                            refs,
+                        ));
                     }
                 }
             } else {
@@ -813,9 +793,6 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
                         );
                     }
                     declarator_end = Some(variable_end(variable));
-                }
-                if let Some(init) = variable.init() {
-                    collect_reference_syms(init, &mut internal_names);
                 }
             }
         }
@@ -835,18 +812,28 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
     let mut finder = RunAssignmentFinder::new(run_sym, &global_syms);
     let _ = script.statements().visit_with(&mut finder);
     internal_names.extend(finder.referenced_syms);
-    let is_internal = |sym: Sym| internal_names.contains(&sym);
-    function_aliases.extend(
-        pending_aliases
-            .into_iter()
-            .filter_map(|(sym, site)| is_internal(sym).then_some(site)),
-    );
-    reference_rewrites.extend(
-        pending_initializers
-            .into_iter()
-            .filter(|(sym, _)| is_internal(*sym))
-            .flat_map(|(_, references)| references),
-    );
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (sym, site, refs) in std::mem::take(&mut pending_aliases) {
+            if internal_names.contains(&sym) {
+                function_aliases.push(site);
+                internal_names.extend(refs);
+                changed = true;
+            } else {
+                pending_aliases.push((sym, site, refs));
+            }
+        }
+        for (sym, references, refs) in std::mem::take(&mut pending_initializers) {
+            if internal_names.contains(&sym) {
+                reference_rewrites.extend(references);
+                internal_names.extend(refs);
+                changed = true;
+            } else {
+                pending_initializers.push((sym, references, refs));
+            }
+        }
+    }
     reference_rewrites.extend(finder.initializer_references);
     reference_rewrites.extend(
         finder
@@ -920,13 +907,9 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
         let end = offset(span.end()).ok_or("Invalid function name end")?;
         edits.push((start, end, entry_name.clone()));
     }
-    for (spans, target, kind) in [
-        (parameter_rewrites, entry_name.as_str(), "parameter default"),
-        (
-            reference_rewrites,
-            internal.as_str(),
-            "initializer reference",
-        ),
+    for (spans, kind) in [
+        (parameter_rewrites, "parameter default"),
+        (reference_rewrites, "initializer reference"),
     ] {
         for (span, shorthand) in spans {
             let start = offset(span.start()).ok_or_else(|| format!("Invalid {kind} start"))?;
@@ -942,9 +925,9 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
                 }
             }
             let text = if shorthand {
-                format!("run: {target}")
+                format!("run: {internal}")
             } else {
-                target.to_string()
+                internal.clone()
             };
             edits.push((start, end, text));
         }
@@ -962,11 +945,7 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
     }
     for site in function_aliases {
         let insert = function_alias_offset(site).ok_or("Invalid function body start")?;
-        let alias = match site.kind {
-            FunctionAliasKind::Entry => entry_name.as_str(),
-            FunctionAliasKind::Helper => internal.as_str(),
-        };
-        edits.push((insert, insert, format!(";const run = {alias};")));
+        edits.push((insert, insert, format!(";const run = {internal};")));
     }
     for site in initializers {
         let (start, end) = span_bounds(site).ok_or("Invalid initializer span")?;
@@ -1151,13 +1130,13 @@ globalThis.__gooseInvokeRun = function (impl, thisArg, args) {
 globalThis.__gooseRunInternal = function () {
   "use strict";
   const impl = globalThis.__gooseRunRaw;
-  if (impl === undefined) { const wrapper = globalThis.run; if (typeof wrapper === "function" && wrapper !== globalThis.__gooseRunInternal) return wrapper.apply(this, arguments); throw new TypeError("run is not defined"); }
+  if (impl === undefined) { const wrapper = globalThis.run; if (typeof wrapper === "function" && wrapper !== globalThis.__gooseRunInternal) return wrapper.apply(this, arguments); throw new TypeError("run is not a function"); }
   if (globalThis.__gooseEntryCalled && !globalThis.__gooseEntrySettled) return impl.apply(this, arguments);
   return globalThis.__gooseInvokeRun(impl, this, arguments);
 };
 globalThis.__gooseWrapRun = function (impl) {
-  if (typeof impl !== "function") return impl;
-  if ((!globalThis.__gooseEntryCalled || globalThis.__gooseEntrySettled) && globalThis.__gooseRunRaw !== impl) { globalThis.__gooseEntryCalled = false; globalThis.__gooseEntryPromise = undefined; globalThis.__gooseEntrySettled = true; }
+  if (typeof impl !== "function") { globalThis.__gooseRunRaw = undefined; globalThis.__gooseEntryCalled = false; globalThis.__gooseEntryPromise = undefined; globalThis.__gooseEntrySettled = true; return impl; }
+  if (globalThis.__gooseRunRaw !== impl) { globalThis.__gooseEntryCalled = false; globalThis.__gooseEntryPromise = undefined; globalThis.__gooseEntrySettled = true; }
   globalThis.__gooseRunRaw = impl;
   return function () { "use strict"; return globalThis.__gooseInvokeRun(impl, this, arguments); };
 };
@@ -1607,6 +1586,8 @@ mod tests {
             "function makeRun() {\n  return async function f(n = 0) {\n    await Promise.resolve();\n    if (n < 2) return await run(n + 1);\n    return n;\n  };\n}\nconst run = makeRun();",
             "const factory = { makeRun() { return async function f(n = 0) { await Promise.resolve(); if (n < 2) return await run(n + 1); return n; }; } };\nconst run = factory.makeRun();",
             "async function run(n = 0) {\n  await Promise.resolve();\n  if (n < 2) return await run(n + 1);\n  run = null;\n  return n;\n}",
+            "async function helper2(n) {\n  await Promise.resolve();\n  if (n < 2) return await run(n + 1);\n  return n;\n}\nasync function helper1(n) { return await helper2(n); }\nasync function run(n = 0) { return await helper1(n); }",
+            "let calls = 0;\nlet run = async () => { calls++; };\nrun();\nrun = async () => { calls++; return calls; };",
         ] { assert_eq!(run(code).await.unwrap_or_else(|error| panic!("{code:?}: {error}")), "Result: 2", "{code}"); }
         for code in [
             "async function run() {\n  const f = (run) => run();\n  return f(() => 1);\n}",
@@ -1618,6 +1599,8 @@ mod tests {
             "async function run() { run += 1; return 1; }",
             "const helper = (run) => run();\nasync function run() { return helper(() => 1); }",
             "async function helper() { globalThis.run = () => 1; return run(); }\nasync function run() { return helper(); }",
+            "let calls = 0;\nconst xs = [{ run: async () => { calls++; return calls; } }];\nfor (var { run } of xs) run() /* ; */",
+            "let calls = 0;\nconst xs = [{ run: async () => { calls++; return calls; } }];\nfor (var { run } of xs) { const r = /}/; run(); }",
         ] { assert_eq!(run(code).await.unwrap(), "Result: 1", "{code}"); }
         let property = "const obj = { run: 42 };\nasync function run(x = obj.run) { return x; }";
         assert_eq!(run(property).await.unwrap(), "Result: 42");
@@ -1628,9 +1611,12 @@ mod tests {
             "globalThis.read = () => run;\nlet run = async () => { run = null; return globalThis.read() === null; };",
             "async function run() { return x() === x; }\nconst x = function run() { return run; };",
             "let run;\nconst rhs = { run: async () => 1 };\nconst x = ({ run } = rhs);\nrun = async () => x === rhs;",
+            "async function run() {\n  return helper() === run;\n}\nfunction helper() {\n  return run;\n}",
         ] { assert_eq!(run(code).await.unwrap(), "Result: true", "{code}"); }
         let for_decl = "for (var { run } = { run: async () => 7 }; false; ) {}";
         assert_eq!(run(for_decl).await.unwrap(), "Result: 7");
+        assert_eq!(run("async function run() {\n  run = null;\n  return run;\n}").await.unwrap(), "Result: null");
+        assert!(run("async function run() {\n  run = null;\n  return helper();\n}\nfunction helper() { return run(); }").await.unwrap_err().contains("run is not a function"));
         for keyword in ["let", "const", "var"] {
             let code = format!("{keyword} {{ run, x = run }} = {{ run: async () => 42 }};");
             assert_eq!(run(&code).await.unwrap(), "Result: 42", "{code}");
