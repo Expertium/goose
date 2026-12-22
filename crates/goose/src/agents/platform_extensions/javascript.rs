@@ -2,7 +2,7 @@ use boa_engine::{
     ast::{
         declaration::{Binding, Declaration, VarDeclaration, Variable},
         expression::{
-            access::{PropertyAccess, PropertyAccessField},
+            access::{PropertyAccess, PropertyAccessField, SimplePropertyAccess},
             literal::PropertyDefinition,
             operator::{
                 assign::{Assign, AssignOp, AssignTarget},
@@ -276,169 +276,98 @@ struct DestructuredSite {
     end: Span,
     declarator_end: Span,
     hits: Vec<(Span, bool)>,
+    defaults: Vec<(Span, bool)>,
     keyword: &'static str,
+    mode: u8,
 }
 
 struct DestructuredAssignment {
     span: Span,
     hits: Vec<(Span, bool)>,
+    defaults: Vec<(Span, bool)>,
 }
 
+#[rustfmt::skip]
 #[allow(clippy::too_many_arguments)]
-fn record_function(
-    name: Identifier,
-    parameters: &FormalParameterList,
-    body: &FunctionBody,
-    run_sym: Sym,
-    names: &mut Vec<Span>,
-    internal_names: &mut Vec<Sym>,
-    parameter_rewrites: &mut Vec<(Span, bool)>,
-    aliases: &mut Vec<FunctionAliasSite>,
-    pending_aliases: &mut Vec<(Sym, FunctionAliasSite)>,
-) {
+fn record_function(name: Identifier, parameters: &FormalParameterList, body: &FunctionBody, run_sym: Sym, global_syms: &[Sym], names: &mut Vec<Span>, internal_names: &mut Vec<Sym>, parameter_rewrites: &mut Vec<(Span, bool)>, aliases: &mut Vec<FunctionAliasSite>, pending_aliases: &mut Vec<(Sym, FunctionAliasSite)>) {
     if name.sym() == run_sym {
-        names.push(name.span());
-        collect_reference_syms(parameters, internal_names);
-        collect_reference_syms(body, internal_names);
-        if !parameters_bind_run(parameters, run_sym) {
-            for parameter in parameters.as_ref() {
-                if let Some(init) = parameter.init() {
-                    parameter_rewrites.extend(collect_run_references(init, run_sym));
-                }
-            }
-        }
-        if !function_binds_run(parameters, body, run_sym) {
-            aliases.push(FunctionAliasSite {
-                body: body.span(),
-                directive_end: directive_prologue_end(body),
-                kind: FunctionAliasKind::Entry,
-            });
-        }
-    } else if !function_binds_run(parameters, body, run_sym) {
-        pending_aliases.push((
-            name.sym(),
-            FunctionAliasSite {
-                body: body.span(),
-                directive_end: directive_prologue_end(body),
-                kind: FunctionAliasKind::Helper,
-            },
-        ));
-    }
-}
-
-fn directive_prologue_end(body: &FunctionBody) -> Option<Position> {
-    let mut end = None;
-    for item in body.statements().iter() {
-        let StatementListItem::Statement(statement) = item else {
-            break;
-        };
-        let Statement::Expression(expression) = statement.as_ref() else {
-            break;
-        };
-        if matches!(expression, Expression::Literal(literal) if literal.as_string().is_some()) {
-            end = Some(expression.span().end());
-        } else {
-            break;
-        }
-    }
-    end
-}
-
-fn is_function_like_expression(expression: &Expression) -> bool {
-    matches!(
-        expression.flatten(),
-        Expression::FunctionExpression(_)
-            | Expression::ArrowFunction(_)
-            | Expression::AsyncArrowFunction(_)
-            | Expression::GeneratorExpression(_)
-            | Expression::AsyncFunctionExpression(_)
-            | Expression::AsyncGeneratorExpression(_)
-    )
-}
-
-fn variable_end(variable: &Variable) -> Span {
-    let binding = match variable.binding() {
-        Binding::Identifier(identifier) => identifier.span(),
-        Binding::Pattern(pattern) => pattern.span(),
-    };
-    variable.init().map_or(binding, |init| init.span())
-}
-
-fn run_variable_init(variable: &Variable, run_sym: Sym) -> Option<InitializerSite> {
-    let Binding::Identifier(identifier) = variable.binding() else {
-        return None;
-    };
-    if identifier.sym() != run_sym {
-        return None;
-    }
-    variable.init().map(|init| InitializerSite {
-        anchor: identifier.span(),
-        end: init.span(),
-        function_like: is_function_like_expression(init),
-    })
-}
-
-fn collect_pattern_hits(pattern: &Pattern, run_sym: Sym, hits: &mut Vec<(Span, bool)>) {
-    match pattern {
-        Pattern::Object(object) => {
-            for element in object.bindings() {
-                match element {
-                    ObjectPatternElement::SingleName { name, ident, .. } => {
-                        if ident.sym() == run_sym {
-                            let shorthand = matches!(name, PropertyName::Literal(key) if key.span() == ident.span());
-                            hits.push((ident.span(), shorthand));
-                        }
-                    }
-                    ObjectPatternElement::RestProperty { ident } => {
-                        if ident.sym() == run_sym {
-                            hits.push((ident.span(), false));
-                        }
-                    }
-                    ObjectPatternElement::Pattern { pattern, .. } => {
-                        collect_pattern_hits(pattern, run_sym, hits);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Pattern::Array(array) => {
-            for element in array.bindings() {
-                match element {
-                    ArrayPatternElement::SingleName { ident, .. }
-                    | ArrayPatternElement::SingleNameRest { ident } => {
-                        if ident.sym() == run_sym {
-                            hits.push((ident.span(), false));
-                        }
-                    }
-                    ArrayPatternElement::Pattern { pattern, .. } => {
-                        collect_pattern_hits(pattern, run_sym, hits);
-                    }
-                    _ => {}
-                }
-            }
-        }
+        names.push(name.span()); collect_reference_syms(parameters, internal_names); collect_reference_syms(body, internal_names);
+        if !parameters_bind_run(parameters, run_sym) { for parameter in parameters.as_ref() { if let Some(init) = parameter.init() { parameter_rewrites.extend(collect_run_references(init, run_sym, global_syms)); } } }
+        if !function_binds_run(parameters, body, run_sym, global_syms) { aliases.push(FunctionAliasSite { body: body.span(), directive_end: directive_prologue_end(body), kind: FunctionAliasKind::Entry }); }
+    } else if !function_binds_run(parameters, body, run_sym, global_syms) {
+        pending_aliases.push((name.sym(), FunctionAliasSite { body: body.span(), directive_end: directive_prologue_end(body), kind: FunctionAliasKind::Helper }));
     }
 }
 
 #[rustfmt::skip]
-fn collect_pattern_default_refs(pattern: &Pattern, run_sym: Sym, out: &mut Vec<(Span, bool)>) {
+fn directive_prologue_end(body: &FunctionBody) -> Option<Position> {
+    let mut end = None;
+    for item in body.statements().iter() {
+        let StatementListItem::Statement(statement) = item else { break; };
+        let Statement::Expression(expression) = statement.as_ref() else { break; };
+        if matches!(expression, Expression::Literal(literal) if literal.as_string().is_some()) { end = Some(expression.span().end()); } else { break; }
+    }
+    end
+}
+
+#[rustfmt::skip]
+fn is_function_like_expression(expression: &Expression) -> bool {
+    matches!(expression.flatten(), Expression::FunctionExpression(_) | Expression::ArrowFunction(_) | Expression::AsyncArrowFunction(_) | Expression::GeneratorExpression(_) | Expression::AsyncFunctionExpression(_) | Expression::AsyncGeneratorExpression(_))
+}
+
+#[rustfmt::skip]
+fn variable_end(variable: &Variable) -> Span {
+    let binding = match variable.binding() { Binding::Identifier(identifier) => identifier.span(), Binding::Pattern(pattern) => pattern.span() };
+    variable.init().map_or(binding, |init| init.span())
+}
+
+#[rustfmt::skip]
+fn run_variable_init(variable: &Variable, run_sym: Sym) -> Option<InitializerSite> {
+    let Binding::Identifier(identifier) = variable.binding() else { return None; };
+    if identifier.sym() != run_sym { return None; }
+    variable.init().map(|init| InitializerSite { anchor: identifier.span(), end: init.span(), function_like: is_function_like_expression(init) })
+}
+
+#[rustfmt::skip]
+fn collect_pattern_hits(pattern: &Pattern, run_sym: Sym, hits: &mut Vec<(Span, bool)>) {
     match pattern {
         Pattern::Object(object) => for element in object.bindings() {
             match element {
-                ObjectPatternElement::SingleName { default_init: Some(init), .. } => out.extend(collect_run_references(init, run_sym)),
+                ObjectPatternElement::SingleName { name, ident, .. } => if ident.sym() == run_sym { hits.push((ident.span(), matches!(name, PropertyName::Literal(key) if key.span() == ident.span()))); },
+                ObjectPatternElement::RestProperty { ident } => if ident.sym() == run_sym { hits.push((ident.span(), false)); },
+                ObjectPatternElement::Pattern { pattern, .. } => collect_pattern_hits(pattern, run_sym, hits),
+                _ => {}
+            }
+        },
+        Pattern::Array(array) => for element in array.bindings() {
+            match element {
+                ArrayPatternElement::SingleName { ident, .. } | ArrayPatternElement::SingleNameRest { ident } => if ident.sym() == run_sym { hits.push((ident.span(), false)); },
+                ArrayPatternElement::Pattern { pattern, .. } => collect_pattern_hits(pattern, run_sym, hits),
+                _ => {}
+            }
+        },
+    }
+}
+
+#[rustfmt::skip]
+fn collect_pattern_default_refs(pattern: &Pattern, run_sym: Sym, global_syms: &[Sym], out: &mut Vec<(Span, bool)>) {
+    match pattern {
+        Pattern::Object(object) => for element in object.bindings() {
+            match element {
+                ObjectPatternElement::SingleName { default_init: Some(init), .. } => out.extend(collect_run_references(init, run_sym, global_syms)),
                 ObjectPatternElement::Pattern { pattern, default_init, .. } => {
-                    if let Some(init) = default_init { out.extend(collect_run_references(init, run_sym)); }
-                    collect_pattern_default_refs(pattern, run_sym, out);
+                    if let Some(init) = default_init { out.extend(collect_run_references(init, run_sym, global_syms)); }
+                    collect_pattern_default_refs(pattern, run_sym, global_syms, out);
                 }
                 _ => {}
             }
         },
         Pattern::Array(array) => for element in array.bindings() {
             match element {
-                ArrayPatternElement::SingleName { default_init: Some(init), .. } => out.extend(collect_run_references(init, run_sym)),
+                ArrayPatternElement::SingleName { default_init: Some(init), .. } => out.extend(collect_run_references(init, run_sym, global_syms)),
                 ArrayPatternElement::Pattern { pattern, default_init } => {
-                    if let Some(init) = default_init { out.extend(collect_run_references(init, run_sym)); }
-                    collect_pattern_default_refs(pattern, run_sym, out);
+                    if let Some(init) = default_init { out.extend(collect_run_references(init, run_sym, global_syms)); }
+                    collect_pattern_default_refs(pattern, run_sym, global_syms, out);
                 }
                 _ => {}
             }
@@ -446,20 +375,15 @@ fn collect_pattern_default_refs(pattern: &Pattern, run_sym: Sym, out: &mut Vec<(
     }
 }
 
-fn collect_binding_hits(binding: &Binding, run_sym: Sym, hits: &mut Vec<(Span, bool)>) {
-    if let Binding::Pattern(pattern) = binding {
-        collect_pattern_hits(pattern, run_sym, hits);
-    }
-}
+#[rustfmt::skip]
+fn collect_binding_hits(binding: &Binding, run_sym: Sym, hits: &mut Vec<(Span, bool)>) { if let Binding::Pattern(pattern) = binding { collect_pattern_hits(pattern, run_sym, hits); } }
 
-fn parameters_bind_run(p: &FormalParameterList, sym: Sym) -> bool {
-    p.as_ref().iter().any(|p| bound_names(p).contains(&sym))
-}
+#[rustfmt::skip]
+fn parameters_bind_run(p: &FormalParameterList, sym: Sym) -> bool { p.as_ref().iter().any(|p| bound_names(p).contains(&sym)) }
 
-fn function_binds_run(parameters: &FormalParameterList, body: &FunctionBody, run_sym: Sym) -> bool {
-    parameters_bind_run(parameters, run_sym)
-        || declares_run(body.statement_list(), run_sym, true)
-        || function_writes_run(body, run_sym)
+#[rustfmt::skip]
+fn function_binds_run(parameters: &FormalParameterList, body: &FunctionBody, run_sym: Sym, global_syms: &[Sym]) -> bool {
+    parameters_bind_run(parameters, run_sym) || declares_run(body.statement_list(), run_sym, true) || function_writes_run(body, run_sym, global_syms)
 }
 
 struct ReferenceCollector {
@@ -475,72 +399,50 @@ impl<'ast> Visitor<'ast> for ReferenceCollector {
     }
 }
 
+#[rustfmt::skip]
 fn collect_reference_syms<T: VisitWith>(node: &T, out: &mut Vec<Sym>) {
-    let mut collector = ReferenceCollector {
-        symbols: Vec::new(),
-    };
-    let _ = node.visit_with(&mut collector);
-    out.extend(collector.symbols);
+    let mut collector = ReferenceCollector { symbols: Vec::new() };
+    let _ = node.visit_with(&mut collector); out.extend(collector.symbols);
 }
 
-fn collect_run_references(node: &Expression, run_sym: Sym) -> Vec<(Span, bool)> {
-    let mut finder = RunAssignmentFinder::new(run_sym, Vec::new());
+#[rustfmt::skip]
+fn collect_run_references(node: &Expression, run_sym: Sym, global_syms: &[Sym]) -> Vec<(Span, bool)> {
+    let mut finder = RunAssignmentFinder::new(run_sym, global_syms);
     finder.collect_references = true;
     let _ = node.visit_with(&mut finder);
-    if finder.writes_run {
-        Vec::new()
-    } else {
-        finder.references
-    }
+    if finder.writes_run { Vec::new() } else { finder.references }
 }
 
-fn function_writes_run(body: &FunctionBody, run_sym: Sym) -> bool {
-    let mut finder = RunAssignmentFinder::new(run_sym, Vec::new());
-    let _ = body.visit_with(&mut finder);
-    finder.writes_run
+#[rustfmt::skip]
+fn function_writes_run(body: &FunctionBody, run_sym: Sym, global_syms: &[Sym]) -> bool {
+    let mut finder = RunAssignmentFinder::new(run_sym, global_syms);
+    let _ = body.visit_with(&mut finder); finder.writes_run
 }
 
+#[rustfmt::skip]
 fn iterable_loop_writes_run(init: &IterableLoopInitializer, run_sym: Sym) -> bool {
     match init {
         IterableLoopInitializer::Identifier(identifier) => identifier.sym() == run_sym,
-        IterableLoopInitializer::Pattern(pattern) => {
-            let mut hits = Vec::new();
-            collect_pattern_hits(pattern, run_sym, &mut hits);
-            !hits.is_empty()
-        }
+        IterableLoopInitializer::Pattern(pattern) => { let mut hits = Vec::new(); collect_pattern_hits(pattern, run_sym, &mut hits); !hits.is_empty() }
         _ => false,
     }
 }
 
+#[rustfmt::skip]
 fn iterable_loop_binds_run(init: &IterableLoopInitializer, run_sym: Sym) -> bool {
-    matches!(
-        init,
-        IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding)
-            if bound_names(binding).contains(&run_sym)
-    )
+    matches!(init, IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) if bound_names(binding).contains(&run_sym))
 }
 
+#[rustfmt::skip]
 fn for_loop_binds_run(init: &ForLoopInitializer, run_sym: Sym) -> bool {
-    let ForLoopInitializer::Lexical(lexical) = init else {
-        return false;
-    };
-    lexical
-        .declaration()
-        .variable_list()
-        .as_ref()
-        .iter()
-        .any(|variable| bound_names(variable.binding()).contains(&run_sym))
+    let ForLoopInitializer::Lexical(lexical) = init else { return false; };
+    lexical.declaration().variable_list().as_ref().iter().any(|variable| bound_names(variable.binding()).contains(&run_sym))
 }
 
+#[rustfmt::skip]
 fn declares_run(list: &boa_engine::ast::StatementList, run_sym: Sym, include_var: bool) -> bool {
-    let lexical = lexically_scoped_declarations(list)
-        .iter()
-        .any(|declaration| declaration.bound_names().contains(&run_sym));
-    lexical
-        || (include_var
-            && var_scoped_declarations(list)
-                .iter()
-                .any(|declaration| declaration.bound_names().contains(&run_sym)))
+    let lexical = lexically_scoped_declarations(list).iter().any(|declaration| declaration.bound_names().contains(&run_sym));
+    lexical || (include_var && var_scoped_declarations(list).iter().any(|declaration| declaration.bound_names().contains(&run_sym)))
 }
 
 fn skip_js_trivia(code: &str, mut index: usize, end: usize) -> Option<usize> {
@@ -568,12 +470,44 @@ fn skip_js_trivia(code: &str, mut index: usize, end: usize) -> Option<usize> {
     }
 }
 
+#[rustfmt::skip]
+fn for_of_body_end(code: &str, start: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let (mut index, mut depth) = (start, 0usize);
+    if bytes.get(index) == Some(&b'{') {
+        while index < bytes.len() {
+            match bytes[index] {
+                b'{' => depth += 1,
+                b'}' => { depth = depth.checked_sub(1)?; if depth == 0 { return Some(index + 1); } }
+                b'"' | b'\'' | b'`' => { let quote = bytes[index]; index += 1; while index < bytes.len() && bytes[index] != quote { if bytes[index] == b'\\' { index += 1; } index += 1; } }
+                b'/' if bytes.get(index + 1) == Some(&b'/') => { while index < bytes.len() && bytes[index] != b'\n' { index += 1; } continue; }
+                b'/' if bytes.get(index + 1) == Some(&b'*') => { index += 2; while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') { index += 1; } index += 1; }
+                _ => {}
+            }
+            index += 1;
+        }
+        return None;
+    }
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => { if depth == 0 { return Some(index); } depth -= 1; }
+            b';' if depth == 0 => return Some(index + 1),
+            b'"' | b'\'' | b'`' => { let quote = bytes[index]; index += 1; while index < bytes.len() && bytes[index] != quote { if bytes[index] == b'\\' { index += 1; } index += 1; } }
+            _ => {}
+        }
+        index += 1;
+    }
+    Some(bytes.len())
+}
+
 struct RunAssignmentFinder {
     run_sym: Sym,
     global_syms: Vec<Sym>,
     spans: Vec<InitializerSite>,
     var_initializers: Vec<InitializerSite>,
     destructured: Vec<DestructuredSite>,
+    global_references: Vec<Span>,
     for_of_sites: Vec<(Span, Span)>,
     referenced_syms: Vec<Sym>,
     shadowed: Vec<bool>,
@@ -584,91 +518,57 @@ struct RunAssignmentFinder {
     initializer_references: Vec<(Span, bool)>,
     destructured_assignments: Vec<DestructuredAssignment>,
     in_for_init: bool,
+    function_depth: usize,
+    in_assign_target: bool,
 }
 
+#[rustfmt::skip]
 impl RunAssignmentFinder {
-    fn new(run_sym: Sym, global_syms: Vec<Sym>) -> Self {
-        Self {
-            run_sym,
-            global_syms,
-            spans: Vec::new(),
-            var_initializers: Vec::new(),
-            destructured: Vec::new(),
-            for_of_sites: Vec::new(),
-            referenced_syms: Vec::new(),
-            shadowed: vec![false],
-            pending_params: Vec::new(),
-            writes_run: false,
-            collect_references: false,
-            references: Vec::new(),
-            initializer_references: Vec::new(),
-            destructured_assignments: Vec::new(),
-            in_for_init: false,
-        }
+    fn new(run_sym: Sym, global_syms: &[Sym]) -> Self {
+        Self { run_sym, global_syms: global_syms.to_vec(), spans: Vec::new(), var_initializers: Vec::new(), destructured: Vec::new(), global_references: Vec::new(), for_of_sites: Vec::new(), referenced_syms: Vec::new(), shadowed: vec![false], pending_params: Vec::new(), writes_run: false, collect_references: false, references: Vec::new(), initializer_references: Vec::new(), destructured_assignments: Vec::new(), in_for_init: false, function_depth: 0, in_assign_target: false }
     }
-
-    fn is_shadowed(&self) -> bool {
-        self.shadowed.last().copied().unwrap_or(false)
-    }
-
-    fn scoped<T: VisitWith>(&mut self, node: &T, shadow: bool) -> ControlFlow<()> {
-        self.shadowed.push(shadow);
-        let flow = node.visit_with(self);
-        self.shadowed.pop();
-        flow
-    }
-
+    fn is_shadowed(&self) -> bool { self.shadowed.last().copied().unwrap_or(false) }
+    fn scoped<T: VisitWith>(&mut self, node: &T, shadow: bool) -> ControlFlow<()> { self.shadowed.push(shadow); let flow = node.visit_with(self); self.shadowed.pop(); flow }
     fn assignment_anchor(&self, target: &AssignTarget) -> Option<Span> {
         match target {
-            AssignTarget::Identifier(identifier) if identifier.sym() == self.run_sym => {
-                Some(identifier.span())
-            }
+            AssignTarget::Identifier(identifier) if identifier.sym() == self.run_sym => Some(identifier.span()),
             AssignTarget::Access(PropertyAccess::Simple(access)) => {
-                let Expression::Identifier(object) = access.target() else {
-                    return None;
-                };
-                if !self.global_syms.contains(&object.sym()) {
-                    return None;
-                }
+                let Expression::Identifier(object) = access.target() else { return None; };
+                if !self.global_syms.contains(&object.sym()) { return None; }
                 match access.field() {
-                    PropertyAccessField::Const(field) if field.sym() == self.run_sym => {
-                        Some(field.span())
-                    }
-                    PropertyAccessField::Expr(field) => match field.flatten() {
-                        Expression::Literal(literal) => {
-                            (literal.as_string() == Some(self.run_sym)).then(|| field.span())
-                        }
-                        _ => None,
-                    },
+                    PropertyAccessField::Const(field) if field.sym() == self.run_sym => Some(field.span()),
+                    PropertyAccessField::Expr(field) => match field.flatten() { Expression::Literal(literal) => (literal.as_string() == Some(self.run_sym)).then(|| field.span()), _ => None },
                     _ => None,
                 }
             }
             _ => None,
         }
     }
+    fn is_global_run_access(&self, access: &SimplePropertyAccess) -> bool {
+        let Expression::Identifier(object) = access.target() else { return false; };
+        if !self.global_syms.contains(&object.sym()) { return false; }
+        match access.field() {
+            PropertyAccessField::Const(field) => field.sym() == self.run_sym,
+            PropertyAccessField::Expr(field) => matches!(field.flatten(), Expression::Literal(literal) if literal.as_string() == Some(self.run_sym)),
+        }
+    }
 }
 
+#[rustfmt::skip]
 macro_rules! visit_arrow_parts {
     ($name:ident, $ty:ty) => {
-        fn $name(&mut self, function: &'ast $ty) -> ControlFlow<()> {
-            function.parameters().visit_with(self)?;
-            function.body().visit_with(self)
-        }
+        fn $name(&mut self, function: &'ast $ty) -> ControlFlow<()> { self.visit_formal_parameter_list(function.parameters())?; self.visit_function_body(function.body()) }
     };
 }
 
+#[rustfmt::skip]
 macro_rules! visit_named_parts {
     ($name:ident, $ty:ty) => {
         fn $name(&mut self, function: &'ast $ty) -> ControlFlow<()> {
-            let shadow = self.is_shadowed()
-                || function
-                    .name()
-                    .is_some_and(|name| name.sym() == self.run_sym);
+            let shadow = self.is_shadowed() || function.name().is_some_and(|name| name.sym() == self.run_sym);
             self.shadowed.push(shadow);
-            function.parameters().visit_with(self)?;
-            let flow = function.body().visit_with(self);
-            self.shadowed.pop();
-            flow
+            let flow = (|| { self.visit_formal_parameter_list(function.parameters())?; self.visit_function_body(function.body()) })();
+            self.shadowed.pop(); flow
         }
     };
 }
@@ -704,7 +604,18 @@ impl<'ast> Visitor<'ast> for RunAssignmentFinder {
     fn visit_function_body(&mut self, body: &'ast FunctionBody) -> ControlFlow<()> {
         let param_shadow = self.pending_params.pop().unwrap_or(false);
         let shadow = param_shadow || declares_run(body.statement_list(), self.run_sym, true);
-        self.scoped(body, shadow)
+        self.function_depth += 1;
+        let flow = self.scoped(body, shadow);
+        self.function_depth -= 1;
+        flow
+    }
+    fn visit_simple_property_access(&mut self, access: &'ast SimplePropertyAccess) -> ControlFlow<()> {
+        if !self.in_assign_target && self.is_global_run_access(access) {
+            let span = access.span();
+            if self.collect_references { self.references.push((span, false)); }
+            if self.function_depth > 0 { self.global_references.push(span); }
+        }
+        access.visit_with(self)
     }
     fn visit_catch(&mut self, catch: &'ast Catch) -> ControlFlow<()> {
         let shadow = self.is_shadowed() || catch.parameter().is_some_and(|binding| bound_names(binding).contains(&self.run_sym));
@@ -712,37 +623,32 @@ impl<'ast> Visitor<'ast> for RunAssignmentFinder {
     }
     fn visit_var_declaration(&mut self, declaration: &'ast VarDeclaration) -> ControlFlow<()> {
         if !self.is_shadowed() {
-            let (mut hits, mut end, mut declarator_end) = (Vec::new(), None, None);
+            let (mut hits, mut defaults, mut end, mut declarator_end) = (Vec::new(), Vec::new(), None, None);
             for variable in declaration.0.as_ref() {
                 let before = hits.len();
                 collect_binding_hits(variable.binding(), self.run_sym, &mut hits);
                 if hits.len() > before {
-                    if let Binding::Pattern(pattern) = variable.binding() { collect_pattern_default_refs(pattern, self.run_sym, &mut hits); }
+                    if let Binding::Pattern(pattern) = variable.binding() { collect_pattern_default_refs(pattern, self.run_sym, &self.global_syms, &mut defaults); }
                     declarator_end = Some(variable_end(variable));
                 }
                 end = Some(variable_end(variable));
                 let site = run_variable_init(variable, self.run_sym);
                 if let Some(init) = variable.init() {
                     collect_reference_syms(init, &mut self.referenced_syms);
-                    if site.is_some_and(|site| site.function_like) { self.initializer_references.extend(collect_run_references(init, self.run_sym)); }
+                    if site.is_some_and(|site| site.function_like) { self.initializer_references.extend(collect_run_references(init, self.run_sym, &self.global_syms)); }
                 }
                 self.var_initializers.extend(site);
             }
-            if !hits.is_empty() && !self.in_for_init {
-                self.destructured.push(DestructuredSite { end: end.unwrap(), declarator_end: declarator_end.unwrap(), hits, keyword: "var" });
+            if !hits.is_empty() {
+                self.destructured.push(DestructuredSite { end: end.unwrap(), declarator_end: declarator_end.unwrap(), hits, defaults, keyword: "var", mode: self.in_for_init as u8 });
             }
         }
         declaration.visit_with(self)
     }
     fn visit_for_loop_initializer(&mut self, init: &'ast ForLoopInitializer) -> ControlFlow<()> {
-        let previous = self.in_for_init; self.in_for_init = true;
-        let flow = init.visit_with(self);
-        self.in_for_init = previous; flow
+        let previous = self.in_for_init; self.in_for_init = true; let flow = init.visit_with(self); self.in_for_init = previous; flow
     }
-    fn visit_for_loop(&mut self, loop_: &'ast ForLoop) -> ControlFlow<()> {
-        let shadow = self.is_shadowed() || loop_.init().is_some_and(|init| for_loop_binds_run(init, self.run_sym));
-        self.scoped(loop_, shadow)
-    }
+    fn visit_for_loop(&mut self, loop_: &'ast ForLoop) -> ControlFlow<()> { self.scoped(loop_, self.is_shadowed() || loop_.init().is_some_and(|init| for_loop_binds_run(init, self.run_sym))) }
     fn visit_for_in_loop(&mut self, loop_: &'ast ForInLoop) -> ControlFlow<()> {
         let shadow = self.is_shadowed() || iterable_loop_binds_run(loop_.initializer(), self.run_sym);
         if !shadow && iterable_loop_writes_run(loop_.initializer(), self.run_sym) { self.writes_run = true; }
@@ -752,11 +658,21 @@ impl<'ast> Visitor<'ast> for RunAssignmentFinder {
         let shadow = self.is_shadowed() || iterable_loop_binds_run(loop_.initializer(), self.run_sym);
         if !shadow {
             match loop_.initializer() {
-                IterableLoopInitializer::Var(variable) => {
-                    if let Binding::Identifier(identifier) = variable.binding() {
+                IterableLoopInitializer::Var(variable) => match variable.binding() {
+                    Binding::Identifier(identifier) => {
                         if identifier.sym() == self.run_sym { self.for_of_sites.push((identifier.span(), loop_.iterable().span())); }
                     }
-                }
+                    Binding::Pattern(pattern) => {
+                        let mut hits = Vec::new();
+                        collect_pattern_hits(pattern, self.run_sym, &mut hits);
+                        if !hits.is_empty() {
+                            let mut defaults = Vec::new();
+                            collect_pattern_default_refs(pattern, self.run_sym, &self.global_syms, &mut defaults);
+                            self.writes_run = true;
+                            self.destructured.push(DestructuredSite { end: loop_.iterable().span(), declarator_end: pattern.span(), hits, defaults, keyword: "var", mode: 2 });
+                        }
+                    }
+                },
                 IterableLoopInitializer::Identifier(identifier) if identifier.sym() == self.run_sym => {
                     self.writes_run = true;
                     self.for_of_sites.push((identifier.span(), loop_.iterable().span()));
@@ -769,24 +685,33 @@ impl<'ast> Visitor<'ast> for RunAssignmentFinder {
     }
     fn visit_assign(&mut self, assign: &'ast Assign) -> ControlFlow<()> {
         let supported = matches!(assign.op(), AssignOp::Assign | AssignOp::BoolAnd | AssignOp::BoolOr | AssignOp::Coalesce);
-        if supported && !self.is_shadowed() {
+        if !self.is_shadowed() {
             if let Some(anchor) = self.assignment_anchor(assign.lhs()) {
-                let function_like = is_function_like_expression(assign.rhs());
                 self.writes_run = true;
-                if function_like { self.initializer_references.extend(collect_run_references(assign.rhs(), self.run_sym)); }
-                self.spans.push(InitializerSite { anchor, end: assign.rhs().span(), function_like });
-                collect_reference_syms(assign.rhs(), &mut self.referenced_syms);
-            } else if let AssignTarget::Pattern(pattern) = assign.lhs() {
-                let mut hits = Vec::new();
-                collect_pattern_hits(pattern, self.run_sym, &mut hits);
-                if !hits.is_empty() {
-                    collect_pattern_default_refs(pattern, self.run_sym, &mut hits);
-                    self.writes_run = true;
-                    self.destructured_assignments.push(DestructuredAssignment { span: assign.span(), hits });
+                if supported {
+                    let function_like = is_function_like_expression(assign.rhs());
+                    if function_like { self.initializer_references.extend(collect_run_references(assign.rhs(), self.run_sym, &self.global_syms)); }
+                    self.spans.push(InitializerSite { anchor, end: assign.rhs().span(), function_like });
+                    collect_reference_syms(assign.rhs(), &mut self.referenced_syms);
+                }
+            } else if supported {
+                if let AssignTarget::Pattern(pattern) = assign.lhs() {
+                    let mut hits = Vec::new();
+                    collect_pattern_hits(pattern, self.run_sym, &mut hits);
+                    if !hits.is_empty() {
+                        let mut defaults = Vec::new();
+                        collect_pattern_default_refs(pattern, self.run_sym, &self.global_syms, &mut defaults);
+                        self.writes_run = true;
+                        self.destructured_assignments.push(DestructuredAssignment { span: assign.span(), hits, defaults });
+                    }
                 }
             }
         }
-        assign.lhs().visit_with(self)?;
+        let previous = self.in_assign_target;
+        self.in_assign_target = true;
+        let flow = assign.lhs().visit_with(self);
+        self.in_assign_target = previous;
+        flow?;
         assign.rhs().visit_with(self)
     }
     fn visit_update(&mut self, update: &'ast Update) -> ControlFlow<()> {
@@ -807,6 +732,10 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
     let entry_name = format!("{tag}RunEntryImpl");
     let wrap_run = format!("globalThis.{tag}WrapRun");
     let internal = format!("globalThis.{tag}RunInternal");
+    let global_syms: Vec<Sym> = ["globalThis", "window", "self"]
+        .into_iter()
+        .filter_map(|name| interner.get(name))
+        .collect();
     let mut names = Vec::new();
     let mut function_aliases = Vec::new();
     let mut pending_aliases = Vec::new();
@@ -816,20 +745,9 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
     let mut parameter_rewrites = Vec::new();
     let mut reference_rewrites = Vec::new();
     let mut internal_names = Vec::new();
+    #[rustfmt::skip]
     macro_rules! record {
-        ($function:expr) => {
-            record_function(
-                $function.name(),
-                $function.parameters(),
-                $function.body(),
-                run_sym,
-                &mut names,
-                &mut internal_names,
-                &mut parameter_rewrites,
-                &mut function_aliases,
-                &mut pending_aliases,
-            );
-        };
+        ($function:expr) => { record_function($function.name(), $function.parameters(), $function.body(), run_sym, &global_syms, &mut names, &mut internal_names, &mut parameter_rewrites, &mut function_aliases, &mut pending_aliases); };
     }
     for item in script.statements().iter() {
         let (variables, keyword) = match item {
@@ -856,6 +774,7 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
         let mut declaration_end = None;
         let mut declarator_end = None;
         let mut declaration_hits = Vec::new();
+        let mut declaration_defaults = Vec::new();
         for variable in variables {
             declaration_end = Some(variable_end(variable));
             if let Binding::Identifier(identifier) = variable.binding() {
@@ -864,7 +783,11 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
                         collect_reference_syms(init, &mut internal_names);
                         if let Some(site) = run_variable_init(variable, run_sym) {
                             if site.function_like {
-                                reference_rewrites.extend(collect_run_references(init, run_sym));
+                                reference_rewrites.extend(collect_run_references(
+                                    init,
+                                    run_sym,
+                                    &global_syms,
+                                ));
                             }
                             initializers.push(site);
                         }
@@ -874,7 +797,7 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
                             Expression::ObjectLiteral(_) | Expression::ClassExpression(_)
                         )
                     {
-                        let references = collect_run_references(init, run_sym);
+                        let references = collect_run_references(init, run_sym, &global_syms);
                         if !references.is_empty() {
                             pending_initializers.push((identifier.sym(), references));
                         }
@@ -885,7 +808,12 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
                 collect_binding_hits(variable.binding(), run_sym, &mut declaration_hits);
                 if declaration_hits.len() > before {
                     if let Binding::Pattern(pattern) = variable.binding() {
-                        collect_pattern_default_refs(pattern, run_sym, &mut declaration_hits);
+                        collect_pattern_default_refs(
+                            pattern,
+                            run_sym,
+                            &global_syms,
+                            &mut declaration_defaults,
+                        );
                     }
                     declarator_end = Some(variable_end(variable));
                 }
@@ -900,16 +828,14 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
                     end: declaration_end,
                     declarator_end: declarator_end.unwrap(),
                     hits: declaration_hits,
+                    defaults: declaration_defaults,
                     keyword,
+                    mode: 0,
                 });
             }
         }
     }
-    let global_syms = ["globalThis", "window", "self"]
-        .into_iter()
-        .filter_map(|name| interner.get(name))
-        .collect();
-    let mut finder = RunAssignmentFinder::new(run_sym, global_syms);
+    let mut finder = RunAssignmentFinder::new(run_sym, &global_syms);
     let _ = script.statements().visit_with(&mut finder);
     internal_names.extend(finder.referenced_syms);
     let is_internal = |sym: Sym| internal_names.contains(&sym);
@@ -925,6 +851,12 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
             .flat_map(|(_, references)| references),
     );
     reference_rewrites.extend(finder.initializer_references);
+    reference_rewrites.extend(
+        finder
+            .global_references
+            .into_iter()
+            .map(|span| (span, false)),
+    );
     reference_rewrites.sort_unstable_by_key(|(span, _)| (span.start(), span.end()));
     reference_rewrites.dedup_by_key(|(span, _)| (span.start(), span.end()));
     initializers.extend(finder.spans);
@@ -1001,7 +933,17 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
     ] {
         for (span, shorthand) in spans {
             let start = offset(span.start()).ok_or_else(|| format!("Invalid {kind} start"))?;
-            let end = offset(span.end()).ok_or_else(|| format!("Invalid {kind} end"))?;
+            let mut end = offset(span.end()).ok_or_else(|| format!("Invalid {kind} end"))?;
+            if code
+                .get(start..end)
+                .is_some_and(|slice| slice.contains('['))
+            {
+                let close = skip_js_trivia(code, end, code.len())
+                    .ok_or_else(|| format!("Invalid {kind} end"))?;
+                if code.as_bytes().get(close) == Some(&b']') {
+                    end = close + 1;
+                }
+            }
             let text = if shorthand {
                 format!("run: {target}")
             } else {
@@ -1049,37 +991,65 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
                 },
             ));
         }
-        let declarator_end =
-            offset(site.declarator_end.end()).ok_or("Invalid destructured declarator end")?;
-        let limit = offset(site.end.end()).ok_or("Invalid destructured declaration end")?;
-        let comma = skip_js_trivia(code, declarator_end, limit)
-            .filter(|&i| i < limit && code.as_bytes().get(i) == Some(&b','));
-        if let Some(comma) = comma {
-            edits.push((
-                comma,
-                comma + 1,
-                format!(
-                    ";{} run = {wrap_run}({alias}); {}",
-                    site.keyword, site.keyword
-                ),
-            ));
-        } else {
-            let mut insert = limit;
-            for character in code.get(insert..).unwrap_or_default().chars() {
-                match character {
-                    ' ' | '\t' => insert += character.len_utf8(),
-                    ';' => {
-                        insert += 1;
-                        break;
-                    }
-                    _ => break,
-                }
+        let wrapped = format!("{wrap_run}({alias})");
+        for (span, shorthand) in site.defaults {
+            let start = offset(span.start()).ok_or("Invalid destructured default start")?;
+            let end = offset(span.end()).ok_or("Invalid destructured default end")?;
+            let text = if shorthand {
+                format!("run: {wrapped}")
+            } else {
+                wrapped.clone()
+            };
+            edits.push((start, end, text));
+        }
+        if site.mode == 2 {
+            let iter_end = offset(site.end.end()).ok_or("Invalid for-of iterable end")?;
+            let close =
+                skip_js_trivia(code, iter_end, code.len()).ok_or("Invalid for-of header")?;
+            if code.as_bytes().get(close) != Some(&b')') {
+                return Err("Invalid for-of header".into());
             }
-            edits.push((
-                insert,
-                insert,
-                format!(";{} run = {wrap_run}({alias});", site.keyword),
-            ));
+            let start =
+                skip_js_trivia(code, close + 1, code.len()).ok_or("Invalid for-of body start")?;
+            let end = for_of_body_end(code, start).ok_or("Invalid for-of body end")?;
+            edits.push((start, start, format!("{{var run = {wrapped};")));
+            edits.push((end, end, "}".to_string()));
+        } else if site.mode == 1 {
+            let insert = offset(site.end.end()).ok_or("Invalid for-init declaration end")?;
+            edits.push((insert, insert, format!(", run = {wrapped}")));
+        } else {
+            let declarator_end =
+                offset(site.declarator_end.end()).ok_or("Invalid destructured declarator end")?;
+            let limit = offset(site.end.end()).ok_or("Invalid destructured declaration end")?;
+            let comma = skip_js_trivia(code, declarator_end, limit)
+                .filter(|&i| i < limit && code.as_bytes().get(i) == Some(&b','));
+            if let Some(comma) = comma {
+                edits.push((
+                    comma,
+                    comma + 1,
+                    format!(
+                        ";{} run = {wrap_run}({alias}); {}",
+                        site.keyword, site.keyword
+                    ),
+                ));
+            } else {
+                let mut insert = limit;
+                for character in code.get(insert..).unwrap_or_default().chars() {
+                    match character {
+                        ' ' | '\t' => insert += character.len_utf8(),
+                        ';' => {
+                            insert += 1;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                edits.push((
+                    insert,
+                    insert,
+                    format!(";{} run = {wrap_run}({alias});", site.keyword),
+                ));
+            }
         }
     }
     for (index, site) in destructured_assignments.into_iter().enumerate() {
@@ -1091,6 +1061,18 @@ fn instrument_entry_calls(code: &str) -> Result<String, String> {
                 format!("run: {slot}")
             } else {
                 slot.clone()
+            };
+            edits.push((start, end, text));
+        }
+        let wrapped = format!("{wrap_run}({slot})");
+        for (span, shorthand) in site.defaults {
+            let start =
+                offset(span.start()).ok_or("Invalid destructured assignment default start")?;
+            let end = offset(span.end()).ok_or("Invalid destructured assignment default end")?;
+            let text = if shorthand {
+                format!("run: {wrapped}")
+            } else {
+                wrapped.clone()
             };
             edits.push((start, end, text));
         }
@@ -1174,7 +1156,7 @@ globalThis.__gooseRunInternal = function () {
 };
 globalThis.__gooseWrapRun = function (impl) {
   if (typeof impl !== "function") return impl;
-  if (!globalThis.__gooseEntryCalled || globalThis.__gooseEntrySettled) { globalThis.__gooseEntryCalled = false; globalThis.__gooseEntryPromise = undefined; globalThis.__gooseEntrySettled = true; }
+  if ((!globalThis.__gooseEntryCalled || globalThis.__gooseEntrySettled) && globalThis.__gooseRunRaw !== impl) { globalThis.__gooseEntryCalled = false; globalThis.__gooseEntryPromise = undefined; globalThis.__gooseEntrySettled = true; }
   globalThis.__gooseRunRaw = impl;
   return function () { "use strict"; return globalThis.__gooseInvokeRun(impl, this, arguments); };
 };
@@ -1607,15 +1589,22 @@ mod tests {
             "const x = 1;\u{2028}async function run() { return await tools.call('once', {}); }",
             "let run;\nfor (run of [async () => tools.call('once', {})]) { run(); }",
             "let run;\n({ run } = { run: async () => tools.call('once', {}) });\nrun();",
+            "let { run, x = run() } = { run: async () => tools.call('once', {}) };",
+            "let run;\n({ run, x = run() } = { run: async () => tools.call('once', {}) });",
+            "let { run, x = run } = { run: async () => tools.call('once', {}) };\nx();",
+            "for (var { run } = { run: async () => tools.call('once', {}) }; true; ) { run(); break; }",
+            "for (var { run } of [{ run: async () => tools.call('once', {}) }]) { run(); }",
         ] { assert_once(code).await; }
         for code in [
             "async function run(n = 0, self = run) {\n  await Promise.resolve();\n  if (n < 2) return await self(n + 1);\n  return n;\n}",
+            "async function run(n = 0) {\n  await Promise.resolve();\n  if (n < 2) return await globalThis.run(n + 1);\n  return n;\n}",
+            "async function run(n = 0) {\n  await Promise.resolve();\n  if (n < 2) return await globalThis[\"run\"](n + 1);\n  return n;\n}",
             "async function run(n = 0) {\n  function unused() { let run; run = 1; }\n  await Promise.resolve();\n  if (n < 2) return await run(n + 1);\n  return n;\n}",
             "async function helper(n) {\n  await Promise.resolve();\n  if (n < 2) return await run(n + 1);\n  return n;\n}\nasync function run(n = 0) { return await helper(n); }",
             "const helper = async (n) => {\n  await Promise.resolve();\n  if (n < 2) return await run(n + 1);\n  return n;\n};\nasync function run(n = 0) { return await helper(n); }",
             "function makeRun() {\n  return async function f(n = 0) {\n    await Promise.resolve();\n    if (n < 2) return await run(n + 1);\n    return n;\n  };\n}\nconst run = makeRun();",
             "const factory = { makeRun() { return async function f(n = 0) { await Promise.resolve(); if (n < 2) return await run(n + 1); return n; }; } };\nconst run = factory.makeRun();",
-        ] { assert_eq!(run(code).await.unwrap(), "Result: 2", "{code}"); }
+        ] { assert_eq!(run(code).await.unwrap_or_else(|error| panic!("{code:?}: {error}")), "Result: 2", "{code}"); }
         for code in [
             "async function run() {\n  const f = (run) => run();\n  return f(() => 1);\n}",
             "function* source() { yield async () => 1; throw new Error(\"too many\"); }\nasync function run() { for (const fn of source()) return await fn(); }",
@@ -1623,6 +1612,9 @@ mod tests {
             "async function run() { ({ run } = { run: null }); return 1; }",
             "async function run() { for (run of [() => 1]) {} return 1; }",
             "async function run() { for (run in { a: 1 }) {} return 1; }",
+            "async function run() { run += 1; return 1; }",
+            "const helper = (run) => run();\nasync function run() { return helper(() => 1); }",
+            "async function helper() { globalThis.run = () => 1; return run(); }\nasync function run() { return helper(); }",
         ] { assert_eq!(run(code).await.unwrap(), "Result: 1", "{code}"); }
         let property = "const obj = { run: 42 };\nasync function run(x = obj.run) { return x; }";
         assert_eq!(run(property).await.unwrap(), "Result: 42");
