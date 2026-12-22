@@ -57,13 +57,17 @@ const RUN_ENTRYPOINT_HELP: &str =
 const INSTRUMENTED_LIMIT: usize = CODE_LIMIT * 2;
 const SETUP_SCRIPT: &str = r#"(() => {
   const calls = new Map(), apply = Reflect.apply, get = calls.get.bind(calls), set = calls.set.bind(calls);
-  let explicitTop, explicitBody, storedEntry, callDepth = 0, activeCandidates = 0, scheduledCandidates = 0;
+  let explicitTop, explicitBody, storedEntry, fallbackValue, fallbackActive = false, explicitRunObserved = false, callDepth = 0, scheduledCandidates = 0, nextCandidate = 0;
+  const activeCandidates = new Set();
   const topRun = () => { const probe = globalThis.__gooseTopRun; return typeof probe === "function" ? probe() : undefined; };
+  const releaseCandidate = () => { const first = activeCandidates.values().next().value; if (first !== undefined) activeCandidates.delete(first); };
   const wrap = (f, self, meta) => {
     if (typeof f !== "function") return f;
     const topSite = meta & 1, recursive = meta & 2;
     return (...args) => {
       const isEntry = f === topRun(), nested = callDepth > 0;
+      if (isEntry && fallbackActive && !recursive) return fallbackValue;
+      if (isEntry) explicitRunObserved = true;
       let threw = false, error, value;
       callDepth++;
       try { value = apply(f, self, args); } catch (caught) { threw = true; error = caught; } finally { callDepth--; }
@@ -72,6 +76,10 @@ const SETUP_SCRIPT: &str = r#"(() => {
       const record = { threw, error, value };
       if (topSite) { slot.top = record; if (isEntry) explicitTop = record; }
       else if (!nested && !recursive) { slot.body = record; if (isEntry) explicitBody = record; }
+      if (isEntry) {
+        if (value && typeof value.then === "function") { try { value.then(releaseCandidate, () => {}); } catch {} }
+        else if (!threw) releaseCandidate();
+      }
       if (threw) throw error;
       return value;
     };
@@ -80,12 +88,13 @@ const SETUP_SCRIPT: &str = r#"(() => {
   const active = fn => {
     if (typeof fn !== "function") return fn;
     const proxy = new Proxy(fn, { apply(target, self, args) {
-      activeCandidates++;
+      const id = ++nextCandidate;
+      activeCandidates.add(id);
       let result;
-      try { result = apply(target, self, args); } catch (error) { activeCandidates--; throw error; }
-      if (!result || typeof result.then !== "function") { activeCandidates--; return result; }
+      try { result = apply(target, self, args); } catch (error) { activeCandidates.delete(id); throw error; }
+      if (!result || typeof result.then !== "function") { activeCandidates.delete(id); return result; }
       let done = false;
-      const doneOnce = () => { if (!done) { done = true; activeCandidates--; } };
+      const doneOnce = () => { if (!done) { done = true; activeCandidates.delete(id); } };
       try { result.then(doneOnce, doneOnce); } catch { doneOnce(); }
       return result;
     } });
@@ -111,7 +120,7 @@ const SETUP_SCRIPT: &str = r#"(() => {
   define("__gooseCall", (f, meta) => wrap(f, undefined, meta));
   define("__gooseGlobal", (o, meta) => ({ get run() { return wrap(o.run, o, meta); } }));
   define("__gooseSetEntry", entry => { storedEntry = entry; });
-  define("__goosePending", () => activeCandidates > 0 || scheduledCandidates > 0);
+  define("__goosePending", () => activeCandidates.size > 0 || (scheduledCandidates > 0 && explicitRunObserved));
   define("__gooseActive", active);
   define("__gooseFinish", () => {
     const entry = storedEntry;
@@ -119,7 +128,7 @@ const SETUP_SCRIPT: &str = r#"(() => {
       const slot = get(entry.value);
       if (slot && slot.top && !slot.top.threw) return slot.top.value;
       if (slot && slot.body && !slot.body.threw) return slot.body.value;
-      return entry.value();
+      fallbackActive = true; fallbackValue = entry.value(); return fallbackValue;
     }
     if (explicitTop && !explicitTop.threw) return explicitTop.value;
     if (explicitBody && !explicitBody.threw) return explicitBody.value;
@@ -978,57 +987,57 @@ async fn evaluate(
         .map_err(|e| e.to_string())?;
     let context = RefCell::new(&mut context);
     let mut pending = FuturesUnordered::new();
-    if has_deferred_calls {
-        loop {
-            if !pending_work(&context, &tag)? {
-                break;
-            }
-            let job = jobs.0.borrow_mut().pop_front();
-            if let Some(job) = job {
-                let result = match job {
-                    Job::AsyncJob(job) => {
-                        pending.push(job.call(&context));
-                        Ok(JsValue::undefined())
-                    }
-                    Job::PromiseJob(job) => job.call(&mut context.borrow_mut()),
-                    Job::GenericJob(job) => job.call(&mut context.borrow_mut()),
-                    Job::FinalizationRegistryCleanupJob(_) => Ok(JsValue::undefined()),
-                    _ => return Err("Timers are not available in code mode".into()),
-                };
-                result.map_err(|e| e.to_string())?;
-                continue;
-            }
-            if let Some(ready) = pending.next().now_or_never() {
-                let Some(result) = ready else {
+    let result = async {
+        if has_deferred_calls {
+            loop {
+                if !pending_work(&context, &tag)? {
                     break;
-                };
-                result.map_err(|e| e.to_string())?;
-                continue;
-            }
-            if pending.is_empty() {
-                break;
-            }
-            if let Some(result) = pending.next().await {
-                result.map_err(|e| e.to_string())?;
+                }
+                let job = jobs.0.borrow_mut().pop_front();
+                if let Some(job) = job {
+                    let result = match job {
+                        Job::AsyncJob(job) => {
+                            pending.push(job.call(&context));
+                            Ok(JsValue::undefined())
+                        }
+                        Job::PromiseJob(job) => job.call(&mut context.borrow_mut()),
+                        Job::GenericJob(job) => job.call(&mut context.borrow_mut()),
+                        Job::FinalizationRegistryCleanupJob(_) => Ok(JsValue::undefined()),
+                        _ => return Err("Timers are not available in code mode".into()),
+                    };
+                    result.map_err(|e| e.to_string())?;
+                    continue;
+                }
+                if let Some(ready) = pending.next().now_or_never() {
+                    let Some(result) = ready else {
+                        break;
+                    };
+                    result.map_err(|e| e.to_string())?;
+                    continue;
+                }
+                if pending.is_empty() {
+                    break;
+                }
+                if let Some(result) = pending.next().await {
+                    result.map_err(|e| e.to_string())?;
+                }
             }
         }
-    }
-    refresh_entry(&mut context.borrow_mut(), &tag)?;
-    let value = {
-        let mut context = context.borrow_mut();
-        let finish = Script::parse(
-            Source::from_bytes(&format!("{tag}Finish()")),
-            None,
-            &mut context,
-        )
-        .map_err(|e| e.to_string())?;
-        finish.evaluate(&mut context).map_err(|e| e.to_string())?
-    };
-    let promise = value
-        .as_object()
-        .and_then(|obj| JsPromise::from_object(obj).ok())
-        .ok_or(RUN_ENTRYPOINT_HELP)?;
-    let result = async {
+        refresh_entry(&mut context.borrow_mut(), &tag)?;
+        let value = {
+            let mut context = context.borrow_mut();
+            let finish = Script::parse(
+                Source::from_bytes(&format!("{tag}Finish()")),
+                None,
+                &mut context,
+            )
+            .map_err(|e| e.to_string())?;
+            finish.evaluate(&mut context).map_err(|e| e.to_string())?
+        };
+        let promise = value
+            .as_object()
+            .and_then(|obj| JsPromise::from_object(obj).ok())
+            .ok_or(RUN_ENTRYPOINT_HELP)?;
         loop {
             let job = jobs.0.borrow_mut().pop_front();
             if let Some(job) = job {
@@ -1431,15 +1440,12 @@ mod tests {
     #[rustfmt::skip]
     async fn entrypoint_preserves_semantics_and_documented_limits() {
         for (code, expected) in [
-            ("const run = async () => 42;", "Result: 42"),
-            ("let run = async () => 43;", "Result: 43"),
-            ("globalThis.run = async () => 44;", "Result: 44"),
+            ("const run = async () => 42;", "Result: 42"), ("let run = async () => 43;", "Result: 43"), ("globalThis.run = async () => 44;", "Result: 44"),
             ("async function run(n = 0) { await Promise.resolve(); if (n < 2) return await run(n + 1); return n; }", "Result: 2"),
             ("async function run() { return helper() === run; }\nfunction helper() { return run; }", "Result: true"),
             ("async function run() { run = null; return run; }", "Result: null"),
             ("async function run() { run += 1; return 1; }", "Result: 1"),
-            ("let calls = 0;\nlet run = async () => { calls++; };\nrun();\nrun = async () => { calls++; return calls; };", "Result: 2"),
-            ("let calls = 0;\nlet run = async () => { calls++; };\nrun();\nrun();\nrun = async () => calls;", "Result: 2"),
+            ("let calls = 0;\nlet run = async () => { calls++; };\nrun();\nrun = async () => { calls++; return calls; };", "Result: 2"), ("let calls = 0;\nlet run = async () => { calls++; };\nrun();\nrun();\nrun = async () => calls;", "Result: 2"),
             ("let run;\nconst rhs = { run: async () => 1 };\nconst x = ({ run } = rhs);\nrun = async () => x === rhs;", "Result: true"),
             ("let calls = 0;\nlet run = async () => { calls++; };\nconst old = run;\nrun = async () => { calls++; return calls; };\nold();", "Result: 2"),
             ("const run = true ? async (n = 0) => { await Promise.resolve(); if (n < 2) return await run(n + 1); return n; } : null;\nrun();", "Result: 2"),
@@ -1471,19 +1477,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dead_call_site_preserves_microtask_order_before_run() {
-        assert_eq!(run("let x = 0;\nPromise.resolve().then(() => { x = 1; });\nasync function run() { return x; }\nfunction unused() { run(); }").await.unwrap(), "Result: 0");
-    }
-
-    #[tokio::test]
-    async fn dead_arrow_and_executed_call_site_preserve_microtask_order() {
+    #[rustfmt::skip]
+    async fn dead_and_executed_call_sites_preserve_microtask_order() {
         for code in [
+            "let x = 0;\nPromise.resolve().then(() => { x = 1; });\nasync function run() { return x; }\nfunction unused() { run(); }",
             "let x = 0;\nPromise.resolve().then(() => { x = 1; });\nconst unused = () => run();\nasync function run() { return x; }",
             "let x = 0;\nPromise.resolve().then(() => { x = 1; });\nasync function run() { return x; }\nfunction helper() { run(); } // helper",
             "let x = 0;\nPromise.resolve().then(() => { x = 1; });\nlet run = async () => 1;\nrun();\nrun = async () => x;",
-        ] {
-            assert_eq!(run(code).await.unwrap(), "Result: 0", "{code}");
-        }
+        ] { assert_eq!(run(code).await.unwrap(), "Result: 0", "{code}"); }
     }
 
     #[tokio::test]
@@ -1498,31 +1499,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn async_recursion_returns_outer_transformed_result() {
+    #[rustfmt::skip]
+    async fn deferred_and_entrypoint_edge_cases_preserve_results() {
         assert_eq!(run("async function run(n = 0) { await Promise.resolve(); if (n < 2) return (await run(n + 1)) + 1; return 0; }\nrun();").await.unwrap(), "Result: 2");
-    }
-
-    #[tokio::test]
-    async fn declared_undefined_run_does_not_fall_back_to_global_property() {
-        let error = run("let run;\nglobalThis.run = async () => 42;")
-            .await
-            .unwrap_err();
+        let error = run("let run;\nglobalThis.run = async () => 42;").await.unwrap_err();
         assert!(error.contains("run is not a function"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn parameter_default_run_is_deferred_and_executes_once() {
         assert_once("async function helper(x = run()) {}\n(async () => { await Promise.resolve(); helper(); })();\nasync function run() { return await tools.call('once', {}); }").await;
-    }
-
-    #[tokio::test]
-    async fn rejected_deferred_run_is_replaced_by_later_outer_call() {
         let code = "let n = 0;\nasync function run() { if (n++ === 0) throw new Error('first'); return 42; }\n(async () => { try { await run(); } catch {} await run(); })();";
         assert_eq!(run(code).await.unwrap(), "Result: 42");
-    }
-
-    #[tokio::test]
-    async fn unreached_deferred_call_site_does_not_drain_unrelated_microtasks() {
         assert_eq!(run("let x = 0;\nPromise.resolve().then(() => { x = 1; });\nfunction helper() { run(); }\nglobalThis.helper = helper;\nasync function run() { return x; }").await.unwrap(), "Result: 0");
     }
 
@@ -1561,17 +1545,11 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(5));
     }
     #[tokio::test]
-    async fn hoisted_candidate_declaration_is_active_before_its_declaration() {
+    #[rustfmt::skip]
+    async fn candidate_aliases_and_caught_throw_are_preserved() {
         assert_once("helper();\nasync function run() { return await tools.call('once', {}); }\nasync function helper() { await Promise.resolve(); await run(); }").await;
-    }
-    #[tokio::test]
-    async fn named_function_expression_propagates_to_variable_binding() {
         assert_once("async function caller() { await Promise.resolve(); await f(); }\nconst f = function g() { return run(); };\ncaller();\nasync function run() { return await tools.call('once', {}); }").await;
-    }
-    #[tokio::test]
-    async fn caught_sync_throw_is_not_rethrown_by_finish() {
-        let code = "let n = 0;\nfunction run() { if (n++ === 0) throw new Error('first'); return Promise.resolve(42); }\ntry { run(); } catch {}";
-        assert_eq!(run(code).await.unwrap(), "Result: 42");
+        assert_eq!(run("let n = 0;\nfunction run() { if (n++ === 0) throw new Error('first'); return Promise.resolve(42); }\ntry { run(); } catch {}").await.unwrap(), "Result: 42");
     }
 
     #[tokio::test]
@@ -1594,20 +1572,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[rustfmt::skip]
     async fn oversized_code_is_rejected_before_instrumentation() {
-        let code = format!(
-            "async function run() {{ return 1; }}\n//{}",
-            "x".repeat(CODE_LIMIT)
-        );
-        let error = execute(
-            code,
-            echo(),
-            Duration::from_secs(1),
-            CancellationToken::new(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
+        let code = format!("async function run() {{ return 1; }}\n//{}", "x".repeat(CODE_LIMIT));
+        let error = execute(code, echo(), Duration::from_secs(1), CancellationToken::new(), CancellationToken::new()).await.unwrap_err();
         assert!(error.contains("too long"), "{error}");
     }
 
@@ -2015,5 +1983,28 @@ mod tests {
             run("async function run() { return 11; }").await.unwrap(),
             "Result: 11"
         );
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn candidate_slow_work_after_run_does_not_block_result() {
+        let callback: ToolCallback = Arc::new(|name, _| Box::pin(async move { if name == "slow" { tokio::time::sleep(Duration::from_secs(3)).await; } Ok(json!(true)) }));
+        assert_eq!(execute("async function run() { return await tools.call('once', {}); }\n(async () => { await run(); await tools.call('slow', {}); })();".into(), callback, Duration::from_millis(1500), CancellationToken::new(), CancellationToken::new()).await.unwrap(), "Result: true");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn scheduled_helper_without_run_preserves_auto_run_order() {
+        assert_eq!(run("let x = 0;\nPromise.resolve().then(helper);\nasync function run() { return x; }\nfunction helper() { if (false) run(); x = 1; }").await.unwrap(), "Result: 0");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn pre_finish_job_error_still_cancels_and_drains_pending_calls() {
+        let dispatch = CancellationToken::new(); let observed = Arc::new(AtomicBool::new(false));
+        let callback: ToolCallback = Arc::new({ let dispatch = dispatch.clone(); let observed = observed.clone(); move |name, _| { let dispatch = dispatch.clone(); let observed = observed.clone(); Box::pin(async move { if name == "fail" { return Err("denied".into()); } if name == "wait" { dispatch.cancelled().await; observed.store(true, Ordering::SeqCst); } Ok(Value::Null) }) } });
+        let code = "async function run() { return await tools.call('fail', {}); }\n(async () => { await run(); })();\n(async () => { await tools.call('wait', {}); })();";
+        let error = execute(code.into(), callback, Duration::from_secs(2), CancellationToken::new(), dispatch).await.unwrap_err();
+        assert!(error.contains("denied"), "{error}"); assert!(observed.load(Ordering::SeqCst));
     }
 }
