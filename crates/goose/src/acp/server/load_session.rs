@@ -41,6 +41,16 @@ fn messages_for_acp_replay_messages(messages: &[Message]) -> Vec<Message> {
         .collect()
 }
 
+fn resumed_turn_footer_notification(
+    acp_session_id: &SessionId,
+    stream_result: &Result<AgentStreamOutcome, agent_client_protocol::Error>,
+    usage_result: &Result<(Session, usize, u64), agent_client_protocol::Error>,
+) -> Option<SessionNotification> {
+    let outcome = stream_result.as_ref().ok()?;
+    let (_, context_limit, used_tokens) = usage_result.as_ref().ok()?;
+    context_footer_notification_for_outcome(acp_session_id, outcome, *used_tokens, *context_limit)
+}
+
 enum ReplaySink<'a> {
     Client {
         cx: &'a ConnectionTo<Client>,
@@ -594,7 +604,7 @@ impl AcpConnection {
                     stream,
                 )
                 .await;
-            if let Err(error) = server
+            let usage_result = server
                 .send_session_usage_updates(
                     &task_cx,
                     &task_acp_session_id,
@@ -602,8 +612,8 @@ impl AcpConnection {
                     &mut None,
                     &mut None,
                 )
-                .await
-            {
+                .await;
+            if let Err(error) = &usage_result {
                 warn!(
                     session_id = task_session_id,
                     ?error,
@@ -619,6 +629,17 @@ impl AcpConnection {
                     ?error,
                     "Failed to clear resumed ACP run status"
                 );
+            }
+            if let Some(notification) =
+                resumed_turn_footer_notification(&task_acp_session_id, &result, &usage_result)
+            {
+                if let Err(error) = task_cx.send_notification(notification) {
+                    warn!(
+                        session_id = task_session_id,
+                        ?error,
+                        "Failed to send context footer after resumed ACP turn"
+                    );
+                }
             }
             if let Err(error) = result {
                 warn!(
@@ -1425,5 +1446,61 @@ mod tests {
         ];
         let filtered = messages_for_acp_replay_messages(&raw);
         assert!(!tail_window_is_complete(&filtered, 1, false));
+    }
+
+    #[test]
+    fn resumed_turn_footer_notification_uses_effective_usage_after_completion() {
+        let acp_session_id = SessionId::new("session-1");
+        let completed: Result<AgentStreamOutcome, agent_client_protocol::Error> =
+            Ok(AgentStreamOutcome {
+                was_cancelled: false,
+                output_token_limit_reached: false,
+            });
+        let usage: Result<(Session, usize, u64), agent_client_protocol::Error> =
+            Ok((Session::default(), 200_000, 70_000));
+
+        let notification = resumed_turn_footer_notification(&acp_session_id, &completed, &usage)
+            .expect("completed resumed turn should deliver a context footer");
+        assert_eq!(notification.session_id, acp_session_id);
+        let SessionUpdate::AgentMessageChunk(chunk) = notification.update else {
+            panic!("expected an agent message chunk");
+        };
+        let ContentBlock::Text(text) = chunk.content else {
+            panic!("expected footer text");
+        };
+        assert!(
+            text.text
+                .starts_with("\n\nContext window: 70k tokens out of "),
+            "unexpected footer: {}",
+            text.text
+        );
+        assert!(text.text.contains("; ~"));
+        assert!(text.text.ends_with(" remaining)"));
+        assert_eq!(
+            chunk
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("goose"))
+                .and_then(|goose| goose.get("contextFooter"))
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+
+        let cancelled: Result<AgentStreamOutcome, agent_client_protocol::Error> =
+            Ok(AgentStreamOutcome {
+                was_cancelled: true,
+                output_token_limit_reached: false,
+            });
+        assert!(resumed_turn_footer_notification(&acp_session_id, &cancelled, &usage).is_none());
+
+        let failed: Result<AgentStreamOutcome, agent_client_protocol::Error> =
+            Err(agent_client_protocol::Error::internal_error().data("stream failed"));
+        assert!(resumed_turn_footer_notification(&acp_session_id, &failed, &usage).is_none());
+
+        let missing_usage: Result<(Session, usize, u64), agent_client_protocol::Error> =
+            Err(agent_client_protocol::Error::internal_error().data("usage failed"));
+        assert!(
+            resumed_turn_footer_notification(&acp_session_id, &completed, &missing_usage).is_none()
+        );
     }
 }

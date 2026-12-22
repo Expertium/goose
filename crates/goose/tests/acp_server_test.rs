@@ -1756,6 +1756,77 @@ fn test_prompt_reports_context_error_when_compaction_limit_is_exhausted() {
 const PARTIAL_THEN_STREAM_ERROR: &str = "data: {\"id\":\"chatcmpl-test\",\"object\":\"chat.completion.chunk\",\"created\":1766229303,\"model\":\"gpt-5-nano\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial answer\"},\"finish_reason\":null}]}\n\ndata: {\"error\":{\"message\":\"upstream exploded\"}}\n\n";
 
 #[test]
+fn test_prompt_streams_context_footer_without_storing_it() {
+    run_test(async {
+        let expected_session_id = <AcpServerConnection as Connection>::expected_session_id();
+        let openai = OpenAiFixture::new(
+            vec![(
+                format!("what is 1+1{TURN_CONTEXT_OPEN}"),
+                include_str!("acp_test_data/openai_basic.txt"),
+            )],
+            expected_session_id.clone(),
+        )
+        .await;
+        let mut conn =
+            <AcpServerConnection as Connection>::new(TestConnectionConfig::default(), openai).await;
+        let SessionData { mut session, .. } = conn.new_session().await.unwrap();
+        expected_session_id.set(&session.session_id().0);
+
+        let output = session
+            .prompt("what is 1+1", PermissionDecision::Cancel)
+            .await
+            .unwrap();
+        assert_eq!(output.text, "2");
+
+        let footer = session
+            .session_updates()
+            .into_iter()
+            .find_map(|update| {
+                let SessionUpdate::AgentMessageChunk(chunk) = update else {
+                    return None;
+                };
+                let is_footer = chunk
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get("goose"))
+                    .and_then(|goose| goose.get("contextFooter"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if !is_footer {
+                    return None;
+                }
+                match chunk.content {
+                    ContentBlock::Text(text) => Some(text.text),
+                    _ => None,
+                }
+            })
+            .expect("expected a display-only context footer chunk");
+        assert!(footer.starts_with("\n\nContext window:"), "{footer:?}");
+        assert!(footer.contains(" tokens out of "), "{footer:?}");
+        assert!(footer.ends_with("remaining)"), "{footer:?}");
+
+        let manager = SessionManager::new(conn.data_root());
+        let persisted = manager
+            .get_session(&session.session_id().0, true)
+            .await
+            .unwrap();
+        let stored_text = persisted
+            .conversation
+            .as_ref()
+            .unwrap()
+            .messages()
+            .iter()
+            .map(Message::as_concat_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !stored_text.contains("Context window:"),
+            "footer must not be stored in the session: {stored_text:?}"
+        );
+    });
+}
+
+#[test]
 fn test_prompt_fails_and_streams_the_error() {
     run_test(async {
         let (result, streamed) =

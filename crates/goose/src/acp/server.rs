@@ -88,8 +88,8 @@ use url::Url;
 use uuid::Uuid;
 
 use self::message_meta::{
-    content_chunk_for_message, live_transcript_chunk, message_meta_without_steer,
-    populate_output_token_limit_content,
+    content_chunk_for_message, context_footer_chunk, live_transcript_chunk,
+    message_meta_without_steer, populate_output_token_limit_content,
 };
 use self::tool_calls::chain::{breaks_consecutive_tool_calls, ReadyToolChain, ToolChainTracker};
 use self::tool_calls::conversion::{
@@ -826,6 +826,34 @@ pub(super) struct UsageUpdates {
     pub(super) standard: UsageUpdate,
 }
 
+fn context_footer_notification(
+    acp_session_id: &SessionId,
+    used_tokens: u64,
+    context_limit: usize,
+) -> SessionNotification {
+    let footer =
+        crate::agents::context_footer::format_session_context_footer(used_tokens, context_limit);
+    let chunk = context_footer_chunk(format!("\n\n{footer}"));
+    SessionNotification::new(
+        acp_session_id.clone(),
+        SessionUpdate::AgentMessageChunk(chunk),
+    )
+}
+
+fn should_send_context_footer(outcome: &AgentStreamOutcome) -> bool {
+    !outcome.was_cancelled
+}
+
+fn context_footer_notification_for_outcome(
+    acp_session_id: &SessionId,
+    outcome: &AgentStreamOutcome,
+    used_tokens: u64,
+    context_limit: usize,
+) -> Option<SessionNotification> {
+    should_send_context_footer(outcome)
+        .then(|| context_footer_notification(acp_session_id, used_tokens, context_limit))
+}
+
 pub(super) fn build_usage_updates(
     session: &Session,
     totals: &SessionUsageTotals,
@@ -833,14 +861,11 @@ pub(super) fn build_usage_updates(
     unreported_tool_tokens: u64,
     local_request_tokens: Option<u64>,
 ) -> UsageUpdates {
-    let used = match session.usage.total_tokens {
-        _ if session.usage_estimated && local_request_tokens.is_some() => {
-            local_request_tokens.unwrap_or(0)
-        }
-        Some(tokens) if tokens > 0 => (tokens as u64).saturating_add(unreported_tool_tokens),
-        Some(_) if local_request_tokens.is_none() => unreported_tool_tokens,
-        _ => local_request_tokens.unwrap_or(0),
-    };
+    let used = crate::agents::context_footer::effective_used_tokens(
+        session,
+        unreported_tool_tokens,
+        local_request_tokens,
+    );
     let ctx_limit = context_limit as u64;
     let accumulated_input_tokens =
         to_nonnegative_u64(totals.accumulated_usage.input_tokens).unwrap_or(0);
@@ -2086,7 +2111,7 @@ impl AcpConnection {
         session_id: &str,
         cached_context_limit: &mut Option<usize>,
         cached_local_tokens: &mut Option<u64>,
-    ) -> Result<Session, agent_client_protocol::Error> {
+    ) -> Result<(Session, usize, u64), agent_client_protocol::Error> {
         let session = self
             .services
             .session_manager
@@ -2133,6 +2158,7 @@ impl AcpConnection {
             unreported_tool_tokens,
             local_request_tokens,
         );
+        let used_tokens = updates.standard.used;
         if self.supports_goose_custom_notifications() {
             cx.send_notification(updates.custom)?;
         }
@@ -2141,7 +2167,22 @@ impl AcpConnection {
             SessionUpdate::UsageUpdate(updates.standard),
         ))?;
 
-        Ok(session)
+        Ok((session, context_limit, used_tokens))
+    }
+
+    fn send_context_footer_update(
+        &self,
+        cx: &ConnectionTo<Client>,
+        acp_session_id: &SessionId,
+        used_tokens: u64,
+        context_limit: usize,
+    ) -> Result<(), agent_client_protocol::Error> {
+        cx.send_notification(context_footer_notification(
+            acp_session_id,
+            used_tokens,
+            context_limit,
+        ))?;
+        Ok(())
     }
 
     async fn forward_agent_stream(
@@ -2416,7 +2457,10 @@ impl AcpConnection {
             .send_session_usage_updates(cx, &args.session_id, &session_id, &mut None, &mut None)
             .await;
         let outcome = stream_result?;
-        let session = usage_result?;
+        let (session, context_limit, used_tokens) = usage_result?;
+        if should_send_context_footer(&outcome) {
+            self.send_context_footer_update(cx, &args.session_id, used_tokens, context_limit)?;
+        }
 
         let stop_reason =
             prompt_stop_reason(outcome.was_cancelled, outcome.output_token_limit_reached);
@@ -2863,6 +2907,36 @@ mod tests {
     use std::time::Duration;
     use tempfile::NamedTempFile;
     use test_case::test_case;
+
+    #[test]
+    fn cancelled_acp_turn_suppresses_context_footer() {
+        let acp_session_id = SessionId::new("session-1");
+        let completed = AgentStreamOutcome {
+            was_cancelled: false,
+            output_token_limit_reached: false,
+        };
+        let cancelled = AgentStreamOutcome {
+            was_cancelled: true,
+            output_token_limit_reached: false,
+        };
+
+        assert!(should_send_context_footer(&completed));
+        assert!(!should_send_context_footer(&cancelled));
+        assert!(context_footer_notification_for_outcome(
+            &acp_session_id,
+            &completed,
+            70_000,
+            200_000
+        )
+        .is_some());
+        assert!(context_footer_notification_for_outcome(
+            &acp_session_id,
+            &cancelled,
+            70_000,
+            200_000
+        )
+        .is_none());
+    }
 
     #[derive(Debug)]
     struct AsyncEffortProvider {

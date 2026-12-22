@@ -1265,13 +1265,10 @@ impl AcpClientLoop {
                             .as_ref()
                             .and_then(|g| g.as_ref())
                         {
+                            if let Some(update) = prompt_text_update(&notification.update) {
+                                let _ = tx.try_send(update);
+                            }
                             match notification.update {
-                                SessionUpdate::AgentMessageChunk(ContentChunk {
-                                    content: ContentBlock::Text(text),
-                                    ..
-                                }) => {
-                                    let _ = tx.try_send(AcpUpdate::Text(text));
-                                }
                                 SessionUpdate::AgentThoughtChunk(ContentChunk {
                                     content: ContentBlock::Text(TextContent { text, .. }),
                                     ..
@@ -2374,6 +2371,24 @@ fn permission_decision_from_mode(goose_mode: GooseMode) -> Option<PermissionDeci
         GooseMode::Auto => Some(PermissionDecision::AllowOnce),
         GooseMode::Approve | GooseMode::SmartApprove => None,
     }
+}
+
+fn prompt_text_update(update: &SessionUpdate) -> Option<AcpUpdate> {
+    let SessionUpdate::AgentMessageChunk(ContentChunk {
+        content: ContentBlock::Text(text),
+        meta,
+        ..
+    }) = update
+    else {
+        return None;
+    };
+    let is_context_footer = meta
+        .as_ref()
+        .and_then(|m| m.get("goose"))
+        .and_then(|g| g.get("contextFooter"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    (!is_context_footer).then(|| AcpUpdate::Text(text.clone()))
 }
 
 #[cfg(test)]
@@ -4684,5 +4699,58 @@ mod tests {
                 "goose.acp.kind serialized wrong for kind={kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn prompt_text_ignores_context_footer_chunks() {
+        let regular = SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+            TextContent::new("2"),
+        )));
+        let mut meta = agent_client_protocol::schema::v1::Meta::new();
+        meta.insert(
+            "goose".to_string(),
+            serde_json::json!({ "contextFooter": true }),
+        );
+        let footer = SessionUpdate::AgentMessageChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new(
+                "\n\nContext window: 1 tokens out of 200k",
+            )))
+            .meta(meta),
+        );
+        let thought = SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+            TextContent::new("thinking"),
+        )));
+
+        let Some(AcpUpdate::Text(forwarded)) = prompt_text_update(&regular) else {
+            panic!("expected forwarded text update");
+        };
+        assert_eq!(forwarded.text, "2");
+        assert!(prompt_text_update(&footer).is_none());
+        assert!(prompt_text_update(&thought).is_none());
+    }
+
+    #[test]
+    fn prompt_text_update_preserves_live_text_audience_annotations() {
+        let text = TextContent::new("assistant-only")
+            .annotations(AcpAnnotations::new().audience(vec![AcpRole::Assistant]));
+        let notification_update =
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(text)));
+
+        let Some(AcpUpdate::Text(forwarded)) = prompt_text_update(&notification_update) else {
+            panic!("expected notification text to be forwarded");
+        };
+        assert_eq!(forwarded.text, "assistant-only");
+
+        let message = acp_text_update_message(forwarded, "message-id".to_string(), 123);
+        let MessageContent::Text(text) = &message.content[0] else {
+            panic!("expected text content");
+        };
+        let audience = text
+            .annotations
+            .as_ref()
+            .and_then(|a| a.audience.as_ref())
+            .expect("audience annotation should survive notification handler");
+        assert!(audience.contains(&Role::Assistant));
+        assert!(!audience.contains(&Role::User));
     }
 }

@@ -1609,6 +1609,18 @@ impl CliSession {
 
         if !is_json_mode && !is_stream_json_mode {
             output::flush_markdown_buffer_current_theme(&mut markdown_buffer);
+            if should_render_context_footer(
+                interactive,
+                is_json_mode,
+                is_stream_json_mode,
+                failed,
+                cancel_token_clone.is_cancelled(),
+                terminal_error.is_some(),
+            ) {
+                if let Some(footer) = self.services.context_footer(&self.session_id).await {
+                    output::render_text(&footer, None, true);
+                }
+            }
         }
 
         if is_json_mode {
@@ -2836,6 +2848,17 @@ fn headless_run_error(
         })
 }
 
+fn should_render_context_footer(
+    interactive: bool,
+    json_mode: bool,
+    stream_json_mode: bool,
+    failed: bool,
+    cancelled: bool,
+    has_terminal_error: bool,
+) -> bool {
+    !interactive && !json_mode && !stream_json_mode && !failed && !cancelled && !has_terminal_error
+}
+
 /// Format elapsed time duration
 /// Shows seconds if less than 60, otherwise shows minutes:seconds
 fn format_elapsed_time(duration: std::time::Duration) -> String {
@@ -3543,5 +3566,30 @@ mod tests {
             .unwrap()
             .current_session_provider
             .is_empty());
+    }
+
+    #[test]
+    fn context_footer_renders_for_successful_headless_turns_only() {
+        assert!(should_render_context_footer(
+            false, false, false, false, false, false
+        ));
+        assert!(!should_render_context_footer(
+            true, false, false, false, false, false
+        ));
+        assert!(!should_render_context_footer(
+            false, false, false, true, false, false
+        ));
+        assert!(!should_render_context_footer(
+            false, false, false, false, true, false
+        ));
+        assert!(!should_render_context_footer(
+            false, false, false, false, false, true
+        ));
+        assert!(!should_render_context_footer(
+            false, true, false, false, false, false
+        ));
+        assert!(!should_render_context_footer(
+            false, false, true, false, false, false
+        ));
     }
 }
