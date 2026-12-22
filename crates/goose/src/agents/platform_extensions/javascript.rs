@@ -4,6 +4,7 @@ use boa_engine::{
             access::{PropertyAccess, PropertyAccessField},
             Call, Expression,
         },
+        function::{AsyncFunctionDeclaration, FunctionDeclaration},
         scope::Scope,
         visitor::{VisitWith, Visitor},
         Position, Span, Spanned,
@@ -22,7 +23,7 @@ use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use serde_json::Value;
 use std::{
     cell::RefCell,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     io::{self, Write},
     ops::ControlFlow,
@@ -37,6 +38,7 @@ pub(super) type ToolFuture = Pin<Box<dyn Future<Output = Result<Value, String>> 
 pub(super) type ToolCallback = Arc<dyn Fn(String, Value) -> ToolFuture + Send + Sync>;
 
 const INSTRUCTION_LIMIT: usize = 2_000_000;
+const CODE_LIMIT: usize = 1_000_000;
 static WORKER_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -272,8 +274,23 @@ fn console(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
 
 fn internal_prefix(code: &str) -> String {
     let mut tag = "__goose".to_string();
-    while code.contains(&tag) {
-        tag.push('_');
+    let mut search = 0;
+    let mut longest = 0;
+    let mut found = false;
+    while let Some(tail) = code.get(search..) {
+        let Some(offset) = tail.find("__goose") else {
+            break;
+        };
+        found = true;
+        let after = search + offset + "__goose".len();
+        let underscores = code
+            .get(after..)
+            .map_or(0, |rest| rest.bytes().take_while(|&b| b == b'_').count());
+        longest = longest.max(underscores);
+        search = after + underscores;
+    }
+    if found {
+        tag.push_str(&"_".repeat(longest + 1));
     }
     tag
 }
@@ -313,6 +330,82 @@ impl<'ast> Visitor<'ast> for CallRewriter<'_> {
     }
 }
 
+struct DeferredScan<'a> {
+    interner: &'a Interner,
+    words: &'a HashMap<String, usize>,
+    bodies: Vec<Span>,
+    ignored: Vec<Span>,
+}
+
+impl<'ast> Visitor<'ast> for DeferredScan<'_> {
+    type BreakTy = ();
+
+    fn visit_function_body(
+        &mut self,
+        body: &'ast boa_engine::ast::function::FunctionBody,
+    ) -> ControlFlow<()> {
+        self.bodies.push(body.span());
+        body.visit_with(self)
+    }
+
+    fn visit_function_declaration(
+        &mut self,
+        declaration: &'ast FunctionDeclaration,
+    ) -> ControlFlow<()> {
+        self.ignore_declaration(declaration.name().sym(), declaration.body().span());
+        declaration.visit_with(self)
+    }
+
+    fn visit_async_function_declaration(
+        &mut self,
+        declaration: &'ast AsyncFunctionDeclaration,
+    ) -> ControlFlow<()> {
+        self.ignore_declaration(declaration.name().sym(), declaration.body().span());
+        declaration.visit_with(self)
+    }
+}
+
+impl DeferredScan<'_> {
+    fn ignore_declaration(&mut self, name: Sym, body: Span) {
+        let name = self.interner.resolve_expect(name).to_string();
+        if name == "run" || self.words.get(&name).copied().unwrap_or(0) <= 1 {
+            self.ignored.push(body);
+        }
+    }
+
+    fn contains_call(&self, span: Span) -> bool {
+        fn contains(outer: Span, inner: Span) -> bool {
+            let outer_start = (outer.start().line_number(), outer.start().column_number());
+            let outer_end = (outer.end().line_number(), outer.end().column_number());
+            let inner_start = (inner.start().line_number(), inner.start().column_number());
+            let inner_end = (inner.end().line_number(), inner.end().column_number());
+            outer_start <= inner_start && inner_end <= outer_end
+        }
+        self.bodies.iter().any(|body| contains(*body, span))
+            && !self.ignored.iter().any(|body| contains(*body, span))
+    }
+}
+
+fn word_counts(code: &str) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    let mut start = None;
+    for (index, character) in code.char_indices() {
+        if character.is_alphanumeric() || character == '_' || character == '$' {
+            start.get_or_insert(index);
+        } else if let Some(start) = start.take() {
+            if let Some(word) = code.get(start..index) {
+                *counts.entry(word.to_string()).or_default() += 1;
+            }
+        }
+    }
+    if let Some(start) = start {
+        if let Some(word) = code.get(start..) {
+            *counts.entry(word.to_string()).or_default() += 1;
+        }
+    }
+    counts
+}
+
 fn instrument_call_sites(code: &str, tag: &str) -> Result<(String, bool), String> {
     let mut interner = Interner::default();
     let script = Parser::new(Source::from_bytes(code))
@@ -334,6 +427,18 @@ fn instrument_call_sites(code: &str, tag: &str) -> Result<(String, bool), String
     if rewriter.edits.is_empty() {
         return Ok((code.to_string(), false));
     }
+    let words = word_counts(code);
+    let mut scan = DeferredScan {
+        interner: &interner,
+        words: &words,
+        bodies: Vec::new(),
+        ignored: Vec::new(),
+    };
+    let _ = script.statements().visit_with(&mut scan);
+    let has_deferred_calls = rewriter
+        .edits
+        .iter()
+        .any(|(span, _)| scan.contains_call(*span));
     let mut line_ranges = Vec::new();
     let mut line_start = 0;
     let mut characters = code.char_indices().peekable();
@@ -350,19 +455,32 @@ fn instrument_call_sites(code: &str, tag: &str) -> Result<(String, bool), String
         line_start = next_line;
     }
     line_ranges.push((line_start, code.len()));
-    let offset = |position: Position| -> Option<usize> {
-        let (line_start, line_end) = *line_ranges.get(position.line_number() as usize - 1)?;
-        let line = code.get(line_start..line_end)?;
-        let byte_in_line = line
-            .char_indices()
-            .nth(position.column_number() as usize - 1)
-            .map_or(line.len(), |(index, _)| index);
-        Some(line_start + byte_in_line)
-    };
+    let line_offsets =
+        |position: Position, cache: &mut HashMap<usize, Vec<usize>>| -> Option<usize> {
+            let line_index = position.line_number() as usize - 1;
+            let (line_start, line_end) = *line_ranges.get(line_index)?;
+            let line = code.get(line_start..line_end)?;
+            let offsets = cache.entry(line_index).or_insert_with(|| {
+                line.char_indices()
+                    .map(|(index, _)| index)
+                    .chain(std::iter::once(line.len()))
+                    .collect()
+            });
+            let column = position.column_number() as usize;
+            Some(
+                line_start
+                    + offsets
+                        .get(column - 1)
+                        .copied()
+                        .unwrap_or(line_end - line_start),
+            )
+        };
+    let mut offsets_cache = HashMap::new();
     let mut edits = Vec::new();
     for (span, is_global) in rewriter.edits {
-        let start = offset(span.start()).ok_or("Invalid call-site start")?;
-        let end = offset(span.end()).ok_or("Invalid call-site end")?;
+        let start =
+            line_offsets(span.start(), &mut offsets_cache).ok_or("Invalid call-site start")?;
+        let end = line_offsets(span.end(), &mut offsets_cache).ok_or("Invalid call-site end")?;
         let replacement = if is_global {
             format!(
                 "{tag}Global({})",
@@ -373,15 +491,22 @@ fn instrument_call_sites(code: &str, tag: &str) -> Result<(String, bool), String
         };
         edits.push((start, end, replacement));
     }
-    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
-    let mut instrumented = code.to_string();
+    edits.sort_by_key(|edit| edit.0);
+    let mut instrumented = String::with_capacity(code.len() + edits.len() * 16);
+    let mut cursor = 0;
     for (start, end, replacement) in edits {
-        instrumented.replace_range(start..end, &replacement);
+        if start < cursor || end > code.len() {
+            return Err("Overlapping call sites".into());
+        }
+        instrumented.push_str(code.get(cursor..start).ok_or("Invalid edit range")?);
+        instrumented.push_str(&replacement);
+        cursor = end;
     }
+    instrumented.push_str(code.get(cursor..).ok_or("Invalid edit end")?);
     instrumented.push_str(&format!(
         "\n;function {tag}TopRun() {{ try {{ return run; }} catch {{ return undefined; }} }}\n"
     ));
-    Ok((instrumented, true))
+    Ok((instrumented, has_deferred_calls))
 }
 
 fn evaluate_boolean(context: &mut Context, source: &str) -> Result<bool, String> {
@@ -397,14 +522,11 @@ fn drain_invoked(context: &RefCell<&mut Context>, tag: &str) -> Result<bool, Str
     evaluate_boolean(&mut context, &format!("{tag}DrainInvoked()"))
 }
 
-async fn snapshot_run_entry(context: &mut Context, tag: &str) -> Result<bool, String> {
-    let snapshot = format!("{tag}Snapshot(typeof run === \"undefined\" ? globalThis.run : run)");
-    Ok(Script::parse(Source::from_bytes(&snapshot), None, context)
-        .map_err(|e| e.to_string())?
-        .evaluate_async_with_budget(context, 1024)
-        .await
-        .map_err(|e| e.to_string())?
-        .to_boolean())
+fn snapshot_run_entry(context: &mut Context, tag: &str) -> Result<bool, String> {
+    evaluate_boolean(
+        context,
+        &format!("{tag}Snapshot(typeof run === \"undefined\" ? globalThis.run : run)"),
+    )
 }
 
 async fn evaluate(
@@ -470,58 +592,58 @@ async fn evaluate(
     // immediately ready) until a call site invokes `run`. Never wait for pending host work here:
     // unrelated tool calls must not delay the entry point, and the post-finish loop below owns
     // awaiting the returned promise.
-    let called = snapshot_run_entry(&mut context, &tag).await?;
+    let called = snapshot_run_entry(&mut context, &tag)?;
+    let context = RefCell::new(&mut context);
+    let mut pending = FuturesUnordered::new();
     if has_call_sites && !called {
-        {
-            evaluate_boolean(&mut context, &format!("{tag}DrainReset()"))?;
-            let context_ref = RefCell::new(&mut context);
-            let mut pending = FuturesUnordered::new();
-            loop {
-                let job = jobs.0.borrow_mut().pop_front();
-                if let Some(job) = job {
-                    let result = match job {
-                        Job::AsyncJob(job) => {
-                            pending.push(job.call(&context_ref));
-                            Ok(JsValue::undefined())
-                        }
-                        Job::PromiseJob(job) => job.call(&mut context_ref.borrow_mut()),
-                        Job::GenericJob(job) => job.call(&mut context_ref.borrow_mut()),
-                        Job::FinalizationRegistryCleanupJob(_) => Ok(JsValue::undefined()),
-                        _ => return Err("Timers are not available in code mode".into()),
-                    };
-                    result.map_err(|e| e.to_string())?;
-                    if drain_invoked(&context_ref, &tag)? {
-                        break;
+        evaluate_boolean(&mut context.borrow_mut(), &format!("{tag}DrainReset()"))?;
+        loop {
+            let job = jobs.0.borrow_mut().pop_front();
+            if let Some(job) = job {
+                let result = match job {
+                    Job::AsyncJob(job) => {
+                        pending.push(job.call(&context));
+                        Ok(JsValue::undefined())
                     }
-                    continue;
-                }
-                let Some(ready) = pending.next().now_or_never() else {
-                    break;
-                };
-                let Some(result) = ready else {
-                    break;
+                    Job::PromiseJob(job) => job.call(&mut context.borrow_mut()),
+                    Job::GenericJob(job) => job.call(&mut context.borrow_mut()),
+                    Job::FinalizationRegistryCleanupJob(_) => Ok(JsValue::undefined()),
+                    _ => return Err("Timers are not available in code mode".into()),
                 };
                 result.map_err(|e| e.to_string())?;
-                if drain_invoked(&context_ref, &tag)? {
+                if drain_invoked(&context, &tag)? {
                     break;
                 }
+                continue;
+            }
+            let Some(ready) = pending.next().now_or_never() else {
+                break;
+            };
+            let Some(result) = ready else {
+                break;
+            };
+            result.map_err(|e| e.to_string())?;
+            if drain_invoked(&context, &tag)? {
+                break;
             }
         }
-        snapshot_run_entry(&mut context, &tag).await?;
+        let mut context = context.borrow_mut();
+        snapshot_run_entry(&mut context, &tag)?;
     }
-    let finish = format!("{tag}Finish()");
-    let finish = Script::parse(Source::from_bytes(&finish), None, &mut context)
+    let value = {
+        let mut context = context.borrow_mut();
+        let finish = Script::parse(
+            Source::from_bytes(&format!("{tag}Finish()")),
+            None,
+            &mut context,
+        )
         .map_err(|e| e.to_string())?;
-    let value = finish
-        .evaluate_async_with_budget(&mut context, 1024)
-        .await
-        .map_err(|e| e.to_string())?;
+        finish.evaluate(&mut context).map_err(|e| e.to_string())?
+    };
     let promise = value
         .as_object()
         .and_then(|obj| JsPromise::from_object(obj).ok())
         .ok_or(RUN_ENTRYPOINT_HELP)?;
-    let context = RefCell::new(&mut context);
-    let mut pending = FuturesUnordered::new();
     let result = async {
         loop {
             let job = jobs.0.borrow_mut().pop_front();
@@ -619,6 +741,12 @@ async fn execute_with_slots(
     slots: &'static tokio::sync::Semaphore,
 ) -> Result<String, String> {
     let cancel_on_drop = dispatch.clone().drop_guard();
+    if code.len() > CODE_LIMIT {
+        return Err(format!(
+            "JavaScript code is too long ({} bytes; limit {CODE_LIMIT} bytes)",
+            code.len()
+        ));
+    }
     let deadline = tokio::time::Instant::now() + timeout;
     let permit = tokio::select! {
         biased;
@@ -983,6 +1111,67 @@ mod tests {
             .unwrap();
             assert_eq!(result, "Result: true", "{code}");
         }
+    }
+
+    #[tokio::test]
+    async fn dead_call_site_preserves_microtask_order_before_run() {
+        let result = run(
+            "let x = 0;\nPromise.resolve().then(() => { x = 1; });\nasync function run() { return x; }\nfunction unused() { run(); }",
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "Result: 0");
+    }
+
+    #[tokio::test]
+    async fn pending_started_tool_survives_drain_before_finish() {
+        let slow_done = Arc::new(AtomicBool::new(false));
+        let callback: ToolCallback = Arc::new({
+            let slow_done = slow_done.clone();
+            move |name, _| {
+                let slow_done = slow_done.clone();
+                Box::pin(async move {
+                    match name.as_str() {
+                        "slow" => {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            slow_done.store(true, Ordering::SeqCst);
+                            Ok(json!(true))
+                        }
+                        "once" => Ok(json!(true)),
+                        _ => Err("unexpected tool".into()),
+                    }
+                })
+            }
+        });
+        let result = execute(
+            "const pendingTool = tools.call('slow', {});\nPromise.resolve().then(() => { if (false) run(); });\nasync function run() { return await tools.call('once', {}); }".into(),
+            callback,
+            Duration::from_secs(2),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "Result: true");
+        assert!(slow_done.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn oversized_code_is_rejected_before_instrumentation() {
+        let code = format!(
+            "async function run() {{ return 1; }}\n//{}",
+            "x".repeat(CODE_LIMIT)
+        );
+        let error = execute(
+            code,
+            echo(),
+            Duration::from_secs(1),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("too long"), "{error}");
     }
 
     #[tokio::test]
