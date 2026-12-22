@@ -2,9 +2,8 @@ use boa_engine::{
     ast::{
         expression::{
             access::{PropertyAccess, PropertyAccessField},
-            Call, Expression, Identifier,
+            Call, Expression,
         },
-        function::{AsyncFunctionDeclaration, FunctionBody, FunctionDeclaration},
         scope::Scope,
         visitor::{VisitWith, Visitor},
         Position, Span, Spanned,
@@ -23,7 +22,7 @@ use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use serde_json::Value;
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     future::Future,
     io::{self, Write},
     ops::ControlFlow,
@@ -62,15 +61,18 @@ const SETUP_SCRIPT: &str = r#"(() => {
     const isTop = f === topRun();
     return (...args) => {
       if (isTop) invoked = true;
-      let slot = get(f), record = !slot;
-      if (record) { slot = {}; set(f, slot); }
+      let slot = get(f);
+      if (!slot) { slot = {}; set(f, slot); }
       if (!first && isTop) first = slot;
       try {
         const value = apply(f, self, args);
-        if (record) slot.value = value;
+        slot.threw = false;
+        slot.error = undefined;
+        slot.value = value;
         return value;
       } catch (error) {
-        if (record) { slot.threw = true; slot.error = error; }
+        slot.threw = true;
+        slot.error = error;
         throw error;
       }
     };
@@ -311,71 +313,6 @@ impl<'ast> Visitor<'ast> for CallRewriter<'_> {
     }
 }
 
-struct IdentifierCounter {
-    counts: HashMap<Sym, usize>,
-}
-
-impl<'ast> Visitor<'ast> for IdentifierCounter {
-    type BreakTy = ();
-
-    fn visit_identifier(&mut self, identifier: &'ast Identifier) -> ControlFlow<()> {
-        *self.counts.entry(identifier.sym()).or_default() += 1;
-        ControlFlow::Continue(())
-    }
-}
-
-struct FunctionSpans<'a> {
-    counts: &'a HashMap<Sym, usize>,
-    run_sym: Sym,
-    bodies: Vec<Span>,
-    ignored: Vec<Span>,
-}
-
-impl FunctionSpans<'_> {
-    fn ignore_declaration(&mut self, name: Sym, body: Span) {
-        if name == self.run_sym || self.counts.get(&name).copied().unwrap_or(0) <= 1 {
-            self.ignored.push(body);
-        }
-    }
-}
-
-impl<'ast> Visitor<'ast> for FunctionSpans<'_> {
-    type BreakTy = ();
-
-    fn visit_function_body(&mut self, body: &'ast FunctionBody) -> ControlFlow<()> {
-        self.bodies.push(body.span());
-        body.visit_with(self)
-    }
-
-    fn visit_function_declaration(
-        &mut self,
-        declaration: &'ast FunctionDeclaration,
-    ) -> ControlFlow<()> {
-        self.ignore_declaration(declaration.name().sym(), declaration.body().span());
-        declaration.visit_with(self)
-    }
-
-    fn visit_async_function_declaration(
-        &mut self,
-        declaration: &'ast AsyncFunctionDeclaration,
-    ) -> ControlFlow<()> {
-        self.ignore_declaration(declaration.name().sym(), declaration.body().span());
-        declaration.visit_with(self)
-    }
-}
-
-fn span_contains(outer: Span, inner: Span) -> bool {
-    let start = |position: Position| (position.line_number(), position.column_number());
-    start(outer.start()) <= start(inner.start()) && start(inner.end()) <= start(outer.end())
-}
-
-fn has_deferred_call_site(edits: &[(Span, bool)], spans: &FunctionSpans) -> bool {
-    edits.iter().any(|(span, _)| {
-        spans.bodies.iter().any(|body| span_contains(*body, *span))
-            && !spans.ignored.iter().any(|body| span_contains(*body, *span))
-    })
-}
-
 fn instrument_call_sites(code: &str, tag: &str) -> Result<(String, bool), String> {
     let mut interner = Interner::default();
     let script = Parser::new(Source::from_bytes(code))
@@ -388,17 +325,6 @@ fn instrument_call_sites(code: &str, tag: &str) -> Result<(String, bool), String
         .into_iter()
         .filter_map(|name| interner.get(name))
         .collect();
-    let mut counter = IdentifierCounter {
-        counts: HashMap::new(),
-    };
-    let _ = script.statements().visit_with(&mut counter);
-    let mut function_spans = FunctionSpans {
-        counts: &counter.counts,
-        run_sym,
-        bodies: Vec::new(),
-        ignored: Vec::new(),
-    };
-    let _ = script.statements().visit_with(&mut function_spans);
     let mut rewriter = CallRewriter {
         run_sym,
         global_syms: &global_syms,
@@ -408,7 +334,6 @@ fn instrument_call_sites(code: &str, tag: &str) -> Result<(String, bool), String
     if rewriter.edits.is_empty() {
         return Ok((code.to_string(), false));
     }
-    let deferred = has_deferred_call_site(&rewriter.edits, &function_spans);
     let mut line_ranges = Vec::new();
     let mut line_start = 0;
     let mut characters = code.char_indices().peekable();
@@ -456,7 +381,7 @@ fn instrument_call_sites(code: &str, tag: &str) -> Result<(String, bool), String
     instrumented.push_str(&format!(
         "\n;function {tag}TopRun() {{ try {{ return run; }} catch {{ return undefined; }} }}\n"
     ));
-    Ok((instrumented, deferred))
+    Ok((instrumented, true))
 }
 
 fn evaluate_boolean(context: &mut Context, source: &str) -> Result<bool, String> {
@@ -530,7 +455,7 @@ async fn evaluate(
         .map_err(|e| e.to_string())?
         .evaluate(&mut context)
         .map_err(|e| e.to_string())?;
-    let (instrumented, has_deferred_calls) = instrument_call_sites(code, &tag)?;
+    let (instrumented, has_call_sites) = instrument_call_sites(code, &tag)?;
     let user = Script::parse(
         Source::from_bytes(&instrumented).with_path(std::path::Path::new("code_mode.js")),
         None,
@@ -541,10 +466,12 @@ async fn evaluate(
         .await
         .map_err(|e| e.to_string())?;
     // Snapshot the final `run` binding after the script. If it has not been called yet and a
-    // deferred call site exists (for example an async IIFE calling `run`), finish that work
-    // only until `run` is called, then snapshot again before deciding on the implicit fallback.
+    // call site exists, process only the already-queued microtasks (plus any tool future that is
+    // immediately ready) until a call site invokes `run`. Never wait for pending host work here:
+    // unrelated tool calls must not delay the entry point, and the post-finish loop below owns
+    // awaiting the returned promise.
     let called = snapshot_run_entry(&mut context, &tag).await?;
-    if has_deferred_calls && !called {
+    if has_call_sites && !called {
         {
             evaluate_boolean(&mut context, &format!("{tag}DrainReset()"))?;
             let context_ref = RefCell::new(&mut context);
@@ -566,25 +493,17 @@ async fn evaluate(
                     if drain_invoked(&context_ref, &tag)? {
                         break;
                     }
+                    continue;
                 }
-                if let Some(Some(result)) = pending.next().now_or_never() {
-                    result.map_err(|e| e.to_string())?;
-                    if drain_invoked(&context_ref, &tag)? {
-                        break;
-                    }
-                }
-                if jobs.0.borrow().is_empty() && pending.is_empty() {
+                let Some(ready) = pending.next().now_or_never() else {
                     break;
-                }
-                if jobs.0.borrow().is_empty() && !pending.is_empty() {
-                    if let Some(result) = pending.next().await {
-                        result.map_err(|e| e.to_string())?;
-                    }
-                    if drain_invoked(&context_ref, &tag)? {
-                        break;
-                    }
-                } else {
-                    tokio::task::yield_now().await;
+                };
+                let Some(result) = ready else {
+                    break;
+                };
+                result.map_err(|e| e.to_string())?;
+                if drain_invoked(&context_ref, &tag)? {
+                    break;
                 }
             }
         }
@@ -990,6 +909,9 @@ mod tests {
             "let calls = 0;\nfunction f(run) { return run(); }\nasync function run() { return await tools.call('once', {}); }\nf(async () => { calls++; });",
             "let run = async () => tools.call('once', {});\nrun();\nrun = null;",
             "let run = async () => 'old';\n(async () => { await Promise.resolve(); run = async () => tools.call('once', {}); await run(); })();",
+            "function helper() { return run(); }\nPromise.resolve().then(helper);\nasync function run() { return await tools.call('once', {}); }",
+            "function helper() { return run(); }\nPromise.resolve().then(globalThis.helper);\nasync function run() { return await tools.call('once', {}); }",
+            "function helper() { return run(); }\nPromise.resolve().then(globalThis[\"helper\"]);\nasync function run() { return await tools.call('once', {}); }",
         ] { assert_once(code).await; }
     }
 
@@ -1009,6 +931,9 @@ mod tests {
             ("let run;\nconst rhs = { run: async () => 1 };\nconst x = ({ run } = rhs);\nrun = async () => x === rhs;", "Result: true"),
             ("let calls = 0;\nlet run = async () => { calls++; };\nconst old = run;\nrun = async () => { calls++; return calls; };\nold();", "Result: 2"),
             ("const run = true ? async (n = 0) => { await Promise.resolve(); if (n < 2) return await run(n + 1); return n; } : null;\nrun();", "Result: 2"),
+            ("let n = 0;\nasync function run() { return ++n; }\nrun();\nrun();", "Result: 2"),
+            ("let n = 0;\nasync function run() {\n  if (n++ === 0) throw new Error('first');\n  return 42;\n}\nrun().catch(() => {});\nrun();", "Result: 42"),
+            ("async function run(n = 0) { if (n < 2) return (await run(n + 1)) + 1; return 0; }\nrun();", "Result: 2"),
             ("async function run() {\n  const local = () => { throw new Error('boom'); };\n  const run = local;\n  try { run(); } catch (e) { return e.message; }\n}", "Result: \"boom\""),
         ] { assert_eq!(run(code).await.unwrap(), expected, "{code}"); }
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1026,6 +951,7 @@ mod tests {
     async fn pending_unrelated_work_does_not_delay_run_or_outlive_its_call() {
         for code in [
             "function helper() { return run(); }\n(async () => { await tools.call('slow', {}); })();\nasync function run() { return await tools.call('once', {}); }",
+            "const unused = () => run();\n(async () => { await tools.call('slow', {}); })();\nasync function run() { return await tools.call('once', {}); }",
             "(async () => { await Promise.resolve(); await run(); })();\n(async () => { await tools.call('slow', {}); })();\nasync function run() { return await tools.call('once', {}); }",
         ] {
             let slow_done = Arc::new(AtomicBool::new(false));
