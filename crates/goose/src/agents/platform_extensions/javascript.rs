@@ -1,6 +1,6 @@
 use boa_engine::{
     ast::{
-        declaration::{Binding, Variable},
+        declaration::{Binding, Declaration, Variable},
         expression::{
             access::{PropertyAccess, PropertyAccessField},
             literal::Literal,
@@ -11,8 +11,9 @@ use boa_engine::{
             FunctionBody, FunctionDeclaration, FunctionExpression,
         },
         scope::Scope,
+        statement::Statement,
         visitor::{VisitWith, Visitor},
-        Position, Span, Spanned,
+        Position, Span, Spanned, StatementListItem,
     },
     builtins::promise::PromiseState,
     interner::{Interner, Sym},
@@ -55,8 +56,7 @@ const RUN_ENTRYPOINT_HELP: &str =
     "Define async function run() { ... } and await tool calls inside it. Goose calls run() automatically. Do not call run() yourself.";
 const INSTRUMENTED_LIMIT: usize = CODE_LIMIT * 2;
 const SETUP_SCRIPT: &str = r#"(() => {
-  const calls = new Map(), apply = Reflect.apply;
-  const get = calls.get.bind(calls), set = calls.set.bind(calls);
+  const calls = new Map(), apply = Reflect.apply, get = calls.get.bind(calls), set = calls.set.bind(calls);
   let explicitTop, explicitBody, storedEntry, callDepth = 0, activeCandidates = 0, scheduledCandidates = 0;
   const topRun = () => { const probe = globalThis.__gooseTopRun; return typeof probe === "function" ? probe() : undefined; };
   const wrap = (f, self, meta) => {
@@ -66,19 +66,16 @@ const SETUP_SCRIPT: &str = r#"(() => {
       const isEntry = f === topRun(), nested = callDepth > 0;
       let threw = false, error, value;
       callDepth++;
-      try { value = apply(f, self, args); }
-      catch (caught) { threw = true; error = caught; }
-      finally { callDepth--; }
+      try { value = apply(f, self, args); } catch (caught) { threw = true; error = caught; } finally { callDepth--; }
       let slot = get(f);
       if (!slot) { slot = {}; set(f, slot); }
-      let record = { threw, error, value };
+      const record = { threw, error, value };
       if (topSite) { slot.top = record; if (isEntry) explicitTop = record; }
       else if (!nested && !recursive) { slot.body = record; if (isEntry) explicitBody = record; }
       if (threw) throw error;
       return value;
     };
   };
-  const unwrap = record => { if (record.threw) throw record.error; return record.value; };
   const candidates = new WeakSet();
   const active = fn => {
     if (typeof fn !== "function") return fn;
@@ -97,16 +94,18 @@ const SETUP_SCRIPT: &str = r#"(() => {
   };
   const originalThen = Promise.prototype.then;
   Promise.prototype.then = function (onFulfilled, onRejected) {
-    const candidateF = typeof onFulfilled === "function" && candidates.has(onFulfilled);
-    const candidateR = typeof onRejected === "function" && candidates.has(onRejected);
+    const candidateF = typeof onFulfilled === "function" && candidates.has(onFulfilled), candidateR = typeof onRejected === "function" && candidates.has(onRejected);
     if (!candidateF && !candidateR) return apply(originalThen, this, arguments);
     scheduledCandidates++;
     let released = false;
     const release = () => { if (!released) { released = true; scheduledCandidates--; } };
-    const wrapCallback = (cb, isCandidate) => isCandidate
-      ? function (...args) { release(); return apply(cb, this, args); }
-      : cb;
-    return apply(originalThen, this, [wrapCallback(onFulfilled, candidateF), wrapCallback(onRejected, candidateR)]);
+    const wrapCallback = (cb, reject) => function (...args) {
+      release();
+      if (typeof cb === "function") return apply(cb, this, args);
+      if (reject) throw args[0];
+      return args[0];
+    };
+    return apply(originalThen, this, [wrapCallback(onFulfilled, false), wrapCallback(onRejected, true)]);
   };
   const define = (name, value) => Object.defineProperty(globalThis, name, { value });
   define("__gooseCall", (f, meta) => wrap(f, undefined, meta));
@@ -118,12 +117,12 @@ const SETUP_SCRIPT: &str = r#"(() => {
     const entry = storedEntry;
     if (entry && entry.found && typeof entry.value === "function") {
       const slot = get(entry.value);
-      if (slot && slot.top !== undefined) return unwrap(slot.top);
-      if (slot && slot.body !== undefined) return unwrap(slot.body);
+      if (slot && slot.top && !slot.top.threw) return slot.top.value;
+      if (slot && slot.body && !slot.body.threw) return slot.body.value;
       return entry.value();
     }
-    if (explicitTop) return unwrap(explicitTop);
-    if (explicitBody) return unwrap(explicitBody);
+    if (explicitTop && !explicitTop.threw) return explicitTop.value;
+    if (explicitBody && !explicitBody.threw) return explicitBody.value;
     throw new TypeError("run is not a function");
   });
 })();"#;
@@ -346,21 +345,31 @@ fn is_function_expression(expression: &Expression) -> bool {
     )
 }
 
+impl Liveness {
+    fn mark_declaration<F: FnOnce(&mut Self) -> ControlFlow<()>>(
+        &mut self,
+        name: Identifier,
+        body: &FunctionBody,
+        visit: F,
+    ) -> ControlFlow<()> {
+        self.candidates
+            .push((name.sym(), declaration_span(name, body)));
+        self.self_syms.push(name.sym());
+        let result = visit(self);
+        self.self_syms.pop();
+        result
+    }
+}
+
+#[rustfmt::skip]
 impl<'ast> Visitor<'ast> for Liveness {
     type BreakTy = ();
 
-    fn visit_sym(&mut self, sym: &'ast Sym) -> ControlFlow<()> {
-        self.reference(sym);
-        ControlFlow::Continue(())
-    }
-
+    fn visit_sym(&mut self, sym: &'ast Sym) -> ControlFlow<()> { self.reference(sym); ControlFlow::Continue(()) }
     fn visit_literal(&mut self, literal: &'ast Literal) -> ControlFlow<()> {
-        if let Some(sym) = literal.as_string() {
-            self.reference(&sym);
-        }
+        if let Some(sym) = literal.as_string() { self.reference(&sym); }
         literal.visit_with(self)
     }
-
     fn visit_variable(&mut self, variable: &'ast Variable) -> ControlFlow<()> {
         if let Binding::Identifier(identifier) = variable.binding() {
             if let Some(init) = variable.init().filter(|init| is_function_expression(init)) {
@@ -373,37 +382,22 @@ impl<'ast> Visitor<'ast> for Liveness {
         }
         variable.visit_with(self)
     }
-
-    fn visit_function_declaration(
-        &mut self,
-        declaration: &'ast FunctionDeclaration,
-    ) -> ControlFlow<()> {
-        self.candidates.push((
-            declaration.name().sym(),
-            declaration_span(declaration.name(), declaration.body()),
-        ));
-        self.self_syms.push(declaration.name().sym());
-        let result = declaration.visit_with(self);
-        self.self_syms.pop();
-        result
-    }
-
-    fn visit_async_function_declaration(
-        &mut self,
-        declaration: &'ast AsyncFunctionDeclaration,
-    ) -> ControlFlow<()> {
-        self.candidates.push((
-            declaration.name().sym(),
-            declaration_span(declaration.name(), declaration.body()),
-        ));
-        self.self_syms.push(declaration.name().sym());
-        let result = declaration.visit_with(self);
-        self.self_syms.pop();
-        result
-    }
+    fn visit_function_declaration(&mut self, d: &'ast FunctionDeclaration) -> ControlFlow<()> { self.mark_declaration(d.name(), d.body(), |this| d.visit_with(this)) }
+    fn visit_async_function_declaration(&mut self, d: &'ast AsyncFunctionDeclaration) -> ControlFlow<()> { self.mark_declaration(d.name(), d.body(), |this| d.visit_with(this)) }
 }
 
 type PosKey = (u32, u32);
+
+fn expression_names(
+    internal: Option<Identifier>,
+    binding: Option<Sym>,
+) -> (Option<Sym>, Option<Sym>) {
+    let internal = internal.map(|identifier| identifier.sym());
+    match binding {
+        Some(binding) => (Some(binding), internal.filter(|name| *name != binding)),
+        None => (internal, None),
+    }
+}
 
 fn declaration_span(name: Identifier, body: &FunctionBody) -> Span {
     Span::new(name.span().start(), body.span().end())
@@ -451,6 +445,7 @@ struct FunctionUnit {
     span: Span,
     declaration: bool,
     name: Option<Sym>,
+    alias: Option<Sym>,
     calls: Vec<Sym>,
     direct: bool,
     candidate: bool,
@@ -471,27 +466,53 @@ impl CallCollector<'_> {
         &mut self,
         span: Span,
         declaration: bool,
-        name: Option<Sym>,
+        (name, alias): (Option<Sym>, Option<Sym>),
         visit: F,
     ) -> ControlFlow<()>
     where
         F: FnOnce(&mut Self) -> ControlFlow<()>,
     {
         let dead = self.frames.last().is_some_and(|frame| frame.1) || in_ranges(self.dead, span);
-        let name = name.or_else(|| self.var_names.last().copied());
         let index = self.units.len();
         self.units.push(FunctionUnit {
             span,
             declaration,
             name,
+            alias,
             calls: Vec::new(),
             direct: false,
             candidate: false,
         });
         self.frames.push((index, dead));
+        let names = std::mem::take(&mut self.var_names);
         let result = visit(self);
+        self.var_names = names;
         self.frames.pop();
         result
+    }
+
+    fn visit_decl<F>(&mut self, name: Identifier, body: &FunctionBody, visit: F) -> ControlFlow<()>
+    where
+        F: FnOnce(&mut Self) -> ControlFlow<()>,
+    {
+        self.visit_unit(
+            declaration_span(name, body),
+            true,
+            (Some(name.sym()), None),
+            visit,
+        )
+    }
+
+    fn visit_expr<F>(
+        &mut self,
+        span: Span,
+        names: (Option<Sym>, Option<Sym>),
+        visit: F,
+    ) -> ControlFlow<()>
+    where
+        F: FnOnce(&mut Self) -> ControlFlow<()>,
+    {
+        self.visit_unit(span, false, names, visit)
     }
 }
 
@@ -502,69 +523,56 @@ impl<'ast> Visitor<'ast> for CallCollector<'_> {
         &mut self,
         declaration: &'ast FunctionDeclaration,
     ) -> ControlFlow<()> {
-        let name = Some(declaration.name().sym());
-        self.visit_unit(
-            declaration_span(declaration.name(), declaration.body()),
-            true,
-            name,
-            |visitor| declaration.visit_with(visitor),
-        )
+        self.visit_decl(declaration.name(), declaration.body(), |v| {
+            declaration.visit_with(v)
+        })
     }
 
     fn visit_async_function_declaration(
         &mut self,
         declaration: &'ast AsyncFunctionDeclaration,
     ) -> ControlFlow<()> {
-        let name = Some(declaration.name().sym());
-        self.visit_unit(
-            declaration_span(declaration.name(), declaration.body()),
-            true,
-            name,
-            |visitor| declaration.visit_with(visitor),
-        )
+        self.visit_decl(declaration.name(), declaration.body(), |v| {
+            declaration.visit_with(v)
+        })
     }
 
     fn visit_function_expression(
         &mut self,
         expression: &'ast FunctionExpression,
     ) -> ControlFlow<()> {
-        let name = expression.name().map(|identifier| identifier.sym());
-        self.visit_unit(expression.span(), false, name, |visitor| {
-            expression.visit_with(visitor)
-        })
+        let names = expression_names(expression.name(), self.var_names.last().copied());
+        self.visit_expr(expression.span(), names, |v| expression.visit_with(v))
     }
 
     fn visit_async_function_expression(
         &mut self,
         expression: &'ast AsyncFunctionExpression,
     ) -> ControlFlow<()> {
-        let name = expression.name().map(|identifier| identifier.sym());
-        self.visit_unit(expression.span(), false, name, |visitor| {
-            expression.visit_with(visitor)
-        })
+        let names = expression_names(expression.name(), self.var_names.last().copied());
+        self.visit_expr(expression.span(), names, |v| expression.visit_with(v))
     }
 
     fn visit_arrow_function(&mut self, function: &'ast ArrowFunction) -> ControlFlow<()> {
-        self.visit_unit(function.span(), false, None, |visitor| {
-            function.visit_with(visitor)
-        })
+        let name = self.var_names.last().copied();
+        self.visit_expr(function.span(), (name, None), |v| function.visit_with(v))
     }
 
     fn visit_async_arrow_function(
         &mut self,
         function: &'ast AsyncArrowFunction,
     ) -> ControlFlow<()> {
-        self.visit_unit(function.span(), false, None, |visitor| {
-            function.visit_with(visitor)
-        })
+        let name = self.var_names.last().copied();
+        self.visit_expr(function.span(), (name, None), |v| function.visit_with(v))
     }
 
     fn visit_variable(&mut self, variable: &'ast Variable) -> ControlFlow<()> {
-        let pushed = if let Binding::Identifier(identifier) = variable.binding() {
-            self.var_names.push(identifier.sym());
-            true
-        } else {
-            false
+        let pushed = match variable.binding() {
+            Binding::Identifier(identifier) => {
+                self.var_names.push(identifier.sym());
+                true
+            }
+            _ => false,
         };
         let result = variable.visit_with(self);
         if pushed {
@@ -676,38 +684,43 @@ fn instrument_call_sites(code: &str) -> Result<(String, String, bool), String> {
     if collector.sites.is_empty() {
         return Ok((tag, code.to_string(), false));
     }
-    let mut candidate_names: HashSet<Sym> = HashSet::new();
-    for unit in &mut collector.units {
-        if unit.direct {
-            unit.candidate = true;
-            if let Some(name) = unit.name {
-                candidate_names.insert(name);
-            }
+    let mut by_name: HashMap<Sym, Vec<usize>> = HashMap::new();
+    let mut callers: HashMap<Sym, Vec<usize>> = HashMap::new();
+    for (index, unit) in collector.units.iter().enumerate() {
+        for name in [unit.name, unit.alias].into_iter().flatten() {
+            by_name.entry(name).or_default().push(index);
+        }
+        for &name in &unit.calls {
+            callers.entry(name).or_default().push(index);
         }
     }
-    loop {
-        let mut changed = false;
-        for unit in &mut collector.units {
-            if !unit.candidate && unit.calls.iter().any(|name| candidate_names.contains(name)) {
-                unit.candidate = true;
-                changed = true;
-                if let Some(name) = unit.name {
-                    candidate_names.insert(name);
+    let mut queue = VecDeque::new();
+    for (index, unit) in collector.units.iter_mut().enumerate() {
+        if unit.direct {
+            unit.candidate = true;
+            queue.push_back(index);
+        }
+    }
+    while let Some(index) = queue.pop_front() {
+        let names = [collector.units[index].name, collector.units[index].alias];
+        for name in names.into_iter().flatten() {
+            if let Some(callers) = callers.get(&name) {
+                for &caller in callers {
+                    if !collector.units[caller].candidate {
+                        collector.units[caller].candidate = true;
+                        queue.push_back(caller);
+                    }
                 }
             }
         }
-        if !changed {
-            break;
-        }
     }
-    let mut by_name: HashMap<Sym, Vec<usize>> = HashMap::new();
-    let mut queue = VecDeque::new();
     for (index, unit) in collector.units.iter().enumerate() {
-        if let Some(name) = unit.name {
-            by_name.entry(name).or_default().push(index);
-            if name == run_sym {
-                queue.push_back(index);
-            }
+        if [unit.name, unit.alias]
+            .into_iter()
+            .flatten()
+            .any(|name| name == run_sym)
+        {
+            queue.push_back(index);
         }
     }
     let mut reachable = HashSet::new();
@@ -798,12 +811,29 @@ fn instrument_call_sites(code: &str) -> Result<(String, String, bool), String> {
         };
         edits.push((start, end, replacement));
     }
+    let top_decls: HashSet<Sym> = script
+        .statements()
+        .iter()
+        .filter_map(|item| match item {
+            StatementListItem::Declaration(declaration) => match declaration.as_ref() {
+                Declaration::FunctionDeclaration(function) => Some(function.name().sym()),
+                Declaration::AsyncFunctionDeclaration(function) => Some(function.name().sym()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let mut hoisted = Vec::new();
     for unit in &collector.units {
         if !unit.candidate {
             continue;
         }
         if unit.declaration {
             if let Some(name) = unit.name {
+                if top_decls.contains(&name) {
+                    hoisted.push(name);
+                    continue;
+                }
                 let name = interner.resolve_expect(name).utf8().unwrap_or_default();
                 let end = line_offsets(unit.span.end(), &mut offsets_cache)
                     .ok_or("Invalid function end")?;
@@ -817,6 +847,37 @@ fn instrument_call_sites(code: &str) -> Result<(String, String, bool), String> {
             edits.push((start, start, format!("{tag}Active(")));
             edits.push((end, end, ")".into()));
         }
+    }
+    if !hoisted.is_empty() {
+        let mut offset = 0usize;
+        for item in script.statements().iter() {
+            let StatementListItem::Statement(statement) = item else {
+                break;
+            };
+            let Statement::Expression(expression) = statement.as_ref() else {
+                break;
+            };
+            if !matches!(expression.flatten(), Expression::Literal(literal) if literal.as_string().is_some())
+            {
+                break;
+            }
+            offset = line_offsets(expression.span().end(), &mut offsets_cache)
+                .ok_or("Invalid directive")?;
+        }
+        if offset > 0 {
+            while offset < code.len()
+                && (code.as_bytes()[offset].is_ascii_whitespace()
+                    || code.as_bytes()[offset] == b';')
+            {
+                offset += 1;
+            }
+        }
+        let mut prelude = String::from(";");
+        for name in hoisted {
+            let name = interner.resolve_expect(name).utf8().unwrap_or_default();
+            prelude.push_str(&format!("{name}={tag}Active({name});"));
+        }
+        edits.push((offset, offset, prelude));
     }
     edits.sort_by_key(|edit| (edit.0, edit.1));
     let mut instrumented = String::with_capacity(code.len() + edits.len() * 20);
@@ -1399,51 +1460,19 @@ mod tests {
     }
 
     #[tokio::test]
+    #[rustfmt::skip]
     async fn pending_unrelated_work_does_not_delay_run_or_outlive_its_call() {
-        for code in [
-            "function helper() { return run(); }\n(async () => { await tools.call('slow', {}); })();\nasync function run() { return await tools.call('once', {}); }",
-            "const unused = () => run();\n(async () => { await tools.call('slow', {}); })();\nasync function run() { return await tools.call('once', {}); }",
-            "(async () => { await Promise.resolve(); await run(); })();\n(async () => { await tools.call('slow', {}); })();\nasync function run() { return await tools.call('once', {}); }",
-        ] {
+        for code in ["function helper() { return run(); }\n(async () => { await tools.call('slow', {}); })();\nasync function run() { return await tools.call('once', {}); }", "const unused = () => run();\n(async () => { await tools.call('slow', {}); })();\nasync function run() { return await tools.call('once', {}); }", "(async () => { await Promise.resolve(); await run(); })();\n(async () => { await tools.call('slow', {}); })();\nasync function run() { return await tools.call('once', {}); }"] {
             let slow_done = Arc::new(AtomicBool::new(false));
-            let callback: ToolCallback = Arc::new({
-                let slow_done = slow_done.clone();
-                move |name, _| {
-                    let slow_done = slow_done.clone();
-                    Box::pin(async move {
-                        match name.as_str() {
-                            "slow" => {
-                                tokio::time::sleep(Duration::from_millis(1500)).await;
-                                slow_done.store(true, Ordering::SeqCst);
-                                Ok(json!(true))
-                            }
-                            "once" => Ok(json!(!slow_done.load(Ordering::SeqCst))),
-                            _ => Err("unexpected tool".into()),
-                        }
-                    })
-                }
-            });
-            let result = execute(
-                code.into(),
-                callback,
-                Duration::from_secs(4),
-                CancellationToken::new(),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+            let callback: ToolCallback = Arc::new({ let slow_done = slow_done.clone(); move |name, _| { let slow_done = slow_done.clone(); Box::pin(async move { match name.as_str() { "slow" => { tokio::time::sleep(Duration::from_millis(1500)).await; slow_done.store(true, Ordering::SeqCst); Ok(json!(true)) } "once" => Ok(json!(!slow_done.load(Ordering::SeqCst))), _ => Err("unexpected tool".into()) } }) } });
+            let result = execute(code.into(), callback, Duration::from_secs(4), CancellationToken::new(), CancellationToken::new()).await.unwrap();
             assert_eq!(result, "Result: true", "{code}");
         }
     }
 
     #[tokio::test]
     async fn dead_call_site_preserves_microtask_order_before_run() {
-        let result = run(
-            "let x = 0;\nPromise.resolve().then(() => { x = 1; });\nasync function run() { return x; }\nfunction unused() { run(); }",
-        )
-        .await
-        .unwrap();
-        assert_eq!(result, "Result: 0");
+        assert_eq!(run("let x = 0;\nPromise.resolve().then(() => { x = 1; });\nasync function run() { return x; }\nfunction unused() { run(); }").await.unwrap(), "Result: 0");
     }
 
     #[tokio::test]
@@ -1458,38 +1487,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[rustfmt::skip]
     async fn awaited_tool_then_explicit_run_executes_once() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let callback: ToolCallback = Arc::new({
-            let calls = calls.clone();
-            move |name, _| {
-                let calls = calls.clone();
-                Box::pin(async move {
-                    match name.as_str() {
-                        "slow" => {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                            Ok(json!(true))
-                        }
-                        "once" => {
-                            calls.fetch_add(1, Ordering::SeqCst);
-                            Ok(json!(true))
-                        }
-                        _ => Err("unexpected tool".into()),
-                    }
-                })
-            }
-        });
-        let result = execute(
-            "async function run() { return await tools.call('once', {}); }\n(async () => { await tools.call('slow', {}); await run(); })();".into(),
-            callback,
-            Duration::from_secs(2),
-            CancellationToken::new(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(result, "Result: true");
+        let c = calls.clone();
+        let callback: ToolCallback = Arc::new(move |name, _| { let c = c.clone(); Box::pin(async move { match name.as_str() { "slow" => { tokio::time::sleep(Duration::from_millis(20)).await; Ok(json!(true)) } "once" => { c.fetch_add(1, Ordering::SeqCst); Ok(json!(true)) } _ => Err("unexpected tool".into()) } }) });
+        let code = "async function run() { return await tools.call('once', {}); }\n(async () => { await tools.call('slow', {}); await run(); })();";
+        let result = execute(code.into(), callback, Duration::from_secs(2), CancellationToken::new(), CancellationToken::new()).await.unwrap();
+        assert_eq!((calls.load(Ordering::SeqCst), result.as_str()), (1, "Result: true"));
     }
 
     #[tokio::test]
@@ -1522,73 +1527,68 @@ mod tests {
     }
 
     #[tokio::test]
+    #[rustfmt::skip]
     async fn tag_avoids_user_defined_generated_helper_names() {
         let mut code = String::new();
-        for suffix in "Call Global SetEntry EntryCalled Finish TopRun Active Pending".split(' ') {
-            code.push_str(&format!(
-                "function __goose0{suffix}() {{ return 'hijack'; }}\n"
-            ));
-        }
+        for suffix in "Call Global SetEntry EntryCalled Finish TopRun Active Pending".split(' ') { code.push_str(&format!("function __goose0{suffix}() {{ return 'hijack'; }}\n")); }
         code.push_str("async function run() { return await tools.call('once', {}); }\nrun();");
         assert_once(&code).await;
     }
 
     #[test]
+    #[rustfmt::skip]
     fn instrumented_tag_and_output_size_are_bounded() {
         let name = format!("__goose{}", "_".repeat(2000));
         let code = format!("async function run() {{ return {name}; }}\n{name} = 1;\nrun();");
         let (tag, instrumented, _) = instrument_call_sites(&code).unwrap();
         assert!(tag.len() <= 16, "{tag}");
-        assert!(
-            instrumented.len() < code.len() + 256,
-            "{} -> {}",
-            code.len(),
-            instrumented.len()
-        );
+        assert!(instrumented.len() < code.len() + 256, "{} -> {}", code.len(), instrumented.len());
     }
 
     #[test]
+    #[rustfmt::skip]
     fn instrumentation_is_linear_for_large_scripts() {
         let mut code = String::from("async function run() { return 1; }\n");
-        for i in 0..3000 {
-            code.push_str(&format!("function f{i}() {{ return run(); }}\n"));
-        }
+        for i in 0..3000 { code.push_str(&format!("function f{i}() {{ return run(); }}\n")); }
         let start = std::time::Instant::now();
         let (_, instrumented, has_deferred_calls) = instrument_call_sites(&code).unwrap();
-        assert!(!has_deferred_calls);
-        assert!(instrumented.len() > code.len());
+        assert!(!has_deferred_calls); assert!(instrumented.len() > code.len()); assert!(start.elapsed() < Duration::from_secs(5));
+        let mut chain = String::from("async function run() { return await tools.call('once', {}); }\n");
+        for i in 0..3000 { chain.push_str(&format!("async function f{i}() {{ await f{}(); }}\n", i + 1)); }
+        chain.push_str("async function f3000() { await run(); }\nf0();");
+        let start = std::time::Instant::now();
+        instrument_call_sites(&chain).unwrap();
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    #[tokio::test]
+    async fn hoisted_candidate_declaration_is_active_before_its_declaration() {
+        assert_once("helper();\nasync function run() { return await tools.call('once', {}); }\nasync function helper() { await Promise.resolve(); await run(); }").await;
+    }
+    #[tokio::test]
+    async fn named_function_expression_propagates_to_variable_binding() {
+        assert_once("async function caller() { await Promise.resolve(); await f(); }\nconst f = function g() { return run(); };\ncaller();\nasync function run() { return await tools.call('once', {}); }").await;
+    }
+    #[tokio::test]
+    async fn caught_sync_throw_is_not_rethrown_by_finish() {
+        let code = "let n = 0;\nfunction run() { if (n++ === 0) throw new Error('first'); return Promise.resolve(42); }\ntry { run(); } catch {}";
+        assert_eq!(run(code).await.unwrap(), "Result: 42");
     }
 
     #[tokio::test]
+    #[rustfmt::skip]
+    async fn rejected_scheduled_callback_releases_pending_flag() {
+        let callback: ToolCallback = Arc::new(|name, _| Box::pin(async move { match name.as_str() { "slow" => { tokio::time::sleep(Duration::from_secs(2)).await; Ok(json!(true)) } "once" => Ok(json!(true)), _ => Err("unexpected tool".into()) } }));
+        let code = "const pending = tools.call('slow', {});\nconst p = Promise.reject(new Error('x'));\np.then(() => run()).catch(() => {});\nasync function run() { return await tools.call('once', {}); }";
+        let result = execute(code.into(), callback, Duration::from_secs(1), CancellationToken::new(), CancellationToken::new()).await.unwrap();
+        assert_eq!(result, "Result: true");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
     async fn pending_started_tool_survives_drain_before_finish() {
         let slow_done = Arc::new(AtomicBool::new(false));
-        let callback: ToolCallback = Arc::new({
-            let slow_done = slow_done.clone();
-            move |name, _| {
-                let slow_done = slow_done.clone();
-                Box::pin(async move {
-                    match name.as_str() {
-                        "slow" => {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            slow_done.store(true, Ordering::SeqCst);
-                            Ok(json!(true))
-                        }
-                        "once" => Ok(json!(true)),
-                        _ => Err("unexpected tool".into()),
-                    }
-                })
-            }
-        });
-        let result = execute(
-            "const pendingTool = tools.call('slow', {});\nPromise.resolve().then(() => { if (false) run(); });\nasync function run() { return await tools.call('once', {}); }".into(),
-            callback,
-            Duration::from_secs(2),
-            CancellationToken::new(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        let callback: ToolCallback = Arc::new({ let slow_done = slow_done.clone(); move |name, _| { let slow_done = slow_done.clone(); Box::pin(async move { match name.as_str() { "slow" => { tokio::time::sleep(Duration::from_millis(100)).await; slow_done.store(true, Ordering::SeqCst); Ok(json!(true)) } "once" => Ok(json!(true)), _ => Err("unexpected tool".into()) } }) } });
+        let result = execute("const pendingTool = tools.call('slow', {});\nPromise.resolve().then(() => { if (false) run(); });\nasync function run() { return await tools.call('once', {}); }".into(), callback, Duration::from_secs(2), CancellationToken::new(), CancellationToken::new()).await.unwrap();
         assert_eq!(result, "Result: true");
         assert!(slow_done.load(Ordering::SeqCst));
     }
