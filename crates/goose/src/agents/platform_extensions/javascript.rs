@@ -2,6 +2,7 @@ use boa_engine::{
     ast::{
         expression::Call,
         scope::Scope,
+        statement::With,
         visitor::{VisitWith, Visitor},
         Expression, Position, Span, Spanned,
     },
@@ -42,7 +43,7 @@ const OUTPUT_LIMIT_ERROR: &str =
     "Output limit exceeded; return or log only information needed for the next step";
 const ERROR_TRUNCATED: &str = "\n[Error truncated: output limit exceeded]";
 const RUN_ENTRYPOINT_HELP: &str =
-    "Define async function run() { ... } and await tool calls inside it. Goose calls run() automatically. Only direct run(...) calls evaluated synchronously during script evaluation are observed; calls in async continuations/callbacks and alias or property calls (const f = run; f(), globalThis.run()) are unobserved and may run in addition to Goose's automatic call.";
+    "Define async function run() { ... } and await tool calls inside it. Goose calls run() automatically. Only direct run(...) calls evaluated synchronously during script evaluation are observed. Unobserved call forms (async continuations/callbacks, aliases such as const f = run; f(), property calls such as globalThis.run(), and indirect calls) are unsupported limitations: they are not detected and may coexist with Goose's automatic call.";
 const MAX_INSTRUMENTED_SOURCE: usize = 2_000_000;
 const SETUP_SCRIPT: &str = r#""use strict";
 (function() {
@@ -242,6 +243,7 @@ struct ScriptScan<'a> {
     interner: &'a Interner,
     identifiers: HashSet<String>,
     run_calls: Vec<Span>,
+    has_with: bool,
 }
 
 impl<'a> ScriptScan<'a> {
@@ -268,6 +270,11 @@ impl<'ast> Visitor<'ast> for ScriptScan<'_> {
         }
         node.visit_with(self)
     }
+
+    fn visit_with(&mut self, _node: &'ast With) -> ControlFlow<()> {
+        self.has_with = true;
+        ControlFlow::Break(())
+    }
 }
 
 struct CharOffsets {
@@ -279,10 +286,21 @@ impl CharOffsets {
     fn new(code: &str) -> Self {
         let mut line_char_starts = vec![0];
         let mut char_byte_offsets = Vec::with_capacity(code.len() + 1);
-        for (byte, ch) in code.char_indices() {
+        let mut chars = code.char_indices().peekable();
+        while let Some((byte, ch)) = chars.next() {
             char_byte_offsets.push(byte);
-            if ch == '\n' {
-                line_char_starts.push(char_byte_offsets.len());
+            match ch {
+                '\r' => {
+                    if matches!(chars.peek(), Some((_, '\n'))) {
+                        let (byte, _) = chars.next().expect("peeked character");
+                        char_byte_offsets.push(byte);
+                    }
+                    line_char_starts.push(char_byte_offsets.len());
+                }
+                '\n' | '\u{2028}' | '\u{2029}' => {
+                    line_char_starts.push(char_byte_offsets.len());
+                }
+                _ => {}
             }
         }
         char_byte_offsets.push(code.len());
@@ -292,22 +310,93 @@ impl CharOffsets {
         }
     }
 
-    fn offset(&self, position: Position) -> usize {
-        let line = position.line_number().saturating_sub(1) as usize;
-        let column = position.column_number().saturating_sub(1) as usize;
-        let line_start = self.line_char_starts.get(line).copied().unwrap_or(0);
+    fn offset(&self, position: Position) -> Result<usize, String> {
+        let line = position
+            .line_number()
+            .checked_sub(1)
+            .ok_or_else(|| "Invalid source line in instrumentation position".to_string())?
+            as usize;
+        let column = position
+            .column_number()
+            .checked_sub(1)
+            .ok_or_else(|| "Invalid source column in instrumentation position".to_string())?
+            as usize;
+        let line_start = self.line_char_starts.get(line).copied().ok_or_else(|| {
+            "Source position line is out of range for instrumentation".to_string()
+        })?;
+        let index = line_start
+            .checked_add(column)
+            .ok_or_else(|| "Source position is out of range for instrumentation".to_string())?;
+        if self
+            .line_char_starts
+            .get(line + 1)
+            .is_some_and(|end| index >= *end)
+            || index >= self.char_byte_offsets.len()
+        {
+            return Err("Source position is out of range for instrumentation".into());
+        }
         self.char_byte_offsets
-            .get(line_start + column)
+            .get(index)
             .copied()
-            .unwrap_or_else(|| self.char_byte_offsets.last().copied().unwrap_or(0))
+            .ok_or_else(|| "Source position is out of range for instrumentation".to_string())
     }
 }
 
-// Only direct callee identifier `run(...)` is observed, via `__tagCall(run)(...)`.
-// The appended hoisted probe resolves the top-level/global `run` binding in the
-// user's script scope. Async continuations/callbacks and alias or property calls
-// (const f = run; f(), globalThis.run()) execute unobserved and may run in addition
-// to the fallback call in `__tagFinish`.
+fn apply_edits(
+    code: &str,
+    edits: &[(usize, usize)],
+    replacement: &str,
+    suffix: &str,
+) -> Result<String, String> {
+    let mut removed = 0usize;
+    let mut previous_end = 0usize;
+    for &(start, end) in edits {
+        if start < previous_end {
+            return Err("Overlapping instrumentation edits".into());
+        }
+        if start >= end
+            || end > code.len()
+            || !code.is_char_boundary(start)
+            || !code.is_char_boundary(end)
+        {
+            return Err("Invalid instrumentation edit range".into());
+        }
+        removed = removed
+            .checked_add(end - start)
+            .ok_or_else(|| "JavaScript source is too large to instrument".to_string())?;
+        previous_end = end;
+    }
+    let total = code
+        .len()
+        .checked_sub(removed)
+        .and_then(|size| size.checked_add(edits.len().checked_mul(replacement.len())?))
+        .and_then(|size| size.checked_add(suffix.len()))
+        .ok_or_else(|| "JavaScript source is too large to instrument".to_string())?;
+    if total > MAX_INSTRUMENTED_SOURCE {
+        return Err("JavaScript source is too large to instrument".into());
+    }
+    let mut source = String::with_capacity(total);
+    let mut cursor = 0usize;
+    for &(start, end) in edits {
+        let segment = code
+            .get(cursor..start)
+            .ok_or_else(|| "Instrumentation edit is not on a character boundary".to_string())?;
+        source.push_str(segment);
+        source.push_str(replacement);
+        cursor = end;
+    }
+    let tail = code
+        .get(cursor..)
+        .ok_or_else(|| "Instrumentation edit is not on a character boundary".to_string())?;
+    source.push_str(tail);
+    source.push_str(suffix);
+    Ok(source)
+}
+
+// Only direct callee identifier `run(...)` calls executed synchronously during
+// script evaluation are observed, via `__tagCall(run)(...)`. Unobserved forms
+// (async continuations/callbacks, aliases, property calls, indirect calls) are
+// unsupported limitations and can coexist with the fallback call in `__tagFinish`.
 fn instrument_script(code: &str, context: &mut Context) -> Result<(String, String), String> {
     if code.len() > MAX_INSTRUMENTED_SOURCE {
         return Err("JavaScript source is too large to instrument".into());
@@ -322,8 +411,12 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
         interner: context.interner(),
         identifiers: HashSet::new(),
         run_calls: Vec::new(),
+        has_with: false,
     };
     let _ = script.visit_with(&mut scan);
+    if scan.has_with {
+        return Err("`with` statements are not supported in code mode".into());
+    }
     let ScriptScan {
         identifiers,
         run_calls,
@@ -343,37 +436,14 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
     let offsets = CharOffsets::new(code);
     let mut edits: Vec<(usize, usize)> = run_calls
         .into_iter()
-        .map(|span| (offsets.offset(span.start()), offsets.offset(span.end())))
-        .collect();
+        .map(|span| Ok((offsets.offset(span.start())?, offsets.offset(span.end())?)))
+        .collect::<Result<_, String>>()?;
     edits.sort_unstable_by_key(|&(start, _)| start);
     let replacement = format!("{tag}Call(run)");
     let suffix = format!(
-        "\n;function {tag}TopRun(){{try{{return run}}catch(e){{}}}}\n;function {tag}Finish(){{const state={tag}Call;let binding;try{{binding=run}}catch(e){{if(!(e instanceof ReferenceError))throw e}}if(typeof binding==='function')return state.results.has(binding)?state.results.get(binding):binding();if(state.hasTop)return state.topResult;throw new TypeError('run is not a function')}}\n;{tag}Finish();"
+        "\n;function {tag}TopRun(){{try{{return run}}catch(e){{if(!(e instanceof ReferenceError))throw e}}}}\n;function {tag}Finish(){{const state={tag}Call;let binding;try{{binding=run}}catch(e){{if(!(e instanceof ReferenceError))throw e}}if(typeof binding==='function')return state.results.has(binding)?state.results.get(binding):binding();if(state.hasTop)return state.topResult;throw new TypeError('run is not a function')}}\n;{tag}Finish();"
     );
-    let removed: usize = edits
-        .iter()
-        .map(|&(start, end)| end.saturating_sub(start))
-        .sum();
-    let total = code
-        .len()
-        .saturating_sub(removed)
-        .saturating_add(edits.len().saturating_mul(replacement.len()))
-        .saturating_add(suffix.len());
-    if total > MAX_INSTRUMENTED_SOURCE {
-        return Err("JavaScript source is too large to instrument".into());
-    }
-    let mut source = String::with_capacity(total);
-    let mut cursor = 0usize;
-    for (start, end) in edits {
-        if start < cursor || end > code.len() {
-            continue;
-        }
-        source.push_str(code.get(cursor..start).unwrap_or_default());
-        source.push_str(&replacement);
-        cursor = end;
-    }
-    source.push_str(code.get(cursor..).unwrap_or_default());
-    source.push_str(&suffix);
+    let source = apply_edits(code, &edits, &replacement, &suffix)?;
     Ok((tag, source))
 }
 
@@ -823,19 +893,40 @@ mod tests {
 
     #[tokio::test]
     #[rustfmt::skip]
-    async fn unobserved_call_forms_may_run_in_addition_to_fallback() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let callback: ToolCallback = Arc::new({ let calls = calls.clone(); move |_, _| { let calls = calls.clone(); Box::pin(async move { calls.fetch_add(1, Ordering::SeqCst); Ok(Value::Null) }) } });
-        let exec = |code: &str| execute(code.into(), callback.clone(), Duration::from_secs(2), CancellationToken::new(), CancellationToken::new());
-        for (code, result) in [
-            ("async function run() { await tools.call('echo', {}); return 7; }\nconst f = run;\nf();", "Result: 7"),
-            ("async function run() { await tools.call('echo', {}); return 8; }\nglobalThis.run();", "Result: 8"),
-            ("async function run() { await tools.call('echo', {}); return 9; }\nPromise.resolve().then(() => run());", "Result: 9"),
-        ] {
-            calls.store(0, Ordering::SeqCst);
-            assert_eq!(exec(code).await.unwrap(), result);
-            assert_eq!(calls.load(Ordering::SeqCst), 2, "{code}");
-        }
+    async fn unicode_and_newline_positions_instrument_correctly() {
+        assert_eq!(run("const note = '😀 café';\nasync function run() { return 42; }\nrun();").await.unwrap(), "Result: 42");
+        assert_eq!(run("const s = '😀 café'; async function run() { return 45; } run();").await.unwrap(), "Result: 45");
+        assert_eq!(run("async function run() { return 43; }\r\nrun();").await.unwrap(), "Result: 43");
+        assert_eq!(run("async function run() { return 44; }\u{2028}run();").await.unwrap(), "Result: 44");
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn invalid_edits_and_positions_are_rejected() {
+        assert!(apply_edits("é", &[(1, 2)], "x", "").is_err());
+        assert!(apply_edits("abc", &[(0, 2), (1, 3)], "x", "").is_err());
+        assert!(apply_edits("abc", &[(0, 4)], "x", "").is_err());
+        assert!(apply_edits("abc", &[(0, 0)], "x", "").is_err());
+        let offsets = CharOffsets::new("a\nb");
+        assert!(offsets.offset(Position::new(1, 1)).is_ok());
+        assert!(offsets.offset(Position::new(1, 2)).is_ok());
+        assert!(offsets.offset(Position::new(1, 3)).is_err());
+        assert!(offsets.offset(Position::new(2, 1)).is_ok());
+        assert!(offsets.offset(Position::new(3, 1)).is_err());
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn with_statements_are_rejected() {
+        let error = run("with ({ __g0Call: () => () => 1 }) { run(); }").await.unwrap_err();
+        assert!(error.contains("`with` statements are not supported"), "{error}");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn toprun_rethrows_non_reference_errors() {
+        let error = run("let reads = 0;\nconst fn = async () => 42;\nObject.defineProperty(globalThis, 'run', { configurable: true, get() { if (++reads === 2) throw new Error('probe boom'); return fn; } });\nrun();").await.unwrap_err();
+        assert!(error.contains("probe boom"), "{error}");
     }
 
     #[tokio::test]
