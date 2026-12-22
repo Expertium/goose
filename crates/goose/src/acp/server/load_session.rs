@@ -620,6 +620,16 @@ impl AcpConnection {
                     "Failed to update usage after resumed ACP turn"
                 );
             }
+            server
+                .clear_active_run(&task_session_id, &task_run_id)
+                .await;
+            if let Err(error) = Self::send_active_run_update(&task_cx, &task_acp_session_id, None) {
+                warn!(
+                    session_id = task_session_id,
+                    ?error,
+                    "Failed to clear resumed ACP run status"
+                );
+            }
             if let Some(notification) =
                 resumed_turn_footer_notification(&task_acp_session_id, &result, &usage_result)
             {
@@ -630,16 +640,6 @@ impl AcpConnection {
                         "Failed to send context footer after resumed ACP turn"
                     );
                 }
-            }
-            server
-                .clear_active_run(&task_session_id, &task_run_id)
-                .await;
-            if let Err(error) = Self::send_active_run_update(&task_cx, &task_acp_session_id, None) {
-                warn!(
-                    session_id = task_session_id,
-                    ?error,
-                    "Failed to clear resumed ACP run status"
-                );
             }
             if let Err(error) = result {
                 warn!(
