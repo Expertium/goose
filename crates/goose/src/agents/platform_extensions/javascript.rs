@@ -1,19 +1,9 @@
 use boa_engine::{
     ast::{
-        declaration::{Binding, Declaration, Variable},
-        expression::{
-            access::{PropertyAccess, PropertyAccessField},
-            literal::Literal,
-            Call, Expression, Identifier,
-        },
-        function::{
-            ArrowFunction, AsyncArrowFunction, AsyncFunctionDeclaration, AsyncFunctionExpression,
-            FunctionBody, FunctionDeclaration, FunctionExpression,
-        },
+        expression::Call,
         scope::Scope,
-        statement::Statement,
         visitor::{VisitWith, Visitor},
-        Position, Span, Spanned, StatementListItem,
+        Expression, Position, Span, Spanned,
     },
     builtins::promise::PromiseState,
     interner::{Interner, Sym},
@@ -29,7 +19,7 @@ use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use serde_json::Value;
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     future::Future,
     io::{self, Write},
     ops::ControlFlow,
@@ -44,7 +34,6 @@ pub(super) type ToolFuture = Pin<Box<dyn Future<Output = Result<Value, String>> 
 pub(super) type ToolCallback = Arc<dyn Fn(String, Value) -> ToolFuture + Send + Sync>;
 
 const INSTRUCTION_LIMIT: usize = 2_000_000;
-const CODE_LIMIT: usize = 1_000_000;
 static WORKER_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -53,87 +42,22 @@ const OUTPUT_LIMIT_ERROR: &str =
     "Output limit exceeded; return or log only information needed for the next step";
 const ERROR_TRUNCATED: &str = "\n[Error truncated: output limit exceeded]";
 const RUN_ENTRYPOINT_HELP: &str =
-    "Define async function run() { ... } and await tool calls inside it. Goose calls run() automatically. Do not call run() yourself.";
-const INSTRUMENTED_LIMIT: usize = CODE_LIMIT * 2;
-const SETUP_SCRIPT: &str = r#"(() => {
-  const calls = new Map(), apply = Reflect.apply, get = calls.get.bind(calls), set = calls.set.bind(calls);
-  let explicitTop, explicitBody, storedEntry, fallbackValue, fallbackActive = false, explicitRunObserved = false, callDepth = 0, scheduledCandidates = 0, nextCandidate = 0;
-  const activeCandidates = new Set();
-  const topRun = () => { const probe = globalThis.__gooseTopRun; return typeof probe === "function" ? probe() : undefined; };
-  const releaseCandidate = () => { const first = activeCandidates.values().next().value; if (first !== undefined) activeCandidates.delete(first); };
-  const wrap = (f, self, meta) => {
-    if (typeof f !== "function") return f;
-    const topSite = meta & 1, recursive = meta & 2;
-    return (...args) => {
-      const isEntry = f === topRun(), nested = callDepth > 0;
-      if (isEntry && fallbackActive && !recursive) return fallbackValue;
-      if (isEntry) explicitRunObserved = true;
-      let threw = false, error, value;
-      callDepth++;
-      try { value = apply(f, self, args); } catch (caught) { threw = true; error = caught; } finally { callDepth--; }
-      let slot = get(f);
-      if (!slot) { slot = {}; set(f, slot); }
-      const record = { threw, error, value };
-      if (topSite) { slot.top = record; if (isEntry) explicitTop = record; }
-      else if (!nested && !recursive) { slot.body = record; if (isEntry) explicitBody = record; }
-      if (isEntry) {
-        if (value && typeof value.then === "function") { try { value.then(releaseCandidate, () => {}); } catch {} }
-        else if (!threw) releaseCandidate();
-      }
-      if (threw) throw error;
-      return value;
-    };
-  };
-  const candidates = new WeakSet();
-  const active = fn => {
-    if (typeof fn !== "function") return fn;
-    const proxy = new Proxy(fn, { apply(target, self, args) {
-      const id = ++nextCandidate;
-      activeCandidates.add(id);
-      let result;
-      try { result = apply(target, self, args); } catch (error) { activeCandidates.delete(id); throw error; }
-      if (!result || typeof result.then !== "function") { activeCandidates.delete(id); return result; }
-      let done = false;
-      const doneOnce = () => { if (!done) { done = true; activeCandidates.delete(id); } };
-      try { result.then(doneOnce, doneOnce); } catch { doneOnce(); }
+    "Define async function run() { ... } and await tool calls inside it. Goose calls run() automatically. Only direct run(...) calls evaluated synchronously during script evaluation are observed; calls in async continuations/callbacks and alias or property calls (const f = run; f(), globalThis.run()) are unobserved and may run in addition to Goose's automatic call.";
+const MAX_INSTRUMENTED_SOURCE: usize = 2_000_000;
+const SETUP_SCRIPT: &str = r#""use strict";
+(function() {
+  const call = function(fn) {
+    return function(...args) {
+      const top = __TAG__TopRun();
+      const result = fn.apply(this, args);
+      if (fn === top) { call.results.set(fn, result); call.topResult = result; call.hasTop = true; }
       return result;
-    } });
-    candidates.add(proxy);
-    return proxy;
-  };
-  const originalThen = Promise.prototype.then;
-  Promise.prototype.then = function (onFulfilled, onRejected) {
-    const candidateF = typeof onFulfilled === "function" && candidates.has(onFulfilled), candidateR = typeof onRejected === "function" && candidates.has(onRejected);
-    if (!candidateF && !candidateR) return apply(originalThen, this, arguments);
-    scheduledCandidates++;
-    let released = false;
-    const release = () => { if (!released) { released = true; scheduledCandidates--; } };
-    const wrapCallback = (cb, reject) => function (...args) {
-      release();
-      if (typeof cb === "function") return apply(cb, this, args);
-      if (reject) throw args[0];
-      return args[0];
     };
-    return apply(originalThen, this, [wrapCallback(onFulfilled, false), wrapCallback(onRejected, true)]);
   };
-  const define = (name, value) => Object.defineProperty(globalThis, name, { value });
-  define("__gooseCall", (f, meta) => wrap(f, undefined, meta));
-  define("__gooseGlobal", (o, meta) => ({ get run() { return wrap(o.run, o, meta); } }));
-  define("__gooseSetEntry", entry => { storedEntry = entry; });
-  define("__goosePending", () => activeCandidates.size > 0 || (scheduledCandidates > 0 && explicitRunObserved));
-  define("__gooseActive", active);
-  define("__gooseFinish", () => {
-    const entry = storedEntry;
-    if (entry && entry.found && typeof entry.value === "function") {
-      const slot = get(entry.value);
-      if (slot && slot.top && !slot.top.threw) return slot.top.value;
-      if (slot && slot.body && !slot.body.threw) return slot.body.value;
-      fallbackActive = true; fallbackValue = entry.value(); return fallbackValue;
-    }
-    if (explicitTop && !explicitTop.threw) return explicitTop.value;
-    if (explicitBody && !explicitBody.threw) return explicitBody.value;
-    throw new TypeError("run is not a function");
-  });
+  call.results = new Map();
+  call.topResult = undefined;
+  call.hasTop = false;
+  globalThis.__TAG__Call = call;
 })();"#;
 
 pub(super) fn limit_error(mut error: String) -> String {
@@ -314,618 +238,143 @@ fn console(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
     Ok(JsValue::undefined())
 }
 
-fn unique_tag(interner: &Interner) -> String {
-    const SUFFIXES: &str = "Call Global SetEntry Finish TopRun Active Pending";
-    (0usize..)
-        .map(|suffix| format!("__goose{suffix}"))
-        .find(|base| {
-            interner.get(base.as_str()).is_none()
-                && SUFFIXES
-                    .split(' ')
-                    .all(|suffix| interner.get(format!("{base}{suffix}").as_str()).is_none())
-        })
-        .expect("an unused identifier always exists")
+struct ScriptScan<'a> {
+    interner: &'a Interner,
+    identifiers: HashSet<String>,
+    run_calls: Vec<Span>,
 }
 
-#[derive(Default)]
-struct Liveness {
-    refs: HashMap<Sym, usize>,
-    self_syms: Vec<Sym>,
-    candidates: Vec<(Sym, Span)>,
-}
-
-impl Liveness {
-    fn reference(&mut self, sym: &Sym) {
-        if !self.self_syms.contains(sym) {
-            *self.refs.entry(*sym).or_default() += 1;
+impl<'a> ScriptScan<'a> {
+    fn record(&mut self, sym: Sym) {
+        if let Some(name) = self.interner.resolve(sym).and_then(|s| s.utf8()) {
+            self.identifiers.insert(name.to_owned());
         }
     }
 }
 
-fn is_function_expression(expression: &Expression) -> bool {
-    matches!(
-        expression.flatten(),
-        Expression::FunctionExpression(_)
-            | Expression::ArrowFunction(_)
-            | Expression::AsyncArrowFunction(_)
-            | Expression::AsyncFunctionExpression(_)
-            | Expression::GeneratorExpression(_)
-            | Expression::AsyncGeneratorExpression(_)
-    )
-}
-
-impl Liveness {
-    fn mark_declaration<F: FnOnce(&mut Self) -> ControlFlow<()>>(
-        &mut self,
-        name: Identifier,
-        body: &FunctionBody,
-        visit: F,
-    ) -> ControlFlow<()> {
-        self.candidates
-            .push((name.sym(), declaration_span(name, body)));
-        self.self_syms.push(name.sym());
-        let result = visit(self);
-        self.self_syms.pop();
-        result
-    }
-}
-
-#[rustfmt::skip]
-impl<'ast> Visitor<'ast> for Liveness {
+impl<'ast> Visitor<'ast> for ScriptScan<'_> {
     type BreakTy = ();
 
-    fn visit_sym(&mut self, sym: &'ast Sym) -> ControlFlow<()> { self.reference(sym); ControlFlow::Continue(()) }
-    fn visit_literal(&mut self, literal: &'ast Literal) -> ControlFlow<()> {
-        if let Some(sym) = literal.as_string() { self.reference(&sym); }
-        literal.visit_with(self)
+    fn visit_sym(&mut self, sym: &'ast Sym) -> ControlFlow<()> {
+        self.record(*sym);
+        ControlFlow::Continue(())
     }
-    fn visit_variable(&mut self, variable: &'ast Variable) -> ControlFlow<()> {
-        if let Binding::Identifier(identifier) = variable.binding() {
-            if let Some(init) = variable.init().filter(|init| is_function_expression(init)) {
-                self.candidates.push((identifier.sym(), init.span()));
-                self.self_syms.push(identifier.sym());
-                let result = init.visit_with(self);
-                self.self_syms.pop();
-                return result;
+
+    fn visit_call(&mut self, node: &'ast Call) -> ControlFlow<()> {
+        if let Expression::Identifier(callee) = node.function() {
+            if self.interner.resolve(callee.sym()).and_then(|s| s.utf8()) == Some("run") {
+                self.run_calls.push(callee.span());
             }
         }
-        variable.visit_with(self)
-    }
-    fn visit_function_declaration(&mut self, d: &'ast FunctionDeclaration) -> ControlFlow<()> { self.mark_declaration(d.name(), d.body(), |this| d.visit_with(this)) }
-    fn visit_async_function_declaration(&mut self, d: &'ast AsyncFunctionDeclaration) -> ControlFlow<()> { self.mark_declaration(d.name(), d.body(), |this| d.visit_with(this)) }
-}
-
-type PosKey = (u32, u32);
-
-fn expression_names(
-    internal: Option<Identifier>,
-    binding: Option<Sym>,
-) -> (Option<Sym>, Option<Sym>) {
-    let internal = internal.map(|identifier| identifier.sym());
-    match binding {
-        Some(binding) => (Some(binding), internal.filter(|name| *name != binding)),
-        None => (internal, None),
+        node.visit_with(self)
     }
 }
 
-fn declaration_span(name: Identifier, body: &FunctionBody) -> Span {
-    Span::new(name.span().start(), body.span().end())
+struct CharOffsets {
+    line_char_starts: Vec<usize>,
+    char_byte_offsets: Vec<usize>,
 }
 
-fn position_key(position: Position) -> PosKey {
-    (position.line_number(), position.column_number())
-}
-
-fn span_range(span: Span) -> (PosKey, PosKey) {
-    (position_key(span.start()), position_key(span.end()))
-}
-
-fn merge_ranges(mut ranges: Vec<(PosKey, PosKey)>) -> Vec<(PosKey, PosKey)> {
-    ranges.sort_unstable();
-    let mut merged: Vec<(PosKey, PosKey)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut() {
-            if start <= last.1 {
-                last.1 = last.1.max(end);
-                continue;
+impl CharOffsets {
+    fn new(code: &str) -> Self {
+        let mut line_char_starts = vec![0];
+        let mut char_byte_offsets = Vec::with_capacity(code.len() + 1);
+        for (byte, ch) in code.char_indices() {
+            char_byte_offsets.push(byte);
+            if ch == '\n' {
+                line_char_starts.push(char_byte_offsets.len());
             }
         }
-        merged.push((start, end));
-    }
-    merged
-}
-
-fn in_ranges(ranges: &[(PosKey, PosKey)], span: Span) -> bool {
-    let (start, end) = span_range(span);
-    let index = ranges.partition_point(|(_, range_end)| *range_end < start);
-    index < ranges.len() && ranges[index].0 <= start && end <= ranges[index].1
-}
-
-struct CallSite {
-    span: Span,
-    is_global: bool,
-    top: bool,
-    deferred: bool,
-    unit: Option<usize>,
-    recursive: bool,
-}
-
-struct FunctionUnit {
-    span: Span,
-    declaration: bool,
-    name: Option<Sym>,
-    alias: Option<Sym>,
-    calls: Vec<Sym>,
-    direct: bool,
-    candidate: bool,
-}
-
-struct CallCollector<'a> {
-    run_sym: Sym,
-    global_syms: &'a [Sym],
-    dead: &'a [(PosKey, PosKey)],
-    frames: Vec<(usize, bool)>,
-    var_names: Vec<Sym>,
-    units: Vec<FunctionUnit>,
-    sites: Vec<CallSite>,
-}
-
-impl CallCollector<'_> {
-    fn visit_unit<F>(
-        &mut self,
-        span: Span,
-        declaration: bool,
-        (name, alias): (Option<Sym>, Option<Sym>),
-        visit: F,
-    ) -> ControlFlow<()>
-    where
-        F: FnOnce(&mut Self) -> ControlFlow<()>,
-    {
-        let dead = self.frames.last().is_some_and(|frame| frame.1) || in_ranges(self.dead, span);
-        let index = self.units.len();
-        self.units.push(FunctionUnit {
-            span,
-            declaration,
-            name,
-            alias,
-            calls: Vec::new(),
-            direct: false,
-            candidate: false,
-        });
-        self.frames.push((index, dead));
-        let names = std::mem::take(&mut self.var_names);
-        let result = visit(self);
-        self.var_names = names;
-        self.frames.pop();
-        result
-    }
-
-    fn visit_decl<F>(&mut self, name: Identifier, body: &FunctionBody, visit: F) -> ControlFlow<()>
-    where
-        F: FnOnce(&mut Self) -> ControlFlow<()>,
-    {
-        self.visit_unit(
-            declaration_span(name, body),
-            true,
-            (Some(name.sym()), None),
-            visit,
-        )
-    }
-
-    fn visit_expr<F>(
-        &mut self,
-        span: Span,
-        names: (Option<Sym>, Option<Sym>),
-        visit: F,
-    ) -> ControlFlow<()>
-    where
-        F: FnOnce(&mut Self) -> ControlFlow<()>,
-    {
-        self.visit_unit(span, false, names, visit)
-    }
-}
-
-impl<'ast> Visitor<'ast> for CallCollector<'_> {
-    type BreakTy = ();
-
-    fn visit_function_declaration(
-        &mut self,
-        declaration: &'ast FunctionDeclaration,
-    ) -> ControlFlow<()> {
-        self.visit_decl(declaration.name(), declaration.body(), |v| {
-            declaration.visit_with(v)
-        })
-    }
-
-    fn visit_async_function_declaration(
-        &mut self,
-        declaration: &'ast AsyncFunctionDeclaration,
-    ) -> ControlFlow<()> {
-        self.visit_decl(declaration.name(), declaration.body(), |v| {
-            declaration.visit_with(v)
-        })
-    }
-
-    fn visit_function_expression(
-        &mut self,
-        expression: &'ast FunctionExpression,
-    ) -> ControlFlow<()> {
-        let names = expression_names(expression.name(), self.var_names.last().copied());
-        self.visit_expr(expression.span(), names, |v| expression.visit_with(v))
-    }
-
-    fn visit_async_function_expression(
-        &mut self,
-        expression: &'ast AsyncFunctionExpression,
-    ) -> ControlFlow<()> {
-        let names = expression_names(expression.name(), self.var_names.last().copied());
-        self.visit_expr(expression.span(), names, |v| expression.visit_with(v))
-    }
-
-    fn visit_arrow_function(&mut self, function: &'ast ArrowFunction) -> ControlFlow<()> {
-        let name = self.var_names.last().copied();
-        self.visit_expr(function.span(), (name, None), |v| function.visit_with(v))
-    }
-
-    fn visit_async_arrow_function(
-        &mut self,
-        function: &'ast AsyncArrowFunction,
-    ) -> ControlFlow<()> {
-        let name = self.var_names.last().copied();
-        self.visit_expr(function.span(), (name, None), |v| function.visit_with(v))
-    }
-
-    fn visit_variable(&mut self, variable: &'ast Variable) -> ControlFlow<()> {
-        let pushed = match variable.binding() {
-            Binding::Identifier(identifier) => {
-                self.var_names.push(identifier.sym());
-                true
-            }
-            _ => false,
-        };
-        let result = variable.visit_with(self);
-        if pushed {
-            self.var_names.pop();
+        char_byte_offsets.push(code.len());
+        Self {
+            line_char_starts,
+            char_byte_offsets,
         }
-        result
     }
 
-    fn visit_call(&mut self, call: &'ast Call) -> ControlFlow<()> {
-        let frame = self.frames.last().copied();
-        let unit = frame.map(|(index, _)| index);
-        let in_function = frame.is_some();
-        let dead = frame.is_some_and(|(_, dead)| dead);
-        let top = !in_function;
-        let deferred = in_function && !dead;
-        let callee = call.function().flatten();
-        let callee_name = match callee {
-            Expression::Identifier(identifier) => Some(identifier.sym()),
-            Expression::PropertyAccess(PropertyAccess::Simple(access)) => match access.field() {
-                PropertyAccessField::Const(field) => Some(field.sym()),
-                PropertyAccessField::Expr(field) => match field.flatten() {
-                    Expression::Literal(literal) => literal.as_string(),
-                    _ => None,
-                },
-            },
-            _ => None,
-        };
-        if let (Some((index, false)), Some(name)) = (frame, callee_name) {
-            self.units[index].calls.push(name);
-        }
-        match callee {
-            Expression::Identifier(identifier) if identifier.sym() == self.run_sym => {
-                if let Some((index, false)) = frame {
-                    self.units[index].direct = true;
-                }
-                self.sites.push(CallSite {
-                    span: identifier.span(),
-                    is_global: false,
-                    top,
-                    deferred,
-                    unit,
-                    recursive: false,
-                });
-            }
-            Expression::PropertyAccess(PropertyAccess::Simple(access)) => {
-                if let Expression::Identifier(target) = access.target() {
-                    let field_is_run = match access.field() {
-                        PropertyAccessField::Const(field) => field.sym() == self.run_sym,
-                        PropertyAccessField::Expr(field) => matches!(
-                            field.flatten(),
-                            Expression::Literal(literal)
-                                if literal.as_string() == Some(self.run_sym)
-                        ),
-                    };
-                    if field_is_run && self.global_syms.contains(&target.sym()) {
-                        if let Some((index, false)) = frame {
-                            self.units[index].direct = true;
-                        }
-                        self.sites.push(CallSite {
-                            span: target.span(),
-                            is_global: true,
-                            top,
-                            deferred,
-                            unit,
-                            recursive: false,
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
-        call.visit_with(self)
+    fn offset(&self, position: Position) -> usize {
+        let line = position.line_number().saturating_sub(1) as usize;
+        let column = position.column_number().saturating_sub(1) as usize;
+        let line_start = self.line_char_starts.get(line).copied().unwrap_or(0);
+        self.char_byte_offsets
+            .get(line_start + column)
+            .copied()
+            .unwrap_or_else(|| self.char_byte_offsets.last().copied().unwrap_or(0))
     }
 }
 
-fn instrument_call_sites(code: &str) -> Result<(String, String, bool), String> {
-    let mut interner = Interner::default();
-    let script = Parser::new(Source::from_bytes(code))
-        .parse_script(&Scope::default(), &mut interner)
+// Only direct callee identifier `run(...)` is observed, via `__tagCall(run)(...)`.
+// The appended hoisted probe resolves the top-level/global `run` binding in the
+// user's script scope. Async continuations/callbacks and alias or property calls
+// (const f = run; f(), globalThis.run()) execute unobserved and may run in addition
+// to the fallback call in `__tagFinish`.
+fn instrument_script(code: &str, context: &mut Context) -> Result<(String, String), String> {
+    if code.len() > MAX_INSTRUMENTED_SOURCE {
+        return Err("JavaScript source is too large to instrument".into());
+    }
+    let scope = Scope::new_global();
+    let mut parser =
+        Parser::new(Source::from_bytes(code).with_path(std::path::Path::new("code_mode.js")));
+    let script = parser
+        .parse_script(&scope, context.interner_mut())
         .map_err(|e| format!("JavaScript syntax error: {e}. {RUN_ENTRYPOINT_HELP}"))?;
-    let tag = unique_tag(&interner);
-    let Some(run_sym) = interner.get("run") else {
-        return Ok((tag, code.to_string(), false));
+    let mut scan = ScriptScan {
+        interner: context.interner(),
+        identifiers: HashSet::new(),
+        run_calls: Vec::new(),
     };
-    let global_syms: Vec<Sym> = ["globalThis", "window", "self"]
-        .into_iter()
-        .filter_map(|name| interner.get(name))
-        .collect();
-    let mut liveness = Liveness::default();
-    let _ = script.statements().visit_with(&mut liveness);
-    let dead = merge_ranges(
-        liveness
-            .candidates
-            .iter()
-            .filter(|(name, _)| liveness.refs.get(name).copied().unwrap_or(0) == 0)
-            .map(|(_, span)| span_range(*span))
-            .collect(),
-    );
-    let mut collector = CallCollector {
-        run_sym,
-        global_syms: &global_syms,
-        dead: &dead,
-        frames: Vec::new(),
-        var_names: Vec::new(),
-        units: Vec::new(),
-        sites: Vec::new(),
-    };
-    let _ = script.statements().visit_with(&mut collector);
-    if collector.sites.is_empty() {
-        return Ok((tag, code.to_string(), false));
-    }
-    let mut by_name: HashMap<Sym, Vec<usize>> = HashMap::new();
-    let mut callers: HashMap<Sym, Vec<usize>> = HashMap::new();
-    for (index, unit) in collector.units.iter().enumerate() {
-        for name in [unit.name, unit.alias].into_iter().flatten() {
-            by_name.entry(name).or_default().push(index);
-        }
-        for &name in &unit.calls {
-            callers.entry(name).or_default().push(index);
-        }
-    }
-    let mut queue = VecDeque::new();
-    for (index, unit) in collector.units.iter_mut().enumerate() {
-        if unit.direct {
-            unit.candidate = true;
-            queue.push_back(index);
-        }
-    }
-    while let Some(index) = queue.pop_front() {
-        let names = [collector.units[index].name, collector.units[index].alias];
-        for name in names.into_iter().flatten() {
-            if let Some(callers) = callers.get(&name) {
-                for &caller in callers {
-                    if !collector.units[caller].candidate {
-                        collector.units[caller].candidate = true;
-                        queue.push_back(caller);
-                    }
-                }
-            }
-        }
-    }
-    for (index, unit) in collector.units.iter().enumerate() {
-        if [unit.name, unit.alias]
-            .into_iter()
-            .flatten()
-            .any(|name| name == run_sym)
+    let _ = script.visit_with(&mut scan);
+    let ScriptScan {
+        identifiers,
+        run_calls,
+        ..
+    } = scan;
+    let mut counter = 0usize;
+    let tag = loop {
+        let candidate = format!("__g{counter}");
+        if !identifiers.contains(&format!("{candidate}Call"))
+            && !identifiers.contains(&format!("{candidate}Finish"))
+            && !identifiers.contains(&format!("{candidate}TopRun"))
         {
-            queue.push_back(index);
+            break candidate;
         }
-    }
-    let mut reachable = HashSet::new();
-    while let Some(index) = queue.pop_front() {
-        if !reachable.insert(index) {
-            continue;
-        }
-        for name in &collector.units[index].calls {
-            if let Some(targets) = by_name.get(name) {
-                queue.extend(
-                    targets
-                        .iter()
-                        .copied()
-                        .filter(|target| !reachable.contains(target)),
-                );
-            }
-        }
-    }
-    for site in &mut collector.sites {
-        site.recursive = site.unit.is_some_and(|index| reachable.contains(&index));
-    }
-    let candidate_count = collector.units.iter().filter(|unit| unit.candidate).count();
-    let has_deferred_calls = collector.sites.iter().any(|site| site.deferred);
-    let estimated = code
-        .len()
-        .saturating_add(collector.sites.len().saturating_mul(tag.len() + 24))
-        .saturating_add(candidate_count.saturating_mul(tag.len() + 40));
-    if estimated > INSTRUMENTED_LIMIT {
-        return Err(
-            "JavaScript code is too large after call-site instrumentation; reduce run() calls"
-                .into(),
-        );
-    }
-    // One linear pass over source newlines. Cached per-line char offsets keep total work linear
-    // even when many edits land on the same line.
-    let mut line_ranges = Vec::new();
-    let mut line_start = 0;
-    let mut characters = code.char_indices().peekable();
-    while let Some((index, character)) = characters.next() {
-        let next_line = match character {
-            '\r' if matches!(characters.peek(), Some(&(_, '\n'))) => {
-                characters.next();
-                characters.peek().map_or(code.len(), |&(next, _)| next)
-            }
-            '\r' | '\n' | '\u{2028}' | '\u{2029}' => index + character.len_utf8(),
-            _ => continue,
-        };
-        line_ranges.push((line_start, index));
-        line_start = next_line;
-    }
-    line_ranges.push((line_start, code.len()));
-    let line_offsets =
-        |position: Position, cache: &mut HashMap<usize, Vec<usize>>| -> Option<usize> {
-            let line_index = position.line_number() as usize - 1;
-            let (line_start, line_end) = *line_ranges.get(line_index)?;
-            let line = code.get(line_start..line_end)?;
-            let offsets = cache.entry(line_index).or_insert_with(|| {
-                line.char_indices()
-                    .map(|(index, _)| index)
-                    .chain(std::iter::once(line.len()))
-                    .collect()
-            });
-            let column = position.column_number() as usize;
-            Some(
-                line_start
-                    + offsets
-                        .get(column - 1)
-                        .copied()
-                        .unwrap_or(line_end - line_start),
-            )
-        };
-    let mut offsets_cache = HashMap::new();
-    let mut edits = Vec::with_capacity(collector.sites.len());
-    for site in collector.sites {
-        let start =
-            line_offsets(site.span.start(), &mut offsets_cache).ok_or("Invalid call-site start")?;
-        let end =
-            line_offsets(site.span.end(), &mut offsets_cache).ok_or("Invalid call-site end")?;
-        let top = if site.top { 1 } else { 0 };
-        let meta = top | if site.recursive { 2 } else { 0 };
-        let replacement = if site.is_global {
-            format!(
-                "{tag}Global({}, {meta})",
-                code.get(start..end).ok_or("Invalid call-site text")?
-            )
-        } else {
-            format!("{tag}Call(run, {meta})")
-        };
-        edits.push((start, end, replacement));
-    }
-    let top_decls: HashSet<Sym> = script
-        .statements()
-        .iter()
-        .filter_map(|item| match item {
-            StatementListItem::Declaration(declaration) => match declaration.as_ref() {
-                Declaration::FunctionDeclaration(function) => Some(function.name().sym()),
-                Declaration::AsyncFunctionDeclaration(function) => Some(function.name().sym()),
-                _ => None,
-            },
-            _ => None,
-        })
+        counter += 1;
+    };
+    let offsets = CharOffsets::new(code);
+    let mut edits: Vec<(usize, usize)> = run_calls
+        .into_iter()
+        .map(|span| (offsets.offset(span.start()), offsets.offset(span.end())))
         .collect();
-    let mut hoisted = Vec::new();
-    for unit in &collector.units {
-        if !unit.candidate {
+    edits.sort_unstable_by_key(|&(start, _)| start);
+    let replacement = format!("{tag}Call(run)");
+    let suffix = format!(
+        "\n;function {tag}TopRun(){{try{{return run}}catch(e){{}}}}\n;function {tag}Finish(){{const state={tag}Call;let binding;try{{binding=run}}catch(e){{if(!(e instanceof ReferenceError))throw e}}if(typeof binding==='function')return state.results.has(binding)?state.results.get(binding):binding();if(state.hasTop)return state.topResult;throw new TypeError('run is not a function')}}\n;{tag}Finish();"
+    );
+    let removed: usize = edits
+        .iter()
+        .map(|&(start, end)| end.saturating_sub(start))
+        .sum();
+    let total = code
+        .len()
+        .saturating_sub(removed)
+        .saturating_add(edits.len().saturating_mul(replacement.len()))
+        .saturating_add(suffix.len());
+    if total > MAX_INSTRUMENTED_SOURCE {
+        return Err("JavaScript source is too large to instrument".into());
+    }
+    let mut source = String::with_capacity(total);
+    let mut cursor = 0usize;
+    for (start, end) in edits {
+        if start < cursor || end > code.len() {
             continue;
         }
-        if unit.declaration {
-            if let Some(name) = unit.name {
-                if top_decls.contains(&name) {
-                    hoisted.push(name);
-                    continue;
-                }
-                let name = interner.resolve_expect(name).utf8().unwrap_or_default();
-                let end = line_offsets(unit.span.end(), &mut offsets_cache)
-                    .ok_or("Invalid function end")?;
-                edits.push((end, end, format!(";{name}={tag}Active({name});")));
-            }
-        } else {
-            let start = line_offsets(unit.span.start(), &mut offsets_cache)
-                .ok_or("Invalid function start")?;
-            let end =
-                line_offsets(unit.span.end(), &mut offsets_cache).ok_or("Invalid function end")?;
-            edits.push((start, start, format!("{tag}Active(")));
-            edits.push((end, end, ")".into()));
-        }
-    }
-    if !hoisted.is_empty() {
-        let mut offset = 0usize;
-        for item in script.statements().iter() {
-            let StatementListItem::Statement(statement) = item else {
-                break;
-            };
-            let Statement::Expression(expression) = statement.as_ref() else {
-                break;
-            };
-            if !matches!(expression.flatten(), Expression::Literal(literal) if literal.as_string().is_some())
-            {
-                break;
-            }
-            offset = line_offsets(expression.span().end(), &mut offsets_cache)
-                .ok_or("Invalid directive")?;
-        }
-        if offset > 0 {
-            while offset < code.len()
-                && (code.as_bytes()[offset].is_ascii_whitespace()
-                    || code.as_bytes()[offset] == b';')
-            {
-                offset += 1;
-            }
-        }
-        let mut prelude = String::from(";");
-        for name in hoisted {
-            let name = interner.resolve_expect(name).utf8().unwrap_or_default();
-            prelude.push_str(&format!("{name}={tag}Active({name});"));
-        }
-        edits.push((offset, offset, prelude));
-    }
-    edits.sort_by_key(|edit| (edit.0, edit.1));
-    let mut instrumented = String::with_capacity(code.len() + edits.len() * 20);
-    let mut cursor = 0;
-    for (start, end, replacement) in edits {
-        if start < cursor || end > code.len() {
-            return Err("Overlapping call sites".into());
-        }
-        instrumented.push_str(code.get(cursor..start).ok_or("Invalid edit range")?);
-        instrumented.push_str(&replacement);
+        source.push_str(code.get(cursor..start).unwrap_or_default());
+        source.push_str(&replacement);
         cursor = end;
     }
-    instrumented.push_str(code.get(cursor..).ok_or("Invalid edit end")?);
-    instrumented.push_str(&format!(
-        "\n;function {tag}TopRun() {{ try {{ return run; }} catch {{ return undefined; }} }}\n"
-    ));
-    Ok((tag, instrumented, has_deferred_calls))
-}
-
-fn evaluate_boolean(context: &mut Context, source: &str) -> Result<bool, String> {
-    Ok(Script::parse(Source::from_bytes(source), None, context)
-        .map_err(|e| e.to_string())?
-        .evaluate(context)
-        .map_err(|e| e.to_string())?
-        .to_boolean())
-}
-
-fn entry_snapshot(tag: &str) -> String {
-    format!(
-        "{tag}SetEntry((() => {{ try {{ return {{ found: true, value: run }}; }} catch (error) {{ if (error instanceof ReferenceError) return {{ found: false, value: undefined }}; throw error; }} }})())"
-    )
-}
-
-fn pending_work(context: &RefCell<&mut Context>, tag: &str) -> Result<bool, String> {
-    evaluate_boolean(&mut context.borrow_mut(), &format!("{tag}Pending()"))
-}
-
-fn refresh_entry(context: &mut Context, tag: &str) -> Result<(), String> {
-    evaluate_boolean(context, &entry_snapshot(tag)).map(|_| ())
+    source.push_str(code.get(cursor..).unwrap_or_default());
+    source.push_str(&suffix);
+    Ok((tag, source))
 }
 
 async fn evaluate(
@@ -970,74 +419,28 @@ async fn evaluate(
         .register_global_property(js_string!("console"), console_object, Attribute::READONLY)
         .map_err(|e| e.to_string())?;
 
-    let (tag, instrumented, has_deferred_calls) = instrument_call_sites(code)?;
-    let setup = SETUP_SCRIPT.replace("__goose", &tag);
-    Script::parse(Source::from_bytes(&setup), None, &mut context)
-        .map_err(|e| e.to_string())?
-        .evaluate(&mut context)
-        .map_err(|e| e.to_string())?;
-    let user = Script::parse(
-        Source::from_bytes(&instrumented).with_path(std::path::Path::new("code_mode.js")),
+    let (tag, source) = instrument_script(code, &mut context)?;
+    let setup = SETUP_SCRIPT.replace("__TAG__", &tag);
+    let setup =
+        Script::parse(Source::from_bytes(&setup), None, &mut context).map_err(|e| e.to_string())?;
+    setup.evaluate(&mut context).map_err(|e| e.to_string())?;
+    let script = Script::parse(
+        Source::from_bytes(&source).with_path(std::path::Path::new("code_mode.js")),
         None,
         &mut context,
     )
     .map_err(|e| format!("JavaScript syntax error: {e}. {RUN_ENTRYPOINT_HELP}"))?;
-    user.evaluate_async_with_budget(&mut context, 1024)
+    let value = script
+        .evaluate_async_with_budget(&mut context, 1024)
         .await
         .map_err(|e| e.to_string())?;
+    let promise = value
+        .as_object()
+        .and_then(|obj| JsPromise::from_object(obj).ok())
+        .ok_or(RUN_ENTRYPOINT_HELP)?;
     let context = RefCell::new(&mut context);
     let mut pending = FuturesUnordered::new();
     let result = async {
-        if has_deferred_calls {
-            loop {
-                if !pending_work(&context, &tag)? {
-                    break;
-                }
-                let job = jobs.0.borrow_mut().pop_front();
-                if let Some(job) = job {
-                    let result = match job {
-                        Job::AsyncJob(job) => {
-                            pending.push(job.call(&context));
-                            Ok(JsValue::undefined())
-                        }
-                        Job::PromiseJob(job) => job.call(&mut context.borrow_mut()),
-                        Job::GenericJob(job) => job.call(&mut context.borrow_mut()),
-                        Job::FinalizationRegistryCleanupJob(_) => Ok(JsValue::undefined()),
-                        _ => return Err("Timers are not available in code mode".into()),
-                    };
-                    result.map_err(|e| e.to_string())?;
-                    continue;
-                }
-                if let Some(ready) = pending.next().now_or_never() {
-                    let Some(result) = ready else {
-                        break;
-                    };
-                    result.map_err(|e| e.to_string())?;
-                    continue;
-                }
-                if pending.is_empty() {
-                    break;
-                }
-                if let Some(result) = pending.next().await {
-                    result.map_err(|e| e.to_string())?;
-                }
-            }
-        }
-        refresh_entry(&mut context.borrow_mut(), &tag)?;
-        let value = {
-            let mut context = context.borrow_mut();
-            let finish = Script::parse(
-                Source::from_bytes(&format!("{tag}Finish()")),
-                None,
-                &mut context,
-            )
-            .map_err(|e| e.to_string())?;
-            finish.evaluate(&mut context).map_err(|e| e.to_string())?
-        };
-        let promise = value
-            .as_object()
-            .and_then(|obj| JsPromise::from_object(obj).ok())
-            .ok_or(RUN_ENTRYPOINT_HELP)?;
         loop {
             let job = jobs.0.borrow_mut().pop_front();
             if let Some(job) = job {
@@ -1134,12 +537,6 @@ async fn execute_with_slots(
     slots: &'static tokio::sync::Semaphore,
 ) -> Result<String, String> {
     let cancel_on_drop = dispatch.clone().drop_guard();
-    if code.len() > CODE_LIMIT {
-        return Err(format!(
-            "JavaScript code is too long ({} bytes; limit {CODE_LIMIT} bytes)",
-            code.len()
-        ));
-    }
     let deadline = tokio::time::Instant::now() + timeout;
     let permit = tokio::select! {
         biased;
@@ -1399,184 +796,55 @@ mod tests {
         .await
     }
 
-    #[rustfmt::skip]
-    async fn assert_once(code: &str) {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let callback: ToolCallback = Arc::new({ let calls = calls.clone(); move |_, _| { let calls = calls.clone(); Box::pin(async move { calls.fetch_add(1, Ordering::SeqCst); Ok(json!(true)) }) } });
-        let result = execute(code.into(), callback, Duration::from_secs(2), CancellationToken::new(), CancellationToken::new()).await.unwrap_or_else(|e| panic!("{code}: {e}"));
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "{code}: {result}");
-        assert_eq!(result, "Result: true", "{code}");
-    }
-
     #[tokio::test]
     #[rustfmt::skip]
-    async fn entrypoint_runs_explicit_run_once_across_shapes() {
-        for code in [
-            "async function run() { return await tools.call('once', {}); }\nrun();",
-            "async function run(n = 0) { await Promise.resolve(); if (n < 2) return await run(n + 1); return await tools.call('once', {}); }\nrun();",
-            "async function run(n = 0) { await Promise.resolve(); if (n < 1) return await globalThis.run(1); return await tools.call('once', {}); }\nrun();",
-            "async function run(n = 0) { await Promise.resolve(); if (n < 1) return await globalThis[\"run\"](1); return await tools.call('once', {}); }\nrun();",
-            "function helper2(n) { return run(n + 1); }\nfunction helper1(n) { return helper2(n); }\nasync function run(n = 0) { await Promise.resolve(); if (n < 2) return await helper1(n); return await tools.call('once', {}); }\nrun();",
-            "async function run(n = 0, self = run) { await Promise.resolve(); if (n < 1) return await self(1); return await tools.call('once', {}); }\nrun();",
-            "let { run, x = run() } = { run: async () => tools.call('once', {}) };",
-            "let run;\n({ run, x = run() } = { run: async () => tools.call('once', {}) });",
-            "for (var { run } = { run: async () => tools.call('once', {}) }; true; ) { run(); break; }",
-            "for (var { run } of [{ run: async () => tools.call('once', {}) }]) { run(); }",
-            "for (var { run } of [{ run: async () => tools.call('once', {}) }]) { const r = /}/; run(); /* ; */ }",
-            "for (var { run } of [{ run: async () => tools.call('once', {}) }]) run()\nfunction unused() {}",
-            "globalThis.run = async () => tools.call('once', {});",
-            "async function run() { return await tools.call('once', {}); }\n(async () => { await Promise.resolve(); await run(); })();",
-            "async function run() { return await tools.call('once', {}); }\nfunction unused() { run(); }",
-            "let calls = 0;\nfunction f(run) { return run(); }\nasync function run() { return await tools.call('once', {}); }\nf(async () => { calls++; });",
-            "let run = async () => tools.call('once', {});\nrun();\nrun = null;",
-            "let run = async () => 'old';\n(async () => { await Promise.resolve(); run = async () => tools.call('once', {}); await run(); })();",
-            "function helper() { return run(); }\nPromise.resolve().then(helper);\nasync function run() { return await tools.call('once', {}); }",
-            "function helper() { return run(); }\nPromise.resolve().then(globalThis.helper);\nasync function run() { return await tools.call('once', {}); }",
-            "function helper() { return run(); }\nPromise.resolve().then(globalThis[\"helper\"]);\nasync function run() { return await tools.call('once', {}); }",
-        ] { assert_once(code).await; }
-    }
-
-    #[tokio::test]
-    #[rustfmt::skip]
-    async fn entrypoint_preserves_semantics_and_documented_limits() {
-        for (code, expected) in [
-            ("const run = async () => 42;", "Result: 42"), ("let run = async () => 43;", "Result: 43"), ("globalThis.run = async () => 44;", "Result: 44"),
-            ("async function run(n = 0) { await Promise.resolve(); if (n < 2) return await run(n + 1); return n; }", "Result: 2"),
-            ("async function run() { return helper() === run; }\nfunction helper() { return run; }", "Result: true"),
-            ("async function run() { run = null; return run; }", "Result: null"),
-            ("async function run() { run += 1; return 1; }", "Result: 1"),
-            ("let calls = 0;\nlet run = async () => { calls++; };\nrun();\nrun = async () => { calls++; return calls; };", "Result: 2"), ("let calls = 0;\nlet run = async () => { calls++; };\nrun();\nrun();\nrun = async () => calls;", "Result: 2"),
-            ("let run;\nconst rhs = { run: async () => 1 };\nconst x = ({ run } = rhs);\nrun = async () => x === rhs;", "Result: true"),
-            ("let calls = 0;\nlet run = async () => { calls++; };\nconst old = run;\nrun = async () => { calls++; return calls; };\nold();", "Result: 2"),
-            ("const run = true ? async (n = 0) => { await Promise.resolve(); if (n < 2) return await run(n + 1); return n; } : null;\nrun();", "Result: 2"),
-            ("let n = 0;\nasync function run() { return ++n; }\nrun();\nrun();", "Result: 2"),
-            ("let n = 0;\nasync function run() {\n  if (n++ === 0) throw new Error('first');\n  return 42;\n}\nrun().catch(() => {});\nrun();", "Result: 42"),
-            ("async function run(n = 0) { if (n < 2) return (await run(n + 1)) + 1; return 0; }\nrun();", "Result: 2"),
-            ("async function run() {\n  const local = () => { throw new Error('boom'); };\n  const run = local;\n  try { run(); } catch (e) { return e.message; }\n}", "Result: \"boom\""),
-        ] { assert_eq!(run(code).await.unwrap(), expected, "{code}"); }
+    async fn direct_run_calls_are_observed_once_with_last_result() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let callback: ToolCallback = Arc::new({ let calls = calls.clone(); move |_, _| { let calls = calls.clone(); Box::pin(async move { calls.fetch_add(1, Ordering::SeqCst); Ok(json!(true)) }) } });
-        let result = execute("let run = async () => tools.call('once', {});\nconst x = run;\nx();".into(), callback, Duration::from_secs(2), CancellationToken::new(), CancellationToken::new()).await.unwrap();
+        let callback: ToolCallback = Arc::new({ let calls = calls.clone(); move |_, args| { let calls = calls.clone(); Box::pin(async move { calls.fetch_add(1, Ordering::SeqCst); Ok(args) }) } });
+        let exec = |code: &str| execute(code.into(), callback.clone(), Duration::from_secs(2), CancellationToken::new(), CancellationToken::new());
+        assert_eq!(exec("async function run() { return await tools.call('echo', {n: 1}); }\nrun();").await.unwrap(), r#"Result: {"n":1}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(exec("let n = 0;\nasync function run() { return await tools.call('echo', {n: ++n}); }\nrun();\nrun();").await.unwrap(), r#"Result: {"n":2}"#);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(result, "Result: true");
-        let error = run("async function run() {\n  run = null;\n  return helper();\n}\nfunction helper() { return run(); }").await.unwrap_err();
-        assert!(error.contains("callable function") || error.contains("not a function"), "{error}");
-        let error = run("let run = 5;\nfunction f(run) { run(); }\nf(async () => 42);").await.unwrap_err();
-        assert!(error.contains("run is not a function"), "{error}");
     }
 
     #[tokio::test]
     #[rustfmt::skip]
-    async fn pending_unrelated_work_does_not_delay_run_or_outlive_its_call() {
-        for code in ["function helper() { return run(); }\n(async () => { await tools.call('slow', {}); })();\nasync function run() { return await tools.call('once', {}); }", "const unused = () => run();\n(async () => { await tools.call('slow', {}); })();\nasync function run() { return await tools.call('once', {}); }", "(async () => { await Promise.resolve(); await run(); })();\n(async () => { await tools.call('slow', {}); })();\nasync function run() { return await tools.call('once', {}); }"] {
-            let slow_done = Arc::new(AtomicBool::new(false));
-            let callback: ToolCallback = Arc::new({ let slow_done = slow_done.clone(); move |name, _| { let slow_done = slow_done.clone(); Box::pin(async move { match name.as_str() { "slow" => { tokio::time::sleep(Duration::from_millis(1500)).await; slow_done.store(true, Ordering::SeqCst); Ok(json!(true)) } "once" => Ok(json!(!slow_done.load(Ordering::SeqCst))), _ => Err("unexpected tool".into()) } }) } });
-            let result = execute(code.into(), callback, Duration::from_secs(4), CancellationToken::new(), CancellationToken::new()).await.unwrap();
-            assert_eq!(result, "Result: true", "{code}");
+    async fn entrypoint_contract_preserves_recursion_and_rebinding() {
+        assert_eq!(run("async function run(n = 0) { await Promise.resolve(); if (n < 2) return (await run(n + 1)) + 1; return 0; }\nrun();").await.unwrap(), "Result: 2");
+        assert_eq!(run("let n = 0;\nfunction run() { if (n++ === 0) throw new Error('first'); return Promise.resolve(42); }\ntry { run(); } catch {}").await.unwrap(), "Result: 42");
+        assert_eq!(run("let run = async () => 42;\nrun();\nrun = null;").await.unwrap(), "Result: 42");
+        let error = run("let run;\nglobalThis.run = async () => 42;").await.unwrap_err();
+        assert!(error.contains("run is not a function"), "{error}");
+        assert_eq!(run("async function run() { return await tools.call('echo', {top: 1}); }\nfunction helper(run) { return run(); }\nhelper(async () => 99);").await.unwrap(), r#"Result: {"top":1}"#);
+        assert_eq!(run("let self = 2, window = 3;\nasync function run() { return self + window; }").await.unwrap(), "Result: 5");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn unobserved_call_forms_may_run_in_addition_to_fallback() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback: ToolCallback = Arc::new({ let calls = calls.clone(); move |_, _| { let calls = calls.clone(); Box::pin(async move { calls.fetch_add(1, Ordering::SeqCst); Ok(Value::Null) }) } });
+        let exec = |code: &str| execute(code.into(), callback.clone(), Duration::from_secs(2), CancellationToken::new(), CancellationToken::new());
+        for (code, result) in [
+            ("async function run() { await tools.call('echo', {}); return 7; }\nconst f = run;\nf();", "Result: 7"),
+            ("async function run() { await tools.call('echo', {}); return 8; }\nglobalThis.run();", "Result: 8"),
+            ("async function run() { await tools.call('echo', {}); return 9; }\nPromise.resolve().then(() => run());", "Result: 9"),
+        ] {
+            calls.store(0, Ordering::SeqCst);
+            assert_eq!(exec(code).await.unwrap(), result);
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "{code}");
         }
     }
 
     #[tokio::test]
     #[rustfmt::skip]
-    async fn dead_and_executed_call_sites_preserve_microtask_order() {
-        for code in [
-            "let x = 0;\nPromise.resolve().then(() => { x = 1; });\nasync function run() { return x; }\nfunction unused() { run(); }",
-            "let x = 0;\nPromise.resolve().then(() => { x = 1; });\nconst unused = () => run();\nasync function run() { return x; }",
-            "let x = 0;\nPromise.resolve().then(() => { x = 1; });\nasync function run() { return x; }\nfunction helper() { run(); } // helper",
-            "let x = 0;\nPromise.resolve().then(() => { x = 1; });\nlet run = async () => 1;\nrun();\nrun = async () => x;",
-        ] { assert_eq!(run(code).await.unwrap(), "Result: 0", "{code}"); }
-    }
-
-    #[tokio::test]
-    #[rustfmt::skip]
-    async fn awaited_tool_then_explicit_run_executes_once() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let c = calls.clone();
-        let callback: ToolCallback = Arc::new(move |name, _| { let c = c.clone(); Box::pin(async move { match name.as_str() { "slow" => { tokio::time::sleep(Duration::from_millis(20)).await; Ok(json!(true)) } "once" => { c.fetch_add(1, Ordering::SeqCst); Ok(json!(true)) } _ => Err("unexpected tool".into()) } }) });
-        let code = "async function run() { return await tools.call('once', {}); }\n(async () => { await tools.call('slow', {}); await run(); })();";
-        let result = execute(code.into(), callback, Duration::from_secs(2), CancellationToken::new(), CancellationToken::new()).await.unwrap();
-        assert_eq!((calls.load(Ordering::SeqCst), result.as_str()), (1, "Result: true"));
-    }
-
-    #[tokio::test]
-    #[rustfmt::skip]
-    async fn deferred_and_entrypoint_edge_cases_preserve_results() {
-        assert_eq!(run("async function run(n = 0) { await Promise.resolve(); if (n < 2) return (await run(n + 1)) + 1; return 0; }\nrun();").await.unwrap(), "Result: 2");
-        let error = run("let run;\nglobalThis.run = async () => 42;").await.unwrap_err();
-        assert!(error.contains("run is not a function"), "{error}");
-        assert_once("async function helper(x = run()) {}\n(async () => { await Promise.resolve(); helper(); })();\nasync function run() { return await tools.call('once', {}); }").await;
-        let code = "let n = 0;\nasync function run() { if (n++ === 0) throw new Error('first'); return 42; }\n(async () => { try { await run(); } catch {} await run(); })();";
-        assert_eq!(run(code).await.unwrap(), "Result: 42");
-        assert_eq!(run("let x = 0;\nPromise.resolve().then(() => { x = 1; });\nfunction helper() { run(); }\nglobalThis.helper = helper;\nasync function run() { return x; }").await.unwrap(), "Result: 0");
-    }
-
-    #[tokio::test]
-    #[rustfmt::skip]
-    async fn tag_avoids_user_defined_generated_helper_names() {
-        let mut code = String::new();
-        for suffix in "Call Global SetEntry EntryCalled Finish TopRun Active Pending".split(' ') { code.push_str(&format!("function __goose0{suffix}() {{ return 'hijack'; }}\n")); }
-        code.push_str("async function run() { return await tools.call('once', {}); }\nrun();");
-        assert_once(&code).await;
-    }
-
-    #[test]
-    #[rustfmt::skip]
-    fn instrumented_tag_and_output_size_are_bounded() {
-        let name = format!("__goose{}", "_".repeat(2000));
-        let code = format!("async function run() {{ return {name}; }}\n{name} = 1;\nrun();");
-        let (tag, instrumented, _) = instrument_call_sites(&code).unwrap();
-        assert!(tag.len() <= 16, "{tag}");
-        assert!(instrumented.len() < code.len() + 256, "{} -> {}", code.len(), instrumented.len());
-    }
-
-    #[test]
-    #[rustfmt::skip]
-    fn instrumentation_is_linear_for_large_scripts() {
-        let mut code = String::from("async function run() { return 1; }\n");
-        for i in 0..3000 { code.push_str(&format!("function f{i}() {{ return run(); }}\n")); }
-        let start = std::time::Instant::now();
-        let (_, instrumented, has_deferred_calls) = instrument_call_sites(&code).unwrap();
-        assert!(!has_deferred_calls); assert!(instrumented.len() > code.len()); assert!(start.elapsed() < Duration::from_secs(5));
-        let mut chain = String::from("async function run() { return await tools.call('once', {}); }\n");
-        for i in 0..3000 { chain.push_str(&format!("async function f{i}() {{ await f{}(); }}\n", i + 1)); }
-        chain.push_str("async function f3000() { await run(); }\nf0();");
-        let start = std::time::Instant::now();
-        instrument_call_sites(&chain).unwrap();
-        assert!(start.elapsed() < Duration::from_secs(5));
-    }
-    #[tokio::test]
-    #[rustfmt::skip]
-    async fn candidate_aliases_and_caught_throw_are_preserved() {
-        assert_once("helper();\nasync function run() { return await tools.call('once', {}); }\nasync function helper() { await Promise.resolve(); await run(); }").await;
-        assert_once("async function caller() { await Promise.resolve(); await f(); }\nconst f = function g() { return run(); };\ncaller();\nasync function run() { return await tools.call('once', {}); }").await;
-        assert_eq!(run("let n = 0;\nfunction run() { if (n++ === 0) throw new Error('first'); return Promise.resolve(42); }\ntry { run(); } catch {}").await.unwrap(), "Result: 42");
-    }
-
-    #[tokio::test]
-    #[rustfmt::skip]
-    async fn rejected_scheduled_callback_releases_pending_flag() {
-        let callback: ToolCallback = Arc::new(|name, _| Box::pin(async move { match name.as_str() { "slow" => { tokio::time::sleep(Duration::from_secs(2)).await; Ok(json!(true)) } "once" => Ok(json!(true)), _ => Err("unexpected tool".into()) } }));
-        let code = "const pending = tools.call('slow', {});\nconst p = Promise.reject(new Error('x'));\np.then(() => run()).catch(() => {});\nasync function run() { return await tools.call('once', {}); }";
-        let result = execute(code.into(), callback, Duration::from_secs(1), CancellationToken::new(), CancellationToken::new()).await.unwrap();
-        assert_eq!(result, "Result: true");
-    }
-
-    #[tokio::test]
-    #[rustfmt::skip]
-    async fn pending_started_tool_survives_drain_before_finish() {
-        let slow_done = Arc::new(AtomicBool::new(false));
-        let callback: ToolCallback = Arc::new({ let slow_done = slow_done.clone(); move |name, _| { let slow_done = slow_done.clone(); Box::pin(async move { match name.as_str() { "slow" => { tokio::time::sleep(Duration::from_millis(100)).await; slow_done.store(true, Ordering::SeqCst); Ok(json!(true)) } "once" => Ok(json!(true)), _ => Err("unexpected tool".into()) } }) } });
-        let result = execute("const pendingTool = tools.call('slow', {});\nPromise.resolve().then(() => { if (false) run(); });\nasync function run() { return await tools.call('once', {}); }".into(), callback, Duration::from_secs(2), CancellationToken::new(), CancellationToken::new()).await.unwrap();
-        assert_eq!(result, "Result: true");
-        assert!(slow_done.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    #[rustfmt::skip]
-    async fn oversized_code_is_rejected_before_instrumentation() {
-        let code = format!("async function run() {{ return 1; }}\n//{}", "x".repeat(CODE_LIMIT));
-        let error = execute(code, echo(), Duration::from_secs(1), CancellationToken::new(), CancellationToken::new()).await.unwrap_err();
-        assert!(error.contains("too long"), "{error}");
+    async fn instrumentation_tag_is_unique_and_source_size_is_capped() {
+        assert_eq!(run("let __g0Call = 1, __g0Finish = 2, __g0TopRun = 3;\nasync function run() { return __g0Call + __g0Finish + __g0TopRun; }\nrun();").await.unwrap(), "Result: 6");
+        let oversized = " ".repeat(MAX_INSTRUMENTED_SOURCE + 1);
+        let error = execute(oversized, echo(), Duration::from_secs(2), CancellationToken::new(), CancellationToken::new()).await.unwrap_err();
+        assert!(error.contains("too large"), "{error}");
     }
 
     #[tokio::test]
@@ -1983,28 +1251,5 @@ mod tests {
             run("async function run() { return 11; }").await.unwrap(),
             "Result: 11"
         );
-    }
-
-    #[tokio::test]
-    #[rustfmt::skip]
-    async fn candidate_slow_work_after_run_does_not_block_result() {
-        let callback: ToolCallback = Arc::new(|name, _| Box::pin(async move { if name == "slow" { tokio::time::sleep(Duration::from_secs(3)).await; } Ok(json!(true)) }));
-        assert_eq!(execute("async function run() { return await tools.call('once', {}); }\n(async () => { await run(); await tools.call('slow', {}); })();".into(), callback, Duration::from_millis(1500), CancellationToken::new(), CancellationToken::new()).await.unwrap(), "Result: true");
-    }
-
-    #[tokio::test]
-    #[rustfmt::skip]
-    async fn scheduled_helper_without_run_preserves_auto_run_order() {
-        assert_eq!(run("let x = 0;\nPromise.resolve().then(helper);\nasync function run() { return x; }\nfunction helper() { if (false) run(); x = 1; }").await.unwrap(), "Result: 0");
-    }
-
-    #[tokio::test]
-    #[rustfmt::skip]
-    async fn pre_finish_job_error_still_cancels_and_drains_pending_calls() {
-        let dispatch = CancellationToken::new(); let observed = Arc::new(AtomicBool::new(false));
-        let callback: ToolCallback = Arc::new({ let dispatch = dispatch.clone(); let observed = observed.clone(); move |name, _| { let dispatch = dispatch.clone(); let observed = observed.clone(); Box::pin(async move { if name == "fail" { return Err("denied".into()); } else if name == "wait" { dispatch.cancelled().await; observed.store(true, Ordering::SeqCst); } Ok(Value::Null) }) } });
-        let code = "async function run() { return await tools.call('fail', {}); }\n(async () => { await run(); })();\n(async () => { await tools.call('wait', {}); })();";
-        let error = execute(code.into(), callback, Duration::from_secs(2), CancellationToken::new(), dispatch).await.unwrap_err();
-        assert!(error.contains("denied"), "{error}"); assert!(observed.load(Ordering::SeqCst));
     }
 }
