@@ -4,9 +4,12 @@ use boa_engine::{
         expression::{
             access::{PropertyAccess, PropertyAccessField},
             literal::Literal,
-            Call, Expression,
+            Call, Expression, Identifier,
         },
-        function::{AsyncFunctionDeclaration, FunctionBody, FunctionDeclaration},
+        function::{
+            ArrowFunction, AsyncArrowFunction, AsyncFunctionDeclaration, AsyncFunctionExpression,
+            FunctionBody, FunctionDeclaration, FunctionExpression,
+        },
         scope::Scope,
         visitor::{VisitWith, Visitor},
         Position, Span, Spanned,
@@ -54,40 +57,64 @@ const INSTRUMENTED_LIMIT: usize = CODE_LIMIT * 2;
 const SETUP_SCRIPT: &str = r#"(() => {
   const calls = new Map(), apply = Reflect.apply;
   const get = calls.get.bind(calls), set = calls.set.bind(calls);
-  let explicitTop, explicitBody, storedEntry;
+  let explicitTop, explicitBody, storedEntry, callDepth = 0, activeCandidates = 0, scheduledCandidates = 0;
   const topRun = () => { const probe = globalThis.__gooseTopRun; return typeof probe === "function" ? probe() : undefined; };
-  const wrap = (f, self, topSite) => {
+  const wrap = (f, self, meta) => {
     if (typeof f !== "function") return f;
+    const topSite = meta & 1, recursive = meta & 2;
     return (...args) => {
-      const isEntry = f === topRun();
+      const isEntry = f === topRun(), nested = callDepth > 0;
       let threw = false, error, value;
+      callDepth++;
       try { value = apply(f, self, args); }
       catch (caught) { threw = true; error = caught; }
+      finally { callDepth--; }
       let slot = get(f);
       if (!slot) { slot = {}; set(f, slot); }
-      const record = { threw, error, value };
-      if (topSite) {
-        slot.top = record;
-        if (isEntry) explicitTop = record;
-      } else {
-        if (!slot.body) slot.body = record;
-        if (isEntry && !explicitBody) explicitBody = record;
-      }
+      let record = { threw, error, value };
+      if (topSite) { slot.top = record; if (isEntry) explicitTop = record; }
+      else if (!nested && !recursive) { slot.body = record; if (isEntry) explicitBody = record; }
       if (threw) throw error;
       return value;
     };
   };
   const unwrap = record => { if (record.threw) throw record.error; return record.value; };
-  globalThis.__gooseCall = (f, topSite) => wrap(f, undefined, topSite);
-  globalThis.__gooseGlobal = (o, topSite) => ({ get run() { return wrap(o.run, o, topSite); } });
-  globalThis.__gooseSetEntry = entry => { storedEntry = entry; };
-  globalThis.__gooseEntryCalled = () => {
-    const entry = storedEntry;
-    if (!entry || !entry.found || typeof entry.value !== "function") return false;
-    const slot = get(entry.value);
-    return !!slot && (slot.top !== undefined || slot.body !== undefined);
+  const candidates = new WeakSet();
+  const active = fn => {
+    if (typeof fn !== "function") return fn;
+    const proxy = new Proxy(fn, { apply(target, self, args) {
+      activeCandidates++;
+      let result;
+      try { result = apply(target, self, args); } catch (error) { activeCandidates--; throw error; }
+      if (!result || typeof result.then !== "function") { activeCandidates--; return result; }
+      let done = false;
+      const doneOnce = () => { if (!done) { done = true; activeCandidates--; } };
+      try { result.then(doneOnce, doneOnce); } catch { doneOnce(); }
+      return result;
+    } });
+    candidates.add(proxy);
+    return proxy;
   };
-  globalThis.__gooseFinish = () => {
+  const originalThen = Promise.prototype.then;
+  Promise.prototype.then = function (onFulfilled, onRejected) {
+    const candidateF = typeof onFulfilled === "function" && candidates.has(onFulfilled);
+    const candidateR = typeof onRejected === "function" && candidates.has(onRejected);
+    if (!candidateF && !candidateR) return apply(originalThen, this, arguments);
+    scheduledCandidates++;
+    let released = false;
+    const release = () => { if (!released) { released = true; scheduledCandidates--; } };
+    const wrapCallback = (cb, isCandidate) => isCandidate
+      ? function (...args) { release(); return apply(cb, this, args); }
+      : cb;
+    return apply(originalThen, this, [wrapCallback(onFulfilled, candidateF), wrapCallback(onRejected, candidateR)]);
+  };
+  const define = (name, value) => Object.defineProperty(globalThis, name, { value });
+  define("__gooseCall", (f, meta) => wrap(f, undefined, meta));
+  define("__gooseGlobal", (o, meta) => ({ get run() { return wrap(o.run, o, meta); } }));
+  define("__gooseSetEntry", entry => { storedEntry = entry; });
+  define("__goosePending", () => activeCandidates > 0 || scheduledCandidates > 0);
+  define("__gooseActive", active);
+  define("__gooseFinish", () => {
     const entry = storedEntry;
     if (entry && entry.found && typeof entry.value === "function") {
       const slot = get(entry.value);
@@ -98,7 +125,7 @@ const SETUP_SCRIPT: &str = r#"(() => {
     if (explicitTop) return unwrap(explicitTop);
     if (explicitBody) return unwrap(explicitBody);
     throw new TypeError("run is not a function");
-  };
+  });
 })();"#;
 
 pub(super) fn limit_error(mut error: String) -> String {
@@ -280,9 +307,15 @@ fn console(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
 }
 
 fn unique_tag(interner: &Interner) -> String {
+    const SUFFIXES: &str = "Call Global SetEntry Finish TopRun Active Pending";
     (0usize..)
         .map(|suffix| format!("__goose{suffix}"))
-        .find(|candidate| interner.get(candidate.as_str()).is_none())
+        .find(|base| {
+            interner.get(base.as_str()).is_none()
+                && SUFFIXES
+                    .split(' ')
+                    .all(|suffix| interner.get(format!("{base}{suffix}").as_str()).is_none())
+        })
         .expect("an unused identifier always exists")
 }
 
@@ -345,8 +378,10 @@ impl<'ast> Visitor<'ast> for Liveness {
         &mut self,
         declaration: &'ast FunctionDeclaration,
     ) -> ControlFlow<()> {
-        self.candidates
-            .push((declaration.name().sym(), declaration.body().span()));
+        self.candidates.push((
+            declaration.name().sym(),
+            declaration_span(declaration.name(), declaration.body()),
+        ));
         self.self_syms.push(declaration.name().sym());
         let result = declaration.visit_with(self);
         self.self_syms.pop();
@@ -357,8 +392,10 @@ impl<'ast> Visitor<'ast> for Liveness {
         &mut self,
         declaration: &'ast AsyncFunctionDeclaration,
     ) -> ControlFlow<()> {
-        self.candidates
-            .push((declaration.name().sym(), declaration.body().span()));
+        self.candidates.push((
+            declaration.name().sym(),
+            declaration_span(declaration.name(), declaration.body()),
+        ));
         self.self_syms.push(declaration.name().sym());
         let result = declaration.visit_with(self);
         self.self_syms.pop();
@@ -367,6 +404,10 @@ impl<'ast> Visitor<'ast> for Liveness {
 }
 
 type PosKey = (u32, u32);
+
+fn declaration_span(name: Identifier, body: &FunctionBody) -> Span {
+    Span::new(name.span().start(), body.span().end())
+}
 
 fn position_key(position: Position) -> PosKey {
     (position.line_number(), position.column_number())
@@ -402,40 +443,170 @@ struct CallSite {
     is_global: bool,
     top: bool,
     deferred: bool,
+    unit: Option<usize>,
+    recursive: bool,
+}
+
+struct FunctionUnit {
+    span: Span,
+    declaration: bool,
+    name: Option<Sym>,
+    calls: Vec<Sym>,
+    direct: bool,
+    candidate: bool,
 }
 
 struct CallCollector<'a> {
     run_sym: Sym,
     global_syms: &'a [Sym],
     dead: &'a [(PosKey, PosKey)],
-    function_dead: Vec<bool>,
+    frames: Vec<(usize, bool)>,
+    var_names: Vec<Sym>,
+    units: Vec<FunctionUnit>,
     sites: Vec<CallSite>,
+}
+
+impl CallCollector<'_> {
+    fn visit_unit<F>(
+        &mut self,
+        span: Span,
+        declaration: bool,
+        name: Option<Sym>,
+        visit: F,
+    ) -> ControlFlow<()>
+    where
+        F: FnOnce(&mut Self) -> ControlFlow<()>,
+    {
+        let dead = self.frames.last().is_some_and(|frame| frame.1) || in_ranges(self.dead, span);
+        let name = name.or_else(|| self.var_names.last().copied());
+        let index = self.units.len();
+        self.units.push(FunctionUnit {
+            span,
+            declaration,
+            name,
+            calls: Vec::new(),
+            direct: false,
+            candidate: false,
+        });
+        self.frames.push((index, dead));
+        let result = visit(self);
+        self.frames.pop();
+        result
+    }
 }
 
 impl<'ast> Visitor<'ast> for CallCollector<'_> {
     type BreakTy = ();
 
-    fn visit_function_body(&mut self, body: &'ast FunctionBody) -> ControlFlow<()> {
-        let dead = self.function_dead.last().copied().unwrap_or(false)
-            || in_ranges(self.dead, body.span());
-        self.function_dead.push(dead);
-        let result = body.visit_with(self);
-        self.function_dead.pop();
+    fn visit_function_declaration(
+        &mut self,
+        declaration: &'ast FunctionDeclaration,
+    ) -> ControlFlow<()> {
+        let name = Some(declaration.name().sym());
+        self.visit_unit(
+            declaration_span(declaration.name(), declaration.body()),
+            true,
+            name,
+            |visitor| declaration.visit_with(visitor),
+        )
+    }
+
+    fn visit_async_function_declaration(
+        &mut self,
+        declaration: &'ast AsyncFunctionDeclaration,
+    ) -> ControlFlow<()> {
+        let name = Some(declaration.name().sym());
+        self.visit_unit(
+            declaration_span(declaration.name(), declaration.body()),
+            true,
+            name,
+            |visitor| declaration.visit_with(visitor),
+        )
+    }
+
+    fn visit_function_expression(
+        &mut self,
+        expression: &'ast FunctionExpression,
+    ) -> ControlFlow<()> {
+        let name = expression.name().map(|identifier| identifier.sym());
+        self.visit_unit(expression.span(), false, name, |visitor| {
+            expression.visit_with(visitor)
+        })
+    }
+
+    fn visit_async_function_expression(
+        &mut self,
+        expression: &'ast AsyncFunctionExpression,
+    ) -> ControlFlow<()> {
+        let name = expression.name().map(|identifier| identifier.sym());
+        self.visit_unit(expression.span(), false, name, |visitor| {
+            expression.visit_with(visitor)
+        })
+    }
+
+    fn visit_arrow_function(&mut self, function: &'ast ArrowFunction) -> ControlFlow<()> {
+        self.visit_unit(function.span(), false, None, |visitor| {
+            function.visit_with(visitor)
+        })
+    }
+
+    fn visit_async_arrow_function(
+        &mut self,
+        function: &'ast AsyncArrowFunction,
+    ) -> ControlFlow<()> {
+        self.visit_unit(function.span(), false, None, |visitor| {
+            function.visit_with(visitor)
+        })
+    }
+
+    fn visit_variable(&mut self, variable: &'ast Variable) -> ControlFlow<()> {
+        let pushed = if let Binding::Identifier(identifier) = variable.binding() {
+            self.var_names.push(identifier.sym());
+            true
+        } else {
+            false
+        };
+        let result = variable.visit_with(self);
+        if pushed {
+            self.var_names.pop();
+        }
         result
     }
 
     fn visit_call(&mut self, call: &'ast Call) -> ControlFlow<()> {
-        let in_function = !self.function_dead.is_empty();
-        let dead = self.function_dead.last().copied().unwrap_or(false);
+        let frame = self.frames.last().copied();
+        let unit = frame.map(|(index, _)| index);
+        let in_function = frame.is_some();
+        let dead = frame.is_some_and(|(_, dead)| dead);
         let top = !in_function;
         let deferred = in_function && !dead;
-        match call.function().flatten() {
+        let callee = call.function().flatten();
+        let callee_name = match callee {
+            Expression::Identifier(identifier) => Some(identifier.sym()),
+            Expression::PropertyAccess(PropertyAccess::Simple(access)) => match access.field() {
+                PropertyAccessField::Const(field) => Some(field.sym()),
+                PropertyAccessField::Expr(field) => match field.flatten() {
+                    Expression::Literal(literal) => literal.as_string(),
+                    _ => None,
+                },
+            },
+            _ => None,
+        };
+        if let (Some((index, false)), Some(name)) = (frame, callee_name) {
+            self.units[index].calls.push(name);
+        }
+        match callee {
             Expression::Identifier(identifier) if identifier.sym() == self.run_sym => {
+                if let Some((index, false)) = frame {
+                    self.units[index].direct = true;
+                }
                 self.sites.push(CallSite {
                     span: identifier.span(),
                     is_global: false,
                     top,
                     deferred,
+                    unit,
+                    recursive: false,
                 });
             }
             Expression::PropertyAccess(PropertyAccess::Simple(access)) => {
@@ -449,11 +620,16 @@ impl<'ast> Visitor<'ast> for CallCollector<'_> {
                         ),
                     };
                     if field_is_run && self.global_syms.contains(&target.sym()) {
+                        if let Some((index, false)) = frame {
+                            self.units[index].direct = true;
+                        }
                         self.sites.push(CallSite {
                             span: target.span(),
                             is_global: true,
                             top,
                             deferred,
+                            unit,
+                            recursive: false,
                         });
                     }
                 }
@@ -482,26 +658,83 @@ fn instrument_call_sites(code: &str) -> Result<(String, String, bool), String> {
     let dead = merge_ranges(
         liveness
             .candidates
-            .into_iter()
+            .iter()
             .filter(|(name, _)| liveness.refs.get(name).copied().unwrap_or(0) == 0)
-            .map(|(_, span)| span_range(span))
+            .map(|(_, span)| span_range(*span))
             .collect(),
     );
     let mut collector = CallCollector {
         run_sym,
         global_syms: &global_syms,
         dead: &dead,
-        function_dead: Vec::new(),
+        frames: Vec::new(),
+        var_names: Vec::new(),
+        units: Vec::new(),
         sites: Vec::new(),
     };
     let _ = script.statements().visit_with(&mut collector);
     if collector.sites.is_empty() {
         return Ok((tag, code.to_string(), false));
     }
+    let mut candidate_names: HashSet<Sym> = HashSet::new();
+    for unit in &mut collector.units {
+        if unit.direct {
+            unit.candidate = true;
+            if let Some(name) = unit.name {
+                candidate_names.insert(name);
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for unit in &mut collector.units {
+            if !unit.candidate && unit.calls.iter().any(|name| candidate_names.contains(name)) {
+                unit.candidate = true;
+                changed = true;
+                if let Some(name) = unit.name {
+                    candidate_names.insert(name);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut by_name: HashMap<Sym, Vec<usize>> = HashMap::new();
+    let mut queue = VecDeque::new();
+    for (index, unit) in collector.units.iter().enumerate() {
+        if let Some(name) = unit.name {
+            by_name.entry(name).or_default().push(index);
+            if name == run_sym {
+                queue.push_back(index);
+            }
+        }
+    }
+    let mut reachable = HashSet::new();
+    while let Some(index) = queue.pop_front() {
+        if !reachable.insert(index) {
+            continue;
+        }
+        for name in &collector.units[index].calls {
+            if let Some(targets) = by_name.get(name) {
+                queue.extend(
+                    targets
+                        .iter()
+                        .copied()
+                        .filter(|target| !reachable.contains(target)),
+                );
+            }
+        }
+    }
+    for site in &mut collector.sites {
+        site.recursive = site.unit.is_some_and(|index| reachable.contains(&index));
+    }
+    let candidate_count = collector.units.iter().filter(|unit| unit.candidate).count();
     let has_deferred_calls = collector.sites.iter().any(|site| site.deferred);
     let estimated = code
         .len()
-        .saturating_add(collector.sites.len().saturating_mul(tag.len() + 24));
+        .saturating_add(collector.sites.len().saturating_mul(tag.len() + 24))
+        .saturating_add(candidate_count.saturating_mul(tag.len() + 40));
     if estimated > INSTRUMENTED_LIMIT {
         return Err(
             "JavaScript code is too large after call-site instrumentation; reduce run() calls"
@@ -554,17 +787,38 @@ fn instrument_call_sites(code: &str) -> Result<(String, String, bool), String> {
         let end =
             line_offsets(site.span.end(), &mut offsets_cache).ok_or("Invalid call-site end")?;
         let top = if site.top { 1 } else { 0 };
+        let meta = top | if site.recursive { 2 } else { 0 };
         let replacement = if site.is_global {
             format!(
-                "{tag}Global({}, {top})",
+                "{tag}Global({}, {meta})",
                 code.get(start..end).ok_or("Invalid call-site text")?
             )
         } else {
-            format!("{tag}Call(run, {top})")
+            format!("{tag}Call(run, {meta})")
         };
         edits.push((start, end, replacement));
     }
-    edits.sort_by_key(|edit| edit.0);
+    for unit in &collector.units {
+        if !unit.candidate {
+            continue;
+        }
+        if unit.declaration {
+            if let Some(name) = unit.name {
+                let name = interner.resolve_expect(name).utf8().unwrap_or_default();
+                let end = line_offsets(unit.span.end(), &mut offsets_cache)
+                    .ok_or("Invalid function end")?;
+                edits.push((end, end, format!(";{name}={tag}Active({name});")));
+            }
+        } else {
+            let start = line_offsets(unit.span.start(), &mut offsets_cache)
+                .ok_or("Invalid function start")?;
+            let end =
+                line_offsets(unit.span.end(), &mut offsets_cache).ok_or("Invalid function end")?;
+            edits.push((start, start, format!("{tag}Active(")));
+            edits.push((end, end, ")".into()));
+        }
+    }
+    edits.sort_by_key(|edit| (edit.0, edit.1));
     let mut instrumented = String::with_capacity(code.len() + edits.len() * 20);
     let mut cursor = 0;
     for (start, end, replacement) in edits {
@@ -596,12 +850,8 @@ fn entry_snapshot(tag: &str) -> String {
     )
 }
 
-fn entry_called(context: &RefCell<&mut Context>, tag: &str) -> Result<bool, String> {
-    let snapshot = entry_snapshot(tag);
-    evaluate_boolean(
-        &mut context.borrow_mut(),
-        &format!("{snapshot} || {tag}EntryCalled()"),
-    )
+fn pending_work(context: &RefCell<&mut Context>, tag: &str) -> Result<bool, String> {
+    evaluate_boolean(&mut context.borrow_mut(), &format!("{tag}Pending()"))
 }
 
 fn refresh_entry(context: &mut Context, tag: &str) -> Result<(), String> {
@@ -665,12 +915,13 @@ async fn evaluate(
     user.evaluate_async_with_budget(&mut context, 1024)
         .await
         .map_err(|e| e.to_string())?;
-    refresh_entry(&mut context, &tag)?;
-    let called = evaluate_boolean(&mut context, &format!("{tag}EntryCalled()"))?;
     let context = RefCell::new(&mut context);
     let mut pending = FuturesUnordered::new();
-    if has_deferred_calls && !called {
+    if has_deferred_calls {
         loop {
+            if !pending_work(&context, &tag)? {
+                break;
+            }
             let job = jobs.0.borrow_mut().pop_front();
             if let Some(job) = job {
                 let result = match job {
@@ -684,9 +935,6 @@ async fn evaluate(
                     _ => return Err("Timers are not available in code mode".into()),
                 };
                 result.map_err(|e| e.to_string())?;
-                if entry_called(&context, &tag)? {
-                    break;
-                }
                 continue;
             }
             if let Some(ready) = pending.next().now_or_never() {
@@ -694,9 +942,6 @@ async fn evaluate(
                     break;
                 };
                 result.map_err(|e| e.to_string())?;
-                if entry_called(&context, &tag)? {
-                    break;
-                }
                 continue;
             }
             if pending.is_empty() {
@@ -704,9 +949,6 @@ async fn evaluate(
             }
             if let Some(result) = pending.next().await {
                 result.map_err(|e| e.to_string())?;
-            }
-            if entry_called(&context, &tag)? {
-                break;
             }
         }
     }
@@ -1252,12 +1494,7 @@ mod tests {
 
     #[tokio::test]
     async fn async_recursion_returns_outer_transformed_result() {
-        assert_eq!(
-            run("async function run(n = 0) { await Promise.resolve(); if (n < 2) return (await run(n + 1)) + 1; return 0; }\nrun();")
-                .await
-                .unwrap(),
-            "Result: 2"
-        );
+        assert_eq!(run("async function run(n = 0) { await Promise.resolve(); if (n < 2) return (await run(n + 1)) + 1; return 0; }\nrun();").await.unwrap(), "Result: 2");
     }
 
     #[tokio::test]
@@ -1266,6 +1503,34 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("run is not a function"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn parameter_default_run_is_deferred_and_executes_once() {
+        assert_once("async function helper(x = run()) {}\n(async () => { await Promise.resolve(); helper(); })();\nasync function run() { return await tools.call('once', {}); }").await;
+    }
+
+    #[tokio::test]
+    async fn rejected_deferred_run_is_replaced_by_later_outer_call() {
+        let code = "let n = 0;\nasync function run() { if (n++ === 0) throw new Error('first'); return 42; }\n(async () => { try { await run(); } catch {} await run(); })();";
+        assert_eq!(run(code).await.unwrap(), "Result: 42");
+    }
+
+    #[tokio::test]
+    async fn unreached_deferred_call_site_does_not_drain_unrelated_microtasks() {
+        assert_eq!(run("let x = 0;\nPromise.resolve().then(() => { x = 1; });\nfunction helper() { run(); }\nglobalThis.helper = helper;\nasync function run() { return x; }").await.unwrap(), "Result: 0");
+    }
+
+    #[tokio::test]
+    async fn tag_avoids_user_defined_generated_helper_names() {
+        let mut code = String::new();
+        for suffix in "Call Global SetEntry EntryCalled Finish TopRun Active Pending".split(' ') {
+            code.push_str(&format!(
+                "function __goose0{suffix}() {{ return 'hijack'; }}\n"
+            ));
+        }
+        code.push_str("async function run() { return await tools.call('once', {}); }\nrun();");
+        assert_once(&code).await;
     }
 
     #[test]
