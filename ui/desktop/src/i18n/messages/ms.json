@@ -119,6 +119,9 @@
   "baseChat.failedToLoadSession": {
     "defaultMessage": "Gagal Memuatkan Sesi"
   },
+  "baseChat.failedToRefreshSession": {
+    "defaultMessage": "Gagal menyegarkan sembang ini"
+  },
   "baseChat.goHome": {
     "defaultMessage": "Pergi ke laman utama"
   },
@@ -963,19 +966,25 @@
     "defaultMessage": "Permintaan maklumat telah dibatalkan."
   },
   "elicitationRequest.defaultMessage": {
-    "defaultMessage": "Goose memerlukan beberapa maklumat daripada anda."
+    "defaultMessage": "Maklumat lanjut diperlukan."
   },
   "elicitationRequest.expired": {
-    "defaultMessage": "Permintaan ini telah luput. Sambungan perlu bertanya semula."
+    "defaultMessage": "Permintaan ini telah tamat tempoh. Peminta perlu mengemukakannya semula."
+  },
+  "elicitationRequest.requestedBy": {
+    "defaultMessage": "Diminta oleh: {requester}"
   },
   "elicitationRequest.submit": {
     "defaultMessage": "Hantar"
   },
   "elicitationRequest.submitError": {
-    "defaultMessage": "Permintaan ini tidak lagi aktif. Sambungan perlu bertanya semula."
+    "defaultMessage": "Permintaan ini tidak lagi aktif. Peminta perlu mengemukakannya semula."
   },
   "elicitationRequest.submitted": {
     "defaultMessage": "Maklumat dihantar"
+  },
+  "elicitationRequest.unknownRequester": {
+    "defaultMessage": "Pelayan ACP tidak dikenali"
   },
   "elicitationRequest.waitingForResponse": {
     "defaultMessage": "Menunggu respons anda ({timeRemaining} lagi)"
@@ -1264,6 +1273,9 @@
   },
   "externalBackendSection.workingDirPlaceholder": {
     "defaultMessage": "/home/goose/workspace"
+  },
+  "fileDrop.remoteAttachmentUnsupported": {
+    "defaultMessage": "Hanya imej boleh dilampirkan apabila disambungkan ke backend luaran"
   },
   "goosehintsModal.close": {
     "defaultMessage": "Tutup"

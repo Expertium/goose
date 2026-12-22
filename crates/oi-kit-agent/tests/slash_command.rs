@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use oi_kit_agent::command::Command;
 use oi_kit_agent::operation::{applied, Emitter, Operation, OperationResult};
 use oi_kit_agent::slash_command::SlashCommandOperation;
-use oi_kit_provider_types::conversation::message::Message;
+use oi_kit_provider_types::conversation::message::{
+    AgentMessageContent, Message, MessageContentBlock,
+};
 use oi_kit_provider_types::conversation::Conversation;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -94,5 +96,21 @@ async fn runs_the_first_command_that_answers_to_a_fresh_kickoff() -> Result<()> 
         dispatch(&reversed, kickoff("/echo")).await?,
         Some("second: ".to_string())
     );
+    Ok(())
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+async fn agent_message_body_never_invokes_slash_commands() -> Result<()> {
+    let operation = SlashCommandOperation::new(vec![Echo::new("echo")]);
+    let peer = Message::user().with_content(MessageContentBlock::AgentMessage(Box::new(
+        AgentMessageContent {
+            from_session_id: "session-a".to_string(),
+            from_title: "Chat A".to_string(),
+            body: "/echo hi".to_string(),
+        },
+    )));
+
+    assert_eq!(dispatch(&operation, vec![peer]).await?, None);
     Ok(())
 }

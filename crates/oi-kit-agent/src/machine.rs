@@ -29,6 +29,10 @@ pub trait MachineSession: MaybeSend + MaybeSync {
     fn reported_context_tokens(&self) -> Option<i64> {
         None
     }
+    /// Whether `reported_context_tokens` includes trailing tool results.
+    fn reported_context_tokens_include_trailing(&self) -> bool {
+        false
+    }
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -240,6 +244,15 @@ where
             return Ok(());
         }
         for effect in effects.iter_mut() {
+            if let (Some(results), Some(conversation)) =
+                (effect.tool_results_mut(), session.conversation())
+            {
+                for operation in self.steps.iter().map(|step| step.operation()) {
+                    operation
+                        .amend_tool_results(session, conversation, results)
+                        .await?;
+                }
+            }
             effect.ensure_message_ids();
         }
         runtime.apply_effects(session, effects, emit).await

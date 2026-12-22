@@ -140,6 +140,9 @@
   "baseChat.failedToLoadSession": {
     "defaultMessage": "Failed to Load Session"
   },
+  "baseChat.failedToRefreshSession": {
+    "defaultMessage": "Failed to refresh this chat"
+  },
   "baseChat.goHome": {
     "defaultMessage": "Go home"
   },
@@ -381,7 +384,7 @@
     "defaultMessage": "Context window"
   },
   "contextXray.tokenizerNote": {
-    "defaultMessage": "Token counts are estimated with the o200k tokenizer."
+    "defaultMessage": "Token counts are estimated with the o200k tokenizer and scaled to the provider-reported total when available."
   },
   "contextXray.usage": {
     "defaultMessage": "of {limit} tokens · {percent} of the context window"
@@ -1017,19 +1020,25 @@
     "defaultMessage": "Information request was cancelled."
   },
   "elicitationRequest.defaultMessage": {
-    "defaultMessage": "Goose needs some information from you."
+    "defaultMessage": "More information is needed."
   },
   "elicitationRequest.expired": {
-    "defaultMessage": "This request has expired. The extension will need to ask again."
+    "defaultMessage": "This request has expired. The requester will need to ask again."
+  },
+  "elicitationRequest.requestedBy": {
+    "defaultMessage": "Requested by: {requester}"
   },
   "elicitationRequest.submit": {
     "defaultMessage": "Submit"
   },
   "elicitationRequest.submitError": {
-    "defaultMessage": "This request is no longer active. The extension will need to ask again."
+    "defaultMessage": "This request is no longer active. The requester will need to ask again."
   },
   "elicitationRequest.submitted": {
     "defaultMessage": "Information submitted"
+  },
+  "elicitationRequest.unknownRequester": {
+    "defaultMessage": "Unknown ACP server"
   },
   "elicitationRequest.waitingForResponse": {
     "defaultMessage": "Waiting for your response ({timeRemaining} remaining)"
@@ -1318,6 +1327,9 @@
   },
   "externalBackendSection.workingDirPlaceholder": {
     "defaultMessage": "/home/goose/workspace"
+  },
+  "fileDrop.remoteAttachmentUnsupported": {
+    "defaultMessage": "Only images can be attached when connected to an external backend"
   },
   "finalOutputLine.notCollected": {
     "defaultMessage": "Structured result wasn't collected"

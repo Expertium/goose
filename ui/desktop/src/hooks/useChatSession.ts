@@ -22,9 +22,18 @@ import {
   acpChatSessionActions,
   acpChatSessionStore,
   useAcpChatSessionSnapshot,
+  type AcpChatSessionSnapshot,
 } from '../acp/chatSessionStore';
 import { acpSteerSession } from '../acp/prompt';
+import { acpGetSessionListItem } from '../acp/sessions';
 import { isAcpRecovering } from '../acp/acpConnection';
+
+// A window focus reloads an idle chat at most this often.
+const FOCUS_RELOAD_MIN_INTERVAL_MS = 3000;
+// Another device can add to the transcript at any moment, so an idle chat watches
+// the server's message count and re-fetches when it grows. A reload no longer blanks the
+// view, so the poll can be short without a visible cost.
+const MIRROR_POLL_INTERVAL_MS = 1500;
 
 const initialTokenState: TokenState = {
   inputTokens: 0,
@@ -58,6 +67,7 @@ export function useChatSession({
   sessionId,
   onStreamFinish,
   onSessionLoaded,
+  isActive = true,
 }: UseChatSessionParams): UseChatSessionResult {
   const intl = useIntl();
   const acpSnapshot = useAcpChatSessionSnapshot(sessionId);
@@ -66,6 +76,10 @@ export function useChatSession({
   const chatState = acpSnapshot?.chatState ?? ChatState.LoadingConversation;
   const progressMessage = acpSnapshot?.progressMessage;
   const sessionLoadError = acpSnapshot?.sessionLoadError;
+  const sessionRefreshError = acpSnapshot?.sessionRefreshError;
+  const hasEarlier = acpSnapshot?.hasEarlier ?? false;
+  const earlierCursor = acpSnapshot?.earlierCursor;
+  const earlierHistoryError = acpSnapshot?.earlierHistoryError;
   const tokenState = acpSnapshot?.tokenState ?? initialTokenState;
   const queueProcessingBlocked = acpSnapshot?.pendingCancelPromptAttemptId != null;
   const hasActiveRun = acpSnapshot?.activeRunId != null;
@@ -154,15 +168,150 @@ export function useChatSession({
     [sessionId, onSessionLoaded]
   );
 
+  const loadFullHistory = useCallback(
+    () =>
+      acpChatSessionController.loadSession(sessionId, {
+        onSessionLoaded,
+        force: true,
+        background: true,
+        fullHistory: true,
+      }),
+    [sessionId, onSessionLoaded]
+  );
+
+  const loadEarlierMessages = useCallback(
+    () => acpChatSessionController.loadEarlierMessages(sessionId),
+    [sessionId]
+  );
+
+  // The transcript can grow while this window is in the background (the phone
+  // talks to the same session), so opening or refocusing a chat re-fetches it.
+  // Refresh failures are background failures: they keep the visible chat and
+  // surface a retry instead of replacing the transcript with an error page.
+  const reloadSession = useCallback(
+    () =>
+      acpChatSessionController.loadSession(sessionId, {
+        onSessionLoaded,
+        force: true,
+        background: true,
+      }),
+    [sessionId, onSessionLoaded]
+  );
+  const lastReloadAt = useRef(0);
+
   const refreshSession = useCallback(
     () => acpChatSessionController.restoreSession(sessionId),
     [sessionId]
   );
 
-  // Load session on mount or sessionId change
+  // Load session on mount or sessionId change, always from the server. A turn
+  // that is still running is already live in this window, so it keeps its snapshot.
   useEffect(() => {
-    void retrySessionLoad();
-  }, [retrySessionLoad]);
+    lastReloadAt.current = Date.now();
+    const snapshot = getCurrentSnapshot();
+    const turnInFlight =
+      snapshot?.chatState !== undefined &&
+      snapshot.chatState !== ChatState.Idle &&
+      snapshot.chatState !== ChatState.LoadingConversation;
+    void (turnInFlight ? retrySessionLoad() : reloadSession());
+  }, [getCurrentSnapshot, reloadSession, retrySessionLoad]);
+
+  // Coming back to the window: refresh an idle chat, never one mid-turn, and
+  // not more often than once every few seconds (a replay of a long session is
+  // not free).
+  useEffect(() => {
+    const handleFocus = () => {
+      if (!isActive) {
+        return;
+      }
+      const snapshot = getCurrentSnapshot();
+      if (!snapshot?.session || snapshot.sessionLoadError) {
+        return;
+      }
+      if (snapshot.replaying || snapshot.chatState !== ChatState.Idle) {
+        return;
+      }
+      if (snapshot.activePromptAttemptId || snapshot.pendingCancelPromptAttemptId) {
+        return;
+      }
+      if (snapshot.activeRunId) {
+        return;
+      }
+      if (Date.now() - lastReloadAt.current < FOCUS_RELOAD_MIN_INTERVAL_MS) {
+        return;
+      }
+      lastReloadAt.current = Date.now();
+      void reloadSession();
+    };
+
+    window.addEventListener('focus', handleFocus);
+    return () => window.removeEventListener('focus', handleFocus);
+  }, [getCurrentSnapshot, isActive, reloadSession]);
+
+  // Keep an idle chat in step with turns another client runs (the phone), and
+  // watch a tracked external run until it ends. The message count and run id
+  // come from one session-info lookup; the baseline is the message count of the
+  // transcript this window actually replayed, not a high-water mark.
+  useEffect(() => {
+    let stopped = false;
+    let timer: number | undefined;
+
+    const canPoll = (snapshot: AcpChatSessionSnapshot | undefined): boolean =>
+      Boolean(
+        snapshot?.session &&
+        !snapshot.replaying &&
+        !snapshot.activePromptAttemptId &&
+        !snapshot.pendingCancelPromptAttemptId
+      );
+
+    const poll = async () => {
+      const snapshot = getCurrentSnapshot();
+      if (canPoll(snapshot) && !isAcpRecovering()) {
+        try {
+          const mine = await acpGetSessionListItem(sessionId);
+          if (stopped) {
+            return;
+          }
+          let latest = getCurrentSnapshot();
+          if (!canPoll(latest) || !latest?.session) {
+            return;
+          }
+          if (typeof mine.activeRunId !== 'undefined' && latest.activeRunId !== mine.activeRunId) {
+            latest = acpChatSessionActions.setSessionActiveRunId(sessionId, mine.activeRunId);
+          }
+          const idleForReload = Boolean(
+            latest?.session &&
+            !latest.replaying &&
+            !latest.activePromptAttemptId &&
+            !latest.pendingCancelPromptAttemptId &&
+            latest.activeRunId === null &&
+            latest.chatState === ChatState.Idle
+          );
+          if (
+            idleForReload &&
+            mine.messageCount !== latest?.session?.message_count &&
+            Date.now() - lastReloadAt.current >= FOCUS_RELOAD_MIN_INTERVAL_MS
+          ) {
+            lastReloadAt.current = Date.now();
+            void reloadSession();
+          }
+        } catch {
+          // A poll that fails is retried on the next tick.
+        }
+      }
+      if (!stopped) {
+        timer = window.setTimeout(poll, MIRROR_POLL_INTERVAL_MS);
+      }
+    };
+
+    timer = window.setTimeout(poll, MIRROR_POLL_INTERVAL_MS);
+    return () => {
+      stopped = true;
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
+    };
+  }, [getCurrentSnapshot, reloadSession, sessionId]);
 
   const handleSubmit = useCallback(
     async (input: UserInput) => {
@@ -175,6 +324,7 @@ export function useChatSession({
 
       if (
         !currentSnapshot?.session ||
+        currentSnapshot.replaying ||
         currentSnapshot.chatState === ChatState.LoadingConversation ||
         currentSnapshot.chatState === ChatState.Streaming ||
         currentSnapshot.chatState === ChatState.Thinking ||
@@ -353,6 +503,7 @@ export function useChatSession({
 
   return {
     sessionLoadError,
+    sessionRefreshError,
     messages,
     session,
     chatState,
@@ -364,6 +515,11 @@ export function useChatSession({
     stopStreaming,
     retrySessionLoad,
     refreshSession,
+    hasEarlier,
+    earlierCursor,
+    earlierHistoryError,
+    loadFullHistory,
+    loadEarlierMessages,
     tokenState,
     notifications: notificationsMap,
     pauseQueueOnStop: false,

@@ -8,6 +8,7 @@ use crate::agents::state_machine::tool_hooks::{fire_post_tool_hooks, fire_pre_to
 use crate::agents::state_machine::usage;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::AgentEvent;
+use crate::config::Config;
 use crate::conversation::message::{ActionRequiredData, Message, MessageContent};
 use crate::conversation::Conversation;
 use crate::hooks::HookManager;
@@ -34,17 +35,34 @@ impl MachineSession for Session {
         self.conversation.as_ref()
     }
     fn thinking_effort(&self) -> Option<oi_kit_providers::thinking::ThinkingEffort> {
-        self.conversation
+        let selected = super::effort::effort_selection(self);
+        let classifier = self.conversation.as_ref().and_then(current_turn_effort);
+        let model_effort = self
+            .model_config
             .as_ref()
-            .and_then(current_turn_effort)
-            .or_else(|| {
-                self.model_config
-                    .as_ref()
-                    .and_then(|config| config.thinking_effort())
-            })
+            .and_then(|config| config.request_param::<String>("thinking_effort"));
+        let supports_reasoning_effort = self.model_config.as_ref().is_some_and(|config| {
+            crate::acp::response_builder::is_reasoning_model_for_provider(
+                config,
+                self.provider_name.as_deref().unwrap_or("goose"),
+            )
+        });
+        let default = super::effort::default_effort(
+            Config::global().get_goose_thinking_effort(),
+            supports_reasoning_effort,
+        );
+        super::effort::resolve_effort(
+            selected.as_deref(),
+            classifier,
+            model_effort.as_deref(),
+            default,
+        )
     }
     fn reported_context_tokens(&self) -> Option<i64> {
         self.usage.total_tokens
+    }
+    fn reported_context_tokens_include_trailing(&self) -> bool {
+        self.usage_estimated
     }
 }
 
@@ -68,11 +86,13 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
         }
         let compaction = usage::is_compaction(session, effects);
         usage::enrich(session, effects, compaction);
+        let mut estimated = session.usage_estimated;
+        let mut stale = false;
 
         for effect in effects.iter_mut() {
             match effect {
                 GooseEffect::Conversation(ConversationEffect::AppendMessage(message)) => {
-                    self.add_message(&session.id, message).await?;
+                    self.storage().add_message(&session.id, message).await?;
                 }
                 GooseEffect::Conversation(ConversationEffect::ReplaceConversation(
                     conversation,
@@ -80,16 +100,20 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                     self.replace_conversation(&session.id, conversation).await?;
                     self.update(&session.id)
                         .usage(usage::estimate_context(conversation).await?)
+                        .usage_estimated(true)
                         .apply()
                         .await?;
+                    (estimated, stale) = (true, false);
                 }
                 GooseEffect::CompactConversation(conversation) => {
                     self.save_compacted_conversation(&session.id, conversation)
                         .await?;
                     self.update(&session.id)
                         .usage(usage::estimate_context(conversation).await?)
+                        .usage_estimated(true)
                         .apply()
                         .await?;
+                    (estimated, stale) = (true, false);
                 }
                 GooseEffect::Conversation(ConversationEffect::PatchToolRequestMeta {
                     tool_call_id,
@@ -115,12 +139,15 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                     user_visible,
                     agent_visible,
                 }) => {
+                    let mut changed = false;
                     self.update_message_metadata(&session.id, message_id, |mut metadata| {
+                        changed = metadata.agent_visible != *agent_visible;
                         metadata.user_visible = *user_visible;
                         metadata.agent_visible = *agent_visible;
                         metadata
                     })
                     .await?;
+                    stale |= estimated && changed;
                 }
                 GooseEffect::SetRecipe(recipe) => {
                     self.update(&session.id)
@@ -138,8 +165,12 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                 }
                 GooseEffect::RecordUsage(provider_usage) => {
                     usage::record(self, session, provider_usage, compaction).await?;
+                    (estimated, stale) = (false, false);
                 }
             }
+        }
+        if stale && estimated {
+            self.storage().refresh_estimated_usage(&session.id).await?;
         }
 
         for (index, effect) in effects.iter().enumerate() {
@@ -171,7 +202,9 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         &effects[index + 1..],
                     )));
                 }
-                GooseEffect::RecordUsage(usage) => emit.emit(AgentEvent::Usage(usage.clone())),
+                GooseEffect::RecordUsage(usage) => {
+                    emit.emit(AgentEvent::Usage(usage.as_ref().clone()))
+                }
                 _ => {}
             }
         }

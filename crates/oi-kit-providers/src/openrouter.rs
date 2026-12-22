@@ -21,14 +21,16 @@ use crate::http_status::read_json_response;
 use crate::model::ModelConfig;
 use crate::openai_compatible::{handle_status, stream_openai_compat};
 use crate::openrouter_format;
+use crate::openrouter_routing::OpenRouterRouting;
 use crate::request_log::{start_log, LoggerHandleExt};
-use crate::retry::ProviderRetry;
+use crate::retry::{ProviderRetry, RetryConfig};
 use rmcp::model::Tool;
 
 pub const OPENROUTER_PROVIDER_NAME: &str = "openrouter";
 const OPENROUTER_PARAMETERS_CONFIG_KEY: &str = "OPENROUTER_PARAMETERS";
 pub const OPENROUTER_DEFAULT_MODEL: &str = "anthropic/claude-sonnet-5.5";
 pub const OPENROUTER_DECISION_DEFAULT_MODEL: &str = "typesafe/jev-1.13";
+pub const OPENROUTER_DEFAULT_MAX_RETRIES: usize = 6;
 
 pub const OPENROUTER_KNOWN_MODELS: &[&str] = &[
     OPENROUTER_DEFAULT_MODEL,
@@ -72,6 +74,8 @@ pub struct OpenRouterProvider {
     session_id_provider: Option<OpenRouterSessionIdProvider>,
     #[serde(skip)]
     cached_models: tokio::sync::Mutex<Option<CachedModels>>,
+    #[serde(skip)]
+    routing: Option<Arc<OpenRouterRouting>>,
 }
 
 impl OpenRouterProvider {
@@ -87,7 +91,13 @@ impl OpenRouterProvider {
             configured_parameters,
             session_id_provider,
             cached_models: tokio::sync::Mutex::new(None),
+            routing: None,
         }
+    }
+
+    pub fn with_routing(mut self, routing: OpenRouterRouting) -> Self {
+        self.routing = Some(Arc::new(routing));
+        self
     }
 
     async fn get_or_fetch_models(&self) -> Result<Arc<[OpenRouterModel]>, ProviderError> {
@@ -198,6 +208,15 @@ impl OpenRouterProvider {
 
 fn is_mandatory_reasoning_error(error: &ProviderError) -> bool {
     matches!(error, ProviderError::RequestFailed(message) if message.contains("Reasoning is mandatory"))
+}
+
+fn is_routing_provider_failure(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::ServerError(_)
+            | ProviderError::NetworkError(_)
+            | ProviderError::RateLimitExceeded { .. }
+    ) || matches!(error, ProviderError::RequestFailed(message) if message.contains("Provider returned error"))
 }
 
 fn is_gemini_model(model_name: &str) -> bool {
@@ -553,6 +572,26 @@ impl DecisionProvider for OpenRouterProvider {
     }
 }
 
+/// A pinned endpoint pool can be rate-limited for longer than the provider-wide
+/// default of three attempts over seven seconds, and the failure surfaces to the
+/// user as "Rate limit exceeded: Provider returned error" with an answer one
+/// retry away. Six attempts over roughly 90 s (2, 4, 8, 16, 30, 30 s) ride out
+/// the short windows; a `retry_after` hint from OpenRouter still wins over the
+/// computed delay. `OPENROUTER_MAX_RETRIES` overrides the attempt count.
+pub fn openrouter_retry_config() -> RetryConfig {
+    let max_retries = std::env::var("OPENROUTER_MAX_RETRIES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(OPENROUTER_DEFAULT_MAX_RETRIES);
+    RetryConfig {
+        max_retries,
+        initial_interval_ms: 2_000,
+        backoff_multiplier: 2.0,
+        max_interval_ms: 30_000,
+        transient_only: true,
+    }
+}
+
 #[async_trait]
 impl Provider for OpenRouterProvider {
     fn get_name(&self) -> &str {
@@ -561,6 +600,10 @@ impl Provider for OpenRouterProvider {
 
     fn skip_canonical_filtering(&self) -> bool {
         true
+    }
+
+    fn retry_config(&self) -> RetryConfig {
+        openrouter_retry_config()
     }
 
     async fn get_context_limit(&self, model: &str, override_limit: Option<usize>) -> usize {
@@ -620,6 +663,41 @@ impl Provider for OpenRouterProvider {
             model_config
         };
 
+        let mut routed_model;
+        let model_config = if let Some(routing) = &self.routing {
+            routed_model = model_config.clone();
+            let existing_provider = routed_model
+                .request_params
+                .as_ref()
+                .and_then(|params| params.get("provider"))
+                .cloned();
+            if let Some(decision) = routing
+                .provider_block(
+                    &self.api_client,
+                    &routed_model.model_name,
+                    &session_id,
+                    existing_provider.as_ref(),
+                )
+                .await
+            {
+                routed_model
+                    .request_params
+                    .get_or_insert_with(HashMap::new)
+                    .insert("provider".to_string(), decision.provider);
+                if let (Some(current), Some(limit)) =
+                    (routed_model.max_tokens, decision.max_completion_tokens)
+                {
+                    let cap = limit.min(i32::MAX as u64) as i32;
+                    if current > cap {
+                        routed_model.max_tokens = Some(cap);
+                    }
+                }
+            }
+            &routed_model
+        } else {
+            model_config
+        };
+
         let mut payload = create_request(
             model_config,
             system,
@@ -670,12 +748,35 @@ impl Provider for OpenRouterProvider {
                 self.post_chat_completions(model_config, &payload).await
             }
             result => result,
-        }
-        .inspect_err(|e| {
-            let _ = log.error(e);
+        };
+        let response = response.inspect_err(|error| {
+            let _ = log.error(error);
+            if let (true, Some(routing)) = (is_routing_provider_failure(error), &self.routing) {
+                routing.record_failure(&session_id, &model_config.model_name);
+            }
         })?;
 
-        stream_openai_compat(response, log)
+        let stream = stream_openai_compat(response, log)?;
+        if let Some(routing) = &self.routing {
+            if !session_id.is_empty() {
+                let routing = routing.clone();
+                let model_name = model_config.model_name.clone();
+                let session_id = session_id.clone();
+                return Ok(Box::pin(futures::StreamExt::map(stream, move |item| {
+                    match &item {
+                        Ok((_, Some(usage))) => {
+                            routing.record_usage(&session_id, &model_name, usage)
+                        }
+                        Err(error) if is_routing_provider_failure(error) => {
+                            routing.record_failure(&session_id, &model_name);
+                        }
+                        _ => {}
+                    }
+                    item
+                })));
+            }
+        }
+        Ok(stream)
     }
 }
 
@@ -683,6 +784,19 @@ impl Provider for OpenRouterProvider {
 mod tests {
     use super::*;
     use crate::base::ProviderDescriptor;
+
+    #[test]
+    fn routing_failure_classification_ignores_client_request_errors() {
+        assert!(is_routing_provider_failure(&ProviderError::ServerError(
+            "upstream".into()
+        )));
+        assert!(is_routing_provider_failure(&ProviderError::RequestFailed(
+            "Provider returned error".into()
+        )));
+        assert!(!is_routing_provider_failure(&ProviderError::RequestFailed(
+            "invalid request".into()
+        )));
+    }
 
     fn model_config(model_name: &str) -> ModelConfig {
         ModelConfig {
@@ -757,6 +871,25 @@ mod tests {
         assert_eq!(request_params["verbosity"], json!("xhigh"));
     }
 
+    #[test]
+    fn retry_config_rides_out_a_rate_limited_pool() {
+        let _guard = env_lock::lock_env([("OPENROUTER_MAX_RETRIES", None::<&str>)]);
+        let config = openrouter_retry_config();
+        assert!(config.transient_only, "a plain 400 must not be retried");
+        assert!(
+            config.max_interval_ms <= 30_000,
+            "no single retry may sleep longer than half a minute"
+        );
+        assert_eq!(config.max_retries, OPENROUTER_DEFAULT_MAX_RETRIES);
+        assert!(config.max_retries >= 1);
+    }
+
+    #[test]
+    fn retry_config_respects_the_override_environment_variable() {
+        let _guard = env_lock::lock_env([("OPENROUTER_MAX_RETRIES", Some("2"))]);
+        assert_eq!(openrouter_retry_config().max_retries, 2);
+    }
+
     #[tokio::test]
     async fn stream_downgrades_reasoning_disable_on_mandatory_endpoint() {
         use wiremock::matchers::{body_partial_json, method, path};
@@ -813,6 +946,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_retries_until_an_endpoint_answers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _guard = env_lock::lock_env([("OPENROUTER_MAX_RETRIES", None::<&str>)]);
+        let server = MockServer::start().await;
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&seen);
+        Mock::given(method("POST"))
+            .and(path("/api/v1/chat/completions"))
+            .respond_with(move |_request: &wiremock::Request| {
+                if counter.fetch_add(1, Ordering::SeqCst) < 2 {
+                    ResponseTemplate::new(400).set_body_json(json!({
+                        "error": { "message": "Provider returned error" }
+                    }))
+                } else {
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string("data: [DONE]\n\n")
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let provider = OpenRouterProvider::new(
+            ApiClient::new_with_tls(
+                server.uri(),
+                crate::api_client::AuthMethod::BearerToken("test-key".to_string()),
+                None,
+            )
+            .unwrap(),
+            None,
+            None,
+        );
+
+        let config = model_config("z-ai/glm-5.2");
+        let _stream = provider
+            .stream(&config, "system", &[Message::user().with_text("hi")], &[])
+            .await
+            .expect("a dead endpoint twice must not fail the request");
+
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            3,
+            "two upstream failures then a success"
+        );
+    }
+
+    #[tokio::test]
     async fn stream_does_not_set_transforms_field() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -855,6 +1038,103 @@ mod tests {
             "transforms must not be set unconditionally, got body: {}",
             body
         );
+    }
+
+    #[tokio::test]
+    async fn mid_stream_provider_error_is_recorded_against_the_session_route() {
+        use futures::StreamExt;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/models/z-ai/glm-5.2/endpoints"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "endpoints": [{
+                        "tag": "provider-a",
+                        "provider_name": "Provider A",
+                        "status": 0,
+                        "quantization": "fp8",
+                        "pricing": {"prompt": "0.000001", "completion": "0.000002"},
+                        "supported_parameters": ["tools"],
+                        "context_length": 128000,
+                        "max_completion_tokens": 8192
+                    }]
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"id\":\"chunk-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"z-ai/glm-5.2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":null}]}\n\n\
+                         data: {\"error\":{\"message\":\"Provider returned error\",\"code\":502}}\n\n\
+                         data: [DONE]\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let state_path = state_dir.path().join("routing.json");
+        let routing_config = crate::openrouter_routing::OpenRouterRoutingConfig {
+            fallback_threshold: 1,
+            ..Default::default()
+        };
+        let routing = OpenRouterRouting::new(routing_config, Some(state_path.clone()));
+        let provider = OpenRouterProvider::new(
+            ApiClient::new_with_tls(
+                server.uri(),
+                crate::api_client::AuthMethod::BearerToken("test-key".to_string()),
+                None,
+            )
+            .unwrap(),
+            None,
+            Some(Box::new(|| Some("session-midstream".to_string()))),
+        )
+        .with_routing(routing);
+
+        let config = model_config("z-ai/glm-5.2");
+        let mut stream = provider
+            .stream(&config, "system", &[Message::user().with_text("hi")], &[])
+            .await
+            .unwrap();
+        let first = stream.next().await;
+        assert!(
+            matches!(first, Some(Ok(_))),
+            "expected first delta, got {first:?}"
+        );
+        let second = stream.next().await;
+        assert!(
+            matches!(second, Some(Err(_))),
+            "expected mid-stream error, got {second:?}"
+        );
+
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        let route = persisted["sessions"]
+            .as_object()
+            .and_then(|sessions| sessions.get("session-midstream::z-ai/glm-5.2"))
+            .expect("session route should be persisted");
+        assert!(
+            route["degraded_until"]
+                .as_object()
+                .is_some_and(|degraded| degraded.contains_key("provider-a")),
+            "a provider error after the stream started must degrade provider-a: {route}"
+        );
+        assert!(
+            route["home_tag"].is_null(),
+            "degradation clears home_tag: {route}"
+        );
+        assert!(
+            route["home_provider"].is_null(),
+            "degradation clears home_provider: {route}"
+        );
+        let _ = std::fs::remove_file(&state_path);
     }
 
     const MODEL_IN_CATALOG: &str = "anthropic/claude-sonnet-4.5";

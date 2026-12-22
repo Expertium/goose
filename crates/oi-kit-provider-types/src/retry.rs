@@ -106,12 +106,25 @@ fn is_permanent_request_failure(message: &str) -> bool {
         || crate::formats::openai_responses::is_encrypted_reasoning_error(message)
 }
 
+/// Substrings marking a `RequestFailed` (4xx) as worth retrying even when the
+/// config is `transient_only`. OpenRouter reports a dead or rate-limited
+/// upstream endpoint as a 400 whose message is exactly "Provider returned
+/// error": the gateway failed, not the request, so the retry can succeed.
+const RETRYABLE_UPSTREAM_FAILURE_MARKERS: &[&str] = &["Provider returned error"];
+
+fn is_retryable_upstream_failure(message: &str) -> bool {
+    RETRYABLE_UPSTREAM_FAILURE_MARKERS
+        .iter()
+        .any(|marker| message.contains(marker))
+}
+
 pub fn should_retry(error: &ProviderError, config: &RetryConfig) -> bool {
     match error {
         ProviderError::RateLimitExceeded { .. }
         | ProviderError::ServerError(_)
         | ProviderError::NetworkError(_) => true,
         ProviderError::RequestFailed(message) if is_permanent_request_failure(message) => false,
+        ProviderError::RequestFailed(message) if is_retryable_upstream_failure(message) => true,
         ProviderError::RequestFailed(_) => !config.transient_only,
         _ => false,
     }
@@ -325,6 +338,26 @@ mod tests {
     fn transient_only_skips_request_failed() {
         let config = RetryConfig::default().transient_only();
         let error = ProviderError::RequestFailed("Bad request (400): model not found".into());
+        assert!(!should_retry(&error, &config));
+    }
+
+    #[test]
+    fn transient_only_retries_an_upstream_provider_failure() {
+        let config = RetryConfig::default().transient_only();
+        let error = ProviderError::RequestFailed(
+            "Bad request (400): Provider returned error (provider request id: req_1)".into(),
+        );
+        assert!(should_retry(&error, &config));
+    }
+
+    #[test]
+    fn a_permanent_failure_is_not_retried_even_with_an_upstream_marker() {
+        let config = RetryConfig::default();
+        let error = ProviderError::RequestFailed(
+            "Provider returned error: `thinking` blocks in the latest assistant message \
+             cannot be modified"
+                .into(),
+        );
         assert!(!should_retry(&error, &config));
     }
 

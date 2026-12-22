@@ -3,10 +3,12 @@ pub use oi_kit_context_management::structured;
 use std::sync::Arc;
 
 use crate::conversation::message::{Message, MessageContent, MessageMetadata};
-use crate::conversation::Conversation;
+use crate::conversation::{effective_role, Conversation, EffectiveRole};
 use crate::providers::base::Provider;
 #[cfg(test)]
 use crate::providers::base::{stream_from_single_message, MessageStream};
+use crate::session::SessionManager;
+use crate::token_counter::{shared_token_counter, TokenCounter};
 use crate::{config::Config, token_counter::create_token_counter};
 use anyhow::Result;
 use indoc::indoc;
@@ -81,26 +83,102 @@ pub fn is_compaction_summary(message: &Message) -> bool {
             }))
 }
 
-/// Estimate the tokens of the agent-visible messages, counted the same way
-/// as the fallback estimation in `check_if_compaction_needed`.
+pub(crate) fn count_context_message_tokens(counter: &TokenCounter, message: &Message) -> usize {
+    let visible = message.agent_visible_content();
+    if !message.is_agent_visible() || visible.content.is_empty() {
+        0
+    } else {
+        counter.count_message_tokens(&visible)
+    }
+}
+fn count_messages_tokens(counter: &TokenCounter, messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|m| count_context_message_tokens(counter, m))
+        .sum()
+}
 pub(crate) async fn count_context_tokens(messages: &[Message]) -> Result<i64> {
     let counter = create_token_counter()
         .await
         .map_err(|error| anyhow::anyhow!("Failed to create token counter: {error}"))?;
-    let total: usize = messages
-        .iter()
-        .filter(|message| message.is_agent_visible())
-        .map(|message| counter.count_message_tokens(message))
-        .sum();
+    let total = count_messages_tokens(&counter, messages);
     Ok(total.try_into()?)
 }
 
+pub(crate) fn unreported_trailing_tool_tokens(
+    conversation: &Conversation,
+    token_counter: &TokenCounter,
+) -> u64 {
+    let visible = conversation.agent_visible_messages();
+    let after_response = visible
+        .iter()
+        .rposition(|message| effective_role(message) == EffectiveRole::Assistant)
+        .map_or(0, |index| index + 1);
+    let trailing = &visible[after_response..];
+    let has_tool = trailing
+        .iter()
+        .any(|m| effective_role(m) == EffectiveRole::Tool);
+    if !has_tool {
+        return 0;
+    }
+    token_counter.count_chat_tokens("", trailing, &[]) as u64
+}
+pub(crate) async fn estimate_unreported_trailing_tool_tokens(conversation: &Conversation) -> u64 {
+    let Ok(token_counter) = shared_token_counter().await else {
+        return 0;
+    };
+    unreported_trailing_tool_tokens(conversation, &token_counter)
+}
+type MessagePage = (Vec<Message>, bool, Option<(i64, i64)>);
+async fn unreported_tokens_from_pages<F, Fut>(mut load_page: F) -> u64
+where
+    F: FnMut(Option<(i64, i64)>) -> Fut,
+    Fut: std::future::Future<Output = Option<MessagePage>>,
+{
+    let mut accumulated = Vec::new();
+    let mut before = None;
+    loop {
+        let Some((mut chunk, exhausted, cursor)) = load_page(before).await else {
+            break;
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        chunk.append(&mut accumulated);
+        accumulated = chunk;
+        let has_visible_assistant = accumulated.iter().any(|message| {
+            message.is_agent_visible() && effective_role(message) == EffectiveRole::Assistant
+        });
+        if exhausted || has_visible_assistant {
+            break;
+        }
+        before = cursor;
+    }
+    let Ok(token_counter) = shared_token_counter().await else {
+        return 0;
+    };
+    unreported_trailing_tool_tokens(&Conversation::new_unvalidated(accumulated), &token_counter)
+}
+pub(crate) async fn estimate_session_unreported_tool_tokens(
+    session_manager: &SessionManager,
+    session_id: &str,
+) -> u64 {
+    const PAGE_SIZE: usize = 64;
+    unreported_tokens_from_pages(|before| async move {
+        session_manager
+            .get_recent_messages(session_id, PAGE_SIZE, before)
+            .await
+            .ok()
+    })
+    .await
+}
 /// Check if messages exceed the auto-compaction threshold
 pub async fn check_if_compaction_needed(
     provider: &dyn Provider,
     conversation: &Conversation,
     threshold_override: Option<f64>,
     session: &crate::session::Session,
+    estimated_tokens: Option<usize>,
 ) -> Result<bool> {
     if provider.manages_own_context() {
         return Ok(false);
@@ -116,21 +194,25 @@ pub async fn check_if_compaction_needed(
         crate::context_limit::get_context_limit(provider, &model_config.model_name).await?;
     let threshold = threshold_override.unwrap_or_else(|| auto_compact_threshold(context_limit));
 
-    let (current_tokens, _token_source) = match session.usage.total_tokens {
-        Some(tokens) => (tokens as usize, "session metadata"),
-        None => {
-            let token_counter = create_token_counter()
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to create token counter: {}", e))?;
+    let reported_tokens = session.usage.total_tokens.filter(|&tokens| tokens > 0);
+    let (current_tokens, _token_source) = if let Some(tokens) = estimated_tokens {
+        (tokens, "local estimate")
+    } else if let Some(tokens) = reported_tokens {
+        let reported = tokens as usize;
+        let unreported = if session.usage_estimated {
+            0
+        } else {
+            estimate_unreported_trailing_tool_tokens(conversation).await as usize
+        };
+        (reported.saturating_add(unreported), "session metadata")
+    } else {
+        let token_counter = create_token_counter()
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to create token counter: {}", e))?;
 
-            let estimated: usize = messages
-                .iter()
-                .filter(|message| message.is_agent_visible())
-                .map(|message| token_counter.count_message_tokens(message))
-                .sum();
+        let estimated = count_messages_tokens(&token_counter, messages);
 
-            (estimated, "estimated")
-        }
+        (estimated, "estimated")
     };
 
     let usage_ratio = current_tokens as f64 / context_limit as f64;
@@ -171,6 +253,13 @@ impl oi_kit_context_management::CompactionModel for GooseCompactionModel {
             &session_id,
             "compaction",
         );
+        crate::providers::cache_events::record_cache_event(
+            "compaction_start",
+            serde_json::json!({
+                "messages": messages.len(),
+                "system_chars": system.len(),
+            }),
+        );
         let result = crate::model_config::complete_one_shot(
             self.provider.as_ref(),
             &self.model_config,
@@ -181,6 +270,10 @@ impl oi_kit_context_management::CompactionModel for GooseCompactionModel {
         )
         .instrument(span.clone())
         .await;
+        crate::providers::cache_events::record_cache_event(
+            "compaction_complete",
+            serde_json::json!({ "ok": result.is_ok() }),
+        );
         match &result {
             Ok((_, usage)) => oi_kit_agent::inference::record_chat_usage(&span, usage),
             Err(error) => {
@@ -518,6 +611,46 @@ mod tests {
         .unwrap();
     }
 
+    #[tokio::test]
+    async fn count_messages_tokens_skips_non_agent_audience() {
+        let counter = create_token_counter().await.unwrap();
+        let mut message = Message::assistant().with_text("visible");
+        message.content.push(
+            ContentBlock::Text(
+                TextContent::new("secret")
+                    .with_annotations(Annotations::default().with_audience(vec![Role::User])),
+            )
+            .into(),
+        );
+        assert_eq!(
+            count_messages_tokens(&counter, &[message]),
+            count_messages_tokens(&counter, &[Message::assistant().with_text("visible")])
+        );
+    }
+    #[tokio::test]
+    async fn empty_page_after_accumulated_messages_keeps_trailing_tokens() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let page = vec![
+            Message::user().with_tool_response(
+                "call_1",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("tool output ".repeat(100)),
+                ])),
+            ),
+            Message::user().with_text("steering after tool output"),
+        ];
+        for second_page in [Some((Vec::new(), false, None)), None] {
+            let pages = [Some((page.clone(), false, Some((1, 1)))), second_page];
+            let calls = AtomicUsize::new(0);
+            let tokens = unreported_tokens_from_pages(|_| {
+                let index = calls.fetch_add(1, Ordering::SeqCst);
+                let page = pages.get(index).cloned().flatten();
+                async move { page }
+            })
+            .await;
+            assert!(tokens > 50, "expected trailing tool tokens, got {tokens}");
+        }
+    }
     #[tokio::test]
     async fn tool_pair_summary_rejects_agent_hidden_response() {
         let provider = MockProvider::new(Message::assistant().with_text("summary"), 1000);

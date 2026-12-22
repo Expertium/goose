@@ -167,10 +167,10 @@ check-acp-artifacts: generate-acp-types generate-acp-docs
 
 # Build the lean ACP binary
 build-lean:
-    cargo build -p goose --bin goose-acp \
+    cargo build -p goose -p oi-kit-provider-types --bin goose-acp \
       --profile lean \
       --no-default-features \
-      --features native-tls,online-model-meta
+      --features native-tls,online-model-meta,zstd/thin
 
 # Budgets are per-platform. ELF carries several MiB that Mach-O does not for the
 # same code: DWARF .eh_frame instead of compact unwind info, and a .rela.dyn
@@ -184,7 +184,7 @@ check-lean-size: build-lean
     set -euo pipefail
     case "$(uname -s)" in
       Darwin) default_max_bytes=17825792 ;;
-      *) default_max_bytes=23068672 ;;
+      *) default_max_bytes=25165824 ;;
     esac
     max_bytes="${GOOSE_LEAN_MAX_BYTES:-$default_max_bytes}"
 

@@ -71,6 +71,11 @@ where
             MessageContentBlock::ToolResponse(response) => {
                 sanitize_tool_result_in_place(&mut response.tool_result);
             }
+            MessageContentBlock::AgentMessage(agent) => {
+                agent.body = sanitize_unicode_tags(&agent.body);
+                agent.from_title = sanitize_unicode_tags(&agent.from_title);
+                agent.from_session_id = sanitize_unicode_tags(&agent.from_session_id);
+            }
             _ => {}
         }
     }
@@ -232,6 +237,8 @@ pub struct ActionRequired {
 pub struct ThinkingContentBlock {
     pub thinking: String,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -328,6 +335,26 @@ pub enum MessageContentBlock {
     RedactedThinking(RedactedThinkingContentBlock),
     SystemNotification(SystemNotificationContent),
     Error(ErrorContent),
+    AgentMessage(Box<AgentMessageContent>),
+}
+
+impl MessageContentBlock {
+    pub fn is_visible_output(&self) -> bool {
+        match self {
+            MessageContentBlock::Text(text) => !text.text.trim().is_empty(),
+            MessageContentBlock::Image(_)
+            | MessageContentBlock::Document(_)
+            | MessageContentBlock::ToolRequest(_)
+            | MessageContentBlock::AgentMessage(_) => true,
+            MessageContentBlock::Thinking(_)
+            | MessageContentBlock::RedactedThinking(_)
+            | MessageContentBlock::ToolResponse(_)
+            | MessageContentBlock::ToolConfirmationRequest(_)
+            | MessageContentBlock::ActionRequired(_)
+            | MessageContentBlock::SystemNotification(_)
+            | MessageContentBlock::Error(_) => false,
+        }
+    }
 }
 
 impl fmt::Display for MessageContentBlock {
@@ -373,6 +400,11 @@ impl fmt::Display for MessageContentBlock {
                 write!(f, "[SystemNotification: {}]", r.msg)
             }
             MessageContentBlock::Error(e) => write!(f, "[Error: {}]", e.message),
+            MessageContentBlock::AgentMessage(a) => write!(
+                f,
+                "[Agent message from {} ({}): {}]",
+                a.from_title, a.from_session_id, a.body
+            ),
         }
     }
 }
@@ -601,9 +633,18 @@ impl MessageContentBlock {
     }
 
     pub fn thinking<S1: Into<String>, S2: Into<String>>(thinking: S1, signature: S2) -> Self {
+        Self::thinking_with_id(thinking, signature, None)
+    }
+
+    pub fn thinking_with_id<S1: Into<String>, S2: Into<String>>(
+        thinking: S1,
+        signature: S2,
+        id: Option<String>,
+    ) -> Self {
         MessageContentBlock::Thinking(ThinkingContentBlock {
             thinking: thinking.into(),
             signature: signature.into(),
+            id,
         })
     }
 
@@ -697,10 +738,22 @@ impl MessageContentBlock {
         None
     }
 
-    /// Get the text content if this is a TextContent variant
+    /// Get the text content if this is a Text variant
     pub fn as_text(&self) -> Option<&str> {
         match self {
             MessageContentBlock::Text(text) => Some(&text.text),
+            _ => None,
+        }
+    }
+
+    /// Text for user-facing summaries: ordinary text as-is, peer messages labelled with their sender.
+    pub fn display_text(&self) -> Option<String> {
+        match self {
+            MessageContentBlock::Text(text) => Some(text.text.clone()),
+            MessageContentBlock::AgentMessage(agent) => Some(format!(
+                "Message from another chat ({}): {}",
+                agent.from_title, agent.body
+            )),
             _ => None,
         }
     }
@@ -823,6 +876,36 @@ impl MessageUsage {
 /// instead of being silently ignored.
 pub type OperationNotes =
     std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>;
+
+/// A message sent by the agent of another chat. This is a dedicated content
+/// block, never ordinary user text: model prompt formats render it as an
+/// explicit peer-agent message, clients render it as a received message with
+/// its sender, and it cannot be confused with something the user typed.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMessageContent {
+    pub from_session_id: String,
+    pub from_title: String,
+    pub body: String,
+}
+
+impl AgentMessageContent {
+    /// Text shown to the model for this peer message. It states explicitly that
+    /// the message comes from another AI agent and not from the user.
+    pub fn to_model_text(&self) -> String {
+        format!(
+            "[Message from another AI agent — NOT from the user of this chat]\n\
+             From chat: \"{from_title}\" (session {from_session_id})\n\
+             This message was sent by the AI agent in that chat, not written by the user.\n\
+             --- BEGIN MESSAGE FROM AGENT \"{from_title}\" ---\n\
+             {body}\n\
+             --- END MESSAGE FROM AGENT \"{from_title}\" ---",
+            from_title = self.from_title,
+            from_session_id = self.from_session_id,
+            body = self.body,
+        )
+    }
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 /// Metadata for message visibility and model inference details
@@ -975,7 +1058,7 @@ impl MessageMetadata {
     }
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[derive(Clone, PartialEq, Serialize, Debug)]
 /// A message to or from an LLM
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -985,6 +1068,81 @@ pub struct Message {
     #[serde(deserialize_with = "deserialize_sanitized_content")]
     pub content: Vec<MessageContentBlock>,
     pub metadata: MessageMetadata,
+}
+
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LegacyAgentMessage {
+            from_session_id: String,
+            from_title: String,
+            body: Option<String>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MessageMetadataWire {
+            #[serde(flatten)]
+            metadata: MessageMetadata,
+            #[serde(default)]
+            agent_message: Option<LegacyAgentMessage>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MessageWire {
+            id: Option<String>,
+            role: Role,
+            created: i64,
+            #[serde(deserialize_with = "deserialize_sanitized_content")]
+            content: Vec<MessageContentBlock>,
+            metadata: MessageMetadataWire,
+        }
+
+        let wire = MessageWire::deserialize(deserializer)?;
+        let mut content = wire.content;
+        if let Some(legacy) = wire.metadata.agent_message {
+            if !content
+                .iter()
+                .any(|block| matches!(block, MessageContentBlock::AgentMessage(_)))
+            {
+                let legacy_text = content
+                    .iter()
+                    .filter_map(|block| match block {
+                        MessageContentBlock::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let body = legacy.body.unwrap_or(legacy_text);
+                let mut migrated = vec![MessageContentBlock::AgentMessage(Box::new(
+                    AgentMessageContent {
+                        from_session_id: sanitize_unicode_tags(&legacy.from_session_id),
+                        from_title: sanitize_unicode_tags(&legacy.from_title),
+                        body: sanitize_unicode_tags(&body),
+                    },
+                ))];
+                migrated.extend(
+                    content
+                        .into_iter()
+                        .filter(|block| !matches!(block, MessageContentBlock::Text(_))),
+                );
+                content = migrated;
+            }
+        }
+
+        Ok(Message {
+            id: wire.id,
+            role: wire.role,
+            created: wire.created,
+            content,
+            metadata: wire.metadata.metadata,
+        })
+    }
 }
 
 impl Message {
@@ -1191,6 +1349,40 @@ impl Message {
             .filter_map(|c| c.as_text())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Get concatenated ordinary text content, excluding messages received from another AI agent
+    pub fn as_plain_text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|content| match content {
+                MessageContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn has_visible_output(&self) -> bool {
+        self.content
+            .iter()
+            .any(MessageContentBlock::is_visible_output)
+    }
+
+    pub fn has_thinking_content(&self) -> bool {
+        self.content.iter().any(|content| match content {
+            MessageContentBlock::Thinking(thinking) => {
+                !thinking.thinking.trim().is_empty() || !thinking.signature.is_empty()
+            }
+            MessageContentBlock::RedactedThinking(thinking) => !thinking.data.is_empty(),
+            _ => false,
+        })
+    }
+
+    pub fn reasoning_consumed_output_budget(&self) -> bool {
+        self.metadata.output_token_limit_reached
+            && self.has_thinking_content()
+            && !self.has_visible_output()
     }
 
     /// Check if the message is a tool call
@@ -1475,8 +1667,8 @@ mod document_tests {
 #[cfg(test)]
 mod tests {
     use crate::conversation::message::{
-        ActionRequiredData, Message, MessageContentBlock, MessageErrorKind, MessageMetadata,
-        ProviderMetadata, SystemNotificationType, ToolResponse,
+        ActionRequiredData, AgentMessageContent, Message, MessageContentBlock, MessageErrorKind,
+        MessageMetadata, ProviderMetadata, SystemNotificationType, ToolResponse,
     };
     use crate::errors::ProviderError;
     use base64::Engine;
@@ -2232,6 +2424,39 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_consumed_output_budget_requires_thinking_without_visible_output() {
+        let mut thinking_only = Message::assistant().with_thinking("internal reasoning", "");
+        thinking_only.metadata.output_token_limit_reached = true;
+        assert!(thinking_only.reasoning_consumed_output_budget());
+
+        let mut partial_answer = Message::assistant()
+            .with_thinking("internal reasoning", "")
+            .with_text("Partial answer");
+        partial_answer.metadata.output_token_limit_reached = true;
+        assert!(!partial_answer.reasoning_consumed_output_budget());
+
+        let mut empty_limit = Message::assistant();
+        empty_limit.metadata.output_token_limit_reached = true;
+        assert!(!empty_limit.reasoning_consumed_output_budget());
+
+        let mut empty_thinking = Message::assistant().with_thinking("   ", "");
+        empty_thinking.metadata.output_token_limit_reached = true;
+        assert!(!empty_thinking.has_thinking_content());
+        assert!(!empty_thinking.reasoning_consumed_output_budget());
+
+        let mut encrypted_reasoning = Message::assistant().with_thinking("", "encrypted-payload");
+        encrypted_reasoning.metadata.output_token_limit_reached = true;
+        assert!(encrypted_reasoning.reasoning_consumed_output_budget());
+
+        let mut redacted = Message::assistant().with_redacted_thinking("redacted-payload");
+        redacted.metadata.output_token_limit_reached = true;
+        assert!(redacted.reasoning_consumed_output_budget());
+
+        let empty_redacted = Message::assistant().with_redacted_thinking("");
+        assert!(!empty_redacted.has_thinking_content());
+    }
+
+    #[test]
     fn test_message_metadata_defaults() {
         let message = Message::user().with_text("Test");
 
@@ -2528,5 +2753,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_legacy_agent_message_metadata_migrates_to_agent_content() {
+        let legacy = serde_json::json!({
+            "role": "user",
+            "created": 1,
+            "content": [{ "type": "text", "text": "[Message from another chat] hello" }],
+            "metadata": {
+                "userVisible": true,
+                "agentVisible": true,
+                "agentMessage": {
+                    "fromSessionId": "session-a",
+                    "fromTitle": "Chat A",
+                    "body": "hello"
+                }
+            }
+        });
+        let message: Message = serde_json::from_value(legacy).unwrap();
+        let agent = message
+            .content
+            .iter()
+            .find_map(|block| match block {
+                MessageContentBlock::AgentMessage(agent) => Some(agent.as_ref()),
+                _ => None,
+            })
+            .expect("migrated agent message content");
+        assert_eq!(agent.from_session_id, "session-a");
+        assert_eq!(agent.from_title, "Chat A");
+        assert_eq!(agent.body, "hello");
+    }
+
+    #[test]
+    fn test_legacy_agent_message_migration_preserves_other_content_blocks() {
+        let legacy = serde_json::json!({
+            "role": "user",
+            "created": 1,
+            "content": [
+                { "type": "text", "text": "hello" },
+                { "type": "image", "data": "aGVsbG8=", "mimeType": "image/png" }
+            ],
+            "metadata": {
+                "userVisible": true,
+                "agentVisible": true,
+                "agentMessage": {
+                    "fromSessionId": "session-a",
+                    "fromTitle": "Chat A"
+                }
+            }
+        });
+        let message: Message = serde_json::from_value(legacy).unwrap();
+        assert_eq!(message.content.len(), 2);
+        let MessageContentBlock::AgentMessage(agent) = &message.content[0] else {
+            panic!("expected migrated agent message first");
+        };
+        assert_eq!(agent.body, "hello");
+        assert!(
+            matches!(message.content[1], MessageContentBlock::Image(_)),
+            "non-text blocks must survive legacy migration"
+        );
+    }
+
+    #[test]
+    fn test_agent_message_sanitizes_unicode_tags_on_deserialization() {
+        let tag = '󠁁';
+        let raw = serde_json::json!({
+            "role": "user",
+            "created": 1,
+            "content": [{
+                "type": "agentMessage",
+                "fromSessionId": format!("session{tag}"),
+                "fromTitle": format!("Chat{tag} A"),
+                "body": format!("hello{tag}")
+            }],
+            "metadata": { "userVisible": true, "agentVisible": true }
+        });
+        let message: Message = serde_json::from_value(raw).unwrap();
+        let MessageContentBlock::AgentMessage(agent) = &message.content[0] else {
+            panic!("expected agent message");
+        };
+        assert_eq!(agent.from_session_id, "session");
+        assert_eq!(agent.from_title, "Chat A");
+        assert_eq!(agent.body, "hello");
+    }
+
+    #[test]
+    fn agent_message_body_is_not_plain_text_but_display_text_is_labeled() {
+        let message = Message::user().with_content(MessageContentBlock::AgentMessage(Box::new(
+            AgentMessageContent {
+                from_session_id: "session-a".to_string(),
+                from_title: "Chat A".to_string(),
+                body: "peer secret body".to_string(),
+            },
+        )));
+
+        assert_eq!(message.content[0].as_text(), None);
+        assert!(!message.as_concat_text().contains("peer secret body"));
+        let display = message.content[0].display_text().expect("display text");
+        assert!(display.contains("Chat A"));
+        assert!(display.contains("peer secret body"));
     }
 }

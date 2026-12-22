@@ -60,6 +60,10 @@ impl ToolCallContext {
         self
     }
 
+    pub(crate) fn services(&self) -> Option<&Arc<StateMachineServices>> {
+        self.services.as_ref()
+    }
+
     pub(crate) fn with_tool_snapshot(mut self, tool_snapshot: Arc<ToolSnapshot>) -> Self {
         self.tool_snapshot = Some(tool_snapshot);
         self
@@ -72,6 +76,72 @@ impl ToolCallContext {
     #[cfg(feature = "code-mode")]
     pub(crate) fn tools(&self) -> &dyn ToolAccess {
         self
+    }
+
+    #[cfg(feature = "code-mode")]
+    pub(crate) async fn authorize_nested_tool_call(
+        &self,
+        call: &rmcp::model::CallToolRequestParams,
+    ) -> Result<(), String> {
+        use crate::conversation::message::ToolRequest;
+        use crate::tool_inspection::InspectionAction;
+
+        let services = self
+            .services
+            .as_ref()
+            .ok_or_else(|| "Nested tool call has no services context".to_string())?;
+        let session = services
+            .session_manager
+            .get_session(&self.session_id, false)
+            .await
+            .map_err(|error| format!("Failed to load session for nested tool approval: {error}"))?;
+        let tool_name = call.name.as_ref();
+        let needs_approval_message = || {
+            format!(
+                "Tool {tool_name} requires user approval and cannot be called from execute_javascript; call it directly instead."
+            )
+        };
+        match services
+            .tool_inspection_manager
+            .permission_action_for_tool(tool_name, session.goose_mode)
+        {
+            Some(InspectionAction::Allow) | None => {}
+            Some(InspectionAction::Deny) => return Err(DECLINED_RESPONSE.to_string()),
+            Some(InspectionAction::RequireApproval(_)) => return Err(needs_approval_message()),
+        }
+
+        let request = ToolRequest {
+            id: format!("nested_{}", uuid::Uuid::new_v4()),
+            tool_call: Ok(call.clone()),
+            metadata: None,
+            tool_meta: None,
+        };
+        let inspection_results = services
+            .tool_inspection_manager
+            .inspect_tools(
+                &self.session_id,
+                std::slice::from_ref(&request),
+                &[],
+                session.goose_mode,
+            )
+            .await
+            .map_err(|error| format!("Failed to inspect nested tool call: {error}"))?;
+        let Some(check) = services
+            .tool_inspection_manager
+            .process_inspection_results_with_permission_inspector(
+                std::slice::from_ref(&request),
+                &inspection_results,
+            )
+        else {
+            return Ok(());
+        };
+        if !check.denied.is_empty() {
+            return Err(DECLINED_RESPONSE.to_string());
+        }
+        if !check.needs_approval.is_empty() {
+            return Err(needs_approval_message());
+        }
+        Ok(())
     }
 
     pub fn working_dir_str(&self) -> Option<&str> {

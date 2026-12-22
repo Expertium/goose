@@ -135,7 +135,7 @@ fn message_snippet(message: &Message, max_chars: usize) -> Option<String> {
         .content
         .iter()
         .filter_map(|content| content.filter_for_audience(Role::User))
-        .filter_map(|content| content.as_text().map(|text| text.to_string()))
+        .filter_map(|content| content.display_text())
         .collect::<Vec<_>>()
         .join("\n");
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -269,6 +269,22 @@ mod tests {
             Message::user().with_content(assistant_audience_text("assistant-only details"));
 
         assert_eq!(message_snippet(&only_assistant, 128), None);
+    }
+
+    #[test]
+    fn test_message_snippet_labels_peer_agent_messages_with_sender() {
+        let peer = Message::user().with_content(MessageContent::AgentMessage(Box::new(
+            crate::conversation::message::AgentMessageContent {
+                from_session_id: "session-a".to_string(),
+                from_title: "Chat A".to_string(),
+                body: "please check the build".to_string(),
+            },
+        )));
+
+        assert_eq!(
+            message_snippet(&peer, 128).as_deref(),
+            Some("Message from another chat (Chat A): please check the build")
+        );
     }
 
     #[tokio::test]

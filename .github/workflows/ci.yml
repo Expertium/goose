@@ -393,11 +393,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Check generated oi-kit API reference data
-        run: python3 documentation/automation/gdk-api/generate.py --check
+        run: python3 documentation/automation/oi-kit-api/generate.py --check
 
   desktop-lint:
     name: Test and Lint Electron Desktop App
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     needs: changes
     if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
     steps:
@@ -436,7 +436,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
-          node-version: 24.10.0
+          node-version: 24.22.3
 
       - name: Install pnpm
         run: npm install -g pnpm@10.30.3

@@ -15,7 +15,7 @@ use crate::formats::openai::{
     sanitize_function_name, validate_tool_schemas,
 };
 use crate::images::{convert_image, detect_image_path, load_image_file, ImageFormat};
-use crate::mcp_utils::extract_text_from_resource;
+use crate::mcp_utils::{extract_text_from_resource, format_tool_result_error};
 use anyhow::{anyhow, Error};
 use rmcp::model::{object, CallToolRequestParams, ContentBlock, ErrorCode, ErrorData, Role, Tool};
 use serde::Serialize;
@@ -113,7 +113,11 @@ fn format_tool_response(
         Err(e) => {
             result.push(DatabricksMessage {
                 role: "tool".to_string(),
-                content: format!("The tool call returned the following error:\n{}", e).into(),
+                content: format!(
+                    "The tool call returned the following error:\n{}",
+                    format_tool_result_error(e)
+                )
+                .into(),
                 tool_call_id: Some(response.id.clone()),
                 tool_calls: None,
             });
@@ -171,6 +175,12 @@ fn format_messages(
                         content_array.extend(items);
                         has_multiple_content |= multi;
                     }
+                }
+                MessageContentBlock::AgentMessage(agent) => {
+                    let (items, multi) =
+                        format_text_content(&agent.to_model_text(), image_format, supports_vision);
+                    content_array.extend(items);
+                    has_multiple_content |= multi;
                 }
                 MessageContentBlock::Thinking(content) => {
                     if !thinking_is_stale {

@@ -670,6 +670,15 @@ impl AcpConnection {
         self.on_get_session_info(req).await
     }
 
+    #[custom_method(LoadEarlierMessagesRequest)]
+    async fn dispatch_load_earlier_messages(
+        self: &Arc<Self>,
+        cx: &ConnectionTo<Client>,
+        req: LoadEarlierMessagesRequest,
+    ) -> Result<LoadEarlierMessagesResponse, agent_client_protocol::Error> {
+        self.on_load_earlier_messages(cx, req).await
+    }
+
     #[custom_method(TruncateSessionConversationRequest)]
     async fn dispatch_truncate_session_conversation(
         &self,

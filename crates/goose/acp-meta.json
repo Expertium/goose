@@ -401,6 +401,11 @@
       "responseType": "GetSessionInfoResponse_unstable"
     },
     {
+      "method": "_goose/unstable/session/messages/load-earlier",
+      "requestType": "LoadEarlierMessagesRequest_unstable",
+      "responseType": "LoadEarlierMessagesResponse_unstable"
+    },
+    {
       "method": "_goose/unstable/session/conversation/truncate",
       "requestType": "TruncateSessionConversationRequest_unstable",
       "responseType": "EmptyResponse"

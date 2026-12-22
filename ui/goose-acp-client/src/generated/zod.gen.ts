@@ -841,30 +841,9 @@ export const zProviderConfigStatusDto = z.object({
     isConfigured: z.boolean()
 });
 
-export const zRefreshProviderInventorySkipReasonDto = z.enum([
-    'unknown_provider',
-    'not_configured',
-    'does_not_support_refresh',
-    'already_refreshing'
-]);
-
-export const zRefreshProviderInventorySkipDto = z.object({
-    providerId: z.string(),
-    reason: zRefreshProviderInventorySkipReasonDto
-});
-
-/**
- * Refresh acknowledgement.
- */
-export const zRefreshProviderInventoryResponse_unstable = z.object({
-    started: z.array(z.string()),
-    skipped: z.array(zRefreshProviderInventorySkipDto).optional().default([])
-});
-
 export const zCustomProviderCreateResponse_unstable = z.object({
     providerId: z.string(),
-    status: zProviderConfigStatusDto,
-    refresh: zRefreshProviderInventoryResponse_unstable
+    status: zProviderConfigStatusDto
 });
 
 /**
@@ -918,8 +897,7 @@ export const zCustomProviderUpdateRequest_unstable = z.object({
 
 export const zCustomProviderUpdateResponse_unstable = z.object({
     providerId: z.string(),
-    status: zProviderConfigStatusDto,
-    refresh: zRefreshProviderInventoryResponse_unstable
+    status: zProviderConfigStatusDto
 });
 
 /**
@@ -930,15 +908,36 @@ export const zCustomProviderDeleteRequest_unstable = z.object({
 });
 
 export const zCustomProviderDeleteResponse_unstable = z.object({
-    providerId: z.string(),
-    refresh: zRefreshProviderInventoryResponse_unstable
+    providerId: z.string()
 });
 
 /**
- * Trigger a background refresh of provider inventories.
+ * Ask providers for their current models and save them. Responds after the
+ * refreshes finish. A provider that is already refreshing is skipped, not
+ * waited for.
  */
 export const zRefreshProviderInventoryRequest_unstable = z.object({
     providerIds: z.array(z.string()).optional().default([])
+});
+
+export const zRefreshProviderInventorySkipReasonDto = z.enum([
+    'unknown_provider',
+    'not_configured',
+    'does_not_support_refresh',
+    'already_refreshing'
+]);
+
+export const zRefreshProviderInventorySkipDto = z.object({
+    providerId: z.string(),
+    reason: zRefreshProviderInventorySkipReasonDto
+});
+
+/**
+ * The providers refreshed, and the ones skipped.
+ */
+export const zRefreshProviderInventoryResponse_unstable = z.object({
+    refreshed: z.array(z.string()),
+    skipped: z.array(zRefreshProviderInventorySkipDto).optional().default([])
 });
 
 /**
@@ -998,8 +997,7 @@ export const zProviderConfigSaveRequest_unstable = z.object({
 });
 
 export const zProviderConfigChangeResponse_unstable = z.object({
-    status: zProviderConfigStatusDto,
-    refresh: zRefreshProviderInventoryResponse_unstable
+    status: zProviderConfigStatusDto
 });
 
 /**
@@ -1640,6 +1638,21 @@ export const zGetSessionInfoRequest_unstable = z.object({
 
 export const zGetSessionInfoResponse_unstable = z.object({
     session: zSessionInfo
+});
+
+/**
+ * Load an earlier page of replayed history before a message already shown by the client.
+ */
+export const zLoadEarlierMessagesRequest_unstable = z.object({
+    sessionId: z.string(),
+    beforeMessageId: z.string(),
+    limit: z.int().gte(0).nullish()
+});
+
+export const zLoadEarlierMessagesResponse_unstable = z.object({
+    notifications: z.array(z.unknown()),
+    hasEarlier: z.boolean(),
+    earliestCursor: z.string().nullish()
 });
 
 /**
@@ -2441,6 +2454,7 @@ export const zExtRequest = z.object({
             zKillRunningJobRequest_unstable,
             zInspectRunningJobRequest_unstable,
             zGetSessionInfoRequest_unstable,
+            zLoadEarlierMessagesRequest_unstable,
             zTruncateSessionConversationRequest_unstable,
             zUpdateSessionProjectRequest_unstable,
             zRenameSessionRequest_unstable,
@@ -2540,6 +2554,7 @@ export const zExtResponse = z.union([
                 zKillRunningJobResponse_unstable,
                 zInspectRunningJobResponse_unstable,
                 zGetSessionInfoResponse_unstable,
+                zLoadEarlierMessagesResponse_unstable,
                 zCreateSourceResponse_unstable,
                 zListSourcesResponse_unstable,
                 zListAgentMentionsResponse_unstable,

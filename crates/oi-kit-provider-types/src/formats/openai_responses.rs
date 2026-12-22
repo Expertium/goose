@@ -20,6 +20,16 @@ use futures::Stream;
 use rmcp::model::{object, CallToolRequestParams, ContentBlock, Role, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+/// Some Responses API backends emit `"content": null` on message items in
+/// `response.output_item.added` where OpenAI emits `[]`. Treat null as empty.
+fn deserialize_null_default_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
 use std::collections::HashSet;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -46,6 +56,7 @@ pub struct SummaryText {
 }
 
 fn reasoning_from_output(
+    id: Option<String>,
     summary: &[SummaryText],
     encrypted_content: Option<&str>,
 ) -> Option<MessageContentBlock> {
@@ -58,7 +69,12 @@ fn reasoning_from_output(
     if text.is_empty() && encrypted_content.is_empty() {
         None
     } else {
-        Some(MessageContentBlock::thinking(text, encrypted_content))
+        let id = id.filter(|s| !s.is_empty());
+        Some(MessageContentBlock::thinking_with_id(
+            text,
+            encrypted_content,
+            id,
+        ))
     }
 }
 
@@ -76,16 +92,32 @@ pub fn reasoning_input_item(
     {
         return None;
     }
+    let id = thinking.id.as_deref().filter(|s| !s.is_empty());
+    // Azure Foundry rejects replayed reasoning items that omit `id` with HTTP 400.
+    // Skip reasoning items from older sessions persisted before `id` was captured.
+    if id.is_none()
+        && message
+            .metadata
+            .inference
+            .as_ref()
+            .is_some_and(|m| m.provider == "azure_foundry")
+    {
+        return None;
+    }
     let summary: Vec<Value> = if thinking.thinking.is_empty() {
         Vec::new()
     } else {
         vec![json!({ "type": "summary_text", "text": thinking.thinking })]
     };
-    Some(json!({
+    let mut item = json!({
         "type": "reasoning",
         "summary": summary,
         "encrypted_content": thinking.signature
-    }))
+    });
+    if let Some(id) = id {
+        item["id"] = json!(id);
+    }
+    Some(item)
 }
 
 pub fn is_encrypted_reasoning_error(message: &str) -> bool {
@@ -122,6 +154,7 @@ pub enum ResponseOutputItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<String>,
         role: String,
+        #[serde(default, deserialize_with = "deserialize_null_default_vec")]
         content: Vec<ResponseContentBlock>,
     },
     FunctionCall {
@@ -334,6 +367,20 @@ pub enum ResponsesStreamEvent {
     },
 }
 
+impl ResponsesStreamEvent {
+    fn is_model_output(&self) -> bool {
+        matches!(
+            self,
+            Self::OutputItemAdded { .. }
+                | Self::ContentBlockPartAdded { .. }
+                | Self::OutputTextDelta { .. }
+                | Self::FunctionCallArgumentsDelta { .. }
+                | Self::RefusalDelta { .. }
+                | Self::OutputItemDone { .. }
+        )
+    }
+}
+
 fn is_known_responses_stream_event_type(event_type: &str) -> bool {
     matches!(
         event_type,
@@ -453,6 +500,7 @@ pub enum ResponseOutputItemInfo {
         #[serde(skip_serializing_if = "Option::is_none")]
         status: Option<String>,
         role: String,
+        #[serde(default, deserialize_with = "deserialize_null_default_vec")]
         content: Vec<ContentBlockPart>,
     },
     FunctionCall {
@@ -521,6 +569,12 @@ fn add_message_items(
                             "text": text.text
                         }));
                     }
+                }
+                MessageContentBlock::AgentMessage(agent) => {
+                    text_items.push(json!({
+                        "type": "input_text",
+                        "text": agent.to_model_text()
+                    }));
                 }
                 // Streamed text is stored ahead of the reasoning that produced it,
                 // so pending text is left to flush after the reasoning item.
@@ -817,10 +871,6 @@ pub fn create_responses_request_for_model(
             .insert("reasoning".to_string(), Value::Object(reasoning));
     }
 
-    if is_reasoning_model {
-        payload["include"] = json!(["reasoning.encrypted_content"]);
-    }
-
     if !tools.is_empty() {
         let tools_spec: Vec<Value> = tools
             .iter()
@@ -930,6 +980,22 @@ pub fn create_responses_request_for_model(
         }
     }
 
+    // Reasoning is replayed from its encrypted content, also when store is
+    // enabled, since requests do not reference stored items.
+    if is_reasoning_model {
+        const ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
+        let include = payload
+            .as_object_mut()
+            .unwrap()
+            .entry("include")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| anyhow!("include must be an array"))?;
+        if !include.iter().any(|item| item == ENCRYPTED_REASONING) {
+            include.push(json!(ENCRYPTED_REASONING));
+        }
+    }
+
     Ok(payload)
 }
 
@@ -1005,11 +1071,15 @@ pub fn responses_api_to_message(response: &ResponsesApiResponse) -> anyhow::Resu
     for item in &response.output {
         match item {
             ResponseOutputItem::Reasoning {
+                id,
                 summary,
                 encrypted_content,
-                ..
             } => {
-                content.extend(reasoning_from_output(summary, encrypted_content.as_deref()));
+                content.extend(reasoning_from_output(
+                    id.clone(),
+                    summary,
+                    encrypted_content.as_deref(),
+                ));
             }
             ResponseOutputItem::Message {
                 content: msg_content,
@@ -1094,11 +1164,12 @@ fn process_streaming_output_items(
     for item in output_items {
         match item {
             ResponseOutputItemInfo::Reasoning {
+                id,
                 summary,
                 encrypted_content,
-                ..
             } => {
                 content.extend(reasoning_from_output(
+                    id,
                     &summary,
                     encrypted_content.as_deref(),
                 ));
@@ -1211,6 +1282,7 @@ where
         let mut output_items: Vec<ResponseOutputItemInfo> = Vec::new();
         let mut is_text_response = false;
         let mut output_token_limit_reached = false;
+        let mut first_token_at = None;
 
         'outer: while let Some(response) = stream.next().await {
             let response_str = response?;
@@ -1247,6 +1319,10 @@ where
             let Some(event) = parse_responses_stream_event(data_line)? else {
                 continue;
             };
+
+            if event.is_model_output() {
+                first_token_at.get_or_insert_with(chrono::Utc::now);
+            }
 
             match event {
                 ResponsesStreamEvent::ResponseCreated { response, .. } |
@@ -1399,6 +1475,8 @@ where
             ))?;
         }
 
+        let final_usage = final_usage.map(|usage| usage.with_first_token_at(first_token_at));
+
         // Process final output items and yield usage data
         let content = process_streaming_output_items(output_items, is_text_response)?;
 
@@ -1425,6 +1503,25 @@ mod document_tests {
         let mut items = Vec::new();
         add_message_items(&mut items, messages, true, "gpt-5.6");
         items
+    }
+
+    #[test]
+    fn peer_agent_message_becomes_labeled_user_text_not_system() {
+        use crate::conversation::message::AgentMessageContent;
+        let message = Message::user().with_content(MessageContentBlock::AgentMessage(Box::new(
+            AgentMessageContent {
+                from_session_id: "session-a".to_string(),
+                from_title: "Chat A".to_string(),
+                body: "please revert the change".to_string(),
+            },
+        )));
+        let items = format(&[message]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["role"], "user");
+        let text = items[0]["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("NOT from the user"));
+        assert!(text.contains("please revert the change"));
+        assert!(!items.iter().any(|item| item["role"] == "system"));
     }
 
     #[test]
@@ -1470,10 +1567,39 @@ mod document_tests {
 mod tests {
     use super::*;
     use crate::conversation::message::MessageContentBlock;
+    use crate::formats::test_support::first_content_window;
     use crate::model::ModelConfig;
     use futures::StreamExt;
     use rmcp::model::CallToolRequestParams;
     use rmcp::object;
+
+    #[test]
+    fn output_item_added_accepts_null_content() {
+        // Captured from a Responses-compatible backend that sends null where
+        // OpenAI sends an empty array.
+        let data_line = r#"{"item":{"content":null,"id":"msg_2f46426c-0c0d-41b4-9c8e-8df30fd07c75","role":"assistant","status":"completed","type":"message"},"output_index":0,"sequence_number":4,"type":"response.output_item.added"}"#;
+
+        let event = parse_responses_stream_event(data_line)
+            .expect("event should parse")
+            .expect("event should not be skipped");
+
+        match event {
+            ResponsesStreamEvent::OutputItemAdded {
+                item: ResponseOutputItemInfo::Message { content, role, .. },
+                ..
+            } => {
+                assert_eq!(role, "assistant");
+                assert!(content.is_empty());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let item: ResponseOutputItem = serde_json::from_str(
+            r#"{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":null}"#,
+        )
+        .expect("output item should parse");
+        assert!(matches!(item, ResponseOutputItem::Message { content, .. } if content.is_empty()));
+    }
 
     #[tokio::test]
     async fn test_responses_stream_ignores_keepalive_event() -> anyhow::Result<()> {
@@ -1517,6 +1643,24 @@ mod tests {
         assert_eq!(usage.usage.cache_write_input_tokens, None);
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_responses_stream_reports_first_content_time_for_reasoning_then_tool_call() {
+        let events = [
+            r#"data: {"type":"response.created","sequence_number":1,"response":{"id":"resp_1","object":"response","created_at":1737368310,"status":"in_progress","model":"gpt-5.2-pro","output":[]}}"#,
+            r#"data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}"#,
+            r#"data: {"type":"response.output_item.done","sequence_number":3,"output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}"#,
+            r#"data: {"type":"response.output_item.added","sequence_number":4,"output_index":1,"item":{"type":"function_call","id":"fc_1","status":"in_progress","call_id":"call_1","name":"shell","arguments":""}}"#,
+            r#"data: {"type":"response.function_call_arguments.delta","sequence_number":5,"item_id":"fc_1","output_index":1,"delta":"{\"command\":\"ls\"}"}"#,
+            r#"data: {"type":"response.output_item.done","sequence_number":6,"output_index":1,"item":{"type":"function_call","id":"fc_1","status":"completed","call_id":"call_1","name":"shell","arguments":"{\"command\":\"ls\"}"}}"#,
+            r#"data: {"type":"response.completed","sequence_number":7,"response":{"id":"resp_1","object":"response","created_at":1737368310,"status":"completed","model":"gpt-5.2-pro","output":[],"usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14}}}"#,
+        ]
+        .join("\n");
+
+        first_content_window(&events, 1, responses_api_to_streaming_message)
+            .await
+            .assert_reported_at_first_content();
     }
 
     #[tokio::test]
@@ -2658,6 +2802,28 @@ mod tests {
         let result = create_responses_request(&model_config, "", &[], &[]).unwrap();
 
         assert_eq!(result["store"], true);
+        assert_eq!(result["include"], json!(["reasoning.encrypted_content"]));
+    }
+
+    #[test]
+    fn test_request_params_include_keeps_encrypted_reasoning() {
+        let include_for = |include: Value| {
+            let mut model_config = ModelConfig::new("o3");
+            model_config.request_params = Some(std::collections::HashMap::from([(
+                "include".to_string(),
+                include,
+            )]));
+            create_responses_request(&model_config, "", &[], &[]).unwrap()["include"].clone()
+        };
+
+        assert_eq!(
+            include_for(json!(["file_search_call.results"])),
+            json!(["file_search_call.results", "reasoning.encrypted_content"])
+        );
+        assert_eq!(
+            include_for(json!(["reasoning.encrypted_content"])),
+            json!(["reasoning.encrypted_content"])
+        );
     }
 
     #[test]
@@ -3624,7 +3790,7 @@ mod tests {
         let input = same["input"].as_array().unwrap();
         assert_eq!(
             input[1],
-            json!({ "type": "reasoning", "summary": [], "encrypted_content": "enc-1" })
+            json!({ "type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc-1" })
         );
         assert_eq!(input[2]["type"], "function_call");
 
@@ -3634,6 +3800,86 @@ mod tests {
             .unwrap()
             .iter()
             .any(|item| item["type"] == "reasoning"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_responses_api_to_message_preserves_reasoning_id_and_omits_when_absent(
+    ) -> anyhow::Result<()> {
+        use crate::conversation::message::InferenceMetadata;
+
+        let response: ResponsesApiResponse = serde_json::from_value(json!({
+            "id": "resp_2",
+            "object": "response",
+            "status": "completed",
+            "model": "gpt-5.6",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_abc",
+                    "summary": [{"type": "summary_text", "text": "thought"}],
+                    "encrypted_content": "enc-abc"
+                }
+            ]
+        }))?;
+        let assistant = responses_api_to_message(&response)?.with_inference(InferenceMetadata {
+            provider: "azure_foundry".to_string(),
+            requested_model: "gpt-5.6".to_string(),
+            resolved_model: None,
+            provider_session_id: None,
+        });
+        let thinking = assistant.content[0].as_thinking().expect("thinking block");
+        assert_eq!(thinking.id.as_deref(), Some("rs_abc"));
+        assert_eq!(
+            reasoning_input_item(&assistant, thinking, "gpt-5.6"),
+            Some(json!({
+                "type": "reasoning",
+                "id": "rs_abc",
+                "summary": [{"type": "summary_text", "text": "thought"}],
+                "encrypted_content": "enc-abc"
+            }))
+        );
+
+        let legacy_assistant = Message::assistant()
+            .with_content(MessageContentBlock::thinking("thought", "enc-legacy"))
+            .with_inference(InferenceMetadata {
+                provider: "openai".to_string(),
+                requested_model: "gpt-5.6".to_string(),
+                resolved_model: None,
+                provider_session_id: None,
+            });
+        let legacy_thinking = legacy_assistant.content[0]
+            .as_thinking()
+            .expect("thinking block");
+        assert_eq!(legacy_thinking.id, None);
+        assert_eq!(
+            reasoning_input_item(&legacy_assistant, legacy_thinking, "gpt-5.6"),
+            Some(json!({
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "thought"}],
+                "encrypted_content": "enc-legacy"
+            }))
+        );
+
+        let legacy_foundry_assistant = Message::assistant()
+            .with_content(MessageContentBlock::thinking("thought", "enc-legacy"))
+            .with_inference(InferenceMetadata {
+                provider: "azure_foundry".to_string(),
+                requested_model: "gpt-5.6".to_string(),
+                resolved_model: None,
+                provider_session_id: None,
+            });
+        let legacy_foundry_thinking = legacy_foundry_assistant.content[0]
+            .as_thinking()
+            .expect("thinking block");
+        assert_eq!(
+            reasoning_input_item(
+                &legacy_foundry_assistant,
+                legacy_foundry_thinking,
+                "gpt-5.6"
+            ),
+            None
+        );
         Ok(())
     }
 }

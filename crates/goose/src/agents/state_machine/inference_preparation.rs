@@ -1,9 +1,14 @@
 //! Goose-specific inference request preparation.
 
+use crate::agents::tool_call_placeholders::{
+    advance_tool_call_placeholders, apply_tool_call_placeholders, is_near_compaction,
+    ToolCallPlaceholderSettings, ToolCallPlaceholderState,
+};
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::PromptManager;
 use crate::agents::StateMachineServices;
 use crate::config::GooseMode;
+use crate::session::extension_data::ExtensionState;
 use crate::session::Session;
 use crate::tool_inspection::ToolInspectionManager;
 use anyhow::Result;
@@ -19,6 +24,7 @@ pub struct GooseInferenceRequestPreparer<'a> {
     pub(crate) tool_snapshot: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
     pub(crate) tool_inspection_manager: &'a ToolInspectionManager,
     pub(crate) context_limit: usize,
+    pub(crate) tool_call_placeholders: Option<ToolCallPlaceholderSettings>,
 }
 
 #[async_trait]
@@ -55,8 +61,12 @@ impl InferenceRequestPreparer<Session> for GooseInferenceRequestPreparer<'_> {
             self.tool_inspection_manager
                 .apply_tool_annotations(&input.tools);
         }
-        let tools =
-            crate::agents::reply_parts::prepare_inference_tools(input.tools, code_execution_mode);
+        let tools = crate::agents::reply_parts::prepare_inference_tools(
+            input.tools,
+            code_execution_mode,
+            goose_mode,
+            self.tool_inspection_manager,
+        );
         let system_prompt =
             PromptManager::new().build_system_prompt(session, input.prompt_parts, goose_mode)?;
         let turn = messages_since_kickoff(conversation)?;
@@ -85,5 +95,66 @@ impl InferenceRequestPreparer<Session> for GooseInferenceRequestPreparer<'_> {
             tools,
             additional_messages,
         })
+    }
+
+    async fn prepare_provider_messages(
+        &self,
+        session: &Session,
+        _conversation: &Conversation,
+        messages: &mut Vec<Message>,
+        tools: &[rmcp::model::Tool],
+    ) -> Result<()> {
+        let Some(settings) = &self.tool_call_placeholders else {
+            return Ok(());
+        };
+        let mut state = ToolCallPlaceholderState::from_extension_data(&session.extension_data)
+            .unwrap_or_default();
+        let counter = match crate::token_counter::shared_token_counter().await {
+            Ok(counter) => Some(counter),
+            Err(error) => {
+                tracing::warn!("Failed to create token counter for tool placeholders: {error}");
+                None
+            }
+        };
+        let compaction_threshold = crate::context_mgmt::auto_compact_threshold(self.context_limit);
+        if let Some(counter) = counter {
+            if !is_near_compaction(
+                session.usage.total_tokens,
+                self.context_limit,
+                compaction_threshold,
+            ) {
+                if let Some(next) =
+                    advance_tool_call_placeholders(&state, messages, tools, settings, &counter)
+                {
+                    if next != state {
+                        match self
+                            .services
+                            .session_manager
+                            .set_extension_state(&session.id, &next)
+                            .await
+                        {
+                            Ok(()) => {
+                                let placeholders_before = state.placeholders.len();
+                                let placeholders_after = next.placeholders.len();
+                                state = next;
+                                crate::providers::cache_events::record_cache_event(
+                                    "tool_call_placeholder_advance",
+                                    serde_json::json!({
+                                        "placeholders_before": placeholders_before,
+                                        "placeholders_after": placeholders_after,
+                                        "new_placeholders": placeholders_after.saturating_sub(placeholders_before),
+                                    }),
+                                );
+                            }
+                            Err(error) => {
+                                tracing::warn!("Failed to persist tool placeholder state: {error}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        apply_tool_call_placeholders(messages, &state);
+        Ok(())
     }
 }

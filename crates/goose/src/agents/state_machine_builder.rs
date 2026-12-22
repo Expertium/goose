@@ -46,6 +46,8 @@ pub(crate) struct StateMachineConfig<'a> {
     pub(crate) standalone_compaction: bool,
     pub(crate) tool_call_cutoff: usize,
     pub(crate) tool_pair_summarization: bool,
+    pub(crate) tool_call_placeholders:
+        Option<crate::agents::tool_call_placeholders::ToolCallPlaceholderSettings>,
     pub(crate) defer_tools: bool,
     pub(crate) always_load_tools: Vec<String>,
     pub(crate) session_manager: Arc<SessionManager>,
@@ -112,6 +114,7 @@ pub(crate) fn build_state_machine(
         standalone_compaction,
         tool_call_cutoff,
         tool_pair_summarization,
+        tool_call_placeholders,
         defer_tools,
         always_load_tools,
         session_manager,
@@ -233,6 +236,7 @@ pub(crate) fn build_state_machine(
         tool_snapshot,
         tool_inspection_manager,
         context_limit,
+        tool_call_placeholders: tool_call_placeholders.filter(|_| !manages_own_context),
     };
     let inference_provider = Arc::new(GooseInferenceProvider::new(provider));
     let inference = Arc::new(

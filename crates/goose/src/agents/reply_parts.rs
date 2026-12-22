@@ -1,6 +1,8 @@
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use oi_kit_providers::errors::ProviderError;
 use regex::Regex;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_stream::try_stream;
@@ -143,22 +145,43 @@ pub(crate) async fn toolshim_postprocess(
     }
 }
 
-/// Fill `usage.stats` timing fields measured by the stream wrapper, keeping any
-/// values the provider already reported (e.g. MLX's own `elapsed_ms`).
-fn fill_stream_timing(
-    usage: &mut ProviderUsage,
-    request_started: std::time::Instant,
-    first_content_at: Option<std::time::Instant>,
-) {
-    let stats = usage.stats.get_or_insert_with(ProviderStats::default);
-    if stats.time_to_first_token_ms.is_none() {
-        if let Some(first) = first_content_at {
-            stats.time_to_first_token_ms = Some((first - request_started).as_millis() as u64);
+struct ProviderCallTimer {
+    request_started: DateTime<Utc>,
+    first_message_seen_at: Option<DateTime<Utc>>,
+}
+
+impl ProviderCallTimer {
+    fn start() -> Self {
+        Self {
+            request_started: Utc::now(),
+            first_message_seen_at: None,
         }
     }
-    if stats.elapsed_ms.is_none() {
-        stats.elapsed_ms = Some(request_started.elapsed().as_millis() as u64);
+
+    fn observe(&mut self, message: &Message) {
+        if message_has_timing_content(message) {
+            self.first_message_seen_at.get_or_insert_with(Utc::now);
+        }
     }
+
+    /// Fill `usage.stats` timing fields measured by the stream wrapper, keeping any
+    /// values the provider already reported (e.g. MLX's own `elapsed_ms`).
+    fn fill_stats(&self, usage: &mut ProviderUsage) {
+        let stats = usage.stats.get_or_insert_with(ProviderStats::default);
+        if stats.time_to_first_token_ms.is_none() {
+            stats.time_to_first_token_ms = stats
+                .first_token_at
+                .or(self.first_message_seen_at)
+                .map(|first| millis_between(self.request_started, first));
+        }
+        if stats.elapsed_ms.is_none() {
+            stats.elapsed_ms = Some(millis_between(self.request_started, Utc::now()));
+        }
+    }
+}
+
+fn millis_between(start: DateTime<Utc>, end: DateTime<Utc>) -> u64 {
+    (end - start).num_milliseconds().max(0) as u64
 }
 
 fn message_has_timing_content(message: &Message) -> bool {
@@ -181,26 +204,139 @@ fn is_mergeable_assistant_chunk(message: &Message) -> bool {
         })
 }
 
+/// Unprefixed platform tools hidden from the direct tool list in code mode.
+/// They stay in the tool snapshot, are listed by `list_functions`, and remain
+/// callable through `tools.call` in `execute_javascript`.
+#[cfg(feature = "code-mode")]
+pub(crate) const CODE_MODE_DEFAULT_HIDDEN_TOOLS: &[&str] =
+    &["analyze", "load", "tree", "system_status", "spawn_job"];
+
+/// Tools that must stay directly advertised in code mode even if a hidden-tools
+/// setting names them: the code-mode entry points, skills, image reading (image
+/// content cannot pass through `tools.call`), and delegation (excluded from the
+/// code-mode catalog).
+#[cfg(feature = "code-mode")]
+const CODE_MODE_ALWAYS_DIRECT_TOOLS: &[&str] = &[
+    "execute_javascript",
+    "list_functions",
+    "get_function_details",
+    "load_skill",
+    "read_image",
+    "delegate",
+];
+
+#[cfg(feature = "code-mode")]
+const CODE_MODE_HIDDEN_TOOLS_CONFIG: &str = "GOOSE_CODE_MODE_HIDDEN_TOOLS";
+
+#[cfg(feature = "code-mode")]
+fn parse_code_mode_hidden_tools(value: &str) -> HashSet<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "none" | "off" | "false" | "0" | "disable" | "disabled"
+        )
+    {
+        return HashSet::new();
+    }
+    trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(feature = "code-mode")]
+fn default_code_mode_hidden_tools() -> HashSet<String> {
+    CODE_MODE_DEFAULT_HIDDEN_TOOLS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+#[cfg(feature = "code-mode")]
+fn parse_code_mode_hidden_tools_value(value: &Value) -> HashSet<String> {
+    match value {
+        Value::String(value) => parse_code_mode_hidden_tools(value),
+        Value::Bool(false) => HashSet::new(),
+        Value::Number(number) if number.as_f64() == Some(0.0) => HashSet::new(),
+        _ => default_code_mode_hidden_tools(),
+    }
+}
+
+#[cfg(feature = "code-mode")]
+fn code_mode_hidden_tools_from_config(config: &Config) -> HashSet<String> {
+    match config.get_param::<Value>(CODE_MODE_HIDDEN_TOOLS_CONFIG) {
+        Ok(value) => parse_code_mode_hidden_tools_value(&value),
+        Err(_) => default_code_mode_hidden_tools(),
+    }
+}
+
+#[cfg(feature = "code-mode")]
+fn code_mode_hidden_tools() -> HashSet<String> {
+    code_mode_hidden_tools_from_config(Config::global())
+}
+
+#[cfg(feature = "code-mode")]
+fn code_mode_keeps_tool_direct(tool: &Tool, hidden: &HashSet<String>) -> bool {
+    CODE_MODE_ALWAYS_DIRECT_TOOLS.contains(&tool.name.as_ref())
+        || !hidden.contains(tool.name.as_ref())
+}
+
 pub(crate) fn prepare_inference_tools(
+    tools: Vec<Tool>,
+    code_execution_active: bool,
+    goose_mode: crate::config::GooseMode,
+    tool_inspection_manager: &crate::tool_inspection::ToolInspectionManager,
+) -> Vec<Tool> {
+    #[cfg(feature = "code-mode")]
+    let hidden = if code_execution_active {
+        let mut hidden = code_mode_hidden_tools();
+        hidden.retain(|name| {
+            !matches!(
+                tool_inspection_manager.permission_action_for_tool(name, goose_mode),
+                Some(crate::tool_inspection::InspectionAction::RequireApproval(_))
+            )
+        });
+        hidden
+    } else {
+        HashSet::new()
+    };
+    #[cfg(not(feature = "code-mode"))]
+    let hidden = {
+        let _ = (code_execution_active, goose_mode, tool_inspection_manager);
+        HashSet::new()
+    };
+    prepare_inference_tools_with_hidden(tools, code_execution_active, &hidden)
+}
+
+fn prepare_inference_tools_with_hidden(
     mut tools: Vec<Tool>,
     code_execution_active: bool,
+    hidden: &HashSet<String>,
 ) -> Vec<Tool> {
     #[cfg(feature = "code-mode")]
     if code_execution_active {
         tools.retain(|tool| {
             let owner = crate::agents::extension_manager::get_tool_owner(tool);
-            (owner.is_none()
+            let owner_name = owner.as_deref();
+            let unprefixed_platform = owner_name.is_some_and(|owner| {
+                crate::agents::platform_extensions::is_unprefixed_extension(owner)
+            });
+            if unprefixed_platform && !code_mode_keeps_tool_direct(tool, hidden) {
+                return false;
+            }
+            (owner_name.is_none()
                 && (tool.name == oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME
                     || tool.name == oi_kit_agent::skills::LOAD_SKILL_TOOL_NAME))
-                || owner.is_some_and(|owner| {
-                    crate::agents::platform_extensions::is_unprefixed_extension(&owner)
-                })
+                || unprefixed_platform
                 || crate::agents::extension_manager::get_tool_resource_uri(tool).is_some()
         });
     }
 
     #[cfg(not(feature = "code-mode"))]
-    let _ = code_execution_active;
+    let _ = (code_execution_active, hidden);
 
     // Filter out tools not visible to the model per MCP Apps visibility spec.
     // Tools with `_meta.ui.visibility` that doesn't include "model" are app-only.
@@ -292,7 +428,7 @@ pub(crate) async fn stream_response_from_provider(
     // so they can be handled by the existing error handling logic in the agent
     let model_config =
         model_config.with_default_thinking_effort(Config::global().get_goose_thinking_effort());
-    let request_started = std::time::Instant::now();
+    let mut timer = ProviderCallTimer::start();
     debug!("WAITING_LLM_STREAM_START");
     let stream_result = crate::session_context::with_session_id(
         Some(session_id.clone()),
@@ -386,15 +522,12 @@ pub(crate) async fn stream_response_from_provider(
             // and stripped before any output reaches the UI.
             let mut accumulated_message: Option<Message> = None;
             let mut final_usage: Option<ProviderUsage> = None;
-            let mut first_content_at: Option<std::time::Instant> = None;
 
             while let Some(result) = stream.next().await {
                 let (msg_opt, usage_opt) = result?;
 
                 if let Some(msg) = msg_opt {
-                    if first_content_at.is_none() && message_has_timing_content(&msg) {
-                        first_content_at = Some(std::time::Instant::now());
-                    }
+                    timer.observe(&msg);
                     accumulated_message = Some(match accumulated_message {
                         Some(mut prev) => {
                             for new_content in msg.content {
@@ -427,7 +560,7 @@ pub(crate) async fn stream_response_from_provider(
 
             // The toolshim interpreter call below must not count toward elapsed time.
             if let Some(usage) = final_usage.as_mut() {
-                fill_stream_timing(usage, request_started, first_content_at);
+                timer.fill_stats(usage);
                 gen_ai_telemetry::record_provider_usage(&span, usage);
             }
 
@@ -445,19 +578,16 @@ pub(crate) async fn stream_response_from_provider(
                 yield (None, final_usage);
             }
         } else {
-            let mut first_content_at: Option<std::time::Instant> = None;
             let mut active_mergeable_assistant_id: Option<String> = None;
             let mut output_message: Option<Message> = None;
             while let Some(result) = stream.next().await {
                 let (message, mut usage) = result?;
 
-                if first_content_at.is_none()
-                    && message.as_ref().is_some_and(message_has_timing_content)
-                {
-                    first_content_at = Some(std::time::Instant::now());
+                if let Some(message) = message.as_ref() {
+                    timer.observe(message);
                 }
                 if let Some(usage) = usage.as_mut() {
-                    fill_stream_timing(usage, request_started, first_content_at);
+                    timer.fill_stats(usage);
                     gen_ai_telemetry::record_provider_usage(&span, usage);
                 }
                 if capture_message_content {
@@ -500,12 +630,13 @@ mod tests {
     use crate::conversation::message::{Message, SystemNotificationType};
     use crate::providers::base::Provider;
     use async_trait::async_trait;
+    use chrono::TimeDelta;
     use oi_kit_providers::conversation::token_usage::{ProviderStats, ProviderUsage, Usage};
     use oi_kit_providers::model::ModelConfig;
     use rmcp::model::{Annotations, Role, TextContent};
     use rmcp::object;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[derive(Clone)]
     struct GenAiTracingProvider;
@@ -1141,12 +1272,15 @@ mod tests {
     }
 
     #[test]
-    fn fill_stream_timing_fills_both_fields_when_stats_absent() {
-        let request_started = Instant::now() - Duration::from_millis(100);
-        let first_content_at = Some(request_started + Duration::from_millis(40));
+    fn provider_call_timer_fills_both_fields_when_stats_absent() {
+        let request_started = Utc::now() - TimeDelta::milliseconds(100);
+        let timer = ProviderCallTimer {
+            request_started,
+            first_message_seen_at: Some(request_started + TimeDelta::milliseconds(40)),
+        };
         let mut usage = usage_with_stats(None);
 
-        fill_stream_timing(&mut usage, request_started, first_content_at);
+        timer.fill_stats(&mut usage);
 
         let stats = usage.stats.expect("stats must be created when absent");
         assert_eq!(stats.time_to_first_token_ms, Some(40));
@@ -1159,9 +1293,12 @@ mod tests {
     }
 
     #[test]
-    fn fill_stream_timing_preserves_provider_reported_values() {
-        let request_started = Instant::now() - Duration::from_millis(100);
-        let first_content_at = Some(request_started + Duration::from_millis(25));
+    fn provider_call_timer_preserves_provider_reported_values() {
+        let request_started = Utc::now() - TimeDelta::milliseconds(100);
+        let timer = ProviderCallTimer {
+            request_started,
+            first_message_seen_at: Some(request_started + TimeDelta::milliseconds(25)),
+        };
         let mut usage = usage_with_stats(Some(ProviderStats {
             elapsed_ms: Some(7),
             time_to_first_token_ms: Some(3),
@@ -1169,7 +1306,7 @@ mod tests {
             ..Default::default()
         }));
 
-        fill_stream_timing(&mut usage, request_started, first_content_at);
+        timer.fill_stats(&mut usage);
 
         let stats = usage.stats.expect("stats must survive");
         assert_eq!(
@@ -1190,11 +1327,14 @@ mod tests {
     }
 
     #[test]
-    fn fill_stream_timing_without_first_content_leaves_ttft_unset() {
-        let request_started = Instant::now() - Duration::from_millis(100);
+    fn provider_call_timer_without_first_content_leaves_ttft_unset() {
+        let timer = ProviderCallTimer {
+            request_started: Utc::now() - TimeDelta::milliseconds(100),
+            first_message_seen_at: None,
+        };
         let mut usage = usage_with_stats(None);
 
-        fill_stream_timing(&mut usage, request_started, None);
+        timer.fill_stats(&mut usage);
 
         let stats = usage.stats.expect("stats must be created when absent");
         assert_eq!(
@@ -1202,6 +1342,24 @@ mod tests {
             "no content chunk observed means no TTFT"
         );
         assert!(stats.elapsed_ms.expect("elapsed_ms must be filled") >= 100);
+    }
+
+    #[test]
+    fn provider_call_timer_prefers_parser_first_content_time() {
+        let request_started = Utc::now() - TimeDelta::milliseconds(100);
+        let timer = ProviderCallTimer {
+            request_started,
+            first_message_seen_at: Some(request_started + TimeDelta::milliseconds(90)),
+        };
+        let mut usage = usage_with_stats(Some(ProviderStats {
+            first_token_at: Some(request_started + TimeDelta::milliseconds(15)),
+            ..Default::default()
+        }));
+
+        timer.fill_stats(&mut usage);
+
+        let stats = usage.stats.expect("stats must survive");
+        assert_eq!(stats.time_to_first_token_ms, Some(15));
     }
 
     type TestStreamItem = Result<(Option<Message>, Option<ProviderUsage>), ProviderError>;
@@ -1438,6 +1596,7 @@ mod tests {
         let hidden = make_tool_with_meta(Some(
             serde_json::json!({"goose_extension": "developer", "ui": {"visibility": ["app"]}}),
         ));
+        let inspection_manager = crate::tool_inspection::ToolInspectionManager::new();
         let filtered = prepare_inference_tools(
             vec![
                 ordinary,
@@ -1448,12 +1607,161 @@ mod tests {
                 extension_final_output,
             ],
             true,
+            crate::config::GooseMode::Auto,
+            &inspection_manager,
         );
         let names = filtered
             .iter()
             .map(|tool| tool.name.as_ref())
             .collect::<Vec<_>>();
         assert_eq!(names, [FINAL_OUTPUT_TOOL_NAME, "resource__view", "shell"]);
+    }
+
+    #[cfg(feature = "code-mode")]
+    #[test]
+    fn code_mode_hides_configured_unprefixed_tools_but_keeps_essential_ones() {
+        fn owned(name: &str, owner: &str) -> Tool {
+            let mut tool = make_tool_with_meta(Some(serde_json::json!({"goose_extension": owner})));
+            tool.name = name.to_string().into();
+            tool
+        }
+        fn unowned(name: &str) -> Tool {
+            let mut tool = make_tool_with_meta(None);
+            tool.name = name.to_string().into();
+            tool
+        }
+        let mut resource = make_tool_with_meta(Some(
+            serde_json::json!({"ui": {"resourceUri": "ui://example"}}),
+        ));
+        resource.name = "resource__view".into();
+
+        let hidden: HashSet<String> = [
+            "analyze",
+            "load",
+            "tree",
+            "system_status",
+            "spawn_job",
+            "read_image",
+            "delegate",
+            "execute_javascript",
+            "list_functions",
+            "get_function_details",
+            "load_skill",
+            "final_output",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let filtered = prepare_inference_tools_with_hidden(
+            vec![
+                owned("read_file", "developer"),
+                owned("shell", "developer"),
+                owned("system_status", "developer"),
+                owned("spawn_job", "developer"),
+                owned("tree", "developer"),
+                owned("read_image", "developer"),
+                owned("analyze", "analyze"),
+                owned("load", "summon"),
+                owned("delegate", "summon"),
+                owned("execute_javascript", "code_execution"),
+                owned("list_functions", "code_execution"),
+                owned("get_function_details", "code_execution"),
+                unowned("load_skill"),
+                unowned(oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME),
+                resource,
+                make_tool_with_meta(None),
+            ],
+            true,
+            &hidden,
+        );
+        let names = filtered
+            .iter()
+            .map(|tool| tool.name.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "delegate",
+                "execute_javascript",
+                "final_output",
+                "get_function_details",
+                "list_functions",
+                "load_skill",
+                "read_file",
+                "read_image",
+                "resource__view",
+                "shell",
+            ]
+        );
+    }
+
+    #[cfg(feature = "code-mode")]
+    #[test]
+    fn code_mode_hidden_tools_setting_parses_and_defaults_are_safe() {
+        let parsed = parse_code_mode_hidden_tools(" analyze, tree ,, system_status ");
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed.contains("analyze"));
+        assert!(parsed.contains("tree"));
+        assert!(parsed.contains("system_status"));
+        for value in ["", "none", "off", "false", "0", "disable", "disabled"] {
+            assert!(parse_code_mode_hidden_tools(value).is_empty(), "{value}");
+        }
+        for name in CODE_MODE_DEFAULT_HIDDEN_TOOLS {
+            assert!(
+                !CODE_MODE_ALWAYS_DIRECT_TOOLS.contains(name),
+                "default hidden tool {name} must not be direct-only"
+            );
+        }
+        for required in [
+            "execute_javascript",
+            "list_functions",
+            "get_function_details",
+            "load_skill",
+            "read_image",
+            "delegate",
+        ] {
+            assert!(CODE_MODE_ALWAYS_DIRECT_TOOLS.contains(&required));
+        }
+    }
+
+    #[cfg(feature = "code-mode")]
+    #[test]
+    fn code_mode_hidden_tools_scalar_config_values_are_normalized() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.yaml");
+        let _guard = env_lock::lock_env([("GOOSE_CODE_MODE_HIDDEN_TOOLS", None::<&str>)]);
+        let parse = |yaml: &str| {
+            std::fs::write(&config_path, yaml).unwrap();
+            let config = Config::new(&config_path, "test").unwrap();
+            code_mode_hidden_tools_from_config(&config)
+        };
+
+        assert!(parse("GOOSE_CODE_MODE_HIDDEN_TOOLS: false\n").is_empty());
+        assert!(parse("GOOSE_CODE_MODE_HIDDEN_TOOLS: 0\n").is_empty());
+        assert_eq!(
+            parse("GOOSE_CODE_MODE_HIDDEN_TOOLS: true\n"),
+            default_code_mode_hidden_tools()
+        );
+        let hidden = parse("GOOSE_CODE_MODE_HIDDEN_TOOLS: analyze, tree\n");
+        assert_eq!(hidden.len(), 2);
+        assert!(hidden.contains("analyze"));
+        assert!(hidden.contains("tree"));
+    }
+
+    #[cfg(feature = "code-mode")]
+    #[test]
+    fn code_mode_hidden_tools_env_scalars_disable_hiding() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.yaml");
+        std::fs::write(&config_path, "").unwrap();
+        for value in ["false", "0"] {
+            let _guard = env_lock::lock_env([("GOOSE_CODE_MODE_HIDDEN_TOOLS", Some(value))]);
+            let config = Config::new(&config_path, "test").unwrap();
+            assert!(
+                code_mode_hidden_tools_from_config(&config).is_empty(),
+                "{value}"
+            );
+        }
     }
 }
 

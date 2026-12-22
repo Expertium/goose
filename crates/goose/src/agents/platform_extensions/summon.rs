@@ -18,11 +18,13 @@ use async_trait::async_trait;
 use goose_acp_types::custom_requests::{SourceEntry, SourceType};
 use oi_kit_agent::final_output::FinalOutputTool;
 use oi_kit_agent::mcp::client::Error;
+use oi_kit_providers::thinking::ThinkingEffortSupport;
 use rmcp::model::{
     CallToolResult, ContentBlock, Implementation, InitializeResult, JsonObject, MetaObject,
     ServerCapabilities, Tool,
 };
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -59,6 +61,21 @@ pub struct DelegateParams {
 }
 
 const DEFAULT_RESUME_INSTRUCTIONS: &str = "Continue the task from where you left off.";
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoadParams {
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    args: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetEffortParams {
+    effort: String,
+}
 
 struct SubagentConfig {
     provider_name: String,
@@ -455,20 +472,48 @@ impl SummonClient {
             "properties": {
                 "source": {
                     "type": "string",
-                    "description": "Name of the source to load. If omitted, lists all available sources."
+                    "description": "Name of the source or skill to load. If omitted, lists all available sources and skills."
+                },
+                "args": {
+                    "type": "string",
+                    "description": "Optional arguments for a skill (only valid when source names a skill)."
                 }
-            }
+            },
+            "additionalProperties": false
         });
 
         Tool::new(
             "load",
             "Load knowledge into your current context or discover available sources.\n\n\
-             Call with no arguments to list all available sources (subrecipes, recipes, agents).\n\
-             Call with a source name to load its content into your context.\n\n\
+             Call with no arguments to list available sources (subrecipes, recipes, agents) and skills.\n\
+             Call with a source name to load its content into your context. A skill name also works; \
+             load_skill(name) is the dedicated tool for skills and their supporting files.\n\n\
              Examples:\n\
-             - load() → Lists available sources\n\
-             - load(source: \"deploy\") → Loads the deploy recipe"
+             - load() → Lists available sources and skills\n\
+             - load(source: \"deploy\") → Loads the deploy recipe\n\
+             - load(source: \"web-search\") → Loads the web-search skill (or call load_skill(\"web-search\"))"
                 .to_string(),
+            schema.as_object().unwrap().clone(),
+        )
+    }
+
+    fn create_set_thinking_effort_tool(&self) -> Tool {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "effort": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high", "max"],
+                    "description": "Thinking effort for this session. Use high for hard problems, medium for simple ones, and low for routine computer use."
+                }
+            },
+            "required": ["effort"],
+            "additionalProperties": false
+        });
+
+        Tool::new(
+            "set_thinking_effort",
+            "Change the thinking effort for this session. The choice persists for all future turns until you or the user changes it.".to_string(),
             schema.as_object().unwrap().clone(),
         )
     }
@@ -728,23 +773,83 @@ impl SummonClient {
         working_dir: &Path,
         arguments: Option<JsonObject>,
     ) -> Result<CallToolResult, String> {
-        let source_name = arguments
-            .as_ref()
-            .and_then(|args| args.get("source"))
-            .and_then(|v| v.as_str());
+        let params: LoadParams = match arguments {
+            Some(arguments) => serde_json::from_value(Value::Object(arguments)).map_err(|e| {
+                format!("Invalid arguments: {e}. `load` accepts only `source` and optional `args`.")
+            })?,
+            None => LoadParams::default(),
+        };
 
-        if source_name.is_none() {
-            return self
-                .handle_load_discovery(session_id, working_dir)
-                .await
-                .map(CallToolResult::success);
+        if let Some(source) = params.source.as_deref() {
+            if source.trim().is_empty() {
+                return Err(
+                    "`source` cannot be empty; omit it to list available sources and skills."
+                        .to_string(),
+                );
+            }
+            let content = self
+                .handle_load_source_with_args(
+                    session_id,
+                    source,
+                    params.args.as_deref(),
+                    working_dir,
+                )
+                .await?;
+            return Ok(CallToolResult::success(content));
         }
 
-        let name = source_name.unwrap();
-
-        self.handle_load_source(session_id, name, working_dir)
+        if params.args.is_some() {
+            return Err("`args` requires `source` naming a skill.".to_string());
+        }
+        self.handle_load_discovery(session_id, working_dir)
             .await
             .map(CallToolResult::success)
+    }
+
+    async fn handle_set_thinking_effort(
+        &self,
+        session_id: &str,
+        arguments: Option<JsonObject>,
+    ) -> Result<CallToolResult, String> {
+        let params: SetEffortParams =
+            serde_json::from_value(Value::Object(arguments.unwrap_or_default())).map_err(|e| {
+                format!("Invalid arguments: {e}. `effort` must be low, medium, high, or max.")
+            })?;
+        let effort = match params.effort.as_str() {
+            "low" | "medium" | "high" | "max" => params.effort,
+            _ => return Err("`effort` must be low, medium, high, or max.".to_string()),
+        };
+        let session = self
+            .context
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        let provider = self
+            .context
+            .providers
+            .provider_for(&session)
+            .await
+            .map_err(|e| e.to_string())?;
+        let model_config = crate::agents::provider_manager::model_config_for(&session)
+            .map_err(|e| e.to_string())?;
+        validate_requested_effort_support(
+            provider.get_name(),
+            &model_config,
+            &provider.thinking_effort_support(),
+            &effort,
+        )?;
+        crate::agents::services::update_session_thinking_effort(
+            &self.context.providers,
+            &self.context.session_manager,
+            session_id,
+            &effort,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "Thinking effort set to {effort} for this session."
+        ))]))
     }
 
     async fn handle_load_discovery(
@@ -758,10 +863,12 @@ impl SummonClient {
         }
 
         let sources = self.get_sources(session_id, working_dir).await;
+        let skills = crate::skills::skills_for_session(working_dir)
+            .map_err(|e| format!("Failed to discover skills: {e}"))?;
 
-        if sources.is_empty() {
+        if sources.is_empty() && skills.is_empty() {
             return Ok(vec![ContentBlock::text(
-                "No sources available for load/delegate.\n\n\
+                "No sources or skills available for load/delegate.\n\n\
                  Sources are discovered from:\n\
                  • Current recipe's sub_recipes\n\
                  • .agents/recipes/, .agents/agents/ (project-level)\n\
@@ -786,65 +893,162 @@ impl SummonClient {
             }
         }
 
-        output.push_str("\nUse load(source: \"name\") to load into context.\n");
-        output.push_str("Use delegate(source: \"name\") to run as subagent.");
+        if !skills.is_empty() {
+            output.push_str(
+                "\nSkills (use load_skill(name), or load(source: name) without arguments):\n",
+            );
+            for skill in &skills {
+                output.push_str(&format!(
+                    "• {} - {}\n",
+                    skill.name,
+                    safe_truncate(&skill.description, SUBAGENT_DESCRIPTION_BUDGET)
+                ));
+            }
+        }
+
+        output.push_str("\nUse load(source: \"name\") to load a source into context.\n");
+        output.push_str("Use delegate(source: \"name\") to run a source as a subagent.\n");
+        output.push_str("Use load_skill(\"skill-name\") for skills (and load_skill(\"skill-name/file\") for supporting files).");
 
         Ok(vec![ContentBlock::text(output)])
     }
 
+    #[cfg(test)]
     async fn handle_load_source(
         &self,
         session_id: &str,
         name: &str,
         working_dir: &Path,
     ) -> Result<Vec<ContentBlock>, String> {
+        self.handle_load_source_with_args(session_id, name, None, working_dir)
+            .await
+    }
+
+    async fn handle_load_source_with_args(
+        &self,
+        session_id: &str,
+        name: &str,
+        args: Option<&str>,
+        working_dir: &Path,
+    ) -> Result<Vec<ContentBlock>, String> {
         let source = self.resolve_source(session_id, name, working_dir).await?;
 
-        match source {
-            Some(mut source) => {
-                if source.source_type == SourceType::Subrecipe && source.content.is_empty() {
-                    source.content = self
-                        .load_subrecipe_content(session_id, &source.name)
-                        .await?;
-                }
-                let content = source.to_load_text();
-
-                let output = format!(
-                    "# Loaded: {} ({})\n\n{}\n\n---\nThis knowledge is now available in your context.",
-                    source.name, source.source_type, content
-                );
-
-                Ok(vec![ContentBlock::text(output)])
+        if let Some(mut source) = source {
+            if args.is_some() {
+                return Err(format!(
+                    "`args` is only supported when loading a skill; '{}' is a {}. Remove `args`, or call load_skill for skills.",
+                    source.name, source.source_type
+                ));
             }
-            None => {
-                let sources = self.get_sources(session_id, working_dir).await;
+            if source.source_type == SourceType::Subrecipe && source.content.is_empty() {
+                source.content = self
+                    .load_subrecipe_content(session_id, &source.name)
+                    .await?;
+            }
+            let content = source.to_load_text();
 
-                let suggestions: Vec<&str> = sources
+            let output = format!(
+                "# Loaded: {} ({})\n\n{}\n\n---\nThis knowledge is now available in your context.",
+                source.name, source.source_type, content
+            );
+
+            return Ok(vec![ContentBlock::text(output)]);
+        }
+
+        let skills = crate::skills::skills_for_session(working_dir)
+            .map_err(|e| format!("Failed to discover skills: {e}"))?;
+
+        if let Some(skill) = skills.iter().find(|skill| skill.name == name) {
+            return Self::load_skill_content(skill, args);
+        }
+
+        if let Some((skill_name, relative_path)) = name.split_once('/') {
+            if let Some(skill) = skills.iter().find(|skill| skill.name == skill_name) {
+                if args.is_some() {
+                    return Err(format!(
+                        "`args` is only supported when loading a skill itself, not supporting file '{name}'."
+                    ));
+                }
+                let skill_dir = Path::new(&skill.path);
+                let normalized = relative_path.replace('\\', "/");
+                let available: Vec<_> = skill
+                    .supporting_files
                     .iter()
-                    .filter(|s| {
-                        s.name.to_lowercase().contains(&name.to_lowercase())
-                            || name.to_lowercase().contains(&s.name.to_lowercase())
-                    })
-                    .take(3)
-                    .map(|s| s.name.as_str())
+                    .filter_map(|file| Path::new(file).strip_prefix(skill_dir).ok())
+                    .map(|path| path.to_string_lossy().replace('\\', "/"))
                     .collect();
-
-                let error_msg = if suggestions.is_empty() {
-                    format!(
-                        "Source '{}' not found. Use load() to see available sources.",
-                        name
-                    )
-                } else {
-                    format!(
-                        "Source '{}' not found. Did you mean: {}?",
+                if let Some(relative) = available.iter().find(|path| *path == &normalized) {
+                    let canonical_skill_dir = skill_dir.canonicalize().map_err(|e| {
+                        format!("Failed to resolve skill directory '{}': {e}", skill.path)
+                    })?;
+                    let text = crate::skills::load_supporting_file(
+                        &canonical_skill_dir,
+                        Path::new(relative),
                         name,
-                        suggestions.join(", ")
                     )
-                };
-
-                Err(error_msg)
+                    .map_err(|e| format!("Failed to load supporting file '{name}': {e}"))?;
+                    return Ok(vec![ContentBlock::text(text)]);
+                }
+                if available.is_empty() {
+                    return Err(format!("Skill '{}' has no supporting files.", skill.name));
+                }
+                let shown: Vec<&str> = available.iter().take(10).map(String::as_str).collect();
+                return Err(format!(
+                    "Supporting file '{name}' not found. Available: {}",
+                    shown.join(", ")
+                ));
             }
         }
+
+        let lowercase = name.to_lowercase();
+        let mut suggestions: Vec<String> = self
+            .get_sources(session_id, working_dir)
+            .await
+            .iter()
+            .filter(|s| {
+                s.name.to_lowercase().contains(&lowercase)
+                    || lowercase.contains(&s.name.to_lowercase())
+            })
+            .take(3)
+            .map(|s| s.name.clone())
+            .collect();
+        let skill_suggestions: Vec<String> = skills
+            .iter()
+            .filter(|skill| {
+                let skill_name = skill.name.to_lowercase();
+                skill_name.contains(&lowercase) || lowercase.contains(&skill_name)
+            })
+            .take(3)
+            .map(|skill| skill.name.clone())
+            .collect();
+        suggestions.extend(skill_suggestions);
+
+        if suggestions.is_empty() {
+            Err(format!(
+                "Source '{name}' not found. Use load() to see available sources and skills. If '{name}' is a skill, call load_skill('{name}') — skills such as web-search are loaded with load_skill."
+            ))
+        } else {
+            let skill_hint = if skills.iter().any(|skill| suggestions.contains(&skill.name)) {
+                " (skills can also be loaded with load_skill)"
+            } else {
+                ""
+            };
+            Err(format!(
+                "Source '{}' not found. Did you mean: {}?{skill_hint}",
+                name,
+                suggestions.join(", ")
+            ))
+        }
+    }
+
+    fn load_skill_content(
+        skill: &SourceEntry,
+        args: Option<&str>,
+    ) -> Result<Vec<ContentBlock>, String> {
+        let content = oi_kit_agent::skills::skill_content_with_args(skill, args)
+            .map_err(|e| format!("Failed to parse skill arguments: {e}"))?;
+        let output = oi_kit_agent::skills::loaded_skill_context(skill, &content);
+        Ok(vec![ContentBlock::text(output)])
     }
 
     async fn handle_delegate(
@@ -1375,6 +1579,7 @@ impl SummonClient {
                 &model,
                 parent,
                 None,
+                true,
                 None,
             )?;
             if let Some(parent) = parent {
@@ -1450,7 +1655,10 @@ impl PlatformExtension for SummonClient {
             .map(|s| s.session_type == SessionType::SubAgent)
             .unwrap_or(false);
 
-        let mut tools = vec![self.create_load_tool()];
+        let mut tools = vec![
+            self.create_load_tool(),
+            self.create_set_thinking_effort_tool(),
+        ];
 
         if !is_subagent {
             tools.push(self.create_delegate_tool());
@@ -1476,6 +1684,15 @@ impl PlatformExtension for SummonClient {
                     error
                 ))])),
             },
+            "set_thinking_effort" => {
+                match self.handle_set_thinking_effort(session_id, arguments).await {
+                    Ok(result) => Ok(result),
+                    Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "Error: {}",
+                        error
+                    ))])),
+                }
+            }
             "delegate" => {
                 match self
                     .handle_delegate(session_id, &working_dir, arguments)
@@ -1503,6 +1720,62 @@ impl PlatformExtension for SummonClient {
         let sources = self.get_sources(session_id, working_dir).await;
         let instructions = build_subagent_instructions(&sources);
         (!instructions.is_empty()).then_some(instructions)
+    }
+}
+
+fn validate_requested_effort_support(
+    provider_name: &str,
+    model_config: &oi_kit_providers::model::ModelConfig,
+    support: &ThinkingEffortSupport,
+    effort: &str,
+) -> Result<(), String> {
+    let unsupported = || format!("Thinking effort '{effort}' is not supported by this provider");
+    match support {
+        ThinkingEffortSupport::Options(capability) => {
+            crate::acp::map_effort_value(capability, effort)
+                .map(|_| ())
+                .ok_or_else(unsupported)
+        }
+        ThinkingEffortSupport::Unsupported => Err(unsupported()),
+        ThinkingEffortSupport::Unspecified => {
+            if unspecified_supports_thinking_effort(provider_name, model_config) {
+                Ok(())
+            } else {
+                Err(unsupported())
+            }
+        }
+    }
+}
+
+fn unspecified_supports_thinking_effort(
+    provider_name: &str,
+    model_config: &oi_kit_providers::model::ModelConfig,
+) -> bool {
+    if let Some(reasoning) = model_config.reasoning {
+        return reasoning;
+    }
+    if model_config.is_reasoning_model()
+        || model_config.thinking_effort_levels(provider_name).is_some()
+    {
+        return true;
+    }
+    match oi_kit_providers::canonical::maybe_get_canonical_model(
+        provider_name,
+        &model_config.model_name,
+    ) {
+        Some(canonical) => match canonical.reasoning {
+            Some(reasoning) => reasoning,
+            None => {
+                canonical.reasoning_toggle
+                    || canonical.thinking_mode.is_some()
+                    || canonical
+                        .reasoning_efforts
+                        .as_ref()
+                        .is_some_and(|efforts| !efforts.is_empty())
+            }
+        },
+        // Uncatalogued custom models may still consume thinking_effort through the legacy path.
+        None => true,
     }
 }
 
@@ -2439,12 +2712,93 @@ You review code."#;
     }
 
     #[tokio::test]
+    async fn test_load_rejects_unknown_arguments() {
+        let temp_dir = TempDir::new().unwrap();
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let arguments = serde_json::json!({"source": "deploy", "bogus": true})
+            .as_object()
+            .unwrap()
+            .clone();
+
+        let err = client
+            .handle_load("test", temp_dir.path(), Some(arguments))
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("bogus"), "{err}");
+        assert!(err.contains("`source`"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_load_accepts_project_skill_name() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill_dir = temp_dir.path().join(".agents/skills/demo-skill");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Demo skill for tests\n---\nFollow the demo steps.\n",
+        )
+        .unwrap();
+
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let blocks = client
+            .handle_load_source("test", "demo-skill", temp_dir.path())
+            .await
+            .unwrap();
+        let text = blocks[0].as_text().expect("text block").text.clone();
+        assert!(text.contains("# Loaded Skill: demo-skill"), "{text}");
+        assert!(text.contains("Follow the demo steps."), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_load_supporting_file_under_symlinked_skill_directory() {
+        let temp_dir = TempDir::new().unwrap();
+        let real_skill = temp_dir.path().join("plugins/demo-skill");
+        fs::create_dir_all(real_skill.join("references")).unwrap();
+        fs::write(
+            real_skill.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Demo skill for tests\n---\nFollow the demo steps.\n",
+        )
+        .unwrap();
+        fs::write(
+            real_skill.join("references/guide.md"),
+            "Symlinked guidance.",
+        )
+        .unwrap();
+        let skills_dir = temp_dir.path().join(".agents/skills");
+        fs::create_dir_all(&skills_dir).unwrap();
+        std::os::unix::fs::symlink(&real_skill, skills_dir.join("demo-skill")).unwrap();
+
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let blocks = client
+            .handle_load_source("test", "demo-skill/references/guide.md", temp_dir.path())
+            .await
+            .unwrap();
+        let text = blocks[0].as_text().expect("text block").text.clone();
+        assert!(text.contains("Symlinked guidance."), "{text}");
+    }
+
+    #[tokio::test]
+    async fn test_unknown_load_mentions_load_skill() {
+        let temp_dir = TempDir::new().unwrap();
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let err = client
+            .handle_load_source("test", "zzz-not-a-skill", temp_dir.path())
+            .await
+            .unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        assert!(err.contains("load_skill"), "{err}");
+    }
+
+    #[tokio::test]
     async fn test_client_tools_and_unknown_tool() {
         let client = SummonClient::new(create_test_context()).unwrap();
 
         let result = client.list_tools("test").await.unwrap();
         let names: Vec<_> = result.iter().map(|t| t.name.as_ref()).collect();
         assert!(names.contains(&"load") && names.contains(&"delegate"));
+        assert!(names.contains(&"set_thinking_effort"));
 
         let ctx = ToolCallContext::new("test".to_string(), None, None);
         let result = client
@@ -2452,6 +2806,186 @@ You review code."#;
             .await
             .unwrap();
         assert!(result.is_error.unwrap_or(false));
+    }
+
+    #[test]
+    fn test_set_thinking_effort_validation_accepts_max_alias_for_xhigh() {
+        let capability = oi_kit_providers::thinking::ThinkingEffortCapability {
+            option_id: "effort".to_string(),
+            values: vec![oi_kit_providers::thinking::ThinkingEffortOption {
+                value: "xhigh".to_string(),
+                label: "xhigh".to_string(),
+            }],
+            current: None,
+        };
+        let model = oi_kit_providers::model::ModelConfig::new("test-model");
+        assert!(validate_requested_effort_support(
+            "test-effort",
+            &model,
+            &ThinkingEffortSupport::Options(capability),
+            "max"
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_set_thinking_effort_rejects_unknown_effort() {
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let args = serde_json::json!({"effort": "ultra"});
+        let err = client
+            .handle_set_thinking_effort("test", args.as_object().cloned())
+            .await
+            .unwrap_err();
+        assert!(err.contains("must be low, medium, high, or max"), "{err}");
+    }
+
+    struct TestEffortProvider {
+        support: ThinkingEffortSupport,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::base::Provider for TestEffortProvider {
+        fn get_name(&self) -> &str {
+            "test-effort"
+        }
+
+        fn thinking_effort_support(&self) -> ThinkingEffortSupport {
+            self.support.clone()
+        }
+
+        async fn stream(
+            &self,
+            _: &oi_kit_providers::model::ModelConfig,
+            _: &str,
+            _: &[crate::conversation::message::Message],
+            _: &[rmcp::model::Tool],
+        ) -> Result<crate::providers::base::MessageStream, oi_kit_providers::errors::ProviderError>
+        {
+            unimplemented!()
+        }
+
+        async fn set_thinking_effort(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<bool, oi_kit_providers::errors::ProviderError> {
+            Ok(true)
+        }
+    }
+
+    async fn create_effort_client(
+        support: ThinkingEffortSupport,
+    ) -> (SummonClient, String, TempDir) {
+        let temp_dir = TempDir::new().unwrap();
+        let manager = Arc::new(crate::session::SessionManager::new(
+            temp_dir.path().to_path_buf(),
+        ));
+        let session = manager
+            .create_session(
+                temp_dir.path().to_path_buf(),
+                "effort".to_string(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        manager
+            .update(&session.id)
+            .provider_name("test-effort")
+            .model_config(oi_kit_providers::model::ModelConfig::new("test-model"))
+            .apply()
+            .await
+            .unwrap();
+        let context = create_test_context_with_session_manager(manager);
+        context
+            .providers
+            .set_provider(&session.id, Arc::new(TestEffortProvider { support }))
+            .await;
+        (SummonClient::new(context).unwrap(), session.id, temp_dir)
+    }
+
+    #[test]
+    fn test_set_thinking_effort_validation_requires_reasoning_capable_unspecified_model() {
+        let reasoning = oi_kit_providers::model::ModelConfig::new("o3");
+        assert!(validate_requested_effort_support(
+            "openai",
+            &reasoning,
+            &ThinkingEffortSupport::Unspecified,
+            "medium"
+        )
+        .is_ok());
+
+        for (provider, model) in [
+            ("google", "gemini-3-pro"),
+            ("xai", "grok-4.5"),
+            ("test-effort", "claude-sonnet-4"),
+            ("test-effort", "deepseek-r1"),
+        ] {
+            let reasoning = oi_kit_providers::model::ModelConfig::new(model);
+            assert!(validate_requested_effort_support(
+                provider,
+                &reasoning,
+                &ThinkingEffortSupport::Unspecified,
+                "high"
+            )
+            .is_ok());
+        }
+
+        let openai_plain = oi_kit_providers::model::ModelConfig::new("gpt-4o");
+        assert!(validate_requested_effort_support(
+            "openai",
+            &openai_plain,
+            &ThinkingEffortSupport::Unspecified,
+            "medium"
+        )
+        .is_err());
+        let plain = oi_kit_providers::model::ModelConfig::new("test-model");
+        assert!(validate_requested_effort_support(
+            "test-effort",
+            &plain,
+            &ThinkingEffortSupport::Unspecified,
+            "medium"
+        )
+        .is_ok());
+        assert!(validate_requested_effort_support(
+            "test-effort",
+            &plain,
+            &ThinkingEffortSupport::Unsupported,
+            "medium"
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_set_thinking_effort_handler_updates_supported_provider() {
+        let capability = oi_kit_providers::thinking::ThinkingEffortCapability {
+            option_id: "effort".to_string(),
+            values: vec![oi_kit_providers::thinking::ThinkingEffortOption {
+                value: "medium".to_string(),
+                label: "Medium".to_string(),
+            }],
+            current: Some("medium".to_string()),
+        };
+        let (client, session_id, _temp_dir) =
+            create_effort_client(ThinkingEffortSupport::Options(capability)).await;
+        let args = serde_json::json!({"effort": "medium"});
+        let result = client
+            .handle_set_thinking_effort(&session_id, args.as_object().cloned())
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn test_set_thinking_effort_handler_rejects_unsupported_provider() {
+        let (client, session_id, _temp_dir) =
+            create_effort_client(ThinkingEffortSupport::Unsupported).await;
+        let args = serde_json::json!({"effort": "medium"});
+        let err = client
+            .handle_set_thinking_effort(&session_id, args.as_object().cloned())
+            .await
+            .unwrap_err();
+        assert!(err.contains("not supported by this provider"), "{err}");
     }
 
     #[tokio::test]

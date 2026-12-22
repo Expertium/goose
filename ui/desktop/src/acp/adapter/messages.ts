@@ -37,7 +37,11 @@ export function applyContentChunk(
     const existingMessageHasContent = existing.content.length > 0;
     const shouldSkipFallbackChunk = isOutputLimitFallbackChunk && existingMessageHasContent;
 
+    if (gooseMeta.agentMessage) {
+      existing.metadata.agentMessage = gooseMeta.agentMessage;
+    }
     existing.metadata.outputTokenLimitReached = gooseMeta.outputTokenLimitReached;
+    existing.metadata.outputTokenLimitKind = gooseMeta.outputTokenLimitKind;
     existing.metadata.fallbackContent = shouldSkipFallbackChunk
       ? undefined
       : gooseMeta.fallbackContent;
@@ -72,14 +76,20 @@ export function applyContentChunk(
       content: [content],
       metadata: {
         ...DEFAULT_VISIBLE_MESSAGE_METADATA,
+        ...(gooseMeta.agentMessage ? { agentMessage: gooseMeta.agentMessage } : {}),
         ...(gooseMeta.steer ? { steer: true } : {}),
         outputTokenLimitReached: gooseMeta.outputTokenLimitReached,
+        outputTokenLimitKind: gooseMeta.outputTokenLimitKind,
         fallbackContent: gooseMeta.fallbackContent,
         ...(gooseMeta.operationLogs ? { operationLogs: gooseMeta.operationLogs } : {}),
       },
     };
     applyInferenceMeta(message, gooseMeta);
     state.messages.push(message);
+    // A steer this client never drew still streams; the next chunk appends to this one.
+    if (gooseMeta.steer && role === 'user' && messageId && content.type === 'text') {
+      state.localSteerTextByMessageId.set(messageId, content.text);
+    }
   }
 
   return messagesChange(state);
@@ -109,6 +119,7 @@ export function applyThoughtChunk(
   }
 
   message.metadata.outputTokenLimitReached = gooseMeta.outputTokenLimitReached;
+  message.metadata.outputTokenLimitKind = gooseMeta.outputTokenLimitKind;
   if (gooseMeta.operationLogs) {
     message.metadata.operationLogs = gooseMeta.operationLogs;
   }

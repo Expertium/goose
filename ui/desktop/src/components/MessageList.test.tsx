@@ -86,13 +86,19 @@ function toolResponse(id: string): MessageContent {
   };
 }
 
-function renderList(messages: Message[]) {
+function renderList(
+  messages: Message[],
+  focusMessageIndex: number | null = null,
+  onRenderedWindowChange?: () => void
+) {
   return render(
     <MessageList
       messages={messages}
       sessionId="test-session"
       append={append}
       isUserMessage={isUserMessage}
+      focusMessageIndex={focusMessageIndex}
+      onRenderedWindowChange={onRenderedWindowChange}
     />,
     { wrapper: IntlTestWrapper }
   );
@@ -100,7 +106,6 @@ function renderList(messages: Message[]) {
 
 beforeEach(() => {
   vi.mocked(window.electron.on).mockClear();
-  vi.mocked(window.electron.off).mockClear();
 });
 
 describe('MessageList render isolation', () => {
@@ -313,25 +318,27 @@ describe('MessageList transcript window', () => {
   });
 
   it('renders the full conversation when requested', () => {
-    renderList(messages(221));
+    const onRenderedWindowChange = vi.fn();
+    renderList(messages(221), null, onRenderedWindowChange);
 
     expect(screen.queryByText('assistant-20')).toBeNull();
 
     act(() => screen.getByRole('button', { name: 'Show all' }).click());
 
+    expect(onRenderedWindowChange).toHaveBeenCalled();
     expect(screen.queryByText('assistant-20')).not.toBeNull();
     expect(screen.queryByText(/message hidden/)).toBeNull();
   });
 
-  it('renders the full conversation when search opens from the keyboard', () => {
+  it('keeps hidden messages hidden when search opens from the keyboard', () => {
     renderList(messages(221));
 
     act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', metaKey: true })));
 
-    expect(screen.queryByText('assistant-20')).not.toBeNull();
+    expect(screen.queryByText('assistant-20')).toBeNull();
   });
 
-  it('renders the full conversation when search opens from the menu', () => {
+  it('keeps hidden messages hidden when search opens from the menu', () => {
     renderList(messages(221));
     const findHandler = vi
       .mocked(window.electron.on)
@@ -339,7 +346,19 @@ describe('MessageList transcript window', () => {
 
     act(() => findHandler?.({} as IpcRendererEvent));
 
-    expect(screen.queryByText('assistant-20')).not.toBeNull();
+    expect(screen.queryByText('assistant-20')).toBeNull();
+  });
+
+  it('reveals a window around the focused search match without rendering the full transcript', () => {
+    renderList(messages(500), 150);
+
+    expect(screen.queryByText('assistant-141')).toBeNull();
+    expect(screen.queryByText('assistant-142')).not.toBeNull();
+    expect(screen.queryByText('assistant-150')).not.toBeNull();
+    expect(screen.queryByText('assistant-158')).not.toBeNull();
+    expect(screen.queryByText('assistant-159')).toBeNull();
+    expect(screen.queryByText('122 messages hidden')).not.toBeNull();
+    expect(screen.queryByText('141 messages hidden')).not.toBeNull();
   });
 
   it('uses the hidden messages when deriving row context', () => {

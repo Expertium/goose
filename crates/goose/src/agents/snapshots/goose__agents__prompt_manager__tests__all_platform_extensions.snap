@@ -52,6 +52,10 @@ to discover what extensions can help.
 Use manage_extensions to enable or disable specific extensions by name.
 Use list_resources and read_resource to work with extension data and resources.
 
+## agent_messages
+
+### Instructions
+Send messages to agents in other chats. A message wakes the recipient chat if it is idle. Use list_chats to find a chat title or session id.
 ## analyze
 
 ### Instructions
@@ -86,7 +90,7 @@ Two modes:
 ## code_execution
 
 ### Instructions
-Discover exact Goose tool names with list_functions and inspect unfamiliar parameters with get_function_details. Write JavaScript defining async function run() and execute it with execute_javascript. Call tools using await tools.call("extension__tool_name", { ... }); no imports or generated namespaces are needed. Await every tool call and batch independent operations with Promise.all. Return or log only information needed for the next step. JavaScript contexts are isolated, with no filesystem, shell, network, packages, or environment access; use discovered tools for authorized external operations.
+Discover exact Goose tool names with list_functions and inspect unfamiliar parameters with get_function_details. Pass JavaScript defining async function run() to execute_javascript. Goose calls run() automatically. Do not call run() yourself. Inside run(), call tools using await tools.call("extension__tool_name", { ... }); no imports or generated namespaces are needed. Core working tools are advertised directly; other available tools are listed by list_functions and callable through tools.call. Unprefixed tools also accept extension-prefixed names such as developer__shell, and both __ and . separators are accepted. Await every tool call and batch independent operations with Promise.all. Return or log only information needed for the next step. JavaScript contexts are isolated, with no filesystem, shell, network, packages, or environment access; use discovered tools for authorized external operations.
 ## developer
 
 ### Instructions
@@ -98,9 +102,16 @@ responsible for managing your context window, and to minimize unnecessary turns 
 cost the user money.
 
 For editing software, prefer the flow of using tree to understand the codebase structure
-and file sizes. When you need to search, prefer rg which correctly respects gitignored
-content. Then use cat or sed to gather the context you need, always reading before editing.
-Use write and edit to efficiently make changes. Test and verify as appropriate.
+and file sizes, grep to find text, and read_file (with start_line and end_line) to read
+the lines you need. Prefer these deterministic tools over shell commands such as rg,
+cat, or sed for reading and searching files. Always read before editing. Use write and
+edit to make changes; edit matches text tolerantly and reports nearby line numbers when
+it finds no match. Use shell for tests, builds, and other terminal commands. Test and
+verify as appropriate.
+
+Use system_status for GPU utilization and VRAM, free RAM, processes, scheduled tasks,
+and background jobs. Use spawn_job for background or long-running commands instead of
+Start-Process, Invoke-CimMethod Win32_Process, wmic, or schtasks /Create.
 
 When running Python scripts or commands, always use `python3` instead of `python`.
 

@@ -80,7 +80,7 @@ fn get_initial_user_messages(messages: &Conversation) -> Vec<String> {
             m.content
                 .iter()
                 .filter_map(|c| c.filter_for_audience(rmcp::model::Role::User))
-                .filter_map(|c| c.as_text().map(|s| s.to_string()))
+                .filter_map(|c| c.display_text())
                 .collect::<Vec<_>>()
                 .join("\n")
         })

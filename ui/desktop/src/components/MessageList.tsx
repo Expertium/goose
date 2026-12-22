@@ -50,6 +50,7 @@ const emptyAppend = () => {};
 const HEAD_MESSAGE_COUNT = 20;
 const TAIL_MESSAGE_COUNT = 200;
 const MESSAGE_DISPLAY_LIMIT = HEAD_MESSAGE_COUNT + TAIL_MESSAGE_COUNT;
+const FOCUS_MESSAGE_RADIUS = 8;
 
 function getSystemNotification(message: Message): SystemNotificationContent | undefined {
   return getCreditsExhaustedNotification(message) ?? getInlineSystemNotification(message);
@@ -106,8 +107,9 @@ function MessageRowComponent({
   if (notification) {
     return (
       <div
-        className={`relative ${index === 0 ? 'mt-0' : 'mt-4'} assistant`}
+        className={`message-row relative ${index === 0 ? 'mt-0' : 'mt-4'} assistant`}
         data-testid="message-container"
+        data-message-index={index}
       >
         {renderSystemNotification(notification)}
       </div>
@@ -127,8 +129,9 @@ function MessageRowComponent({
         />
       )}
       <div
-        className={`relative ${index === 0 ? 'mt-0' : 'mt-4'} ${isUser ? 'user' : 'assistant'} ${rowContext.isInToolCallChain ? 'in-chain' : ''}`}
+        className={`message-row relative ${index === 0 ? 'mt-0' : 'mt-4'} ${isUser ? 'user' : 'assistant'} ${rowContext.isInToolCallChain ? 'in-chain' : ''}`}
         data-testid="message-container"
+        data-message-index={index}
       >
         {isUser ? (
           !hasOnlyToolResponses && (
@@ -172,6 +175,45 @@ interface MessageListProps {
     elicitationId: string,
     userData: Record<string, unknown>
   ) => Promise<boolean>;
+  focusMessageIndex?: number | null;
+  onRenderedWindowChange?: () => void;
+}
+
+type DisplayItem =
+  | { kind: 'message'; message: Message; index: number }
+  | { kind: 'hidden'; key: string; count: number };
+
+function buildDisplayItems(
+  visibleMessages: Array<{ message: Message; index: number }>,
+  showAll: boolean,
+  focusMessageIndex: number | null
+): DisplayItem[] {
+  if (showAll || visibleMessages.length <= MESSAGE_DISPLAY_LIMIT) {
+    return visibleMessages.map(({ message, index }) => ({ kind: 'message', message, index }));
+  }
+
+  const headEnd = HEAD_MESSAGE_COUNT;
+  const tailStart = visibleMessages.length - TAIL_MESSAGE_COUNT;
+  const focusPosition = visibleMessages.findIndex((entry) => entry.index === focusMessageIndex);
+  const items: DisplayItem[] = [];
+  let previousEnd = 0;
+  const addSlice = (start: number, end: number) => {
+    if (start < previousEnd || start >= end) return;
+    if (start > previousEnd)
+      items.push({ kind: 'hidden', key: `hidden-${previousEnd}`, count: start - previousEnd });
+    for (const { message, index } of visibleMessages.slice(start, end)) {
+      items.push({ kind: 'message', message, index });
+    }
+    previousEnd = end;
+  };
+  addSlice(0, headEnd);
+  if (focusPosition >= headEnd && focusPosition < tailStart)
+    addSlice(
+      Math.max(headEnd, focusPosition - FOCUS_MESSAGE_RADIUS),
+      Math.min(tailStart, focusPosition + FOCUS_MESSAGE_RADIUS + 1)
+    );
+  addSlice(tailStart, visibleMessages.length);
+  return items;
 }
 
 export default function MessageList({
@@ -184,9 +226,15 @@ export default function MessageList({
   onMessageUpdate,
   onRenderingComplete,
   submitElicitationResponse,
+  focusMessageIndex = null,
+  onRenderedWindowChange,
 }: MessageListProps) {
   const intl = useIntl();
   const [showAllMessages, setShowAllMessages] = useState(false);
+  const revealAllMessages = () => {
+    setShowAllMessages(true);
+    onRenderedWindowChange?.();
+  };
   const visibleMessages = useMemo(
     () =>
       messages.flatMap((message, index) =>
@@ -194,44 +242,14 @@ export default function MessageList({
       ),
     [messages]
   );
-  const hiddenMessageCount = showAllMessages
-    ? 0
-    : Math.max(0, visibleMessages.length - MESSAGE_DISPLAY_LIMIT);
-  const hasHiddenMessages = hiddenMessageCount > 0;
-  const displayedMessages = useMemo(() => {
-    if (!hasHiddenMessages) {
-      return visibleMessages;
-    }
-
-    const tailStart = visibleMessages.length - TAIL_MESSAGE_COUNT;
-    return [...visibleMessages.slice(0, HEAD_MESSAGE_COUNT), ...visibleMessages.slice(tailStart)];
-  }, [hasHiddenMessages, visibleMessages]);
+  const displayItems = useMemo(
+    () => buildDisplayItems(visibleMessages, showAllMessages, focusMessageIndex),
+    [focusMessageIndex, showAllMessages, visibleMessages]
+  );
 
   useEffect(() => {
     onRenderingComplete?.();
   }, [messages.length, onRenderingComplete, sessionId]);
-
-  useEffect(() => {
-    if (!hasHiddenMessages) return;
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      const isMac = window.electron.platform === 'darwin';
-      const isSearchShortcut =
-        (isMac ? event.metaKey : event.ctrlKey) && !event.shiftKey && event.key === 'f';
-
-      if (isSearchShortcut) {
-        setShowAllMessages(true);
-      }
-    };
-    const handleFindCommand = () => setShowAllMessages(true);
-
-    window.addEventListener('keydown', handleKeyDown);
-    window.electron.on('find-command', handleFindCommand);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      window.electron.off('find-command', handleFindCommand);
-    };
-  }, [hasHiddenMessages]);
 
   const rowContexts = useMemo(() => deriveMessageRowContexts(messages), [messages]);
   const modelLabel = (model: InferenceModel) =>
@@ -240,25 +258,27 @@ export default function MessageList({
       : intl.formatMessage(i18n.requestedModel, { model: getModelDisplayName(model.id) });
   const messageRows: React.ReactNode[] = [];
 
-  displayedMessages.forEach(({ message, index }, displayedIndex) => {
-    if (hiddenMessageCount > 0 && displayedIndex === HEAD_MESSAGE_COUNT) {
+  displayItems.forEach((item) => {
+    if (item.kind === 'hidden') {
       messageRows.push(
         <div
-          key="hidden-messages"
+          key={item.key}
           className="my-6 flex items-center justify-center gap-2 text-xs text-text-secondary"
         >
-          <span>{intl.formatMessage(i18n.hiddenMessages, { count: hiddenMessageCount })}</span>
+          <span>{intl.formatMessage(i18n.hiddenMessages, { count: item.count })}</span>
           <button
             type="button"
             className="underline underline-offset-2 hover:text-text-primary"
-            onClick={() => setShowAllMessages(true)}
+            onClick={revealAllMessages}
           >
             {intl.formatMessage(i18n.showAllMessages)}
           </button>
         </div>
       );
+      return;
     }
 
+    const { message, index } = item;
     const isUser = isUserMessage(message);
     const messageIdentifier = message.id ?? `msg-${index}-${message.created}`;
     const messageKey = getSystemNotification(message)

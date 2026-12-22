@@ -158,6 +158,19 @@ async fn verify_reply(
         report.auto_compaction_pending, expected_compaction,
         "context report: context={context}, tokens={tokens}"
     );
+    assert_eq!(
+        report.total_tokens,
+        tokens.max(0) as u64,
+        "report total should match the provider-reported usage shown by the indicator"
+    );
+    assert_eq!(
+        report
+            .segments
+            .iter()
+            .map(|segment| segment.token_count)
+            .sum::<u64>(),
+        report.total_tokens
+    );
     let stream = services
         .reply(
             Message::user().with_text("continue"),

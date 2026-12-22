@@ -366,9 +366,53 @@ pub fn strip_version_suffix(model: &str) -> String {
     result
 }
 
+/// The trailing version or snapshot marker that [`strip_version_suffix`] removes from
+/// `model`, or an empty string when it removes nothing.
+///
+/// The marker tells two catalogue entries apart when both resolve to the same canonical
+/// model: `openai/gpt-4o-2024-05-13` carries `-2024-05-13`, while the version
+/// normalization `strip_version_suffix` also performs (`-4-5` becomes `-4.5`) is a
+/// spelling difference and is not reported here. Every stripped pattern is anchored at
+/// the end of the string and only removes characters, so the result is always a suffix
+/// of `model`.
+pub fn snapshot_suffix(model: &str) -> &str {
+    let mut end = model.len();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for pattern in STRIP_PATTERNS.iter() {
+            if let Some(prefix) = model.get(..end) {
+                if let Some(found) = pattern.find(prefix) {
+                    if found.end() == end {
+                        end = found.start();
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    model.get(end..).unwrap_or("")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_snapshot_suffix() {
+        assert_eq!(snapshot_suffix("deepseek/deepseek-v4.1-flash"), "");
+        assert_eq!(
+            snapshot_suffix("deepseek/deepseek-v4.1-flash-1017"),
+            "-1017"
+        );
+        assert_eq!(snapshot_suffix("openai/gpt-4o-2024-05-13"), "-2024-05-13");
+        assert_eq!(snapshot_suffix("mistralai/mistral-large-2407"), "-2407");
+        assert_eq!(snapshot_suffix("z-ai/glm-5.4@20240101"), "@20240101");
+        assert_eq!(snapshot_suffix("~openai/gpt-terra-latest"), "-latest");
+        assert_eq!(snapshot_suffix("anthropic/claude-3-5-bedrock"), "-bedrock");
+        // A differently written version is a spelling difference, not a snapshot.
+        assert_eq!(snapshot_suffix("anthropic/claude-sonnet-4-5"), "");
+    }
 
     #[test]
     fn test_map_to_canonical_model() {
@@ -376,8 +420,8 @@ mod tests {
 
         // === Direct provider (non-hosting) ===
         assert_eq!(
-            map_to_canonical_model("anthropic", "claude-sonnet-4-5-20250929", &r),
-            Some("anthropic/claude-sonnet-4.5".to_string())
+            map_to_canonical_model("anthropic", "claude-opus-4-5-20251101", &r),
+            Some("anthropic/claude-opus-4.5".to_string())
         );
         assert_eq!(
             map_to_canonical_model("openai", "gpt-4o-latest", &r),
@@ -388,8 +432,8 @@ mod tests {
             Some("x-ai/grok-4.5".to_string())
         );
         assert_eq!(
-            map_to_canonical_model("openai", "gpt-4-turbo-2024-04-09", &r),
-            Some("openai/gpt-4-turbo".to_string())
+            map_to_canonical_model("openai", "gpt-4.1-2025-04-14", &r),
+            Some("openai/gpt-4.1".to_string())
         );
         assert_eq!(
             map_to_canonical_model("chatgpt_codex", "gpt-5.6-sol", &r),
@@ -427,22 +471,22 @@ mod tests {
 
         // === Anthropic Claude - basic ===
         assert_eq!(
-            map_to_canonical_model("databricks", "claude-sonnet-4-5", &r),
-            Some("anthropic/claude-sonnet-4.5".to_string())
+            map_to_canonical_model("databricks", "claude-opus-4-5", &r),
+            Some("anthropic/claude-opus-4.5".to_string())
         );
         assert_eq!(
-            map_to_canonical_model("databricks", "claude-sonnet-4-5-20250929", &r),
-            Some("anthropic/claude-sonnet-4.5".to_string())
+            map_to_canonical_model("databricks", "claude-opus-4-5-20251101", &r),
+            Some("anthropic/claude-opus-4.5".to_string())
         );
         assert_eq!(
-            map_to_canonical_model("databricks", "claude-sonnet-4-5-latest", &r),
-            Some("anthropic/claude-sonnet-4.5".to_string())
+            map_to_canonical_model("databricks", "claude-opus-4-5-latest", &r),
+            Some("anthropic/claude-opus-4.5".to_string())
         );
 
         // 4.x: {version}-{model} → {model}-{version}
         assert_eq!(
-            map_to_canonical_model("databricks", "claude-sonnet-4-5", &r),
-            Some("anthropic/claude-sonnet-4.5".to_string())
+            map_to_canonical_model("databricks", "claude-4-5-opus", &r),
+            Some("anthropic/claude-opus-4.5".to_string())
         );
 
         // 4.x with minor version + prefix stripping
@@ -453,16 +497,16 @@ mod tests {
 
         // === Claude with platform suffixes ===
         assert_eq!(
-            map_to_canonical_model("databricks", "claude-sonnet-4-5-bedrock", &r),
-            Some("anthropic/claude-sonnet-4.5".to_string())
+            map_to_canonical_model("databricks", "claude-opus-4-5-bedrock", &r),
+            Some("anthropic/claude-opus-4.5".to_string())
         );
         assert_eq!(
-            map_to_canonical_model("databricks", "goose-claude-sonnet-4-5-bedrock", &r),
-            Some("anthropic/claude-sonnet-4.5".to_string())
+            map_to_canonical_model("databricks", "goose-claude-opus-4-5-bedrock", &r),
+            Some("anthropic/claude-opus-4.5".to_string())
         );
         assert_eq!(
-            map_to_canonical_model("bedrock", "claude-sonnet-4-5", &r),
-            Some("anthropic/claude-sonnet-4.5".to_string())
+            map_to_canonical_model("bedrock", "claude-opus-4-5", &r),
+            Some("anthropic/claude-opus-4.5".to_string())
         );
         assert_eq!(
             map_to_canonical_model("aws_bedrock", "global.anthropic.claude-sonnet-5", &r),
@@ -505,16 +549,12 @@ mod tests {
 
         // === OpenAI O-series ===
         assert_eq!(
-            map_to_canonical_model("databricks", "goose-o1", &r),
-            Some("openai/o1".to_string())
-        );
-        assert_eq!(
             map_to_canonical_model("databricks", "kgoose-o3", &r),
             Some("openai/o3".to_string())
         );
         assert_eq!(
-            map_to_canonical_model("databricks", "headless-goose-o3-mini", &r),
-            Some("openai/o3-mini".to_string())
+            map_to_canonical_model("databricks", "headless-goose-o3-pro", &r),
+            Some("openai/o3-pro".to_string())
         );
 
         // === Google Gemini ===
@@ -575,8 +615,8 @@ mod tests {
 
         // === Provider-prefixed extraction ===
         assert_eq!(
-            map_to_canonical_model("databricks", "anthropic-claude-sonnet-4-5", &r),
-            Some("anthropic/claude-sonnet-4.5".to_string())
+            map_to_canonical_model("databricks", "anthropic-claude-opus-4-5", &r),
+            Some("anthropic/claude-opus-4.5".to_string())
         );
         assert_eq!(
             map_to_canonical_model("databricks", "openai-gpt-4o", &r),
@@ -625,20 +665,16 @@ mod tests {
 
         // === GCP Vertex AI ===
         assert_eq!(
-            map_to_canonical_model("gcp_vertex_ai", "gemini-2.5-flash", &r),
-            Some("google-vertex/gemini-2.5-flash".to_string())
+            map_to_canonical_model("gcp_vertex_ai", "gemini-3.8-flash", &r),
+            Some("google-vertex/gemini-3.8-flash".to_string())
         );
         assert_eq!(
-            map_to_canonical_model("gcp_vertex_ai", "gemini-2.5-pro", &r),
-            Some("google-vertex/gemini-2.5-pro".to_string())
+            map_to_canonical_model("gcp_vertex_ai", "gemini-3.5-flash-lite", &r),
+            Some("google-vertex/gemini-3.5-flash-lite".to_string())
         );
         assert_eq!(
             map_to_canonical_model("gcp_vertex_ai", "claude-sonnet-4@20250514", &r),
             Some("google-vertex/claude-sonnet-4".to_string())
-        );
-        assert_eq!(
-            map_to_canonical_model("gcp_vertex_ai", "claude-sonnet-4-5@20250929", &r),
-            Some("google-vertex/claude-sonnet-4.5".to_string())
         );
         assert_eq!(
             map_to_canonical_model("gcp_vertex_ai", "claude-opus-4-5@20251101", &r),

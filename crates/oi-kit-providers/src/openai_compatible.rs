@@ -280,7 +280,16 @@ pub fn stream_openai_compat(
             if let Some(usage) = usage.as_mut() {
                 usage.request_id = request_id.clone();
             }
-            log.write(&message, usage.as_ref().map(|f| f.usage).as_ref())?;
+            let provider = usage
+                .as_ref()
+                .and_then(|f| f.additional_data.as_ref())
+                .and_then(|metadata| metadata.get("provider"))
+                .and_then(|provider| provider.as_str());
+            log.write_with_provider(
+                &message,
+                usage.as_ref().map(|f| f.usage).as_ref(),
+                provider,
+            )?;
             yield (message, usage);
         }
     }))
@@ -311,7 +320,16 @@ pub fn stream_responses_compat(
             if let Some(usage) = usage.as_mut() {
                 usage.request_id = request_id.clone();
             }
-            log.write(&message, usage.as_ref().map(|f| f.usage).as_ref())?;
+            let provider = usage
+                .as_ref()
+                .and_then(|f| f.additional_data.as_ref())
+                .and_then(|metadata| metadata.get("provider"))
+                .and_then(|provider| provider.as_str());
+            log.write_with_provider(
+                &message,
+                usage.as_ref().map(|f| f.usage).as_ref(),
+                provider,
+            )?;
             yield (message, usage);
         }
     }))

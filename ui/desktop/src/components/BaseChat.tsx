@@ -18,6 +18,7 @@ import { useIsMobile } from '../hooks/use-mobile';
 import { useNavigationContextSafe } from './Layout/NavigationContext';
 import { cn } from '../utils';
 import { useChatSession } from '../hooks/useChatSession';
+import { useChatSearch } from '../hooks/useChatSearch';
 import { acpUpdateWorkingDir } from '../acp/sessions';
 import { useNavigation } from '../hooks/useNavigation';
 import { RecipeHeader } from './RecipeHeader';
@@ -44,6 +45,10 @@ const i18n = defineMessages({
   failedToLoadSession: {
     id: 'baseChat.failedToLoadSession',
     defaultMessage: 'Failed to Load Session',
+  },
+  failedToRefreshSession: {
+    id: 'baseChat.failedToRefreshSession',
+    defaultMessage: 'Failed to refresh this chat',
   },
   goHome: {
     id: 'baseChat.goHome',
@@ -154,7 +159,13 @@ export default function BaseChat({
     stopStreaming,
     retrySessionLoad,
     refreshSession,
+    hasEarlier,
+    earlierCursor,
+    earlierHistoryError,
+    loadFullHistory,
+    loadEarlierMessages,
     sessionLoadError,
+    sessionRefreshError,
     tokenState,
     notifications: toolCallNotifications,
     pauseQueueOnStop,
@@ -164,11 +175,31 @@ export default function BaseChat({
   } = useChatSession({
     sessionId,
     onStreamFinish,
+    isActive: isActiveSession,
+  });
+  const { searchViewProps, focusMessageIndex, refreshHighlights } = useChatSearch({
+    messages,
+    sessionId,
+    containerRef: conversationRef,
+    isActiveSession,
   });
   const appendToChat = useCallback(
     (text: string) => handleSubmit({ msg: text, images: [] }),
     [handleSubmit]
   );
+  const [loadingFullHistory, setLoadingFullHistory] = useState(false);
+  const handleLoadFullHistory = useCallback(async () => {
+    setLoadingFullHistory(true);
+    try {
+      if (earlierCursor) {
+        await loadEarlierMessages();
+      } else {
+        await loadFullHistory();
+      }
+    } finally {
+      setLoadingFullHistory(false);
+    }
+  }, [earlierCursor, loadEarlierMessages, loadFullHistory]);
 
   const sessionLoaded = session !== undefined;
   const isSubagentSession = session?.session_type === 'sub_agent';
@@ -489,6 +520,33 @@ export default function BaseChat({
             paddingX={6}
             paddingY={0}
           >
+            {hasEarlier && (
+              <div
+                role="status"
+                className="mb-4 flex items-center justify-between gap-2 rounded-md border border-border-primary bg-background-secondary px-3 py-2 text-sm text-text-secondary"
+              >
+                <div className="flex flex-col gap-1">
+                  <span>Earlier messages are hidden for faster loading.</span>
+                  {earlierHistoryError && (
+                    <span role="alert" className="text-red-700 dark:text-red-300">
+                      Failed to load earlier messages: {earlierHistoryError}
+                    </span>
+                  )}
+                </div>
+                <Button
+                  variant="outline"
+                  disabled={loadingFullHistory || chatState !== ChatState.Idle}
+                  onClick={() => void handleLoadFullHistory()}
+                >
+                  {loadingFullHistory
+                    ? 'Loading…'
+                    : earlierCursor
+                      ? 'Load earlier messages'
+                      : 'Load full history'}
+                </Button>
+              </div>
+            )}
+
             {recipe?.title && (
               <div className="sticky top-0 z-10 bg-background-primary px-0 -mx-6 mb-6 pt-6">
                 <RecipeHeader title={recipe.title} />
@@ -506,10 +564,12 @@ export default function BaseChat({
 
             {messages.length > 0 || recipe ? (
               <>
-                <SearchView key={sessionId}>
+                <SearchView key={sessionId} {...searchViewProps}>
                   <div ref={conversationRef}>
                     <MessageList
                       messages={messages}
+                      focusMessageIndex={focusMessageIndex}
+                      onRenderedWindowChange={refreshHighlights}
                       sessionId={sessionId}
                       toolCallNotifications={toolCallNotifications}
                       append={isSubagentSession ? undefined : appendToChat}
@@ -537,6 +597,20 @@ export default function BaseChat({
         {acpRecovering && (
           <div role="status" className="mx-4 mb-2 text-sm text-text-secondary">
             {intl.formatMessage(i18n.reconnecting)}
+          </div>
+        )}
+
+        {sessionRefreshError && (
+          <div
+            role="status"
+            className="mx-4 mb-2 flex items-center justify-between gap-2 text-sm text-red-700 dark:text-red-300"
+          >
+            <span>
+              {intl.formatMessage(i18n.failedToRefreshSession)}: {sessionRefreshError}
+            </span>
+            <Button variant="outline" onClick={() => void refreshSession()}>
+              {intl.formatMessage(i18n.retry)}
+            </Button>
           </div>
         )}
 

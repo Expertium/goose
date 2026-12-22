@@ -64,7 +64,7 @@ where
         let [kickoff] = messages_since_kickoff(conversation)? else {
             return not_applicable();
         };
-        let text = kickoff.agent_visible_content().as_concat_text();
+        let text = kickoff.agent_visible_content().as_plain_text();
         let Some(invocation) = text.trim().strip_prefix('/') else {
             return not_applicable();
         };

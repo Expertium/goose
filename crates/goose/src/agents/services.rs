@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -17,7 +17,7 @@ use crate::agents::extension_manager::{
     client_context, ExtensionManager, ExtensionMutation, ExtensionSet,
 };
 use crate::agents::platform_extensions::{PlatformExtensionContext, PlatformExtensions};
-use crate::agents::provider_manager::{provider_name_for, ProviderManager};
+use crate::agents::provider_manager::{model_config_for, provider_name_for, ProviderManager};
 use crate::agents::session_runtime::{Attachment, SessionRuntime};
 use crate::agents::state_machine::{
     has_unapplied_tool_confirmation_response, pending_tool_confirmations,
@@ -52,7 +52,6 @@ use oi_kit_providers::thinking::{ThinkingEffort, ThinkingEffortSupport};
 use oi_kit_providers::typesafe::{TypeSafeProvider, TYPESAFE_DEFAULT_HOST, TYPESAFE_DEFAULT_MODEL};
 use rmcp::model::{ElicitationAction, Tool};
 use rmcp::model::{ErrorCode, ErrorData};
-use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, instrument, warn};
@@ -125,6 +124,8 @@ pub struct TurnSettings {
     pub on_failure_timeout: std::time::Duration,
     pub stop_hook_block_cap: u32,
     pub tool_pair_summarization: bool,
+    pub tool_call_placeholders:
+        Option<crate::agents::tool_call_placeholders::ToolCallPlaceholderSettings>,
     pub defer_tools: bool,
     pub always_load_tools: Vec<String>,
     pub compaction_threshold: f64,
@@ -158,6 +159,22 @@ impl TurnSettings {
                 .get_param::<u32>("GOOSE_STOP_HOOK_BLOCK_CAP")
                 .unwrap_or(DEFAULT_BLOCK_CAP),
             tool_pair_summarization: crate::context_mgmt::tool_pair_summarization_enabled(),
+            tool_call_placeholders: config
+                .get_param::<bool>("GOOSE_TOOL_CALL_PLACEHOLDERS")
+                .unwrap_or(true)
+                .then(|| {
+                    use crate::agents::tool_call_placeholders::{
+                        ToolCallPlaceholderSettings, DEFAULT_KEEP_TOOL_CALLS, DEFAULT_MIN_RATIO,
+                    };
+                    ToolCallPlaceholderSettings {
+                        keep: config
+                            .get_param::<usize>("GOOSE_TOOL_CALL_PLACEHOLDERS_KEEP")
+                            .unwrap_or(DEFAULT_KEEP_TOOL_CALLS),
+                        min_ratio: config
+                            .get_param::<f64>("GOOSE_TOOL_CALL_PLACEHOLDERS_RATIO")
+                            .unwrap_or(DEFAULT_MIN_RATIO),
+                    }
+                }),
             defer_tools: config
                 .get_param::<String>("GOOSE_TOOL_DEFERRAL")
                 .is_ok_and(|value| value == "lookup"),
@@ -347,6 +364,7 @@ pub struct StateMachineServices {
     pub(super) tool_inspection_manager: ToolInspectionManager,
     pub(super) hook_manager: crate::hooks::HookManager,
     turn_settings: Option<TurnSettings>,
+    disabled_extension_keys: Arc<HashSet<String>>,
 }
 
 fn user_event(event: AgentEvent) -> Option<AgentEvent> {
@@ -402,11 +420,21 @@ impl StateMachineServices {
         )
     }
 
+    pub fn is_extension_disabled(&self, config: &ExtensionConfig) -> bool {
+        self.disabled_extension_keys.contains(&config.key())
+    }
+
     pub async fn enable_extension(
         &self,
         session_id: &str,
         config: ExtensionConfig,
     ) -> ExtensionResult<()> {
+        if self.is_extension_disabled(&config) {
+            return Err(ExtensionError::ConfigError(format!(
+                "Extension '{}' is disabled in the current configuration",
+                config.name()
+            )));
+        }
         if crate::agents::platform_extensions::is_platform(&config) {
             self.extension_manager.select(session_id, config).await
         } else {
@@ -464,6 +492,7 @@ impl StateMachineServices {
         };
         let extensions = selection(session)
             .into_iter()
+            .filter(|config| !self.is_extension_disabled(config))
             .filter(|config| {
                 !(provider_runs_tool_loop
                     && matches!(
@@ -541,7 +570,31 @@ impl StateMachineServices {
         ))
     }
 
+    pub fn for_cli_resume() -> Arc<Self> {
+        let disabled_extension_keys = Arc::new(
+            crate::config::extensions::get_all_extensions()
+                .into_iter()
+                .filter(|entry| !entry.enabled)
+                .map(|entry| entry.config.key())
+                .collect(),
+        );
+        let config = StateMachineServicesConfig {
+            providers: Arc::new(ProviderManager::with_disabled_extensions(Arc::clone(
+                &disabled_extension_keys,
+            ))),
+            ..StateMachineServicesConfig::cli()
+        };
+        Self::build(config, disabled_extension_keys)
+    }
+
     pub fn with_config(config: StateMachineServicesConfig) -> Arc<Self> {
+        Self::build(config, Arc::default())
+    }
+
+    fn build(
+        config: StateMachineServicesConfig,
+        disabled_extension_keys: Arc<HashSet<String>>,
+    ) -> Arc<Self> {
         let mut default_client = client_context(&config.goose_platform, None);
         default_client.capabilities.elicitation_handler = config.elicitation_handler;
         default_client.capabilities.protocol_version = config.mcp_protocol_version;
@@ -567,6 +620,7 @@ impl StateMachineServices {
                 crate::hooks::HookManager::load(std::env::current_dir().ok().as_deref())
             }),
             turn_settings: config.turn_settings,
+            disabled_extension_keys,
         });
         services
             .runtime
@@ -576,6 +630,10 @@ impl StateMachineServices {
             scheduler.run_jobs_on(&services);
         }
         services
+    }
+
+    pub fn session_is_busy(&self, session_id: &str) -> bool {
+        self.runtime.is_busy(session_id)
     }
 
     pub async fn steer(&self, session_id: &str, message: Message) -> Result<()> {
@@ -761,7 +819,7 @@ impl StateMachineServices {
         crate::agents::provider_manager::model_config_for(&session)
     }
 
-    pub(super) async fn effective_model_config_for_session(
+    pub(crate) async fn effective_model_config_for_session(
         &self,
         session_id: &str,
     ) -> Result<oi_kit_providers::model::ModelConfig> {
@@ -902,6 +960,16 @@ impl StateMachineServices {
         .await
     }
 
+    pub(super) fn tool_call_placeholder_settings(
+        &self,
+        provider: &dyn Provider,
+        model_config: &oi_kit_providers::model::ModelConfig,
+    ) -> Option<crate::agents::tool_call_placeholders::ToolCallPlaceholderSettings> {
+        match &self.turn_settings {
+            Some(settings) => settings.tool_call_placeholders.clone(),
+            None => TurnSettings::from_config(provider, model_config).tool_call_placeholders,
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn create_state_machine_with_lease(
         self: &Arc<Self>,
@@ -935,6 +1003,7 @@ impl StateMachineServices {
             standalone_compaction: settings.standalone_compaction,
             tool_call_cutoff,
             tool_pair_summarization: settings.tool_pair_summarization,
+            tool_call_placeholders: settings.tool_call_placeholders,
             defer_tools: settings.defer_tools,
             always_load_tools: settings.always_load_tools.clone(),
             session_manager: self.session_manager.clone(),
@@ -1045,7 +1114,7 @@ impl StateMachineServices {
                     .await
                     .map_err(|e| {
                         error!("Failed to submit elicitation response: {}", e);
-                        anyhow!("Failed to submit elicitation response: {}", e)
+                        e.context("Failed to submit elicitation response")
                     })?;
                     return Ok(Box::pin(futures::stream::empty()));
                 }
@@ -1242,7 +1311,11 @@ impl StateMachineServices {
             .conversation
             .as_ref()
             .and_then(|conversation| {
-                super::latest_provider_session_id(conversation.messages(), provider.get_name())
+                super::latest_provider_session_id(
+                    conversation.messages(),
+                    provider.get_name(),
+                    &model_config.model_name,
+                )
             })
             .map(str::to_string);
         if let Some(saved_provider_session_id) = saved_provider_session_id {
@@ -1340,54 +1413,28 @@ impl StateMachineServices {
         provider_name: &str,
         model_config: oi_kit_providers::model::ModelConfig,
     ) -> Result<()> {
-        let mut session = self.session_manager.get_session(session_id, false).await?;
-        let registry_entry = crate::providers::get_from_registry(provider_name)
+        self.switch_provider_with_effort(session_id, provider_name, model_config, None, None)
             .await
-            .ok();
-        let model_config = if registry_entry.is_some() {
-            crate::model_config::materialize_model_config(provider_name, model_config.clone())
-                .unwrap_or(model_config)
-        } else {
-            model_config
-        };
+    }
 
-        session.provider_name = Some(provider_name.to_string());
-        session.model_config = Some(model_config.clone());
-        let provider = self
-            .providers
-            .provider_for(&session)
-            .await
-            .map_err(|error| provider_creation_error(error, "Could not create provider"))?;
-
-        let model_config = normalize_legacy_provider_thinking_effort(
+    pub async fn switch_provider_with_effort(
+        &self,
+        session_id: &str,
+        provider_name: &str,
+        model_config: oi_kit_providers::model::ModelConfig,
+        selected_effort: Option<&str>,
+        requested_model: Option<&str>,
+    ) -> Result<()> {
+        switch_provider_with_effort_for(
+            &self.providers,
+            &self.session_manager,
+            session_id,
+            provider_name,
             model_config,
-            &provider.thinking_effort_support(),
-        );
-        let effective_model_config = match registry_entry {
-            Some(entry) => entry
-                .normalize_model_config(model_config.clone())
-                .unwrap_or_else(|_| model_config.clone()),
-            None => model_config.clone(),
-        };
-
-        // A provider that manages its own model has to be told about the
-        // selection before the next config snapshot is built. Failures are not
-        // fatal here: the selection is re-applied at stream time.
-        if let Err(e) = provider
-            .apply_model_selection(&effective_model_config)
-            .await
-        {
-            warn!("Failed to apply model selection to provider: {e}");
-        }
-
-        self.session_manager
-            .clone()
-            .update(session_id)
-            .provider_name(provider_name)
-            .model_config(model_config)
-            .apply()
-            .await
-            .context("Failed to persist provider config to session")
+            selected_effort,
+            requested_model,
+        )
+        .await
     }
 
     pub async fn update_goose_mode(&self, mode: GooseMode, session_id: &str) -> Result<()> {
@@ -1410,44 +1457,8 @@ impl StateMachineServices {
     /// provider that manages effort through a harness has its own vocabulary,
     /// which is not always a `ThinkingEffort` member.
     pub async fn update_thinking_effort(&self, session_id: &str, effort: &str) -> Result<()> {
-        let current_provider = self.provider(session_id).await?;
-        // Context rather than a formatted string: the caller distinguishes a
-        // value rejection from an operational failure by downcasting to
-        // `ProviderError`, which stringifying would destroy.
-        let provider_handled = current_provider
-            .set_thinking_effort(session_id, effort)
+        update_session_thinking_effort(&self.providers, &self.session_manager, session_id, effort)
             .await
-            .context("Provider rejected thinking effort update")?;
-
-        let model_config = self.model_config_for_session(session_id).await?;
-
-        if provider_handled {
-            let model_config = model_config.with_merged_request_params(HashMap::from([(
-                "thinking_effort".to_string(),
-                Value::String(effort.to_string()),
-            )]));
-            return self
-                .session_manager
-                .clone()
-                .update(session_id)
-                .model_config(model_config)
-                .apply()
-                .await
-                .context("Failed to persist thinking effort to session");
-        }
-
-        let effort = effort.parse::<ThinkingEffort>().map_err(|_| {
-            anyhow::Error::new(ProviderError::InvalidValue(format!(
-                "Invalid thinking effort: {effort}"
-            )))
-        })?;
-        let provider_name = current_provider.get_name().to_string();
-        self.switch_provider(
-            session_id,
-            &provider_name,
-            model_config.with_thinking_effort(effort),
-        )
-        .await
     }
 
     /// Points the session at its stored provider, falling back to the global
@@ -1534,6 +1545,174 @@ impl StateMachineServices {
     }
 }
 
+pub(crate) fn model_selection_changed(
+    current_provider: Option<&str>,
+    target_provider: &str,
+    stored_requested_model: Option<&str>,
+    current_model_name: Option<&str>,
+    requested_model: Option<&str>,
+    target_model_name: Option<&str>,
+) -> bool {
+    if current_provider.is_some_and(|provider| provider != target_provider) {
+        return true;
+    }
+    match requested_model {
+        Some(requested) => {
+            let stored = stored_requested_model.filter(|stored| {
+                current_model_name.is_none_or(|current| {
+                    *stored == current || stored.starts_with(&format!("{current}-"))
+                })
+            });
+            requested != stored.or(current_model_name).unwrap_or_default()
+        }
+        None => current_model_name.is_some_and(|name| Some(name) != target_model_name),
+    }
+}
+pub(crate) async fn switch_provider_with_effort_for(
+    providers: &Arc<ProviderManager>,
+    session_manager: &Arc<SessionManager>,
+    session_id: &str,
+    provider_name: &str,
+    model_config: oi_kit_providers::model::ModelConfig,
+    selected_effort: Option<&str>,
+    requested_model: Option<&str>,
+) -> Result<()> {
+    let mut session = session_manager.get_session(session_id, false).await?;
+    let previous_session = session.clone();
+    let stored_requested_model = crate::agents::state_machine::requested_model(&session);
+    let stored_model_name = session
+        .model_config
+        .as_ref()
+        .map(|config| config.model_name.clone());
+    let current_provider = crate::agents::provider_manager::provider_name_for(&session).ok();
+    let selection_changed = model_selection_changed(
+        current_provider.as_deref(),
+        provider_name,
+        stored_requested_model.as_deref(),
+        stored_model_name.as_deref(),
+        requested_model,
+        Some(model_config.model_name.as_str()),
+    );
+    let requested_model_name = match (requested_model, selection_changed) {
+        (Some(raw), _) => raw.to_string(),
+        (None, false) => stored_requested_model.unwrap_or_else(|| model_config.model_name.clone()),
+        (None, true) => model_config.model_name.clone(),
+    };
+    let next_selection = selected_effort.map(str::to_string);
+    let registry = crate::providers::get_from_registry(provider_name);
+    let registry_entry = registry.await.ok();
+    let model_config = if registry_entry.is_some() {
+        crate::model_config::materialize_model_config(provider_name, model_config.clone())
+            .unwrap_or(model_config)
+    } else {
+        model_config
+    };
+    session.provider_name = Some(provider_name.to_string());
+    session.model_config = Some(model_config.clone());
+    let provider = providers
+        .provider_for(&session)
+        .await
+        .map_err(|error| provider_creation_error(error, "Could not create provider"))?;
+    let model_config = normalize_legacy_provider_thinking_effort(
+        model_config,
+        &provider.thinking_effort_support(),
+    );
+    let effective_model_config = match registry_entry {
+        Some(entry) => entry
+            .normalize_model_config(model_config.clone())
+            .unwrap_or_else(|_| model_config.clone()),
+        None => model_config.clone(),
+    };
+    // Tell self-managed providers early; failures are retried at stream time.
+    let applied = provider.apply_model_selection(&effective_model_config);
+    if let Err(e) = applied.await {
+        warn!("Failed to apply model selection to provider: {e}");
+    }
+    let previous_effective_config = model_config_for(&previous_session).ok();
+    let update_extension = crate::agents::state_machine::model_selection_updater(
+        next_selection.as_deref(),
+        selected_effort.is_none() && !selection_changed,
+        &requested_model_name,
+    )?;
+    let update = session_manager.update_model_config_and_extension_data(
+        session_id,
+        Some(provider_name),
+        &model_config,
+        update_extension,
+    );
+    if let Err(error) = update.await {
+        if let Ok(previous_provider) = providers.provider_for(&previous_session).await {
+            if let Some(previous_config) = previous_effective_config.as_ref() {
+                if let Err(restore_error) = previous_provider
+                    .apply_model_selection(previous_config)
+                    .await
+                {
+                    warn!("Failed to restore previous model selection: {restore_error}");
+                }
+            }
+        }
+        return Err(error).context("Failed to persist provider config to session");
+    }
+    Ok(())
+}
+pub(crate) async fn update_session_thinking_effort(
+    providers: &Arc<ProviderManager>,
+    session_manager: &Arc<SessionManager>,
+    session_id: &str,
+    effort: &str,
+) -> Result<()> {
+    let session = session_manager.get_session(session_id, false).await?;
+    let current_provider = providers.provider_for(&session).await?;
+    let config = session.model_config.as_ref();
+    let persisted_effort = || config.and_then(|c| c.request_param::<String>("thinking_effort"));
+    let previous_provider_effort = match current_provider.thinking_effort_support() {
+        ThinkingEffortSupport::Options(capability) => capability.current.or_else(persisted_effort),
+        _ => persisted_effort(),
+    };
+    // Keep ProviderError intact so callers can tell value rejection from operational failure.
+    let model_config = model_config_for(&session)?;
+    let set_effort = current_provider.set_thinking_effort(session_id, effort);
+    let pending = set_effort.await;
+    let provider_handled = pending.context("Provider rejected thinking effort update")?;
+    if provider_handled {
+        let update_extension = crate::agents::state_machine::effort_selection_updater(effort)?;
+        let update = session_manager.update_thinking_effort_and_extension_data(
+            session_id,
+            effort,
+            &model_config,
+            update_extension,
+        );
+        if let Err(error) = update.await {
+            match previous_provider_effort.as_deref() {
+                Some(previous) => {
+                    let restore = current_provider.set_thinking_effort(session_id, previous);
+                    if let Err(err) = restore.await {
+                        warn!("Failed to restore provider thinking effort: {err}");
+                    }
+                }
+                None => warn!("Previous provider effort unknown; provider may keep '{effort}'"),
+            }
+            return Err(error).context("Failed to persist thinking effort to session");
+        }
+        return Ok(());
+    }
+    let session = session_manager.get_session(session_id, false).await?;
+    let model_config = model_config_for(&session)?;
+    let invalid = || ProviderError::InvalidValue(format!("Invalid thinking effort: {effort}"));
+    let parsed = effort.parse::<ThinkingEffort>().map_err(|_| invalid())?;
+    let provider_name = session.provider_name.clone();
+    let provider_name = provider_name.unwrap_or_else(|| current_provider.get_name().to_string());
+    switch_provider_with_effort_for(
+        providers,
+        session_manager,
+        session_id,
+        &provider_name,
+        model_config.with_thinking_effort(parsed),
+        Some(effort),
+        None,
+    )
+    .await
+}
 /// Ends a turn however its stream stops (finished, failed, cancelled or dropped): frees
 /// the session and trims what went over the limit while every session was busy.
 struct TurnEnd {
@@ -1569,6 +1748,78 @@ fn selection(session: &Session) -> Vec<ExtensionConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn cli_resume_filters_tools_without_removing_saved_extensions() -> Result<()> {
+        let data_dir = tempfile::tempdir()?;
+        let config = StateMachineServicesConfig::new(
+            Arc::new(SessionManager::new(data_dir.path().to_path_buf())),
+            Arc::new(PermissionManager::new(data_dir.path().to_path_buf())),
+            None,
+            true,
+            GoosePlatform::GooseCli,
+        );
+        let session = config
+            .session_manager
+            .create_session(
+                data_dir.path().to_path_buf(),
+                "resume".into(),
+                crate::session::SessionType::User,
+                GooseMode::Auto,
+            )
+            .await?;
+        config
+            .session_manager
+            .update(&session.id)
+            .provider_name("openai")
+            .apply()
+            .await?;
+        let extension = |name| -> Result<ExtensionConfig> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "type": "stdio",
+                "name": name,
+                "cmd": "test-extension",
+                "args": [],
+            }))?)
+        };
+        let configured = extension("configured-probe")?;
+        let session_only = extension("session-probe")?;
+        config
+            .session_manager
+            .update_enabled_extensions(&session.id, |selected| {
+                *selected = vec![configured.clone(), session_only.clone()];
+            })
+            .await?;
+
+        let disabled = Arc::new(HashSet::from([configured.key()]));
+        let resumed = StateMachineServices::build(config.clone(), disabled);
+        assert_eq!(
+            resumed.current_tools(&session.id).await?.configs(),
+            vec![session_only.clone()],
+        );
+        assert!(matches!(
+            resumed
+                .enable_extension(&session.id, configured.clone())
+                .await,
+            Err(ExtensionError::ConfigError(_))
+        ));
+        assert_eq!(
+            resumed
+                .extension_manager
+                .get_extension_configs(&session.id)
+                .await?,
+            vec![configured.clone(), session_only.clone()],
+        );
+
+        let reenabled = StateMachineServices::with_config(config);
+        assert_eq!(
+            reenabled.current_tools(&session.id).await?.configs(),
+            vec![configured, session_only],
+        );
+        Ok(())
+    }
 
     mod session_lru {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2167,10 +2418,13 @@ mod tests {
         Rejected,
     }
 
-    #[derive(Debug)]
     struct EffortProvider {
         applies_effort: bool,
+        current_effort_known: bool,
         rejects_effort: bool,
+        delete_session_on_effort: Option<Arc<SessionManager>>,
+        switch_model_on_effort: Option<Arc<SessionManager>>,
+        delete_session_on_apply: Option<(Arc<SessionManager>, String)>,
         effort_calls: std::sync::Mutex<Vec<String>>,
         model_selections: std::sync::Mutex<Vec<String>>,
     }
@@ -2179,7 +2433,11 @@ mod tests {
         fn new(outcome: EffortOutcome) -> Self {
             Self {
                 applies_effort: matches!(outcome, EffortOutcome::Applied),
+                current_effort_known: true,
                 rejects_effort: matches!(outcome, EffortOutcome::Rejected),
+                delete_session_on_effort: None,
+                switch_model_on_effort: None,
+                delete_session_on_apply: None,
                 effort_calls: std::sync::Mutex::new(Vec::new()),
                 model_selections: std::sync::Mutex::new(Vec::new()),
             }
@@ -2208,7 +2466,7 @@ mod tests {
                             value: "default".to_string(),
                             label: "Default".to_string(),
                         }],
-                        current: Some("default".to_string()),
+                        current: self.current_effort_known.then(|| "default".to_string()),
                     },
                 )
             } else {
@@ -2226,12 +2484,26 @@ mod tests {
         }
         async fn set_thinking_effort(
             &self,
-            _session_id: &str,
+            session_id: &str,
             value: &str,
         ) -> Result<bool, ProviderError> {
             self.effort_calls.lock().unwrap().push(value.to_string());
             if self.rejects_effort {
                 return Err(ProviderError::RequestFailed("no such effort".to_string()));
+            }
+            if let Some(manager) = &self.delete_session_on_effort {
+                let deleted = manager.delete_session(session_id);
+                deleted
+                    .await
+                    .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
+            }
+            if let Some(manager) = &self.switch_model_on_effort {
+                let config = oi_kit_providers::model::ModelConfig::new("concurrent-model");
+                let update = manager.update(session_id).model_config(config);
+                update
+                    .apply()
+                    .await
+                    .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
             }
             Ok(self.applies_effort)
         }
@@ -2243,6 +2515,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(model_config.model_name.clone());
+            if model_config.model_name != "mock-model" {
+                if let Some((session_manager, session_id)) = &self.delete_session_on_apply {
+                    let _ = session_manager.delete_session(session_id).await;
+                }
+            }
             Ok(())
         }
     }
@@ -2491,6 +2768,135 @@ mod tests {
             .is_none());
     }
 
+    use crate::agents::state_machine as sm;
+    type TestConfig = oi_kit_providers::model::ModelConfig;
+    async fn session_effort_state(
+        services: &StateMachineServices,
+        id: &str,
+    ) -> (Option<String>, Option<String>) {
+        let get = services.session_manager.get_session(id, false);
+        let session = get.await.unwrap();
+        let effort = sm::effort_selection(&session);
+        (effort, sm::requested_model(&session))
+    }
+    async fn configure_provider(
+        services: &Arc<StateMachineServices>,
+        provider: Arc<EffortProvider>,
+        session_id: &str,
+    ) {
+        let update = services.update_provider(provider, TestConfig::new("mock-model"), session_id);
+        update.await.unwrap();
+    }
+    #[tokio::test]
+    async fn failed_model_selection_persistence_restores_provider_selection() {
+        let (services, session, _data_dir) = tracing_test_agent_and_session().await;
+        let mut provider = EffortProvider::new(EffortOutcome::Unhandled);
+        provider.delete_session_on_apply =
+            Some((services.session_manager.clone(), session.id.clone()));
+        let provider = Arc::new(provider);
+        configure_provider(&services, provider.clone(), &session.id).await;
+        let config = TestConfig::new("other-model");
+        let switch = services.switch_provider_with_effort(
+            &session.id,
+            "test-effort",
+            config,
+            None,
+            Some("other-model"),
+        );
+        assert!(switch.await.is_err());
+        let selections = provider.model_selections();
+        assert_eq!(selections, ["mock-model", "other-model", "mock-model"]);
+    }
+    #[tokio::test]
+    async fn legacy_session_provider_change_clears_effort_selection() {
+        let _env = env_lock::lock_env([("GOOSE_PROVIDER", Some("other-provider"))]);
+        let (services, session, _data_dir) = tracing_test_agent_and_session().await;
+        let provider = Arc::new(EffortProvider::new(EffortOutcome::Unhandled));
+        services.providers.set_provider(&session.id, provider).await;
+        let mut data = crate::session::extension_data::ExtensionData::default();
+        sm::model_selection_updater(Some("high"), false, "mock-model").unwrap()(&mut data);
+        let update = services.session_manager.update(&session.id);
+        update.extension_data(data).apply().await.unwrap();
+        let switch =
+            services.switch_provider(&session.id, "test-effort", TestConfig::new("mock-model"));
+        switch.await.unwrap();
+        assert_eq!(session_effort_state(&services, &session.id).await.0, None);
+    }
+    #[tokio::test]
+    async fn legacy_switch_without_requested_model_preserves_raw_model_and_selection() {
+        let (services, session_id, provider, _data_dir) =
+            effort_test_agent(EffortOutcome::Unhandled).await;
+        let name = provider.get_name();
+        let config = TestConfig::new("mock-model");
+        let switch = services.switch_provider_with_effort(
+            &session_id,
+            name,
+            config,
+            Some("high"),
+            Some("mock-model-high"),
+        );
+        switch.await.unwrap();
+        let same = TestConfig::new("mock-model");
+        let switch = services.switch_provider(&session_id, name, same);
+        switch.await.unwrap();
+        let (effort, requested) = session_effort_state(&services, &session_id).await;
+        assert_eq!(effort.as_deref(), Some("high"));
+        assert_eq!(requested.as_deref(), Some("mock-model-high"));
+        let other = TestConfig::new("other-model");
+        let switch = services.switch_provider(&session_id, name, other);
+        switch.await.unwrap();
+        let (effort, requested) = session_effort_state(&services, &session_id).await;
+        assert_eq!(effort, None);
+        assert_eq!(requested.as_deref(), Some("other-model"));
+    }
+    #[tokio::test]
+    async fn failed_effort_persistence_restores_provider_effort() {
+        let low = TestConfig::new("mock-model").with_thinking_effort(ThinkingEffort::Low);
+        for (known, config, restored) in [
+            (true, TestConfig::new("mock-model"), Some("default")),
+            (false, low, Some("low")),
+            (true, TestConfig::new("mock-model"), None),
+        ] {
+            let (services, session, _data_dir) = tracing_test_agent_and_session().await;
+            let mut provider = EffortProvider::new(EffortOutcome::Applied);
+            provider.current_effort_known = known;
+            provider.delete_session_on_effort = Some(services.session_manager.clone());
+            let provider = Arc::new(provider);
+            let update = services.update_provider(provider.clone(), config, &session.id);
+            update.await.unwrap();
+            if restored.is_none() {
+                let update = services.session_manager.update(&session.id);
+                update.clear_model_config().apply().await.unwrap();
+            }
+            let env = [("GOOSE_PROVIDER", Some("")), ("GOOSE_MODEL", None)];
+            let _env = restored.is_none().then(|| env_lock::lock_env(env));
+            let update = services.update_thinking_effort(&session.id, "medium");
+            assert!(update.await.is_err());
+            let expected = restored.map(|r| vec!["medium", r]).unwrap_or_default();
+            assert_eq!(provider.effort_calls(), expected);
+        }
+    }
+    #[tokio::test]
+    async fn concurrent_model_switch_is_preserved_by_effort_persistence() {
+        for outcome in [EffortOutcome::Applied, EffortOutcome::Unhandled] {
+            let (services, session, _data_dir) = tracing_test_agent_and_session().await;
+            let mut provider = EffortProvider::new(outcome);
+            provider.switch_model_on_effort = Some(services.session_manager.clone());
+            let provider = Arc::new(provider);
+            configure_provider(&services, provider, &session.id).await;
+            let update = services.update_thinking_effort(&session.id, "medium");
+            update.await.unwrap();
+            let get = services.session_manager.get_session(&session.id, false);
+            let config = get.await.unwrap().model_config.unwrap();
+            assert_eq!(config.model_name, "concurrent-model");
+            assert_eq!(config.thinking_effort(), Some(ThinkingEffort::Medium));
+            let config = TestConfig::new("concurrent-model");
+            let switch = services.switch_provider(&session.id, "test-effort", config);
+            switch.await.unwrap();
+            let (effort, _) = session_effort_state(&services, &session.id).await;
+            assert_eq!(effort.as_deref(), Some("medium"));
+        }
+    }
     const ALWAYS_BLOCK_SCRIPT: &str = r#"#!/bin/sh
 echo blocked >> "$PLUGIN_ROOT/hook.log"
 echo "always block" >&2

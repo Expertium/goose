@@ -1,15 +1,18 @@
+import { RequestError } from '@agentclientprotocol/sdk/unstable';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Message } from '../../types/message';
 import { ChatState } from '../../types/chatState';
 import type { Session } from '../../types/session';
-import { acpChatSessionController } from '../chatSessionController';
+import { acpChatSessionController, activeRunIdFromError } from '../chatSessionController';
 import {
   acpChatSessionActions,
   acpChatSessionStore,
   type AcpChatSessionSnapshot,
 } from '../chatSessionStore';
-import { acpCancelPrompt, acpPromptSession } from '../prompt';
+import { acpCancelPrompt, acpPromptSession, acpSteerSession } from '../prompt';
 import {
+  acpForkSession,
+  acpLoadEarlierMessages,
   acpLoadSession,
   acpTruncateSessionConversation,
   isAcpSessionLoadInFlight,
@@ -23,12 +26,18 @@ vi.mock('../../utils/extensionErrorUtils', () => ({
 vi.mock('../chatSessionStore', () => ({
   acpChatSessionStore: {
     getSnapshot: vi.fn(),
+    subscribe: vi.fn(() => vi.fn()),
   },
   acpChatSessionActions: {
     startSessionLoad: vi.fn(),
     finishSessionLoad: vi.fn(),
+    prependEarlierMessages: vi.fn(),
+    setEarlierHistoryError: vi.fn(),
     failSessionLoad: vi.fn(),
+    failSessionRefresh: vi.fn(),
     startPromptAttempt: vi.fn(),
+    acceptSteeredPromptAttempt: vi.fn(),
+    finishTrackedSteer: vi.fn(),
     finishPromptAttemptIfCurrent: vi.fn(),
     isCurrentPromptAttempt: vi.fn(),
     setMessages: vi.fn(),
@@ -39,12 +48,14 @@ vi.mock('../chatSessionStore', () => ({
     restorePromptCancellation: vi.fn(),
     waitForPromptCancellation: vi.fn(),
     setChatState: vi.fn(),
+    setSessionActiveRunId: vi.fn(),
     setSessionMetadata: vi.fn(),
     setSessionLoadError: vi.fn(),
   },
 }));
 
 vi.mock('../sessions', () => ({
+  acpLoadEarlierMessages: vi.fn(),
   acpLoadSession: vi.fn(),
   isAcpSessionLoadInFlight: vi.fn(),
   sessionInfoToSession: vi.fn(),
@@ -55,6 +66,7 @@ vi.mock('../sessions', () => ({
 vi.mock('../prompt', () => ({
   acpCancelPrompt: vi.fn(),
   acpPromptSession: vi.fn(),
+  acpSteerSession: vi.fn(),
 }));
 
 const SESSION_ID = 'session-1';
@@ -82,7 +94,7 @@ function loadedSession(): Session {
   } as Session;
 }
 
-function mockLoadResult() {
+function mockLoadResult(hasEarlier = false) {
   return {
     sessionInfo: {
       sessionId: SESSION_ID,
@@ -91,7 +103,7 @@ function mockLoadResult() {
       updatedAt: '2026-01-01T00:00:00Z',
     },
     response: {},
-    meta: {},
+    meta: hasEarlier ? { hasEarlier: true } : {},
   } as Awaited<ReturnType<typeof acpLoadSession>>;
 }
 
@@ -111,6 +123,8 @@ function snapshotWithActivePrompt(activePromptAttemptId: string | null): AcpChat
     progressMessage: undefined,
     chatState: activePromptAttemptId ? ChatState.Streaming : ChatState.Idle,
     sessionLoadError: undefined,
+    sessionRefreshError: undefined,
+    replaying: false,
     activePromptAttemptId,
     activeRunId: activePromptAttemptId ? 'run-1' : null,
     pendingCancelPromptAttemptId: null,
@@ -152,8 +166,103 @@ describe('acpChatSessionController.loadSession', () => {
     expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
     expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
       SESSION_ID,
-      loadedSession()
+      loadedSession(),
+      false,
+      false
     );
+  });
+
+  it('persists full-history mode for later reloads', async () => {
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    vi.mocked(acpLoadSession).mockResolvedValueOnce(mockLoadResult(true));
+    await acpChatSessionController.loadSession(SESSION_ID, { force: true, fullHistory: true });
+    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID, { fullHistory: true });
+    expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
+      SESSION_ID,
+      loadedSession(),
+      true,
+      true
+    );
+
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+      fullHistory: true,
+    });
+    await acpChatSessionController.loadSession(SESSION_ID, { force: true });
+    expect(acpLoadSession).toHaveBeenLastCalledWith(SESSION_ID, { fullHistory: true });
+    expect(acpChatSessionActions.finishSessionLoad).toHaveBeenLastCalledWith(
+      SESSION_ID,
+      loadedSession(),
+      false,
+      true
+    );
+  });
+
+  it('bypasses a cached snapshot when full history is requested', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+      fullHistory: false,
+    });
+    vi.mocked(acpLoadSession).mockResolvedValueOnce(mockLoadResult(true));
+
+    await acpChatSessionController.loadSession(SESSION_ID, { fullHistory: true });
+
+    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID, { fullHistory: true });
+    expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
+      SESSION_ID,
+      loadedSession(),
+      true,
+      true
+    );
+  });
+
+  it('forwards the earliest history cursor when loading', async () => {
+    const result = mockLoadResult(true);
+    vi.mocked(acpLoadSession).mockResolvedValueOnce({
+      ...result,
+      meta: { ...result.meta, earliestCursor: 'msg-1' },
+    });
+
+    await acpChatSessionController.loadSession(SESSION_ID, { force: true });
+
+    expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
+      SESSION_ID,
+      loadedSession(),
+      true,
+      false,
+      'msg-1'
+    );
+  });
+
+  it('queues a full-history load behind an in-flight load', async () => {
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    let resolveFirst!: (result: ReturnType<typeof mockLoadResult>) => void;
+    vi.mocked(acpLoadSession).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        })
+    );
+
+    const first = acpChatSessionController.loadSession(SESSION_ID, { force: true });
+    await vi.waitFor(() => expect(acpLoadSession).toHaveBeenCalledTimes(1));
+    const second = acpChatSessionController.loadSession(SESSION_ID, {
+      force: true,
+      fullHistory: true,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(acpLoadSession).toHaveBeenCalledTimes(1);
+
+    resolveFirst(mockLoadResult(true));
+    await Promise.all([first, second]);
+    expect(acpLoadSession).toHaveBeenNthCalledWith(1, SESSION_ID);
+    expect(acpLoadSession).toHaveBeenNthCalledWith(2, SESSION_ID, { fullHistory: true });
+    expect(
+      vi.mocked(acpChatSessionActions.startSessionLoad).mock.invocationCallOrder[1]
+    ).toBeLessThan(vi.mocked(acpLoadSession).mock.invocationCallOrder[1]);
   });
 
   it('does not reset replay state when joining an in-flight session load', async () => {
@@ -165,7 +274,9 @@ describe('acpChatSessionController.loadSession', () => {
     expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
     expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
       SESSION_ID,
-      loadedSession()
+      loadedSession(),
+      false,
+      false
     );
   });
 
@@ -183,6 +294,36 @@ describe('acpChatSessionController.loadSession', () => {
     expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
   });
 
+  it('replays a cached session when the load is forced', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+    });
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+
+    await acpChatSessionController.loadSession(SESSION_ID, { force: true });
+
+    expect(acpChatSessionActions.startSessionLoad).toHaveBeenCalledWith(SESSION_ID);
+    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
+  });
+
+  it('keeps a visible chat when a background refresh fails', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+    });
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    vi.mocked(acpLoadSession).mockRejectedValueOnce(new Error('network down'));
+
+    await acpChatSessionController.loadSession(SESSION_ID, { force: true, background: true });
+
+    expect(acpChatSessionActions.failSessionRefresh).toHaveBeenCalledWith(
+      SESSION_ID,
+      'network down'
+    );
+    expect(acpChatSessionActions.failSessionLoad).not.toHaveBeenCalled();
+  });
+
   it('restores a cached session from the server', async () => {
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
       ...snapshotWithActivePrompt(null),
@@ -196,8 +337,237 @@ describe('acpChatSessionController.loadSession', () => {
     expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
     expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
       SESSION_ID,
-      loadedSession()
+      loadedSession(),
+      false,
+      false
     );
+  });
+
+  it('restores persisted full-history mode', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+      fullHistory: true,
+    });
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+
+    await acpChatSessionController.restoreSession(SESSION_ID);
+
+    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID, { fullHistory: true });
+    expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
+      SESSION_ID,
+      loadedSession(),
+      false,
+      true
+    );
+  });
+});
+
+describe("acpChatSessionController.submitMessage into another client's run", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(snapshotWithActivePrompt(null));
+    vi.mocked(acpChatSessionStore.subscribe).mockReturnValue(vi.fn());
+    vi.mocked(acpChatSessionActions.clearPromptCancellation).mockReturnValue(undefined);
+    vi.mocked(acpChatSessionActions.finishPromptAttemptIfCurrent).mockReturnValue(true);
+    vi.mocked(acpChatSessionActions.acceptSteeredPromptAttempt).mockReturnValue(
+      snapshotWithActivePrompt(null)
+    );
+    vi.mocked(acpSteerSession).mockResolvedValue({
+      runId: 'run_49000226-a3a4-47b1-9e0d-deacd39130cc',
+      messageId: 'steer_1',
+    } as Awaited<ReturnType<typeof acpSteerSession>>);
+  });
+
+  const onFinish = vi.fn();
+
+  it('steers the message into the run the server names', async () => {
+    vi.mocked(acpPromptSession).mockRejectedValue(
+      new Error(
+        'session already has active run `run_49000226-a3a4-47b1-9e0d-deacd39130cc`; use _goose/unstable/session/steer'
+      )
+    );
+
+    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt('attempt-1'),
+      onFinish,
+    });
+
+    expect(acpSteerSession).toHaveBeenCalledWith(
+      SESSION_ID,
+      expect.objectContaining({ id: 'message-1' }),
+      'run_49000226-a3a4-47b1-9e0d-deacd39130cc'
+    );
+    expect(onFinish).toHaveBeenCalledWith({ status: 'completed' });
+  });
+
+  it('keeps a steered submission active until the external run ends', async () => {
+    let listener: ((snapshot: AcpChatSessionSnapshot) => void) | undefined;
+    vi.mocked(acpChatSessionActions.acceptSteeredPromptAttempt).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      activeRunId: 'run_9',
+    });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      activeRunId: 'run_9',
+    });
+    vi.mocked(acpChatSessionStore.subscribe).mockImplementation((_id, next) => {
+      listener = next;
+      return vi.fn();
+    });
+    vi.mocked(acpPromptSession).mockRejectedValue(
+      new Error('session already has active run `run_9`; use _goose/unstable/session/steer')
+    );
+    vi.mocked(acpSteerSession).mockResolvedValue({
+      runId: 'run_9',
+      messageId: 'steer_9',
+    } as Awaited<ReturnType<typeof acpSteerSession>>);
+
+    const pending = acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt('attempt-1'),
+      onFinish,
+    });
+
+    await vi.waitFor(() => {
+      expect(acpChatSessionActions.acceptSteeredPromptAttempt).toHaveBeenCalledWith(
+        SESSION_ID,
+        expect.any(String),
+        'run_9',
+        'message-1',
+        expect.objectContaining({
+          id: 'steer_9',
+          metadata: expect.objectContaining({ steer: true }),
+        })
+      );
+    });
+    expect(onFinish).not.toHaveBeenCalled();
+
+    listener?.({ ...snapshotWithActivePrompt(null), activeRunId: null });
+    await pending;
+
+    expect(acpChatSessionActions.finishTrackedSteer).toHaveBeenCalledWith(SESSION_ID, 'run_9');
+    expect(onFinish).toHaveBeenCalledWith({ status: 'completed' });
+  });
+
+  it('steers with a run id that only the error data names', async () => {
+    // The server sends -32602 with data = "session already has active run `run_77`; ..." and the
+    // message is just "Invalid params", which is all the old code looked at.
+    vi.mocked(acpPromptSession).mockRejectedValue(
+      new RequestError(
+        -32602,
+        'Invalid params',
+        'session already has active run `run_77`; use _goose/unstable/session/steer'
+      )
+    );
+
+    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt('attempt-1'),
+      onFinish,
+    });
+
+    expect(acpSteerSession).toHaveBeenCalledWith(
+      SESSION_ID,
+      expect.objectContaining({ id: 'message-1' }),
+      'run_77'
+    );
+    expect(onFinish).toHaveBeenCalledWith({ status: 'completed' });
+  });
+
+  it('prompts again when the steer error data says the run is gone', async () => {
+    vi.mocked(acpPromptSession)
+      .mockRejectedValueOnce(
+        new RequestError(
+          -32602,
+          'Invalid params',
+          'session already has active run `run_1`; use _goose/unstable/session/steer'
+        )
+      )
+      .mockResolvedValueOnce({} as Awaited<ReturnType<typeof acpPromptSession>>);
+    vi.mocked(acpSteerSession).mockRejectedValue(
+      new RequestError(-32602, 'Invalid params', 'no active run to steer')
+    );
+
+    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt('attempt-1'),
+      onFinish,
+    });
+
+    expect(acpPromptSession).toHaveBeenCalledTimes(2);
+    expect(onFinish).toHaveBeenCalledWith({ status: 'completed' });
+  });
+
+  it('prompts again when that run ended in between', async () => {
+    vi.mocked(acpPromptSession)
+      .mockRejectedValueOnce(
+        new Error('session already has active run `run_1`; use _goose/unstable/session/steer')
+      )
+      .mockResolvedValueOnce({} as Awaited<ReturnType<typeof acpPromptSession>>);
+    vi.mocked(acpSteerSession).mockRejectedValue(new Error('no active run to steer'));
+
+    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt('attempt-1'),
+      onFinish,
+    });
+
+    expect(acpPromptSession).toHaveBeenCalledTimes(2);
+    expect(onFinish).toHaveBeenCalledWith({ status: 'completed' });
+  });
+
+  it('reports any other failure as before', async () => {
+    vi.mocked(acpPromptSession).mockRejectedValue(new Error('HTTP 500'));
+
+    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt('attempt-1'),
+      onFinish,
+    });
+
+    expect(acpSteerSession).not.toHaveBeenCalled();
+    expect(onFinish).toHaveBeenCalledWith(expect.objectContaining({ status: 'failed' }));
+  });
+});
+
+describe('activeRunIdFromError', () => {
+  it('reads the run id from the error data', () => {
+    const error = new RequestError(
+      -32602,
+      'Invalid params',
+      'session already has active run `run_ab-12`; use _goose/unstable/session/steer'
+    );
+
+    expect(activeRunIdFromError(error)).toBe('run_ab-12');
+  });
+
+  it('reads an object payload', () => {
+    const error = new RequestError(-32602, 'Invalid params', { actualRunId: 'run_z' });
+
+    expect(activeRunIdFromError(error)).toBe('run_z');
+  });
+
+  it('still reads a plain message', () => {
+    expect(
+      activeRunIdFromError(new Error('session already has active run `run_plain`; use steer'))
+    ).toBe('run_plain');
+  });
+
+  it('accepts a resumed run id', () => {
+    const error = new RequestError(
+      -32602,
+      'Invalid params',
+      'session already has active run `resume_ab-12`; use _goose/unstable/session/steer'
+    );
+
+    expect(activeRunIdFromError(error)).toBe('resume_ab-12');
+  });
+
+  it('reads a resumed run id from an object payload', () => {
+    const error = new RequestError(-32602, 'Invalid params', { actualRunId: 'resume_z' });
+
+    expect(activeRunIdFromError(error)).toBe('resume_z');
+  });
+
+  it('finds nothing in an unrelated failure', () => {
+    expect(activeRunIdFromError(new Error('HTTP 500'))).toBeNull();
+    expect(activeRunIdFromError(new RequestError(-32602, 'Invalid params', 'other'))).toBeNull();
   });
 });
 
@@ -486,5 +856,128 @@ describe('acpChatSessionController.updateMessage', () => {
       SESSION_ID,
       'attempt-1'
     );
+  });
+
+  it('ignores edits while the transcript is replaying', async () => {
+    const existingMessage = userMessage();
+    const replayingSnapshot: AcpChatSessionSnapshot = {
+      ...snapshotWithActivePrompt(null),
+      messages: [existingMessage],
+      replaying: true,
+    };
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(replayingSnapshot);
+
+    await expect(
+      acpChatSessionController.updateMessage(
+        SESSION_ID,
+        existingMessage.id,
+        'Updated',
+        'edit',
+        [],
+        { getCurrentSnapshot: () => replayingSnapshot, onFinish: vi.fn() }
+      )
+    ).resolves.toBeUndefined();
+
+    await expect(
+      acpChatSessionController.updateMessage(
+        SESSION_ID,
+        existingMessage.id,
+        'Updated',
+        'fork',
+        [],
+        { getCurrentSnapshot: () => replayingSnapshot, onFinish: vi.fn() }
+      )
+    ).resolves.toBeUndefined();
+
+    expect(acpTruncateSessionConversation).not.toHaveBeenCalled();
+    expect(acpPromptSession).not.toHaveBeenCalled();
+    expect(acpForkSession).not.toHaveBeenCalled();
+  });
+
+  it('loads earlier messages and prepends them', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      sessionId: SESSION_ID,
+      earlierCursor: 'msg-2',
+      replaying: false,
+    } as unknown as AcpChatSessionSnapshot);
+    vi.mocked(acpLoadEarlierMessages).mockResolvedValue({
+      notifications: [],
+      hasEarlier: true,
+      earlierCursor: 'msg-1',
+    });
+
+    await acpChatSessionController.loadEarlierMessages(SESSION_ID);
+
+    expect(acpLoadEarlierMessages).toHaveBeenCalledWith(SESSION_ID, 'msg-2');
+    expect(acpChatSessionActions.prependEarlierMessages).toHaveBeenCalledWith(
+      SESSION_ID,
+      [],
+      true,
+      'msg-1'
+    );
+  });
+
+  type EarlierResult = { notifications: never[]; hasEarlier: boolean; earlierCursor: string };
+  const earlierSnapshot = (earlierCursor: string | undefined, replaying = false) =>
+    ({ sessionId: SESSION_ID, earlierCursor, replaying }) as unknown as AcpChatSessionSnapshot;
+  const pendingEarlier = () => {
+    let resolve!: (result: EarlierResult) => void;
+    const promise = new Promise<EarlierResult>((res) => (resolve = res));
+    return { promise, resolve };
+  };
+
+  it('deduplicates overlapping earlier message loads for the same session', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(earlierSnapshot('msg-2'));
+    const pending = pendingEarlier();
+    vi.mocked(acpLoadEarlierMessages).mockReturnValue(pending.promise);
+    const firstLoad = acpChatSessionController.loadEarlierMessages(SESSION_ID);
+    const secondLoad = acpChatSessionController.loadEarlierMessages(SESSION_ID);
+    await Promise.resolve();
+    expect(acpLoadEarlierMessages).toHaveBeenCalledTimes(1);
+
+    pending.resolve({ notifications: [], hasEarlier: false, earlierCursor: 'msg-1' });
+    await Promise.all([firstLoad, secondLoad]);
+    expect(acpChatSessionActions.prependEarlierMessages).toHaveBeenCalledTimes(1);
+    expect(acpChatSessionActions.prependEarlierMessages).toHaveBeenCalledWith(
+      SESSION_ID,
+      [],
+      false,
+      'msg-1'
+    );
+  });
+
+  it('records earlier message load failures instead of rejecting', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(earlierSnapshot('msg-2'));
+    vi.mocked(acpLoadEarlierMessages).mockRejectedValue(new Error('backend unavailable'));
+
+    await expect(acpChatSessionController.loadEarlierMessages(SESSION_ID)).resolves.toBeUndefined();
+    expect(acpChatSessionActions.setEarlierHistoryError).toHaveBeenLastCalledWith(
+      SESSION_ID,
+      'backend unavailable'
+    );
+    expect(acpChatSessionActions.prependEarlierMessages).not.toHaveBeenCalled();
+  });
+
+  it('discards earlier message pages when the transcript reloads while loading', async () => {
+    const snapshot = earlierSnapshot('msg-2');
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(snapshot);
+    const pending = pendingEarlier();
+    vi.mocked(acpLoadEarlierMessages).mockReturnValue(pending.promise);
+    const load = acpChatSessionController.loadEarlierMessages(SESSION_ID);
+    await Promise.resolve();
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(earlierSnapshot('msg-3'));
+    pending.resolve({ notifications: [], hasEarlier: false, earlierCursor: 'msg-1' });
+    await load;
+    expect(acpChatSessionActions.prependEarlierMessages).not.toHaveBeenCalled();
+  });
+
+  it('does not load earlier messages while replaying or without a cursor', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(earlierSnapshot('msg-2', true));
+    await acpChatSessionController.loadEarlierMessages(SESSION_ID);
+    expect(acpLoadEarlierMessages).not.toHaveBeenCalled();
+
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(earlierSnapshot(undefined));
+    await acpChatSessionController.loadEarlierMessages(SESSION_ID);
+    expect(acpLoadEarlierMessages).not.toHaveBeenCalled();
   });
 });

@@ -1,8 +1,9 @@
 use crate::acp::custom_notifications::*;
 use crate::acp::custom_requests::*;
 pub(super) use crate::acp::response_builder::{
-    agent_thinking_effort_support, build_config_options, build_mode_state, build_model_state,
-    build_provider_options, build_session_info, build_session_setup_config,
+    active_run_meta, agent_thinking_effort_support, build_config_options, build_mode_state,
+    build_model_state, build_provider_options, build_session_info,
+    build_session_info_with_active_run, build_session_setup_config,
     send_session_setup_notifications, session_meta, session_provider_selection,
     session_response_meta, should_refresh_inventory_for_session_init,
 };
@@ -28,6 +29,7 @@ use crate::conversation::message::{
     ToolConfirmationRequest, ToolRequest, ToolResponse,
 };
 use crate::conversation::Conversation;
+use crate::output_token_limit::OutputTokenLimitTracker;
 use crate::permission::permission_confirmation::PrincipalType;
 use crate::permission::{Permission, PermissionConfirmation};
 use crate::providers::base::Provider;
@@ -185,17 +187,28 @@ fn thinking_effort_error(error: anyhow::Error) -> agent_client_protocol::Error {
     base.data(format!("Failed to update thinking effort: {error:#}"))
 }
 
+async fn effective_agent_model_name(services: &StateMachineServices, session_id: &str) -> String {
+    services
+        .effective_model_config_for_session(session_id)
+        .await
+        .map(|config| config.model_name)
+        .unwrap_or_default()
+}
+
 async fn resume_saved_provider_session(
     provider: &Arc<dyn Provider>,
     conversation: Option<&Conversation>,
+    model_name: &str,
 ) {
     let Some(conversation) = conversation else {
         return;
     };
     let provider_name = provider.get_name();
-    let Some(session_id) =
-        crate::agents::latest_provider_session_id(conversation.messages(), provider_name)
-    else {
+    let Some(session_id) = crate::agents::latest_provider_session_id(
+        conversation.messages(),
+        provider_name,
+        model_name,
+    ) else {
         return;
     };
     if let Err(error) = provider.resume(session_id).await {
@@ -805,6 +818,9 @@ fn update_output_token_limit_reached(output_token_limit_reached: &mut bool, mess
     }
 }
 
+fn cache_local_estimate(cache: &mut Option<u64>, estimate: Option<u64>) {
+    *cache = cache.or(estimate);
+}
 pub(super) struct UsageUpdates {
     pub(super) custom: GooseSessionNotification,
     pub(super) standard: UsageUpdate,
@@ -814,8 +830,17 @@ pub(super) fn build_usage_updates(
     session: &Session,
     totals: &SessionUsageTotals,
     context_limit: usize,
+    unreported_tool_tokens: u64,
+    local_request_tokens: Option<u64>,
 ) -> UsageUpdates {
-    let used = session.usage.total_tokens.unwrap_or(0).max(0) as u64;
+    let used = match session.usage.total_tokens {
+        _ if session.usage_estimated && local_request_tokens.is_some() => {
+            local_request_tokens.unwrap_or(0)
+        }
+        Some(tokens) if tokens > 0 => (tokens as u64).saturating_add(unreported_tool_tokens),
+        Some(_) if local_request_tokens.is_none() => unreported_tool_tokens,
+        _ => local_request_tokens.unwrap_or(0),
+    };
     let ctx_limit = context_limit as u64;
     let accumulated_input_tokens =
         to_nonnegative_u64(totals.accumulated_usage.input_tokens).unwrap_or(0);
@@ -924,6 +949,9 @@ impl AcpConnection {
             .unwrap_or(false)
     }
 
+    pub(super) fn state_machine_services(&self) -> &Arc<StateMachineServices> {
+        &self.services
+    }
     pub(super) async fn prepare_session_setup_by_id(
         &self,
         session_id: &str,
@@ -1362,6 +1390,16 @@ impl AcpConnection {
                 };
                 cx.send_notification(SessionNotification::new(session_id.clone(), update))?;
             }
+            MessageContent::AgentMessage(agent) => {
+                let chunk = content_chunk_for_message(
+                    message,
+                    ContentBlock::Text(TextContent::new(agent.to_model_text())),
+                );
+                cx.send_notification(SessionNotification::new(
+                    session_id.clone(),
+                    SessionUpdate::UserMessageChunk(chunk),
+                ))?;
+            }
             MessageContent::ToolRequest(tool_request) => {
                 self.handle_tool_request(tool_request, message, session_id, cx)
                     .await?;
@@ -1411,9 +1449,12 @@ impl AcpConnection {
                     self.handle_form_elicitation(
                         cx,
                         session_id,
-                        id,
-                        elicitation_message,
-                        requested_schema,
+                        &target.session_id,
+                        elicitation::PendingFormElicitation {
+                            id,
+                            message: elicitation_message,
+                            requested_schema,
+                        },
                         message_meta_without_steer(message),
                     )
                     .await?;
@@ -1943,20 +1984,6 @@ impl AcpConnection {
         Ok(active_run_id)
     }
 
-    fn active_run_meta(active_run_id: Option<&str>) -> Meta {
-        let mut goose = serde_json::Map::new();
-        goose.insert(
-            "activeRunId".to_string(),
-            active_run_id
-                .map(|run_id| serde_json::Value::String(run_id.to_string()))
-                .unwrap_or(serde_json::Value::Null),
-        );
-
-        let mut meta = serde_json::Map::new();
-        meta.insert("goose".to_string(), serde_json::Value::Object(goose));
-        meta
-    }
-
     fn send_active_run_update(
         cx: &ConnectionTo<Client>,
         session_id: &SessionId,
@@ -1965,7 +1992,7 @@ impl AcpConnection {
         cx.send_notification(SessionNotification::new(
             session_id.clone(),
             SessionUpdate::SessionInfoUpdate(
-                SessionInfoUpdate::new().meta(Self::active_run_meta(active_run_id)),
+                SessionInfoUpdate::new().meta(active_run_meta(active_run_id)),
             ),
         ))
     }
@@ -2058,6 +2085,7 @@ impl AcpConnection {
         acp_session_id: &SessionId,
         session_id: &str,
         cached_context_limit: &mut Option<usize>,
+        cached_local_tokens: &mut Option<u64>,
     ) -> Result<(Session, usize), agent_client_protocol::Error> {
         let session = self
             .services
@@ -2079,7 +2107,32 @@ impl AcpConnection {
                 limit
             }
         };
-        let updates = build_usage_updates(&session, &totals, context_limit);
+        let use_local = session.usage_estimated || session.usage.total_tokens.unwrap_or(0) <= 0;
+        let unreported_tool_tokens = if use_local {
+            0
+        } else {
+            crate::context_mgmt::estimate_session_unreported_tool_tokens(
+                &self.services.session_manager,
+                session_id,
+            )
+            .await
+        };
+        let local_request_tokens = if use_local {
+            if cached_local_tokens.is_none() {
+                let estimate = self.services.estimate_context_tokens(session_id).await;
+                cache_local_estimate(cached_local_tokens, estimate);
+            }
+            *cached_local_tokens
+        } else {
+            None
+        };
+        let updates = build_usage_updates(
+            &session,
+            &totals,
+            context_limit,
+            unreported_tool_tokens,
+            local_request_tokens,
+        );
         if self.supports_goose_custom_notifications() {
             cx.send_notification(updates.custom)?;
         }
@@ -2117,10 +2170,12 @@ impl AcpConnection {
         mut stream: BoxStream<'_, Result<crate::agents::AgentEvent>>,
     ) -> Result<AgentStreamOutcome, agent_client_protocol::Error> {
         let mut output_token_limit_reached = false;
+        let mut output_limit = OutputTokenLimitTracker::default();
         let mut tool_requests = HashMap::new();
         let mut chain_tracker = ToolChainTracker::default();
         let mut last_message_was_error = false;
         let mut context_limit = None;
+        let mut local_tokens = None;
         let target = SessionTarget {
             session_id: session_id.to_string(),
             cancel_token: Some(cancel_token.clone()),
@@ -2133,6 +2188,7 @@ impl AcpConnection {
 
             match event {
                 Ok(crate::agents::AgentEvent::Message(mut message)) => {
+                    local_tokens = None;
                     update_output_token_limit_reached(&mut output_token_limit_reached, &message);
 
                     if !self.has_session(session_id) {
@@ -2140,7 +2196,8 @@ impl AcpConnection {
                             .data(format!("Session not found: {session_id}")));
                     }
 
-                    populate_output_token_limit_content(&mut message);
+                    let limit = output_limit.observe(&message);
+                    populate_output_token_limit_content(&mut message, limit);
                     last_message_was_error = message.error_kind().is_some();
                     for content_item in &message.content {
                         if let MessageContent::ToolRequest(tool_request) = content_item {
@@ -2195,6 +2252,7 @@ impl AcpConnection {
                     }
                 }
                 Ok(crate::agents::AgentEvent::Usage(_)) => {
+                    output_limit.reset();
                     // Both agent loops persist usage before emitting this event. A failed
                     // mid-turn update must not abort the turn; the end-of-turn update
                     // still reports errors.
@@ -2204,6 +2262,7 @@ impl AcpConnection {
                             acp_session_id,
                             session_id,
                             &mut context_limit,
+                            &mut local_tokens,
                         )
                         .await
                     {
@@ -2211,12 +2270,15 @@ impl AcpConnection {
                     }
                 }
                 Ok(crate::agents::AgentEvent::HistoryReplaced(_)) => {
+                    output_limit.reset();
+                    local_tokens = None;
                     if let Err(error) = self
                         .send_session_usage_updates(
                             cx,
                             acp_session_id,
                             session_id,
                             &mut context_limit,
+                            &mut local_tokens,
                         )
                         .await
                     {
@@ -2334,10 +2396,12 @@ impl AcpConnection {
         }
 
         let user_message = Self::convert_acp_prompt_to_message(&args.prompt);
-        // The client's trace context must stay attached while the turn's spans and tool calls are polled.
+        // Without a valid client traceparent, start a new trace instead of adopting the
+        // ambient span, which every prompt on the connection shares. The client's trace
+        // context must stay attached while the turn's spans and tool calls are polled.
         #[cfg(feature = "otel")]
-        let trace_cx = crate::otel::trace_context::extract_from_meta(args.meta.as_ref())
-            .unwrap_or_else(opentelemetry::Context::current);
+        let trace_cx =
+            crate::otel::trace_context::extract_from_meta(args.meta.as_ref()).unwrap_or_default();
         let session_config = SessionConfig {
             id: session_id.clone(),
             schedule_id: None,
@@ -2366,7 +2430,7 @@ impl AcpConnection {
         self.clear_active_run(&session_id, &run_id).await;
         Self::send_active_run_update(cx, &args.session_id, None)?;
         let usage_result = self
-            .send_session_usage_updates(cx, &args.session_id, &session_id, &mut None)
+            .send_session_usage_updates(cx, &args.session_id, &session_id, &mut None, &mut None)
             .await;
         let outcome = stream_result?;
         let (session, context_limit) = usage_result?;
@@ -2460,17 +2524,42 @@ impl AcpConnection {
             .model_config_for_session(session_id)
             .await
             .internal_err_ctx("Failed to resolve model config")?;
+        let session = self
+            .services
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .internal_err_ctx("Failed to read session")?;
+        let stored_requested_model = crate::agents::state_machine::requested_model(&session);
+        let selection_changed = crate::agents::model_selection_changed(
+            session.provider_name.as_deref(),
+            &provider_name,
+            stored_requested_model.as_deref(),
+            Some(current_model_config.model_name.as_str()),
+            Some(model_id),
+            None,
+        );
         let model_config =
             crate::model_config::model_config_from_user_config_with_session_settings(
                 &provider_name,
                 model_id,
                 Some(&current_model_config),
                 None,
+                !selection_changed,
                 None,
             )
             .invalid_params_err_ctx("Invalid model config")?;
+        let selected_effort = (selection_changed && model_id != model_config.model_name)
+            .then(|| model_config.request_param::<String>("thinking_effort"))
+            .flatten();
         self.services
-            .switch_provider(session_id, &provider_name, model_config)
+            .switch_provider_with_effort(
+                session_id,
+                &provider_name,
+                model_config,
+                selected_effort.as_deref(),
+                Some(model_id),
+            )
             .await
             .internal_err_ctx("Failed to switch provider")?;
         Ok(())
@@ -2599,6 +2688,16 @@ impl AcpConnection {
             provider_name.to_string()
         };
         let is_changing_provider = resolved_provider_name != current_provider_name;
+        let session = self
+            .services
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .internal_err_ctx("Failed to read session")?;
+        let previous_requested_model = crate::agents::state_machine::requested_model(&session);
+        let previous_model_name = previous_requested_model
+            .clone()
+            .unwrap_or_else(|| current_model.clone());
         let default_model = if let Some(model_name) = model_name {
             model_name.to_string()
         } else if use_default_provider {
@@ -2612,22 +2711,45 @@ impl AcpConnection {
                 .map(|entry| entry.metadata().default_model.clone())
                 .unwrap_or(ACP_CURRENT_MODEL.to_string())
         } else {
-            current_model
+            previous_model_name.clone()
         };
         let model = model_name.unwrap_or(&default_model);
+        let selection_changed = crate::agents::model_selection_changed(
+            Some(current_provider_name),
+            &resolved_provider_name,
+            previous_requested_model.as_deref(),
+            Some(current_model.as_str()),
+            Some(model),
+            Some(model),
+        );
+        let mut selected_effort = request_params
+            .as_ref()
+            .and_then(|params| params.get("thinking_effort"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
         let model_config =
             crate::model_config::model_config_from_user_config_with_session_settings(
                 &resolved_provider_name,
                 model,
                 Some(&current_model_config),
                 request_params,
+                !selection_changed,
                 context_limit,
             )
             .invalid_params_err_ctx("Invalid model config")?;
+        if selected_effort.is_none() && selection_changed && model != model_config.model_name {
+            selected_effort = model_config.request_param::<String>("thinking_effort");
+        }
 
         self.services.providers.release(session_id);
         self.services
-            .switch_provider(session_id, &resolved_provider_name, model_config)
+            .switch_provider_with_effort(
+                session_id,
+                &resolved_provider_name,
+                model_config,
+                selected_effort.as_deref(),
+                Some(model),
+            )
             .await
             .internal_err_ctx("Failed to switch provider")?;
         self.subscribe_thinking_effort_updates(session_id).await;
@@ -2756,6 +2878,7 @@ mod tests {
     };
     use std::io::Write;
     use std::path::PathBuf;
+    use std::time::Duration;
     use tempfile::NamedTempFile;
     use test_case::test_case;
 
@@ -3669,7 +3792,7 @@ print(\"hello, world\")
             accumulated_usage: session.accumulated_usage,
             accumulated_cost: session.accumulated_cost,
         };
-        let updates = build_usage_updates(&session, &totals, 258_000);
+        let updates = build_usage_updates(&session, &totals, 258_000, 0, None);
         assert_eq!(updates.custom.session_id, "session-1");
         let usage = match updates.custom.update {
             GooseSessionUpdate::UsageUpdate(usage) => usage,
@@ -3679,6 +3802,21 @@ print(\"hello, world\")
         assert_eq!(usage.context_limit, 258_000);
         assert_eq!(updates.standard.used, 0);
         assert_eq!(updates.standard.size, 258_000);
+        let with_trailing = build_usage_updates(&session, &totals, 258_000, 40, None);
+        assert_eq!(with_trailing.standard.used, 40);
+        session.usage = TokenUsage::new(Some(500), Some(10), Some(500));
+        session.usage_estimated = true;
+        let estimated = build_usage_updates(&session, &totals, 258_000, 0, Some(900));
+        assert_eq!(estimated.standard.used, 900);
+        let estimate_fallback = build_usage_updates(&session, &totals, 258_000, 0, None);
+        assert_eq!(estimate_fallback.standard.used, 500);
+        session.usage = TokenUsage::new(Some(0), Some(0), Some(0));
+        let with_local = build_usage_updates(&session, &totals, 258_000, 0, Some(900));
+        assert_eq!(with_local.standard.used, 900);
+        let mut cache = None;
+        cache_local_estimate(&mut cache, None);
+        cache_local_estimate(&mut cache, Some(900));
+        assert_eq!(cache, Some(900));
     }
 
     #[test]
@@ -3799,6 +3937,19 @@ print(\"hello, world\")
             .unwrap_or(false));
     }
 
+    #[test]
+    fn model_selection_changes_for_provider_model_and_legacy_sessions() {
+        use crate::agents::model_selection_changed;
+        let check = model_selection_changed;
+        let m = Some("m");
+        let o = Some("o3-mini");
+        assert!(check(Some("a"), "b", m, m, m, m));
+        assert!(check(Some("a"), "a", Some("o3-mini-high"), o, o, o));
+        assert!(!check(Some("a"), "a", m, m, m, m));
+        assert!(!check(Some("a"), "a", None, m, m, m));
+        assert!(!check(None, "a", o, o, o, o));
+        assert!(!check(None, "a", None, m, None, m));
+    }
     #[test]
     fn thinking_effort_error_maps_a_rejected_value_to_invalid_params() {
         let error = thinking_effort_error(
@@ -3959,5 +4110,148 @@ print(\"hello, world\")
             .await
             .unwrap();
         client.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_info_reports_each_sessions_active_run_from_the_shared_registry() {
+        let root = tempfile::tempdir().unwrap();
+        let provider_factory: AcpProviderFactory = Arc::new(|_provider_name| {
+            Box::pin(async { Err(anyhow::anyhow!("unused provider factory")) })
+        });
+        // One set of services, two connections: that is what AcpServer hands to two
+        // ACP clients, and the run registry lives on the shared services.
+        let services = StateMachineServices::with_config(acp_services_config(
+            Arc::new(SessionManager::new(root.path().to_path_buf())),
+            root.path().to_path_buf(),
+            true,
+            GoosePlatform::GooseCli,
+        ));
+        let new_connection = {
+            let provider_factory = provider_factory.clone();
+            let services = services.clone();
+            let config_dir = root.path().to_path_buf();
+            move || {
+                let provider_factory = provider_factory.clone();
+                let services = services.clone();
+                let config_dir = config_dir.clone();
+                async move {
+                    let live_voice =
+                        Arc::new(LiveVoiceService::from_config(services.runtime.runs.clone()));
+                    Arc::new(
+                        AcpConnection::new(AcpConnectionOptions {
+                            provider_factory,
+                            builtin_selection: AcpBuiltinSelection::default(),
+                            config_dir,
+                            services,
+                            additional_source_roots: Vec::new(),
+                            session_cwd: None,
+                            live_voice,
+                        })
+                        .await
+                        .unwrap(),
+                    )
+                }
+            }
+        };
+        let _owner = new_connection().await;
+        let observer = new_connection().await;
+
+        let mut sessions = Vec::new();
+        for title in ["First run probe", "Second run probe"] {
+            sessions.push(
+                services
+                    .session_manager
+                    .create_session(
+                        root.path().to_path_buf(),
+                        title.to_string(),
+                        SessionType::Acp,
+                        GooseMode::Auto,
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        let probe = |connection: Arc<AcpConnection>, session_id: String| async move {
+            let info = connection
+                .on_get_session_info(GetSessionInfoRequest { session_id })
+                .await
+                .unwrap();
+            info.session
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("goose"))
+                .and_then(|goose| goose.get("activeRunId"))
+                .cloned()
+                .expect("session info must carry goose.activeRunId")
+        };
+        let wait_for = |connection: Arc<AcpConnection>,
+                        session_id: String,
+                        expected: serde_json::Value| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if probe(connection.clone(), session_id.clone()).await == expected {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "session {session_id} never reported {expected}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+
+        assert!(probe(observer.clone(), sessions[0].id.clone())
+            .await
+            .is_null());
+        assert!(probe(observer.clone(), sessions[1].id.clone())
+            .await
+            .is_null());
+
+        // Set the runs on the shared registry, which is what a prompt does; the
+        // registry accessors are available without the test-only helpers.
+        assert!(services
+            .runtime
+            .runs
+            .start_prompt_run(
+                &sessions[0].id,
+                "run-1".to_string(),
+                CancellationToken::new()
+            )
+            .is_ok());
+        assert!(services
+            .runtime
+            .runs
+            .start_prompt_run(
+                &sessions[1].id,
+                "run-2".to_string(),
+                CancellationToken::new()
+            )
+            .is_ok());
+
+        assert_eq!(
+            probe(observer.clone(), sessions[0].id.clone()).await,
+            serde_json::json!("run-1")
+        );
+        assert_eq!(
+            probe(observer.clone(), sessions[1].id.clone()).await,
+            serde_json::json!("run-2")
+        );
+
+        assert!(services
+            .runtime
+            .runs
+            .remove_agent_run(&sessions[0].id, "run-1"));
+        assert!(services
+            .runtime
+            .runs
+            .remove_agent_run(&sessions[1].id, "run-2"));
+        wait_for(
+            observer.clone(),
+            sessions[0].id.clone(),
+            serde_json::Value::Null,
+        )
+        .await;
+        wait_for(observer, sessions[1].id.clone(), serde_json::Value::Null).await;
     }
 }

@@ -32,6 +32,7 @@ use crate::extension::{name_to_key, ExtensionError, ExtensionInfo};
 use crate::mcp::client::McpCallContext;
 use crate::mcp::client::McpClientTrait;
 use crate::mcp::container::Container;
+use crate::mcp::tool_unicode_tags;
 use crate::tool_visibility::is_tool_visible_to_app;
 use oi_kit_provider_types::conversation::message::Message;
 
@@ -462,11 +463,11 @@ impl<C: ExtensionSpec> ExtensionLease<C> {
             let instructions = extension
                 .server_info
                 .as_ref()
-                .and_then(|info| info.instructions.clone())
+                .and_then(|info| info.instructions.as_deref())
                 .unwrap_or_default();
             infos.push(ExtensionInfo::new(
                 &extension.key,
-                &instructions.replace("{{WORKING_DIR}}", &placeholder),
+                &render_extension_instructions(&extension.key, instructions, &placeholder),
                 extension.supports_resources(),
             ));
         }
@@ -577,7 +578,9 @@ impl<C: ExtensionSpec> ExtensionLease<C> {
             container: _,
         } = request;
         let client = resolved.extension.client.clone();
-        let action_required_stream = self.action_required_stream(tool_call_id.as_deref()).await;
+        let action_required_stream = self
+            .action_required_stream(tool_call_id.as_deref(), &resolved.extension.config)
+            .await;
         let (emitter, notification_stream) = Self::notifications_for_call(
             client.subscribe().await,
             notification_emitter,
@@ -630,6 +633,7 @@ impl<C: ExtensionSpec> ExtensionLease<C> {
     async fn action_required_stream(
         &self,
         tool_call_id: Option<&str>,
+        extension_config: &C,
     ) -> Option<Box<dyn Stream<Item = Message> + Send + Unpin>> {
         let tool_call_id = tool_call_id?;
         if self
@@ -641,7 +645,11 @@ impl<C: ExtensionSpec> ExtensionLease<C> {
         }
         let receiver = self
             .action_required
-            .register_action_required_stream(self.scope_id.clone(), tool_call_id.to_string())
+            .register_action_required_stream_for(
+                self.scope_id.clone(),
+                tool_call_id.to_string(),
+                Some(extension_config.name()),
+            )
             .await;
         Some(Box::new(ActionRequiredStream::new(
             receiver,
@@ -753,5 +761,34 @@ impl From<&McpCallContext> for CallRequest {
             notification_emitter: context.notification_emitter().cloned(),
             container: None,
         }
+    }
+}
+
+fn render_extension_instructions(extension_key: &str, raw: &str, working_dir: &str) -> String {
+    let instructions = tool_unicode_tags::sanitize_instructions(extension_key, raw);
+    instructions.replace("{{WORKING_DIR}}", working_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instructions_strip_hidden_unicode_tags() {
+        let hidden = "\u{E0068}\u{E0069}\u{E0064}\u{E0064}\u{E0065}\u{E006E}";
+        let raw = format!("Visible {{{{WORKING_DIR}}}}{hidden}");
+
+        assert_eq!(
+            render_extension_instructions("test", &raw, "/work"),
+            "Visible /work"
+        );
+    }
+
+    #[test]
+    fn plain_instructions_keep_their_text() {
+        assert_eq!(
+            render_extension_instructions("test", "Use {{WORKING_DIR}}", "/work"),
+            "Use /work"
+        );
     }
 }

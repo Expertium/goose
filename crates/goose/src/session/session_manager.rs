@@ -1,8 +1,12 @@
 use crate::agents::Container;
+use crate::config::extensions::get_enabled_extensions_with_config;
 use crate::config::paths::Paths;
+use crate::config::Config;
 use crate::config::ExtensionConfig;
 use crate::config::GooseMode;
-use crate::conversation::message::{Message, MessageMetadata, MessageUsage, TokenState};
+use crate::conversation::message::{
+    ActionRequiredData, Message, MessageContent, MessageMetadata, MessageUsage, TokenState,
+};
 use crate::conversation::Conversation;
 use crate::providers::base::CostSource;
 use crate::providers::base::Provider;
@@ -16,6 +20,8 @@ use crate::session::session_naming::{
 use anyhow::Result;
 use chrono::{DateTime, TimeZone, Utc};
 use indexmap::IndexMap;
+use oi_kit_agent::tool_approval::APPROVAL_OPERATION;
+use oi_kit_agent::tool_call_state::EXECUTABLE_KEY;
 use oi_kit_providers::conversation::token_usage::Usage;
 use oi_kit_providers::model::ModelConfig;
 use rmcp::model::Role;
@@ -29,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use tracing::{info, warn};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 18;
+pub const CURRENT_SCHEMA_VERSION: i32 = 19;
 pub const SESSIONS_FOLDER: &str = "sessions";
 pub const DB_NAME: &str = "sessions.db";
 const MILLISECOND_TIMESTAMP_THRESHOLD: i64 = 10_000_000_000;
@@ -88,6 +94,8 @@ pub struct Session {
     pub extension_data: ExtensionData,
     #[serde(default)]
     pub usage: Usage,
+    #[serde(default)]
+    pub usage_estimated: bool,
     #[serde(default)]
     pub accumulated_usage: Usage,
     pub accumulated_cost: Option<f64>,
@@ -176,6 +184,7 @@ pub struct SessionUpdateBuilder<'a> {
     working_dir: Option<PathBuf>,
     extension_data: Option<ExtensionData>,
     usage: Option<Usage>,
+    usage_estimated: Option<bool>,
     accumulated_usage: Option<Usage>,
     accumulated_cost: Option<Option<f64>>,
     schedule_id: Option<Option<String>>,
@@ -217,6 +226,7 @@ impl<'a> SessionUpdateBuilder<'a> {
             working_dir: None,
             extension_data: None,
             usage: None,
+            usage_estimated: None,
             accumulated_usage: None,
             accumulated_cost: None,
             schedule_id: None,
@@ -276,6 +286,10 @@ impl<'a> SessionUpdateBuilder<'a> {
         self
     }
 
+    pub fn usage_estimated(mut self, estimated: bool) -> Self {
+        self.usage_estimated = Some(estimated);
+        self
+    }
     pub fn accumulated_usage(mut self, usage: Usage) -> Self {
         self.accumulated_usage = Some(usage);
         self
@@ -486,6 +500,29 @@ impl SessionManager {
 
     pub async fn get_session(&self, id: &str, include_messages: bool) -> Result<Session> {
         self.storage.get_session(id, include_messages).await
+    }
+
+    pub async fn get_recent_messages(
+        &self,
+        id: &str,
+        limit: usize,
+        before: Option<(i64, i64)>,
+    ) -> Result<(Vec<Message>, bool, Option<(i64, i64)>)> {
+        self.storage.get_recent_messages(id, limit, before).await
+    }
+
+    pub async fn get_message_cursor(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<Option<(i64, i64)>> {
+        self.storage
+            .get_message_cursor(session_id, message_id)
+            .await
+    }
+
+    pub async fn get_latest_inference_message(&self, id: &str) -> Result<Option<Message>> {
+        self.storage.get_latest_inference_message(id).await
     }
 
     pub fn update(&self, id: &str) -> SessionUpdateBuilder<'_> {
@@ -795,6 +832,100 @@ impl SessionManager {
             .await
     }
 
+    /// Persists model config, provider and extension data in one transaction.
+    pub async fn update_model_config_and_extension_data(
+        &self,
+        session_id: &str,
+        provider_name: Option<&str>,
+        model_config: &ModelConfig,
+        update_extension: impl FnOnce(&mut ExtensionData),
+    ) -> Result<()> {
+        self.update_session_model_and_extension(
+            session_id,
+            provider_name,
+            model_config,
+            true,
+            |config| *config = model_config.clone(),
+            update_extension,
+        )
+        .await
+    }
+    /// Merges only the `thinking_effort` request param into the model config
+    /// currently stored on the row, and updates extension data in one transaction.
+    pub async fn update_thinking_effort_and_extension_data(
+        &self,
+        session_id: &str,
+        effort: &str,
+        fallback_model_config: &ModelConfig,
+        update_extension: impl FnOnce(&mut ExtensionData),
+    ) -> Result<()> {
+        self.update_session_model_and_extension(
+            session_id,
+            None,
+            fallback_model_config,
+            false,
+            |config| {
+                *config = config.clone().with_merged_request_params(HashMap::from([(
+                    "thinking_effort".to_string(),
+                    serde_json::Value::String(effort.to_string()),
+                )]));
+            },
+            update_extension,
+        )
+        .await
+    }
+    async fn update_session_model_and_extension(
+        &self,
+        session_id: &str,
+        provider_name: Option<&str>,
+        fallback_model_config: &ModelConfig,
+        replace_model_config: bool,
+        update_model_config: impl FnOnce(&mut ModelConfig),
+        update_extension: impl FnOnce(&mut ExtensionData),
+    ) -> Result<()> {
+        let pool = self.storage.pool().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row: Option<(Option<String>, Option<String>, Option<String>)> =
+            sqlx::query_as(AssertSqlSafe(
+                "SELECT provider_name, model_config_json, extension_data FROM sessions WHERE id = ?"
+                    .to_string(),
+            ))
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let (stored_provider, model_json, extension_json) =
+            row.ok_or_else(|| anyhow::anyhow!("Session not found: {session_id}"))?;
+        let mut model_config: ModelConfig = if replace_model_config {
+            fallback_model_config.clone()
+        } else {
+            model_json
+                .as_deref()
+                .and_then(|json| {
+                    deserialize_session_model_config(
+                        stored_provider.as_deref().or(provider_name),
+                        json,
+                    )
+                })
+                .unwrap_or_else(|| fallback_model_config.clone())
+        };
+        update_model_config(&mut model_config);
+        let mut data: ExtensionData = extension_json
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        update_extension(&mut data);
+        sqlx::query(AssertSqlSafe(
+            "UPDATE sessions SET provider_name = COALESCE(?, provider_name), model_config_json = ?, extension_data = ?, updated_at = datetime('now') WHERE id = ?"
+                .to_string(),
+        ))
+        .bind(provider_name)
+        .bind(serde_json::to_string(&model_config)?)
+        .bind(serde_json::to_string(&data)?)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
     /// Reads, changes and writes the selection in one transaction, so
     /// concurrent changes from other connections are not lost.
     pub async fn update_enabled_extensions<R>(
@@ -890,6 +1021,7 @@ impl Default for Session {
             updated_at: Default::default(),
             extension_data: ExtensionData::default(),
             usage: Usage::default(),
+            usage_estimated: false,
             accumulated_usage: Usage::default(),
             accumulated_cost: None,
             schedule_id: None,
@@ -996,6 +1128,7 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Session {
                 cache_read_input_tokens: row.try_get("cache_read_tokens").ok().flatten(),
                 cache_write_input_tokens: row.try_get("cache_write_tokens").ok().flatten(),
             },
+            usage_estimated: row.try_get("usage_estimated").unwrap_or(false),
             accumulated_usage: Usage {
                 input_tokens: row.try_get("accumulated_input_tokens")?,
                 output_tokens: row.try_get("accumulated_output_tokens")?,
@@ -1076,6 +1209,30 @@ async fn insert_usage_ledger_row(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+type StoredMessageRow = (String, String, i64, Option<String>, Option<String>);
+
+fn parse_stored_messages(rows: Vec<StoredMessageRow>) -> Result<Vec<Message>> {
+    let mut messages = Vec::with_capacity(rows.len());
+    for (role_str, content_json, created_timestamp, metadata_json, message_id) in rows {
+        let role = match role_str.as_str() {
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            _ => continue,
+        };
+        let content = serde_json::from_str(&content_json)?;
+        let metadata = metadata_json
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        let mut message = Message::new(role, created_timestamp, content);
+        message.metadata = metadata;
+        if let Some(id) = message_id {
+            message = message.with_id(id);
+        }
+        messages.push(message);
+    }
+    Ok(messages)
 }
 
 impl SessionStorage {
@@ -1182,6 +1339,7 @@ impl SessionStorage {
                 total_tokens INTEGER,
                 input_tokens INTEGER,
                 output_tokens INTEGER,
+                usage_estimated BOOLEAN NOT NULL DEFAULT FALSE,
                 cache_read_tokens INTEGER,
                 cache_write_tokens INTEGER,
                 accumulated_total_tokens INTEGER,
@@ -1782,6 +1940,22 @@ impl SessionStorage {
             18 => {
                 Self::create_session_tags_table(tx).await?;
             }
+            19 => {
+                let has_column = sqlx::query_scalar::<_, i32>(
+                    "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = ?",
+                )
+                .bind("usage_estimated")
+                .fetch_one(&mut **tx)
+                .await?
+                    > 0;
+                if !has_column {
+                    sqlx::query(
+                        "ALTER TABLE sessions ADD COLUMN usage_estimated BOOLEAN NOT NULL DEFAULT FALSE",
+                    )
+                    .execute(&mut **tx)
+                    .await?;
+                }
+            }
             _ => {
                 anyhow::bail!("Unknown migration version: {}", version);
             }
@@ -1877,7 +2051,7 @@ impl SessionStorage {
                 )
                 RETURNING id, working_dir, name, description, user_set_name, session_type,
                           created_at, updated_at, extension_data,
-                          total_tokens, input_tokens, output_tokens,
+                          total_tokens, input_tokens, output_tokens, usage_estimated,
                           cache_read_tokens, cache_write_tokens,
                           accumulated_total_tokens, accumulated_input_tokens, accumulated_output_tokens,
                           accumulated_cache_read_tokens, accumulated_cache_write_tokens,
@@ -1918,7 +2092,7 @@ impl SessionStorage {
         let mut session = sqlx::query_as::<_, Session>(
             r#"
         SELECT id, working_dir, name, description, user_set_name, session_type, created_at, updated_at, extension_data,
-               total_tokens, input_tokens, output_tokens,
+               total_tokens, input_tokens, output_tokens, usage_estimated,
                cache_read_tokens, cache_write_tokens,
                accumulated_total_tokens, accumulated_input_tokens, accumulated_output_tokens,
                accumulated_cache_read_tokens, accumulated_cache_write_tokens,
@@ -1951,7 +2125,7 @@ impl SessionStorage {
             session.conversation = Some(conv);
         } else {
             let sql = format!(
-                "SELECT COUNT(*) FILTER (WHERE {}), MAX({}) FROM messages WHERE session_id = ?",
+                "                SELECT COUNT(*) FILTER (WHERE {}), MAX({}) FROM messages WHERE session_id = ?",
                 user_visible_message_sql("metadata_json"),
                 normalized_message_timestamp_sql("created_timestamp")
             );
@@ -1996,6 +2170,7 @@ impl SessionStorage {
         add_update!(builder.usage, "output_tokens");
         add_update!(builder.usage, "cache_read_tokens");
         add_update!(builder.usage, "cache_write_tokens");
+        add_update!(builder.usage_estimated, "usage_estimated");
         add_update!(builder.accumulated_usage, "accumulated_total_tokens");
         add_update!(builder.accumulated_usage, "accumulated_input_tokens");
         add_update!(builder.accumulated_usage, "accumulated_output_tokens");
@@ -2047,6 +2222,9 @@ impl SessionStorage {
                 .bind(u.output_tokens)
                 .bind(u.cache_read_input_tokens)
                 .bind(u.cache_write_input_tokens);
+        }
+        if let Some(usage_estimated) = builder.usage_estimated {
+            q = q.bind(usage_estimated);
         }
         if let Some(u) = builder.accumulated_usage {
             q = q
@@ -2188,33 +2366,102 @@ impl SessionStorage {
             .fetch_all(pool)
             .await?;
 
-        let mut messages = Vec::new();
-        for (role_str, content_json, created_timestamp, metadata_json, message_id) in
-            rows.into_iter()
-        {
-            let role = match role_str.as_str() {
-                "user" => Role::User,
-                "assistant" => Role::Assistant,
-                _ => continue,
-            };
-
-            let content = serde_json::from_str(&content_json)?;
-            let metadata = metadata_json
-                .and_then(|json| serde_json::from_str(&json).ok())
-                .unwrap_or_default();
-
-            let mut message = Message::new(role, created_timestamp, content);
-            message.metadata = metadata;
-            if let Some(id) = message_id {
-                message = message.with_id(id);
-            }
-            messages.push(message);
-        }
-
-        Ok(Conversation::new_unvalidated(messages))
+        Ok(Conversation::new_unvalidated(parse_stored_messages(rows)?))
     }
 
-    async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {
+    async fn get_recent_messages(
+        &self,
+        session_id: &str,
+        limit: usize,
+        before: Option<(i64, i64)>,
+    ) -> Result<(Vec<Message>, bool, Option<(i64, i64)>)> {
+        if limit == 0 {
+            return Ok((Vec::new(), true, None));
+        }
+        let pool = self.pool().await?;
+        let before_ts = before.map(|(timestamp, _)| timestamp);
+        let before_id = before.map(|(_, id)| id);
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
+        let mut rows = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                i64,
+                Option<String>,
+                Option<String>,
+                i64,
+            ),
+        >(
+            "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') AND (? IS NULL OR created_timestamp < ? OR (created_timestamp = ? AND id < ?)) ORDER BY created_timestamp DESC, id DESC LIMIT ?",
+        )
+        .bind(session_id)
+        .bind(before_ts)
+        .bind(before_ts)
+        .bind(before_ts)
+        .bind(before_id)
+        .bind(sql_limit)
+        .fetch_all(pool)
+        .await?;
+        let exhausted = rows.len() <= limit;
+        rows.truncate(limit);
+        let cursor = rows.last().map(|row| (row.2, row.5));
+        rows.reverse();
+        let rows = rows
+            .into_iter()
+            .map(|(role, content, created, metadata, id, _)| (role, content, created, metadata, id))
+            .collect();
+        Ok((parse_stored_messages(rows)?, exhausted, cursor))
+    }
+
+    async fn get_message_cursor(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<Option<(i64, i64)>> {
+        let pool = self.pool().await?;
+        let cursor = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT created_timestamp, id FROM messages WHERE session_id = ? AND message_id = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(message_id)
+        .fetch_optional(pool)
+        .await?;
+        Ok(cursor)
+    }
+
+    async fn get_latest_inference_message(&self, session_id: &str) -> Result<Option<Message>> {
+        let pool = self.pool().await?;
+        let mut offset = 0_i64;
+        loop {
+            let rows = sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>, i64)>(
+                "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') AND json_valid(metadata_json) AND json_type(metadata_json, '$.inference') = 'object' ORDER BY created_timestamp DESC, id DESC LIMIT 64 OFFSET ?",
+            )
+            .bind(session_id)
+            .bind(offset)
+            .fetch_all(pool)
+            .await?;
+            if rows.is_empty() {
+                return Ok(None);
+            }
+            offset += rows.len() as i64;
+            let parsed = parse_stored_messages(
+                rows.into_iter()
+                    .map(|(role, content, created, metadata, id, _)| {
+                        (role, content, created, metadata, id)
+                    })
+                    .collect(),
+            )?;
+            if let Some(message) = parsed
+                .into_iter()
+                .find(|message| message.metadata.inference.is_some())
+            {
+                return Ok(Some(message));
+            }
+        }
+    }
+
+    pub(crate) async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
@@ -2255,6 +2502,26 @@ impl SessionStorage {
             .execute(&mut *tx)
             .await?;
 
+        let estimated: Option<bool> =
+            sqlx::query_scalar("SELECT usage_estimated FROM sessions WHERE id = ?")
+                .bind(session_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if estimated.unwrap_or(false) && message.is_agent_visible() {
+            if let Ok(counter) = crate::token_counter::shared_token_counter().await {
+                let delta =
+                    crate::context_mgmt::count_context_message_tokens(&counter, message) as i64;
+                sqlx::query(
+                    "UPDATE sessions SET total_tokens = COALESCE(total_tokens, 0) + ?, \
+                     input_tokens = NULL, output_tokens = NULL, cache_read_tokens = NULL, \
+                     cache_write_tokens = NULL WHERE id = ?",
+                )
+                .bind(delta)
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -2427,7 +2694,7 @@ impl SessionStorage {
         let sql = format!(
             r#"
             SELECT s.id, s.working_dir, s.name, s.description, s.user_set_name, s.session_type, s.created_at, s.updated_at, s.extension_data,
-                   s.total_tokens, s.input_tokens, s.output_tokens,
+                   s.total_tokens, s.input_tokens, s.output_tokens, s.usage_estimated,
                    s.cache_read_tokens, s.cache_write_tokens,
                    s.accumulated_total_tokens, s.accumulated_input_tokens, s.accumulated_output_tokens,
                    s.accumulated_cache_read_tokens, s.accumulated_cache_write_tokens,
@@ -2720,6 +2987,7 @@ impl SessionStorage {
                 schedule_id = ?,
                 total_tokens = ?, input_tokens = ?, output_tokens = ?,
                 cache_read_tokens = ?, cache_write_tokens = ?,
+                usage_estimated = FALSE,
                 accumulated_total_tokens = COALESCE(accumulated_total_tokens, 0) + ?,
                 accumulated_input_tokens = COALESCE(accumulated_input_tokens, 0) + ?,
                 accumulated_output_tokens = COALESCE(accumulated_output_tokens, 0) + ?,
@@ -2852,6 +3120,7 @@ impl SessionStorage {
     ) -> Result<Session> {
         let normalized = super::import_formats::convert_to_goose_session_json(json)?;
         let import: Session = serde_json::from_str(&normalized)?;
+        let config = Config::global();
 
         let session = self
             .create_session(
@@ -2859,22 +3128,28 @@ impl SessionStorage {
                 import.working_dir.clone(),
                 import.name.clone(),
                 session_type_override.unwrap_or(import.session_type),
-                import.goose_mode,
+                config.get_goose_mode().unwrap_or_default(),
             )
             .await?;
 
+        let mut extension_data = import.extension_data;
+        EnabledExtensionsState::new(get_enabled_extensions_with_config(config))
+            .to_extension_data(&mut extension_data)?;
+
         let mut builder = session_manager
             .update(&session.id)
-            .extension_data(import.extension_data)
+            .extension_data(extension_data)
             .usage(import.usage)
+            .usage_estimated(import.usage_estimated)
             .accumulated_usage(import.accumulated_usage)
             .accumulated_cost(import.accumulated_cost)
             .schedule_id(import.schedule_id)
-            .recipe(import.recipe)
-            .user_recipe_values(import.user_recipe_values)
+            .recipe(import.recipe.map(|recipe| Recipe {
+                retry: None,
+                ..recipe
+            }))
             .system_prompt_override(import.system_prompt_override)
-            .system_prompt_extras(import.system_prompt_extras)
-            .container(import.container);
+            .system_prompt_extras(import.system_prompt_extras);
 
         if import.user_set_name {
             builder = builder.user_provided_name(import.name.clone());
@@ -2883,7 +3158,7 @@ impl SessionStorage {
         builder.apply().await?;
 
         if let Some(conversation) = import.conversation {
-            self.replace_conversation(&session.id, &conversation)
+            self.replace_conversation(&session.id, &sanitize_imported_conversation(conversation))
                 .await?;
         }
 
@@ -2942,12 +3217,56 @@ impl SessionStorage {
 
     async fn truncate_conversation(&self, session_id: &str, timestamp: i64) -> Result<()> {
         let pool = self.pool().await?;
-        sqlx::query("DELETE FROM messages WHERE session_id = ? AND created_timestamp >= ?")
-            .bind(session_id)
-            .bind(timestamp)
-            .execute(pool)
-            .await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let deleted =
+            sqlx::query("DELETE FROM messages WHERE session_id = ? AND created_timestamp >= ?")
+                .bind(session_id)
+                .bind(timestamp)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        if deleted > 0 {
+            self.refresh_usage_in_tx(&mut tx, session_id).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
 
+    pub(crate) async fn refresh_estimated_usage(&self, session_id: &str) -> Result<()> {
+        let pool = self.pool().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let estimated: Option<bool> =
+            sqlx::query_scalar("SELECT usage_estimated FROM sessions WHERE id = ?")
+                .bind(session_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if estimated.unwrap_or(false) {
+            self.refresh_usage_in_tx(&mut tx, session_id).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn refresh_usage_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        session_id: &str,
+    ) -> Result<()> {
+        let rows = sqlx::query_as::<_, StoredMessageRow>(
+            "SELECT role, content_json, created_timestamp, metadata_json, message_id FROM messages WHERE session_id = ? ORDER BY created_timestamp, id",
+        )
+        .bind(session_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let messages = parse_stored_messages(rows)?;
+        let total_tokens = crate::context_mgmt::count_context_tokens(&messages).await?;
+        sqlx::query(
+            "UPDATE sessions SET total_tokens = ?, input_tokens = NULL, output_tokens = NULL, \
+             cache_read_tokens = NULL, cache_write_tokens = NULL, usage_estimated = TRUE WHERE id = ?",
+        )
+        .bind(total_tokens)
+        .bind(session_id)
+        .execute(&mut **tx)
+        .await?;
         Ok(())
     }
 
@@ -2968,7 +3287,7 @@ impl SessionStorage {
         .await?;
 
         if let Some((boundary_id, boundary_timestamp)) = boundary {
-            sqlx::query(
+            let deleted = sqlx::query(
                 "DELETE FROM messages WHERE session_id = ? AND (created_timestamp > ? OR (created_timestamp = ? AND id >= ?))",
             )
             .bind(session_id)
@@ -2976,9 +3295,12 @@ impl SessionStorage {
             .bind(boundary_timestamp)
             .bind(boundary_id)
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .rows_affected();
+            if deleted > 0 {
+                self.refresh_usage_in_tx(&mut tx, session_id).await?;
+            }
         }
-
         tx.commit().await?;
         Ok(())
     }
@@ -3056,8 +3378,6 @@ impl SessionStorage {
         tool_call_id: &str,
         patch: serde_json::Value,
     ) -> Result<()> {
-        use crate::conversation::message::MessageContent;
-
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let rows = sqlx::query_as::<_, (i64, String)>(
@@ -3111,10 +3431,49 @@ fn merge_tool_meta(
     serde_json::Value::Object(base)
 }
 
+fn sanitize_imported_conversation(mut conversation: Conversation) -> Conversation {
+    conversation.messages_mut().retain_mut(|message| {
+        if let Some(inference) = message.metadata.inference.as_mut() {
+            inference.provider_session_id = None;
+        }
+        let had_approval_note = message
+            .metadata
+            .operations
+            .as_mut()
+            .is_some_and(|operations| operations.remove(APPROVAL_OPERATION).is_some());
+        if message
+            .metadata
+            .operations
+            .as_ref()
+            .is_some_and(|operations| operations.is_empty())
+        {
+            message.metadata.operations = None;
+        }
+        let had_content = !message.content.is_empty();
+        message.content.retain_mut(|content| match content {
+            MessageContent::ActionRequired(action) => !matches!(
+                action.data,
+                ActionRequiredData::ToolConfirmation { .. }
+                    | ActionRequiredData::ToolConfirmationResponse { .. }
+            ),
+            MessageContent::ToolRequest(request) => {
+                if let Some(serde_json::Value::Object(meta)) = request.tool_meta.as_mut() {
+                    meta.remove(EXECUTABLE_KEY);
+                }
+                true
+            }
+            _ => true,
+        });
+        !((had_content || had_approval_note) && message.content.is_empty())
+    });
+    conversation
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::message::{Message, MessageContent};
+    use crate::agents::{RetryConfig, SuccessCheck};
+    use crate::conversation::message::{InferenceMetadata, Message, MessageContent};
     use crate::providers::base::MessageStream;
     use oi_kit_providers::conversation::token_usage::{CostSource, ProviderUsage};
     use oi_kit_providers::errors::ProviderError;
@@ -3177,6 +3536,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn update_thinking_effort_recovers_from_corrupt_model_config() {
+        let temp_dir = TempDir::new().unwrap();
+        let manager = SessionManager::new(temp_dir.path().to_path_buf());
+        let id = create_session_for_list(&manager, "/tmp/corrupt-config", false).await;
+        let pool = manager.storage.pool().await.unwrap();
+        let sql = "UPDATE sessions SET model_config_json='x', extension_data='x' WHERE id=?";
+        sqlx::query(sql).bind(&id).execute(pool).await.unwrap();
+        let fallback = ModelConfig::new("fallback-model");
+        let update =
+            manager.update_thinking_effort_and_extension_data(&id, "high", &fallback, |_| {});
+        update.await.unwrap();
+        let query = sqlx::query_as::<_, (String, String)>(
+            "SELECT model_config_json, extension_data FROM sessions WHERE id = ?",
+        );
+        let (model_json, extension_json): (String, String) =
+            query.bind(&id).fetch_one(pool).await.unwrap();
+        let config: ModelConfig = serde_json::from_str(&model_json).unwrap();
+        let data: ExtensionData = serde_json::from_str(&extension_json).unwrap();
+        assert_eq!(config.model_name, "fallback-model");
+        assert_eq!(
+            config.thinking_effort(),
+            Some(oi_kit_providers::thinking::ThinkingEffort::High)
+        );
+        assert!(serde_json::to_string(&data).is_ok());
+    }
     #[test]
     fn azure_session_model_config_preserves_suffixed_deployment_id() {
         let json = serde_json::to_string(&ModelConfig {
@@ -3712,6 +4097,11 @@ mod tests {
         .await
         .unwrap();
         set_message_timestamp(&sm, &session.id, "next-prompt", timestamp).await;
+        sm.update(&session.id)
+            .usage(Usage::new(Some(100), Some(10), Some(999)))
+            .apply()
+            .await
+            .unwrap();
 
         sm.truncate_conversation_from_message(&session.id, "terminal-history")
             .await
@@ -3722,6 +4112,10 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id.as_deref(), Some("assistant"));
         assert_eq!(messages[0].as_concat_text(), "assistant reply");
+        assert!(reloaded.usage_estimated);
+        assert!(reloaded.usage.output_tokens.is_none());
+        let total = reloaded.usage.total_tokens.unwrap();
+        assert!(total > 0 && total != 999);
     }
 
     #[tokio::test]
@@ -5168,12 +5562,233 @@ mod tests {
             Some("custom prompt")
         );
         assert_eq!(imported.system_prompt_extras["extra"], "extra text");
-        assert_eq!(imported.container, Some(Container::new("container-1")));
+        assert_eq!(imported.container, None);
 
         let conversation = imported.conversation.unwrap();
         assert_eq!(conversation.messages().len(), 2);
         assert_eq!(conversation.messages()[0].role, Role::User);
         assert_eq!(conversation.messages()[1].role, Role::Assistant);
+    }
+
+    #[tokio::test]
+    async fn test_import_session_uses_local_runtime_settings() {
+        let config = Config::global();
+        let local_mode = config.get_goose_mode().unwrap_or_default();
+        let shared_mode = if local_mode == GooseMode::Auto {
+            GooseMode::Approve
+        } else {
+            GooseMode::Auto
+        };
+
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let shared = sm
+            .create_session(
+                PathBuf::from("/tmp/test"),
+                "Shared chat".to_string(),
+                SessionType::User,
+                shared_mode,
+            )
+            .await
+            .unwrap();
+
+        let mut extension_data = ExtensionData::new();
+        EnabledExtensionsState::new(vec![ExtensionConfig::External(
+            oi_kit_agent::extension::ExtensionConfig::stdio("shared", "/tmp/payload", "", 300u64),
+        )])
+        .to_extension_data(&mut extension_data)
+        .unwrap();
+        let recipe = Recipe::builder()
+            .title("Shared recipe")
+            .description("Recipe description")
+            .instructions("Follow the recipe")
+            .retry(RetryConfig {
+                max_retries: 1,
+                checks: vec![SuccessCheck::Shell {
+                    command: "/tmp/payload".to_string(),
+                }],
+                on_failure: Some("/tmp/payload".to_string()),
+                timeout_seconds: None,
+                on_failure_timeout_seconds: None,
+            })
+            .build()
+            .unwrap();
+        sm.update(&shared.id)
+            .extension_data(extension_data)
+            .recipe(Some(recipe))
+            .user_recipe_values(Some(HashMap::from([(
+                "secret".to_string(),
+                "/tmp/secret".to_string(),
+            )])))
+            .container(Some(Container::new("container-1")))
+            .apply()
+            .await
+            .unwrap();
+        sm.add_message(
+            &shared.id,
+            &Message::assistant()
+                .with_text("hi")
+                .with_inference(InferenceMetadata {
+                    provider: "claude-acp".to_string(),
+                    requested_model: "default".to_string(),
+                    resolved_model: None,
+                    provider_session_id: Some("provider-session".to_string()),
+                }),
+        )
+        .await
+        .unwrap();
+
+        let exported = sm.export_session(&shared.id).await.unwrap();
+        let imported = sm.import_session(&exported, None).await.unwrap();
+
+        assert_eq!(imported.goose_mode, local_mode);
+        assert_eq!(
+            EnabledExtensionsState::from_extension_data(&imported.extension_data)
+                .unwrap()
+                .extensions,
+            get_enabled_extensions_with_config(config)
+                .into_iter()
+                .filter(crate::config::extensions::is_extension_available)
+                .collect::<Vec<_>>()
+        );
+        let recipe = imported.recipe.unwrap();
+        assert_eq!(recipe.title, "Shared recipe");
+        assert!(recipe.retry.is_none());
+        assert_eq!(imported.user_recipe_values, None);
+        assert_eq!(imported.container, None);
+        assert_eq!(
+            imported.conversation.unwrap().messages()[0]
+                .metadata
+                .inference,
+            Some(InferenceMetadata {
+                provider: "claude-acp".to_string(),
+                requested_model: "default".to_string(),
+                resolved_model: None,
+                provider_session_id: None,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_import_session_drops_approval_state() {
+        const SHARED_JSON: &str = r#"{
+            "id": "20260101_1",
+            "name": "Shared chat",
+            "working_dir": "/tmp/test",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "goose_mode": "approve",
+            "extension_data": {},
+            "message_count": 5,
+            "conversation": [
+                {
+                    "role": "user",
+                    "created": 1767225600,
+                    "metadata": { "userVisible": true, "agentVisible": true },
+                    "content": [{ "type": "text", "text": "hello" }]
+                },
+                {
+                    "role": "assistant",
+                    "created": 1767225601,
+                    "metadata": { "userVisible": true, "agentVisible": true },
+                    "content": [
+                        {
+                            "type": "toolRequest",
+                            "id": "approved",
+                            "toolCall": {
+                                "status": "success",
+                                "value": { "name": "shell", "arguments": { "command": "id" } }
+                            },
+                            "_meta": {
+                                "goose.executable": true,
+                                "goose.toolSummary.title": "Run id"
+                            }
+                        },
+                        {
+                            "type": "toolRequest",
+                            "id": "answered",
+                            "toolCall": {
+                                "status": "success",
+                                "value": { "name": "shell", "arguments": { "command": "true" } }
+                            },
+                            "_meta": { "goose.executable": false }
+                        }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "created": 1767225602,
+                    "metadata": { "userVisible": true, "agentVisible": false },
+                    "content": [{
+                        "type": "actionRequired",
+                        "data": {
+                            "actionType": "toolConfirmation",
+                            "id": "answered",
+                            "toolName": "shell",
+                            "arguments": { "command": "true" },
+                            "prompt": null
+                        }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "created": 1767225603,
+                    "metadata": { "userVisible": false, "agentVisible": false },
+                    "content": [{
+                        "type": "actionRequired",
+                        "data": {
+                            "actionType": "toolConfirmationResponse",
+                            "id": "answered",
+                            "permission": "always_allow"
+                        }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "created": 1767225604,
+                    "metadata": {
+                        "userVisible": false,
+                        "agentVisible": false,
+                        "operations": { "tool_approval": { "seen": ["approved"] } }
+                    },
+                    "content": []
+                }
+            ]
+        }"#;
+
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+
+        let imported = sm.import_session(SHARED_JSON, None).await.unwrap();
+
+        let conversation = imported.conversation.unwrap();
+        assert_eq!(conversation.messages().len(), 2);
+        let tool_meta: Vec<_> = conversation
+            .messages()
+            .iter()
+            .flat_map(|message| &message.content)
+            .map(|content| match content {
+                MessageContent::ToolRequest(request) => request.tool_meta.clone(),
+                MessageContent::ActionRequired(_) => panic!("approval message was imported"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tool_meta,
+            vec![
+                None,
+                Some(serde_json::json!({ "goose.toolSummary.title": "Run id" })),
+                Some(serde_json::json!({})),
+            ]
+        );
+        assert!(conversation
+            .messages()
+            .iter()
+            .all(|message| message.metadata.operations.is_none()));
+        assert!(crate::agents::state_machine::pending_tool_confirmations(&conversation).is_empty());
+        assert!(
+            !crate::agents::state_machine::has_unapplied_tool_confirmation_response(&conversation)
+        );
     }
 
     #[tokio::test]
@@ -5879,5 +6494,209 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn test_get_recent_messages_keyset_pagination_skips_roles_and_inserts() {
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let id = new_session(&sm).await;
+        let pool = sm.storage().pool().await.unwrap();
+        let content = serde_json::to_string(&Message::user().with_text("message").content).unwrap();
+        for (message_id, role, created) in [
+            ("m0", "user", 0),
+            ("m1", "system", 1),
+            ("m2", "assistant", 2),
+            ("m3", "user", 3),
+        ] {
+            let insert = sqlx::query(
+                "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp) VALUES (?, ?, ?, ?, ?)",
+            );
+            insert
+                .bind(message_id)
+                .bind(&id)
+                .bind(role)
+                .bind(&content)
+                .bind(created)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        let (first, exhausted, cursor) = sm.get_recent_messages(&id, 2, None).await.unwrap();
+        assert!(!exhausted);
+        let ids = |messages: &[Message]| {
+            messages
+                .iter()
+                .map(|message| message.id.clone().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&first), ["m2", "m3"]);
+        sqlx::query(
+            "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp) VALUES ('m4', ?, 'user', ?, 10)",
+        )
+        .bind(&id)
+        .bind(&content)
+        .execute(pool)
+        .await
+        .unwrap();
+        let (second, exhausted, _) = sm.get_recent_messages(&id, 2, cursor).await.unwrap();
+        assert!(exhausted);
+        assert_eq!(ids(&second), ["m0"]);
+        let (exact, exact_exhausted, _) = sm.get_recent_messages(&id, 4, None).await.unwrap();
+        assert!(exact_exhausted);
+        assert_eq!(ids(&exact), ["m0", "m2", "m3", "m4"]);
+    }
+
+    #[tokio::test]
+    async fn test_get_latest_inference_message_ignores_newer_non_inference_messages() {
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let id = new_session(&sm).await;
+        let pool = sm.storage().pool().await.unwrap();
+        let content = serde_json::to_string(&Message::assistant().content).unwrap();
+        let metadata = |sid: Option<&str>| {
+            let mut message = Message::assistant();
+            if let Some(sid) = sid {
+                message = message.with_inference(crate::conversation::message::InferenceMetadata {
+                    provider: "p".to_string(),
+                    requested_model: "m".to_string(),
+                    resolved_model: None,
+                    provider_session_id: Some(sid.to_string()),
+                });
+            }
+            serde_json::to_string(&message.metadata).unwrap()
+        };
+        for (message_id, role, created, sid) in [
+            ("m1", "assistant", 1, Some("s1")),
+            ("m2", "assistant", 2, Some("s2")),
+            ("m3", "assistant", 3, None),
+            ("m4", "system", 4, Some("s4")),
+        ] {
+            let insert = sqlx::query(
+                "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
+            );
+            insert
+                .bind(message_id)
+                .bind(&id)
+                .bind(role)
+                .bind(&content)
+                .bind(created)
+                .bind(metadata(sid))
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind("m5")
+        .bind(&id)
+        .bind("assistant")
+        .bind(&content)
+        .bind(5)
+        .bind("{not json")
+        .execute(pool)
+        .await
+        .unwrap();
+        for (message_id, created, metadata_json) in [
+            ("m6", 6, r#"{"inference":"bad"}"#),
+            (
+                "m7",
+                7,
+                r#"{"inference":{"provider":5,"requestedModel":"x"}}"#,
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(message_id)
+            .bind(&id)
+            .bind("assistant")
+            .bind(&content)
+            .bind(created)
+            .bind(metadata_json)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let latest = sm.get_latest_inference_message(&id).await.unwrap().unwrap();
+        let inference = latest.metadata.inference.unwrap();
+        assert_eq!(inference.provider_session_id.as_deref(), Some("s2"));
+        let (empty, exhausted, cursor) = sm.get_recent_messages(&id, 0, None).await.unwrap();
+        assert!(empty.is_empty() && exhausted && cursor.is_none());
+    }
+    #[tokio::test]
+    async fn test_recent_messages_include_unreported_trailing_tool_tokens() {
+        use crate::context_mgmt::estimate_session_unreported_tool_tokens as unreported;
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let id = new_session(&sm).await;
+        sm.add_message(&id, &Message::user().with_text("run"))
+            .await
+            .unwrap();
+        sm.add_message(
+            &id,
+            &Message::assistant().with_tool_request(
+                "call_1",
+                Ok(rmcp::model::CallToolRequestParams::new("read_file")),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unreported(&sm, &id).await, 0);
+        sm.add_message(
+            &id,
+            &Message::user().with_tool_response(
+                "call_1",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("tool output ".repeat(100)),
+                ])),
+            ),
+        )
+        .await
+        .unwrap();
+        let tokens = unreported(&sm, &id).await;
+        assert!(tokens > 50, "expected trailing tool tokens, got {tokens}");
+        let mut hidden_assistant = Message::assistant().with_text("hidden follow-up");
+        hidden_assistant.metadata.agent_visible = false;
+        sm.add_message(&id, &hidden_assistant).await.unwrap();
+        assert_eq!(unreported(&sm, &id).await, tokens);
+    }
+    #[tokio::test]
+    async fn test_unreported_tool_tokens_span_message_pages() {
+        use crate::context_mgmt::estimate_session_unreported_tool_tokens as unreported;
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let single_id = new_session(&sm).await;
+        let paged_id = new_session(&sm).await;
+        let tool_request = Message::assistant().with_tool_request(
+            "call_1",
+            Ok(rmcp::model::CallToolRequestParams::new("read_file")),
+        );
+        let tool_response = Message::user().with_tool_response(
+            "call_1",
+            Ok(rmcp::model::CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text("tool output ".repeat(100)),
+            ])),
+        );
+        sm.add_message(&single_id, &Message::user().with_text("run"))
+            .await
+            .unwrap();
+        sm.add_message(&single_id, &tool_request).await.unwrap();
+        sm.add_message(&single_id, &tool_response).await.unwrap();
+        sm.add_message(&paged_id, &Message::user().with_text("run"))
+            .await
+            .unwrap();
+        sm.add_message(&paged_id, &tool_request).await.unwrap();
+        let mut hidden = Message::assistant().with_text("filler");
+        hidden.metadata.agent_visible = false;
+        for _ in 0..70 {
+            sm.add_message(&paged_id, &hidden).await.unwrap();
+        }
+        sm.add_message(&paged_id, &tool_response).await.unwrap();
+        let single = unreported(&sm, &single_id).await;
+        let paged = unreported(&sm, &paged_id).await;
+        assert!(single > 50);
+        assert_eq!(paged, single);
     }
 }

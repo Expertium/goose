@@ -8,7 +8,11 @@ interface SystemNotificationInlineProps {
 export const SystemNotificationInline: React.FC<SystemNotificationInlineProps> = ({
   notification,
 }) => {
-  return <div className="text-xs text-gray-400 py-2 text-left">{notification.msg}</div>;
+  return (
+    <div className="text-xs text-gray-400 py-2 text-left" data-chat-search-text="">
+      {notification.msg}
+    </div>
+  );
 };
 
 export function getInlineSystemNotification(

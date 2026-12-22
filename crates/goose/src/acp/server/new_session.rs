@@ -29,6 +29,7 @@ struct InitialSessionConfig {
 /// session row after it is created.
 struct NewSessionMetaFields {
     project_id: Option<String>,
+    scheduled_job_id: Option<String>,
     /// Client-supplied title, recorded as user-set so goose's own name
     /// generation leaves it alone. `None` when a recipe title took precedence.
     client_title: Option<String>,
@@ -36,6 +37,12 @@ struct NewSessionMetaFields {
     tags: Vec<(String, String)>,
 }
 
+fn initial_effort_selection(requested_model: &str, model_config: &ModelConfig) -> Option<String> {
+    if requested_model == model_config.model_name {
+        return None;
+    }
+    model_config.request_param::<String>("thinking_effort")
+}
 impl AcpConnection {
     pub(super) async fn handle_new_session(
         &self,
@@ -146,20 +153,25 @@ impl AcpConnection {
         {
             get_from_registry(provider).await.invalid_params_err()?;
         }
-        let (provider, model_config) =
+        let (provider, model_config, requested_model) =
             resolve_provider_and_model_config(config, requested_provider, recipe_settings)
                 .await
                 .internal_err_ctx("Failed to resolve provider and model")?;
 
         let goose_extensions = meta_goose_extensions(args.meta.as_ref())?;
         let recipe_extensions = rendered.as_ref().and_then(|r| r.extensions.as_deref());
-        let extension_data = self.build_enabled_extensions_data(
+        let mut extension_data = self.build_enabled_extensions_data(
             config,
             session,
             args.mcp_servers,
             goose_extensions,
             recipe_extensions,
         )?;
+        crate::agents::state_machine::store_requested_model(&mut extension_data, &requested_model)?;
+        if let Some(effort) = initial_effort_selection(&requested_model, &model_config) {
+            let apply_effort = crate::agents::state_machine::effort_selection_updater(&effort)?;
+            apply_effort(&mut extension_data);
+        }
 
         self.apply_initial_session_config(
             &session.id,
@@ -206,6 +218,9 @@ impl AcpConnection {
         }
         if let Some(project_id) = config.meta.project_id {
             builder = builder.project_id(Some(project_id));
+        }
+        if let Some(scheduled_job_id) = config.meta.scheduled_job_id {
+            builder = builder.schedule_id(Some(scheduled_job_id));
         }
         if let Some(client_title) = config.meta.client_title {
             builder = builder.user_provided_name(client_title);
@@ -283,6 +298,7 @@ fn new_session_meta_fields(
         .filter(|title| !title.is_empty());
     Ok(NewSessionMetaFields {
         project_id: meta_string(meta, "projectId")?,
+        scheduled_job_id: meta_string(meta, "scheduledJobId")?,
         // A recipe title is a server-side declaration, so it keeps the
         // precedence it has today and a client title only replaces the
         // "New Chat" fallback.
@@ -360,5 +376,18 @@ mod tests {
             session_type_from_meta(Some(&meta)).unwrap(),
             SessionType::User
         );
+    }
+    #[test]
+    fn initial_model_suffix_persists_effort_selection() {
+        let config: ModelConfig = serde_json::from_value(json!({
+            "model_name": "o3-mini", "toolshim": false,
+            "request_params": { "thinking_effort": "high" }
+        }))
+        .unwrap();
+        assert_eq!(
+            initial_effort_selection("o3-mini-high", &config).as_deref(),
+            Some("high")
+        );
+        assert_eq!(initial_effort_selection("o3-mini", &config), None);
     }
 }

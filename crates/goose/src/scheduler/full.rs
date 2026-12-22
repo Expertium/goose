@@ -873,7 +873,7 @@ async fn execute_job(
     )
     .map_err(|e| anyhow!(e.to_string()))?;
 
-    let (provider_name, model_config) =
+    let (provider_name, model_config, _) =
         resolve_provider_and_model_config(Config::global(), None, recipe.settings.as_ref()).await?;
     let model_config = model_config.with_cache_ttl_clamped();
 
