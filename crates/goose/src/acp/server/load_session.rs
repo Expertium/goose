@@ -46,15 +46,9 @@ fn resumed_turn_footer_notification(
     stream_result: &Result<AgentStreamOutcome, agent_client_protocol::Error>,
     usage_result: &Result<(Session, usize, u64), agent_client_protocol::Error>,
 ) -> Option<SessionNotification> {
-    if stream_result.is_err() {
-        return None;
-    }
+    let outcome = stream_result.as_ref().ok()?;
     let (_, context_limit, used_tokens) = usage_result.as_ref().ok()?;
-    Some(context_footer_notification(
-        acp_session_id,
-        *used_tokens,
-        *context_limit,
-    ))
+    context_footer_notification_for_outcome(acp_session_id, outcome, *used_tokens, *context_limit)
 }
 
 enum ReplaySink<'a> {
@@ -1491,6 +1485,13 @@ mod tests {
                 .and_then(serde_json::Value::as_bool),
             Some(true)
         );
+
+        let cancelled: Result<AgentStreamOutcome, agent_client_protocol::Error> =
+            Ok(AgentStreamOutcome {
+                was_cancelled: true,
+                output_token_limit_reached: false,
+            });
+        assert!(resumed_turn_footer_notification(&acp_session_id, &cancelled, &usage).is_none());
 
         let failed: Result<AgentStreamOutcome, agent_client_protocol::Error> =
             Err(agent_client_protocol::Error::internal_error().data("stream failed"));

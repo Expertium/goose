@@ -840,6 +840,20 @@ fn context_footer_notification(
     )
 }
 
+fn should_send_context_footer(outcome: &AgentStreamOutcome) -> bool {
+    !outcome.was_cancelled
+}
+
+fn context_footer_notification_for_outcome(
+    acp_session_id: &SessionId,
+    outcome: &AgentStreamOutcome,
+    used_tokens: u64,
+    context_limit: usize,
+) -> Option<SessionNotification> {
+    should_send_context_footer(outcome)
+        .then(|| context_footer_notification(acp_session_id, used_tokens, context_limit))
+}
+
 pub(super) fn build_usage_updates(
     session: &Session,
     totals: &SessionUsageTotals,
@@ -2444,7 +2458,9 @@ impl AcpConnection {
             .await;
         let outcome = stream_result?;
         let (session, context_limit, used_tokens) = usage_result?;
-        self.send_context_footer_update(cx, &args.session_id, used_tokens, context_limit)?;
+        if should_send_context_footer(&outcome) {
+            self.send_context_footer_update(cx, &args.session_id, used_tokens, context_limit)?;
+        }
 
         let stop_reason =
             prompt_stop_reason(outcome.was_cancelled, outcome.output_token_limit_reached);
@@ -2891,6 +2907,36 @@ mod tests {
     use std::time::Duration;
     use tempfile::NamedTempFile;
     use test_case::test_case;
+
+    #[test]
+    fn cancelled_acp_turn_suppresses_context_footer() {
+        let acp_session_id = SessionId::new("session-1");
+        let completed = AgentStreamOutcome {
+            was_cancelled: false,
+            output_token_limit_reached: false,
+        };
+        let cancelled = AgentStreamOutcome {
+            was_cancelled: true,
+            output_token_limit_reached: false,
+        };
+
+        assert!(should_send_context_footer(&completed));
+        assert!(!should_send_context_footer(&cancelled));
+        assert!(context_footer_notification_for_outcome(
+            &acp_session_id,
+            &completed,
+            70_000,
+            200_000
+        )
+        .is_some());
+        assert!(context_footer_notification_for_outcome(
+            &acp_session_id,
+            &cancelled,
+            70_000,
+            200_000
+        )
+        .is_none());
+    }
 
     #[derive(Debug)]
     struct AsyncEffortProvider {
