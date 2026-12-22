@@ -1265,20 +1265,10 @@ impl AcpClientLoop {
                             .as_ref()
                             .and_then(|g| g.as_ref())
                         {
+                            if let Some(text) = prompt_text_from_update(&notification.update) {
+                                let _ = tx.try_send(AcpUpdate::Text(TextContent::new(text)));
+                            }
                             match notification.update {
-                                SessionUpdate::AgentMessageChunk(ContentChunk {
-                                    content: ContentBlock::Text(text),
-                                    meta,
-                                    ..
-                                }) if !meta
-                                    .as_ref()
-                                    .and_then(|m| m.get("goose"))
-                                    .and_then(|g| g.get("contextFooter"))
-                                    .and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false) =>
-                                {
-                                    let _ = tx.try_send(AcpUpdate::Text(text));
-                                }
                                 SessionUpdate::AgentThoughtChunk(ContentChunk {
                                     content: ContentBlock::Text(TextContent { text, .. }),
                                     ..
@@ -2381,6 +2371,24 @@ fn permission_decision_from_mode(goose_mode: GooseMode) -> Option<PermissionDeci
         GooseMode::Auto => Some(PermissionDecision::AllowOnce),
         GooseMode::Approve | GooseMode::SmartApprove => None,
     }
+}
+
+fn prompt_text_from_update(update: &SessionUpdate) -> Option<&str> {
+    let SessionUpdate::AgentMessageChunk(ContentChunk {
+        content: ContentBlock::Text(text),
+        meta,
+        ..
+    }) = update
+    else {
+        return None;
+    };
+    let is_context_footer = meta
+        .as_ref()
+        .and_then(|m| m.get("goose"))
+        .and_then(|g| g.get("contextFooter"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    (!is_context_footer).then_some(text.text.as_str())
 }
 
 #[cfg(test)]
@@ -4691,5 +4699,30 @@ mod tests {
                 "goose.acp.kind serialized wrong for kind={kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn prompt_text_ignores_context_footer_chunks() {
+        let regular = SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+            TextContent::new("2"),
+        )));
+        let mut meta = agent_client_protocol::schema::v1::Meta::new();
+        meta.insert(
+            "goose".to_string(),
+            serde_json::json!({ "contextFooter": true }),
+        );
+        let footer = SessionUpdate::AgentMessageChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new(
+                "\n\nContext window: 1 tokens out of 200k",
+            )))
+            .meta(meta),
+        );
+        let thought = SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+            TextContent::new("thinking"),
+        )));
+
+        assert_eq!(prompt_text_from_update(&regular), Some("2"));
+        assert_eq!(prompt_text_from_update(&footer), None);
+        assert_eq!(prompt_text_from_update(&thought), None);
     }
 }

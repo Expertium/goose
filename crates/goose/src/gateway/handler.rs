@@ -564,6 +564,7 @@ impl GatewayHandler {
         // typing indicator while the tool runs, then the next response.
         let mut pending_text = String::new();
         let mut sent_any = false;
+        let mut error_emitted = false;
         let mut event_count: u64 = 0;
 
         while let Some(event) = stream.next().await {
@@ -585,6 +586,7 @@ impl GatewayHandler {
                                     }
                                 }
                                 MessageContent::Error(error) => {
+                                    error_emitted = true;
                                     pending_text.push_str(&error.message);
                                 }
                                 MessageContent::ToolRequest(req) => {
@@ -779,36 +781,44 @@ impl GatewayHandler {
             "gateway stream: finished"
         );
 
-        // Append the context-window footer to the visible response without storing it.
-        if let Some(footer) = services.context_footer(session_id).await {
-            if pending_text.is_empty() {
-                pending_text = footer;
-            } else {
-                pending_text.push_str("\n\n");
-                pending_text.push_str(&footer);
-            }
-        }
-
-        // Send any remaining buffered text (this is typically the final
-        // assistant response after the last tool round-trip).
-        if !pending_text.is_empty() {
+        let footer = if error_emitted {
+            None
+        } else {
+            services.context_footer(session_id).await
+        };
+        if let Some(body) = final_response_body(
+            std::mem::take(&mut pending_text),
+            sent_any,
+            error_emitted,
+            footer,
+        ) {
             self.gateway
-                .send_message(&message.user, OutgoingMessage::Text { body: pending_text })
-                .await?;
-        } else if !sent_any {
-            // Nothing was ever sent — let the user know.
-            self.gateway
-                .send_message(
-                    &message.user,
-                    OutgoingMessage::Text {
-                        body: "(No response)".to_string(),
-                    },
-                )
+                .send_message(&message.user, OutgoingMessage::Text { body })
                 .await?;
         }
 
         Ok(())
     }
+}
+
+fn final_response_body(
+    mut body: String,
+    sent_any: bool,
+    error_emitted: bool,
+    footer: Option<String>,
+) -> Option<String> {
+    if body.is_empty() && !sent_any {
+        body = "(No response)".to_string();
+    }
+    if !error_emitted {
+        if let Some(footer) = footer {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(&footer);
+        }
+    }
+    (!body.is_empty()).then_some(body)
 }
 
 fn gateway_working_dir(platform: &str, user_id: &str) -> PathBuf {
@@ -920,5 +930,52 @@ mod tests {
     fn allowlist_ignores_non_id_values() {
         let config = config_with_platform(serde_json::json!({"allowed_user_ids": [true, null]}));
         assert!(allowed_user_ids_from_config(&config).is_none());
+    }
+
+    #[test]
+    fn final_response_body_appends_footer_to_assistant_text() {
+        let body = final_response_body(
+            "answer".to_string(),
+            true,
+            false,
+            Some("Context window: 1 tokens".to_string()),
+        );
+        assert_eq!(body.as_deref(), Some("answer\n\nContext window: 1 tokens"));
+    }
+
+    #[test]
+    fn final_response_body_omits_footer_after_error() {
+        let body = final_response_body(
+            "⚠️ Agent error".to_string(),
+            false,
+            true,
+            Some("Context window: 1 tokens".to_string()),
+        );
+        assert_eq!(body.as_deref(), Some("⚠️ Agent error"));
+    }
+
+    #[test]
+    fn final_response_body_preserves_no_response_fallback_before_footer() {
+        let body = final_response_body(
+            String::new(),
+            false,
+            false,
+            Some("Context window: 1 tokens".to_string()),
+        );
+        assert_eq!(
+            body.as_deref(),
+            Some("(No response)\n\nContext window: 1 tokens")
+        );
+    }
+
+    #[test]
+    fn final_response_body_sends_footer_after_prior_output() {
+        let body = final_response_body(
+            String::new(),
+            true,
+            false,
+            Some("Context window: 1 tokens".to_string()),
+        );
+        assert_eq!(body.as_deref(), Some("Context window: 1 tokens"));
     }
 }
