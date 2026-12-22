@@ -2002,7 +2002,7 @@ mod tests {
     #[rustfmt::skip]
     async fn pre_finish_job_error_still_cancels_and_drains_pending_calls() {
         let dispatch = CancellationToken::new(); let observed = Arc::new(AtomicBool::new(false));
-        let callback: ToolCallback = Arc::new({ let dispatch = dispatch.clone(); let observed = observed.clone(); move |name, _| { let dispatch = dispatch.clone(); let observed = observed.clone(); Box::pin(async move { if name == "fail" { return Err("denied".into()); } if name == "wait" { dispatch.cancelled().await; observed.store(true, Ordering::SeqCst); } Ok(Value::Null) }) } });
+        let callback: ToolCallback = Arc::new({ let dispatch = dispatch.clone(); let observed = observed.clone(); move |name, _| { let dispatch = dispatch.clone(); let observed = observed.clone(); Box::pin(async move { if name == "fail" { return Err("denied".into()); } else if name == "wait" { dispatch.cancelled().await; observed.store(true, Ordering::SeqCst); } Ok(Value::Null) }) } });
         let code = "async function run() { return await tools.call('fail', {}); }\n(async () => { await run(); })();\n(async () => { await tools.call('wait', {}); })();";
         let error = execute(code.into(), callback, Duration::from_secs(2), CancellationToken::new(), dispatch).await.unwrap_err();
         assert!(error.contains("denied"), "{error}"); assert!(observed.load(Ordering::SeqCst));
