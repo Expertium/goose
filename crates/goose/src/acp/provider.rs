@@ -1268,8 +1268,15 @@ impl AcpClientLoop {
                             match notification.update {
                                 SessionUpdate::AgentMessageChunk(ContentChunk {
                                     content: ContentBlock::Text(text),
+                                    meta,
                                     ..
-                                }) => {
+                                }) if !meta
+                                    .as_ref()
+                                    .and_then(|m| m.get("goose"))
+                                    .and_then(|g| g.get("contextFooter"))
+                                    .and_then(serde_json::Value::as_bool)
+                                    .unwrap_or(false) =>
+                                {
                                     let _ = tx.try_send(AcpUpdate::Text(text));
                                 }
                                 SessionUpdate::AgentThoughtChunk(ContentChunk {
