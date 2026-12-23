@@ -1,7 +1,9 @@
 use boa_engine::{
     ast::{
         declaration::{Binding, VarDeclaration},
-        expression::{Call, Optional, OptionalOperation, OptionalOperationKind},
+        expression::{
+            Call, New, Optional, OptionalOperation, OptionalOperationKind, TaggedTemplate,
+        },
         function::{
             ArrowFunction, AsyncArrowFunction, AsyncFunctionDeclaration, AsyncFunctionExpression,
             AsyncGeneratorDeclaration, AsyncGeneratorExpression, FunctionDeclaration,
@@ -49,7 +51,7 @@ const OUTPUT_LIMIT_ERROR: &str =
     "Output limit exceeded; return or log only information needed for the next step";
 const ERROR_TRUNCATED: &str = "\n[Error truncated: output limit exceeded]";
 const RUN_ENTRYPOINT_HELP: &str =
-    "Define async function run() { ... } and await tool calls inside it. Goose calls run() automatically. Only direct run(...) calls evaluated synchronously during script evaluation are observed. Unobserved call forms (async continuations/callbacks, aliases such as const f = run; f(), property calls such as globalThis.run(), and indirect calls) are unsupported limitations: they are not detected and may coexist with Goose's automatic call.";
+    "Define async function run() { ... } and await tool calls inside it. Goose calls run() automatically. Only direct run(...) calls evaluated synchronously during script evaluation are observed. Optional run?.(), new run(), and tagged-template run`...` forms are rejected; unobserved call forms (async continuations/callbacks, aliases such as const f = run; f(), property calls such as globalThis.run(), and indirect calls) are unsupported limitations: they are not detected and may coexist with Goose's automatic call.";
 const MAX_INSTRUMENTED_SOURCE: usize = 2_000_000;
 const MAX_INSTRUMENTATION_SCOPES: usize = 4096;
 const MAX_INSTRUMENTATION_RUN_CALLS: usize = 16_384;
@@ -271,15 +273,28 @@ struct RunCall {
     in_with: bool,
 }
 
+#[derive(Clone, Copy)]
+enum UnsupportedKind {
+    Optional,
+    New,
+    TaggedTemplate,
+}
+
+struct UnsupportedSite {
+    kind: UnsupportedKind,
+    scope: usize,
+    in_with: bool,
+}
+
 struct ScriptScan<'a> {
     interner: &'a Interner,
     identifiers: HashSet<String>,
     run_calls: Vec<RunCall>,
+    unsupported: Vec<UnsupportedSite>,
     scopes: Vec<ScopeInfo>,
     active_scope: usize,
     with_depth: u32,
     var_binding: bool,
-    has_optional_run_call: bool,
     too_complex: bool,
 }
 
@@ -331,6 +346,19 @@ impl<'a> ScriptScan<'a> {
             }
         }
         self.mark_scope(id);
+    }
+
+    fn record_unsupported(&mut self, kind: UnsupportedKind, in_with: bool) -> bool {
+        if self.run_calls.len() + self.unsupported.len() >= MAX_INSTRUMENTATION_RUN_CALLS {
+            self.too_complex = true;
+            return false;
+        }
+        self.unsupported.push(UnsupportedSite {
+            kind,
+            scope: self.active_scope,
+            in_with,
+        });
+        true
     }
 }
 
@@ -429,9 +457,47 @@ impl<'ast> Visitor<'ast> for ScriptScan<'_> {
                     node.chain().first().map(OptionalOperation::kind),
                     Some(OptionalOperationKind::Call { .. })
                 )
+                && !self.record_unsupported(UnsupportedKind::Optional, self.with_depth > 0)
             {
-                self.has_optional_run_call = true;
                 return ControlFlow::Break(());
+            }
+        }
+        node.visit_with(self)
+    }
+
+    fn visit_new(&mut self, node: &'ast New) -> ControlFlow<()> {
+        if let Expression::Identifier(callee) = node.constructor() {
+            if self.is_run(callee.sym()) {
+                self.record(callee.sym());
+                if !self.record_unsupported(UnsupportedKind::New, self.with_depth > 0) {
+                    return ControlFlow::Break(());
+                }
+                for arg in node.arguments() {
+                    let result = arg.visit_with(self);
+                    if result.is_break() {
+                        return result;
+                    }
+                }
+                return ControlFlow::Continue(());
+            }
+        }
+        node.visit_with(self)
+    }
+
+    fn visit_tagged_template(&mut self, node: &'ast TaggedTemplate) -> ControlFlow<()> {
+        if let Expression::Identifier(callee) = node.tag() {
+            if self.is_run(callee.sym()) {
+                self.record(callee.sym());
+                if !self.record_unsupported(UnsupportedKind::TaggedTemplate, self.with_depth > 0) {
+                    return ControlFlow::Break(());
+                }
+                for expr in node.exprs() {
+                    let result = expr.visit_with(self);
+                    if result.is_break() {
+                        return result;
+                    }
+                }
+                return ControlFlow::Continue(());
             }
         }
         node.visit_with(self)
@@ -721,6 +787,7 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
         interner: context.interner(),
         identifiers: HashSet::new(),
         run_calls: Vec::new(),
+        unsupported: Vec::new(),
         scopes: vec![ScopeInfo {
             parent: 0,
             has_run: false,
@@ -729,19 +796,16 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
         active_scope: 0,
         with_depth: 0,
         var_binding: false,
-        has_optional_run_call: false,
         too_complex: false,
     };
     let _ = script.visit_with(&mut scan);
     if scan.too_complex {
         return Err("JavaScript script has too many scopes or run() calls to instrument".into());
     }
-    if scan.has_optional_run_call {
-        return Err("Optional run?.() calls are not supported in code mode".into());
-    }
     let ScriptScan {
         identifiers,
         run_calls,
+        unsupported,
         scopes,
         ..
     } = scan;
@@ -760,6 +824,27 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
         counter += 1;
     };
     let offsets = CharOffsets::new(code);
+    for site in unsupported {
+        if shadowed[site.scope] {
+            continue;
+        }
+        let location = if site.in_with {
+            " inside a `with` statement"
+        } else {
+            ""
+        };
+        return Err(match site.kind {
+            UnsupportedKind::Optional => {
+                format!("Optional run?.() calls are not supported in code mode{location}")
+            }
+            UnsupportedKind::New => {
+                format!("`new run()` calls are not supported in code mode{location}")
+            }
+            UnsupportedKind::TaggedTemplate => {
+                format!("Tagged template calls run`...` are not supported in code mode{location}")
+            }
+        });
+    }
     let mut edits = Vec::new();
     for call in run_calls {
         if shadowed[call.scope] {
@@ -1324,10 +1409,23 @@ mod tests {
 
     #[tokio::test]
     #[rustfmt::skip]
-    async fn optional_run_calls_are_rejected_clearly() {
+    async fn optional_run_calls_are_rejected_only_when_unshadowed() {
         let error = run("async function run() { return 42; }\nrun?.();").await.unwrap_err();
         assert!(error.contains("Optional run?.() calls are not supported"), "{error}");
         assert_eq!(run("async function run() { return 42; }\nconst x = null?.();").await.unwrap(), "Result: 42");
+        assert_eq!(run("function helper(run) { return run?.(); }\nhelper(() => 1);\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
+        assert_eq!(run("async function run() { return 42; }\n{ let run = () => 7; run?.(); }").await.unwrap(), "Result: 42");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn new_and_tagged_template_run_calls_are_rejected_or_shadowed() {
+        let error = run("function run() { return Promise.resolve(1); }\nnew run();").await.unwrap_err();
+        assert!(error.contains("`new run()` calls are not supported"), "{error}");
+        let error = run("async function run() { return 1; }\nrun`x`;").await.unwrap_err();
+        assert!(error.contains("Tagged template calls run`...` are not supported"), "{error}");
+        assert_eq!(run("function helper(run) { return new run(); }\nhelper(function() {});\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
+        assert_eq!(run("function helper(run) { return run`x`; }\nhelper(() => 1);\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
     }
 
     #[tokio::test]
