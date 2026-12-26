@@ -2,7 +2,7 @@ use boa_engine::{
     ast::{
         expression::{
             literal::{Literal, LiteralKind},
-            Call, Optional, OptionalOperation, OptionalOperationKind, TaggedTemplate,
+            Call, New, Optional, OptionalOperation, OptionalOperationKind, TaggedTemplate,
         },
         scope::Scope,
         statement::With,
@@ -377,6 +377,14 @@ impl<'ast> Visitor<'ast> for ScriptScan<'_> {
         let result = node.statement().visit_with(self);
         self.with_depth -= 1;
         result
+    }
+
+    fn visit_new(&mut self, node: &'ast New) -> ControlFlow<()> {
+        node.constructor().visit_with(self)?;
+        for argument in node.arguments() {
+            argument.visit_with(self)?;
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -1170,7 +1178,7 @@ mod tests {
     #[tokio::test]
     #[rustfmt::skip]
     async fn new_run_is_unobserved_and_tagged_and_shadowed_calls_work() {
-        assert_eq!(run("function run() { return Promise.resolve(1); }\nnew run();").await.unwrap(), "Result: 1");
+        assert_eq!(run("function run() { if (new.target) { this.x = 1; return 7; }\nreturn Promise.resolve(globalThis.instanceX === 1 ? 42 : 0); }\nglobalThis.instanceX = new run().x;").await.unwrap(), "Result: 42");
         assert_eq!(run("async function run() { return 1; }\nrun`x`;").await.unwrap(), "Result: 1");
         assert_eq!(run("function helper(run) { return new run(); }\nhelper(function() {});\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
         assert_eq!(run("function helper(run) { return run`x`; }\nhelper(() => 1);\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
