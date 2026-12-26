@@ -1,6 +1,9 @@
 use boa_engine::{
     ast::{
-        expression::{Call, Optional, OptionalOperation, OptionalOperationKind, TaggedTemplate},
+        expression::{
+            literal::{Literal, LiteralKind},
+            Call, Optional, OptionalOperation, OptionalOperationKind, TaggedTemplate,
+        },
         scope::Scope,
         statement::With,
         visitor::{VisitWith, Visitor},
@@ -20,8 +23,9 @@ use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use serde_json::Value;
 use std::{
     cell::RefCell,
-    collections::{HashSet, VecDeque},
+    collections::{hash_map::DefaultHasher, HashSet, VecDeque},
     future::Future,
+    hash::{Hash, Hasher},
     io::{self, Write},
     ops::ControlFlow,
     pin::Pin,
@@ -274,6 +278,7 @@ struct RunCall {
 struct ScriptScan<'a> {
     interner: &'a Interner,
     identifiers: HashSet<String>,
+    strings: HashSet<String>,
     run_calls: Vec<RunCall>,
     with_depth: u32,
     too_complex: bool,
@@ -309,6 +314,15 @@ impl<'ast> Visitor<'ast> for ScriptScan<'_> {
     fn visit_sym(&mut self, sym: &'ast Sym) -> ControlFlow<()> {
         self.record(*sym);
         ControlFlow::Continue(())
+    }
+
+    fn visit_literal(&mut self, node: &'ast Literal) -> ControlFlow<()> {
+        if let LiteralKind::String(sym) = node.kind() {
+            if let Some(value) = self.interner.resolve(*sym).and_then(|s| s.utf8()) {
+                self.strings.insert(value.to_owned());
+            }
+        }
+        node.visit_with(self)
     }
 
     fn visit_call(&mut self, node: &'ast Call) -> ControlFlow<()> {
@@ -490,6 +504,7 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
     let mut scan = ScriptScan {
         interner: context.interner(),
         identifiers: HashSet::new(),
+        strings: HashSet::new(),
         run_calls: Vec::new(),
         with_depth: 0,
         too_complex: false,
@@ -500,15 +515,22 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
     }
     let ScriptScan {
         identifiers,
+        strings,
         run_calls,
         ..
     } = scan;
+    let mut hasher = DefaultHasher::new();
+    code.hash(&mut hasher);
+    let base = format!("__g{:x}", hasher.finish());
     let mut counter = 0usize;
     let tag = loop {
-        let candidate = format!("__g{counter}");
-        if !identifiers.contains(&format!("{candidate}Call"))
-            && !identifiers.contains(&format!("{candidate}Finish"))
-        {
+        let candidate = if counter == 0 {
+            base.clone()
+        } else {
+            format!("{base}_{counter}")
+        };
+        let global_name = format!("{candidate}Call");
+        if !identifiers.contains(&global_name) && !strings.contains(&global_name) {
             break candidate;
         }
         counter += 1;
@@ -530,7 +552,7 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
     edits.sort_unstable_by_key(|&(start, _)| start);
     let replacement = format!("{tag}Call(run)");
     let suffix = format!(
-        "\n;(function(){{const state={tag}Call;state.stop();let binding;try{{binding=run}}catch(e){{if(!(e instanceof state.ref)||typeof run!=='undefined')throw e}}if(typeof binding!=='function')throw new TypeError('run is not a function');if(!state.has(binding))return binding();const result=state.get(binding);return result===state.thrown?state.empty:result;}})();"
+        "\n;(function(){{const state={tag}Call;state.stop();let binding;try{{binding=run}}catch(e){{if(!(e instanceof state.ref)||'run' in globalThis)throw e}}if(typeof binding!=='function')throw new TypeError('run is not a function');if(!state.has(binding))return binding();const result=state.get(binding);return result===state.thrown?state.empty:result;}})();"
     );
     let source = apply_edits(code, &edits, &replacement, &suffix)?;
     Ok((tag, source))
@@ -1083,7 +1105,7 @@ mod tests {
         assert!(error.contains("probe boom"), "{error}");
         let error = run("Object.defineProperty(globalThis, 'run', { configurable: true, get() { throw new ReferenceError('getter boom'); } });").await.unwrap_err();
         assert!(error.contains("getter boom"), "{error}");
-        let error = run("let reads = 0;\nObject.defineProperty(globalThis, 'run', { configurable: true, get() { if (++reads === 2) throw new ReferenceError('probe boom'); return async () => 42; } });\nrun();").await.unwrap_err();
+        let error = run("let reads = 0;\nObject.defineProperty(globalThis, 'run', { configurable: true, get() { if (++reads === 2) throw new ReferenceError('probe boom'); if (reads === 3) throw new Error('extra read'); return async () => 42; } });\nrun();").await.unwrap_err();
         assert!(error.contains("probe boom"), "{error}");
     }
 
@@ -1136,7 +1158,7 @@ mod tests {
     #[rustfmt::skip]
     async fn instrumentation_tag_is_unique_and_source_size_is_capped() {
         assert_eq!(run("let __g0Call = 1, __g0Finish = 2, __g0TopRun = 3;\nasync function run() { return __g0Call + __g0Finish + __g0TopRun; }\nrun();").await.unwrap(), "Result: 6");
-        assert_eq!(run("globalThis['__g0Call'] = () => () => 1;\nglobalThis['__g0Finish'] = () => 2;\nasync function run() { return 42; }\nrun();").await.unwrap(), "Result: 42");
+        assert_eq!(run("globalThis['__g0Call'] = () => 1;\nglobalThis['__g0Finish'] = () => 2;\nasync function run() { return globalThis['__g0Call']() + globalThis['__g0Finish'](); }\nrun();").await.unwrap(), "Result: 3");
         let oversized = " ".repeat(MAX_INSTRUMENTED_SOURCE + 1);
         let error = execute(oversized, echo(), Duration::from_secs(2), CancellationToken::new(), CancellationToken::new()).await.unwrap_err();
         assert!(error.contains("too large"), "{error}");
