@@ -54,8 +54,8 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - name: Cache pnpm dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      - name: Restore pnpm dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: |
             ui/node_modules
@@ -91,6 +91,18 @@ jobs:
           tar -xzf "$wrapper_tarball" -C "$wrapper_pack_dir"
           node ui/scripts/npm-versions.mjs check-packed-wrapper \
             "$wrapper_pack_dir/package/package.json"
+
+      - name: Save pnpm dependencies
+        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ui/node_modules
+            ui/desktop/node_modules
+            ui/goose-acp/node_modules
+            ui/goose-acp-client/node_modules
+            .hermit
+          key: ci-pnpm-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
 
   rust-format:
     name: Check Rust Code Format
@@ -513,8 +525,8 @@ jobs:
       - name: Prepare Rust cache mtimes
         run: node .github/scripts/rust-cache-mtimes.mjs prepare
 
-      - name: Cache pnpm dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      - name: Restore pnpm dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: |
             ui/node_modules
@@ -571,8 +583,8 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - name: Cache pnpm dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      - name: Restore pnpm dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: |
             ui/node_modules
