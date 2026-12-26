@@ -60,9 +60,13 @@ jobs:
 
       - name: Set up Rust
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build native library
         shell: bash
@@ -97,6 +101,21 @@ jobs:
           path: maven-native/**
           if-no-files-found: error
 
+      - name: Stage UniFFI bindgen binary
+        if: matrix.name == 'linux-x86-64'
+        shell: bash
+        run: |
+          mkdir -p maven-bindgen
+          cp target/release/oi-kit-uniffi-bindgen maven-bindgen/oi-kit-uniffi-bindgen
+
+      - name: Upload UniFFI bindgen binary
+        if: matrix.name == 'linux-x86-64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: oi-kit-uniffi-bindgen-linux-x86-64
+          path: maven-bindgen/oi-kit-uniffi-bindgen
+          if-no-files-found: error
+
   package:
     name: Package Maven artifact
     needs: build-native
@@ -106,9 +125,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Set up Rust
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
 
       - name: Set up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -126,10 +142,18 @@ jobs:
           path: native-artifacts
           merge-multiple: true
 
+      - name: Download UniFFI bindgen binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: oi-kit-uniffi-bindgen-linux-x86-64
+          path: target/release
+
       - name: Generate Kotlin bindings
         shell: bash
         run: |
-          cargo build -p oi-kit-bindings --features uniffi --release
+          mkdir -p target/release
+          chmod +x target/release/oi-kit-uniffi-bindgen
+          cp native-artifacts/linux-x86-64/liboi_kit_bindings.so target/release/liboi_kit_bindings.so
           crates/oi-kit-bindings/scripts/prepare-maven-package.sh \
             target/release/liboi_kit_bindings.so \
             linux-x86-64
@@ -223,9 +247,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Set up Rust
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-
       - name: Set up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -242,10 +263,18 @@ jobs:
           path: native-artifacts
           merge-multiple: true
 
+      - name: Download UniFFI bindgen binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: oi-kit-uniffi-bindgen-linux-x86-64
+          path: target/release
+
       - name: Generate Kotlin bindings
         shell: bash
         run: |
-          cargo build -p oi-kit-bindings --features uniffi --release
+          mkdir -p target/release
+          chmod +x target/release/oi-kit-uniffi-bindgen
+          cp native-artifacts/linux-x86-64/liboi_kit_bindings.so target/release/liboi_kit_bindings.so
           crates/oi-kit-bindings/scripts/prepare-maven-package.sh \
             target/release/liboi_kit_bindings.so \
             linux-x86-64

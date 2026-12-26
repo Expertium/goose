@@ -66,7 +66,7 @@ name: "Bundle CLI and Desktop (macOS)"
 jobs:
   build-goose:
     name: Build Goose (macOS)
-    runs-on: ${{ inputs.target == 'x86_64-apple-darwin' && 'macos-15-intel' || 'macos-latest' }}
+    runs-on: macos-15-intel
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     permissions:
@@ -132,6 +132,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           key: ${{ inputs.target == 'x86_64-apple-darwin' && 'intel-macos-deployment-target-13' || 'macos-deployment-target-13' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build goose
         env:
@@ -194,7 +195,7 @@ jobs:
     name: Package Desktop (macOS)
     if: ${{ inputs.package_desktop }}
     needs: build-goose
-    runs-on: ${{ inputs.target == 'x86_64-apple-darwin' && 'macos-15-intel' || 'macos-latest' }}
+    runs-on: macos-15-intel
     environment: ${{ inputs.environment || '' }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
@@ -269,7 +270,7 @@ jobs:
           APPLE_ID: ${{ inputs.signing && secrets.APPLE_ID || '' }}
           APPLE_ID_PASSWORD: ${{ inputs.signing && secrets.APPLE_ID_PASSWORD || '' }}
           APPLE_TEAM_ID: ${{ inputs.signing && secrets.APPLE_TEAM_ID || '' }}
-          BUNDLE_SCRIPT: ${{ inputs.target == 'x86_64-apple-darwin' && 'bundle:intel' || 'bundle:default' }}
+          BUNDLE_SCRIPT: ${{ inputs.target == 'x86_64-apple-darwin' && 'bundle:intel' || 'bundle:arm64' }}
         run: |
           source ../../bin/activate-hermit
           attempt=0
@@ -323,6 +324,8 @@ jobs:
           overwrite: true
 
       - name: Quick launch test (macOS)
+        # arm64 is cross-compiled on an Intel runner and cannot be launched there.
+        if: ${{ inputs.target == 'x86_64-apple-darwin' }}
         env:
           APP_PATH: ${{ inputs.target == 'x86_64-apple-darwin' && 'ui/desktop/out/Goose-darwin-x64/Goose.app' || 'ui/desktop/out/Goose-darwin-arm64/Goose.app' }}
         run: |

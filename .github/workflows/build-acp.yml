@@ -35,7 +35,7 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
           - target: x86_64-apple-darwin
             os: macos-15-intel
           - target: x86_64-unknown-linux-gnu
@@ -77,7 +77,13 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           target: ${{ matrix.target }}
-          cache-key: lean-acp-${{ matrix.target }}
+          cache: false
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: lean-acp-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build lean ACP binary
         env:
@@ -102,6 +108,8 @@ jobs:
           done
 
       - name: Smoke test ACP binary
+        # arm64 is cross-compiled on an Intel runner and cannot be executed there.
+        if: ${{ !(runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin') }}
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -111,6 +119,15 @@ jobs:
           fi
           "$binary" --help
           "$binary" --version
+
+      - name: Verify cross-compiled arm64 binary
+        if: ${{ runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin' }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          binary="target/${TARGET}/lean/goose-acp"
+          file "$binary"
+          file "$binary" | grep -q 'arm64'
 
       - name: Package ACP binary (Unix)
         if: runner.os != 'Windows'
