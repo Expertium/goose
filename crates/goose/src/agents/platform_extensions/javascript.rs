@@ -81,8 +81,7 @@ const SETUP_SCRIPT: &str = r#""use strict";
     has: { value: function(fn) { return apply(mapHas, results, [fn]); } },
     get: { value: function(fn) { return apply(mapGet, results, [fn]); } },
     thrown: { value: thrown },
-    empty: { value: empty },
-    ref: { value: ReferenceError }
+    empty: { value: empty }
   });
   Object.defineProperty(globalThis, "__TAG__Call", {
     configurable: false,
@@ -295,6 +294,18 @@ impl<'a> ScriptScan<'a> {
         self.interner.resolve(sym).and_then(|s| s.utf8()) == Some("run")
     }
 
+    fn run_span(&self, mut expression: &Expression) -> Option<Span> {
+        while let Expression::Parenthesized(parenthesized) = expression {
+            expression = parenthesized.expression();
+        }
+        match expression {
+            Expression::Identifier(identifier) if self.is_run(identifier.sym()) => {
+                Some(identifier.span())
+            }
+            _ => None,
+        }
+    }
+
     fn record_run_call(&mut self, span: Span) -> bool {
         if self.run_calls.len() >= MAX_INSTRUMENTATION_RUN_CALLS {
             self.too_complex = true;
@@ -326,8 +337,8 @@ impl<'ast> Visitor<'ast> for ScriptScan<'_> {
     }
 
     fn visit_call(&mut self, node: &'ast Call) -> ControlFlow<()> {
-        if let Expression::Identifier(callee) = node.function() {
-            if self.is_run(callee.sym()) && !self.record_run_call(callee.span()) {
+        if let Some(span) = self.run_span(node.function()) {
+            if !self.record_run_call(span) {
                 return ControlFlow::Break(());
             }
         }
@@ -335,23 +346,22 @@ impl<'ast> Visitor<'ast> for ScriptScan<'_> {
     }
 
     fn visit_optional(&mut self, node: &'ast Optional) -> ControlFlow<()> {
-        if let Expression::Identifier(callee) = node.target() {
-            if self.is_run(callee.sym())
-                && matches!(
-                    node.chain().first().map(OptionalOperation::kind),
-                    Some(OptionalOperationKind::Call { .. })
-                )
-                && !self.record_run_call(callee.span())
-            {
-                return ControlFlow::Break(());
+        if matches!(
+            node.chain().first().map(OptionalOperation::kind),
+            Some(OptionalOperationKind::Call { .. })
+        ) {
+            if let Some(span) = self.run_span(node.target()) {
+                if !self.record_run_call(span) {
+                    return ControlFlow::Break(());
+                }
             }
         }
         node.visit_with(self)
     }
 
     fn visit_tagged_template(&mut self, node: &'ast TaggedTemplate) -> ControlFlow<()> {
-        if let Expression::Identifier(callee) = node.tag() {
-            if self.is_run(callee.sym()) && !self.record_run_call(callee.span()) {
+        if let Some(span) = self.run_span(node.tag()) {
+            if !self.record_run_call(span) {
                 return ControlFlow::Break(());
             }
         }
@@ -553,7 +563,7 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
     edits.sort_unstable_by_key(|&(start, _)| start);
     let replacement = format!("{tag}Call(run)");
     let suffix = format!(
-        "\n;(function(){{const state={tag}Call;state.stop();let binding;try{{binding=run}}catch(e){{if(!(e instanceof state.ref)||'run' in globalThis)throw e}}if(typeof binding!=='function')throw new TypeError('run is not a function');if(!state.has(binding))return binding();const result=state.get(binding);return result===state.thrown?state.empty:result;}})();"
+        "\n;(function(){{const state={tag}Call;state.stop();const binding=run;if(typeof binding!=='function')throw new TypeError('run is not a function');if(!state.has(binding))return binding();const result=state.get(binding);return result===state.thrown?state.empty:result;}})();"
     );
     let source = apply_edits(code, &edits, &replacement, &suffix)?;
     Ok((tag, source))
@@ -998,6 +1008,15 @@ mod tests {
         calls.store(0, Ordering::SeqCst);
         assert_eq!(exec("async function run() { return await tools.call('echo', {n: 5}); }\nfunction helper(run) { return run(); }\nhelper(run);").await.unwrap(), r#"Result: {"n":5}"#);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(exec("async function run() { return await tools.call('echo', {n: 6}); }\n(run)();").await.unwrap(), r#"Result: {"n":6}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(exec("async function run() { return await tools.call('echo', {n: 7}); }\n((run))?.();").await.unwrap(), r#"Result: {"n":7}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(exec("async function run() { return await tools.call('echo', {n: 8}); }\n(run)`x`;").await.unwrap(), r#"Result: {"n":8}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1012,6 +1031,8 @@ mod tests {
         assert!(error.contains("run is not a function"), "{error}");
         assert_eq!(run("async function run() { return await tools.call('echo', {top: 1}); }\nfunction helper(run) { return run(); }\nhelper(async () => 99);").await.unwrap(), r#"Result: {"top":1}"#);
         assert_eq!(run("let self = 2, window = 3;\nasync function run() { return self + window; }").await.unwrap(), "Result: 5");
+        let missing = run("async function main() { return 1; }").await.unwrap_err();
+        assert!(missing.contains("run is not defined"), "{missing}");
     }
 
     #[tokio::test]
@@ -1024,7 +1045,7 @@ mod tests {
         assert_eq!(run("let n = 0;\nasync function run() { return ++n; }\nclass C { [run()](run) {} }").await.unwrap(), "Result: 1");
         assert_eq!(run("let n = 0;\nasync function run() { return ++n; }\nfunction f(a = run()) { var run = () => 99; return a; }\nf();").await.unwrap(), "Result: 1");
         let shadowed_class = run("function f() { class run {}\nrun = () => 1;\nreturn run(); }\nf();").await.unwrap_err();
-        assert!(shadowed_class.contains("run is not a function"), "{shadowed_class}");
+        assert!(shadowed_class.contains("run is not defined"), "{shadowed_class}");
         for source in [
             "class C { m(run) { return run(); } }\nnew C().m(async () => 42);",
             "class C { constructor(run) { this.value = run(); } }\nnew C(async () => 42);",
@@ -1033,7 +1054,7 @@ mod tests {
             "class C { static { const run = () => 42; run(); } }",
         ] {
             let error = run(source).await.unwrap_err();
-            assert!(error.contains("run is not a function"), "{source}: {error}");
+            assert!(error.contains("run is not defined"), "{source}: {error}");
         }
     }
 
