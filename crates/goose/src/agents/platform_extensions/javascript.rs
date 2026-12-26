@@ -43,7 +43,7 @@ const OUTPUT_LIMIT_ERROR: &str =
     "Output limit exceeded; return or log only information needed for the next step";
 const ERROR_TRUNCATED: &str = "\n[Error truncated: output limit exceeded]";
 const RUN_ENTRYPOINT_HELP: &str =
-    "Define async function run() { ... } and await tool calls inside it. Goose calls run() automatically. Direct run(...), run?.(...), and tagged-template run`...` calls are observed during synchronous script evaluation. If the final top-level run function was called directly, its last recorded result is used; otherwise it is called once. Unobserved call forms (aliases such as const f = run; f(), property calls such as globalThis.run(), new run(), later async callbacks, and indirect calls) and direct run calls inside `with` statements are unsupported limitations.";
+    "Define async function run() { ... } and await tool calls inside it. Goose calls run() automatically. Direct run(...), run?.(...), and tagged-template run`...` calls are observed during synchronous script evaluation. If the final top-level run function was called directly, its last recorded result is used; if a direct call threw synchronously (even if caught), it is not called again and the result is undefined; otherwise it is called once. Unobserved call forms (aliases such as const f = run; f(), property calls such as globalThis.run(), new run(), later async callbacks, and indirect calls) and direct run calls inside `with` statements are unsupported limitations.";
 const MAX_INSTRUMENTED_SOURCE: usize = 2_000_000;
 const MAX_INSTRUMENTATION_RUN_CALLS: usize = 16_384;
 const SETUP_SCRIPT: &str = r#""use strict";
@@ -52,21 +52,40 @@ const SETUP_SCRIPT: &str = r#""use strict";
   const mapSet = Map.prototype.set;
   const mapHas = Map.prototype.has;
   const mapGet = Map.prototype.get;
+  const results = new Map();
+  const thrown = {};
+  const empty = Promise.resolve();
+  let active = true;
   const call = function(fn) {
     if (typeof fn !== 'function') return fn;
     return function(...args) {
-      const result = apply(fn, undefined, args);
-      if (call.active) apply(mapSet, call.results, [fn, result]);
+      const on = active;
+      if (on) apply(mapSet, results, [fn, thrown]);
+      let result;
+      try {
+        result = apply(fn, undefined, args);
+      } catch (error) {
+        if (on) apply(mapSet, results, [fn, thrown]);
+        throw error;
+      }
+      if (on) apply(mapSet, results, [fn, result]);
       return result;
     };
   };
-  call.results = new Map();
-  call.apply = apply;
-  call.mapHas = mapHas;
-  call.mapGet = mapGet;
-  call.Ref = ReferenceError;
-  call.active = true;
-  globalThis.__TAG__Call = call;
+  Object.defineProperties(call, {
+    stop: { value: function() { active = false; } },
+    has: { value: function(fn) { return apply(mapHas, results, [fn]); } },
+    get: { value: function(fn) { return apply(mapGet, results, [fn]); } },
+    thrown: { value: thrown },
+    empty: { value: empty },
+    ref: { value: ReferenceError }
+  });
+  Object.defineProperty(globalThis, "__TAG__Call", {
+    configurable: false,
+    enumerable: false,
+    get: function() { return call; },
+    set: function() {}
+  });
 })();"#;
 
 pub(super) fn limit_error(mut error: String) -> String {
@@ -511,7 +530,7 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
     edits.sort_unstable_by_key(|&(start, _)| start);
     let replacement = format!("{tag}Call(run)");
     let suffix = format!(
-        "\n;function {tag}Finish(){{const state={tag}Call,apply=state.apply;state.active=false;let binding;try{{binding=run}}catch(e){{if(!(e instanceof state.Ref)||typeof run!=='undefined')throw e}}if(typeof binding!=='function')throw new TypeError('run is not a function');if(apply(state.mapHas,state.results,[binding]))return apply(state.mapGet,state.results,[binding]);return binding()}}\n;{tag}Finish();"
+        "\n;(function(){{const state={tag}Call;state.stop();let binding;try{{binding=run}}catch(e){{if(!(e instanceof state.ref)||typeof run!=='undefined')throw e}}if(typeof binding!=='function')throw new TypeError('run is not a function');if(!state.has(binding))return binding();const result=state.get(binding);return result===state.thrown?state.empty:result;}})();"
     );
     let source = apply_edits(code, &edits, &replacement, &suffix)?;
     Ok((tag, source))
@@ -962,7 +981,8 @@ mod tests {
     #[rustfmt::skip]
     async fn entrypoint_contract_preserves_recursion_and_rebinding() {
         assert_eq!(run("async function run(n = 0) { await Promise.resolve(); if (n < 2) return (await run(n + 1)) + 1; return 0; }\nrun();").await.unwrap(), "Result: 2");
-        assert_eq!(run("let n = 0;\nfunction run() { if (n++ === 0) throw new Error('first'); return Promise.resolve(42); }\ntry { run(); } catch {}").await.unwrap(), "Result: 42");
+        assert_eq!(run("let n = 0;\nfunction run() { if (n++ === 0) throw new Error('first'); return Promise.resolve(42); }\ntry { run(); } catch {}").await.unwrap(), "");
+        assert_eq!(run("let n = 0;\nfunction run() { if (n++ === 0) throw new Error('first'); return Promise.resolve(42); }\ntry { run(); } catch {}\nrun();").await.unwrap(), "Result: 42");
         let error = run("let run = async () => 42;\nrun();\nrun = null;").await.unwrap_err();
         assert!(error.contains("run is not a function"), "{error}");
         let error = run("let run;\nglobalThis.run = async () => 42;").await.unwrap_err();
@@ -1116,6 +1136,7 @@ mod tests {
     #[rustfmt::skip]
     async fn instrumentation_tag_is_unique_and_source_size_is_capped() {
         assert_eq!(run("let __g0Call = 1, __g0Finish = 2, __g0TopRun = 3;\nasync function run() { return __g0Call + __g0Finish + __g0TopRun; }\nrun();").await.unwrap(), "Result: 6");
+        assert_eq!(run("globalThis['__g0Call'] = () => () => 1;\nglobalThis['__g0Finish'] = () => 2;\nasync function run() { return 42; }\nrun();").await.unwrap(), "Result: 42");
         let oversized = " ".repeat(MAX_INSTRUMENTED_SOURCE + 1);
         let error = execute(oversized, echo(), Duration::from_secs(2), CancellationToken::new(), CancellationToken::new()).await.unwrap_err();
         assert!(error.contains("too large"), "{error}");
