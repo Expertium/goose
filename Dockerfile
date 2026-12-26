@@ -3,7 +3,7 @@
 # Multi-stage build for minimal final image size
 
 # Build dependencies shared by planner and builder
-FROM rust:1.82-bookworm AS chef
+FROM rust:1.99-bookworm AS chef
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
