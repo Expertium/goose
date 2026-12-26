@@ -47,7 +47,7 @@ const OUTPUT_LIMIT_ERROR: &str =
     "Output limit exceeded; return or log only information needed for the next step";
 const ERROR_TRUNCATED: &str = "\n[Error truncated: output limit exceeded]";
 const RUN_ENTRYPOINT_HELP: &str =
-    "Define async function run() { ... } and await tool calls inside it. Goose calls run() automatically. Direct run(...), run?.(...), and tagged-template run`...` calls are observed during synchronous script evaluation. If the final top-level run function was called directly, its last recorded result is used; if a direct call threw synchronously (even if caught), it is not called again and the result is undefined; otherwise it is called once. Unobserved call forms (aliases such as const f = run; f(), property calls such as globalThis.run(), new run(), later async callbacks, and indirect calls) and direct run calls inside `with` statements are unsupported limitations.";
+    "Define async function run() { ... } and await tool calls inside it. Goose calls run() automatically. Direct run(...), run?.(...), and tagged-template run`...` calls are observed during synchronous script evaluation. If the final top-level run function was called directly, its last recorded result is used; if a direct call threw synchronously (even if caught), it is not called again and the result is undefined; otherwise it is called once. Unobserved call forms (aliases such as const f = run; f(), property calls such as globalThis.run(), getter-backed run properties that return a fresh function on each read, new run(), later async callbacks, and indirect calls) are unsupported limitations. Direct run(...) calls inside `with` statements are rejected regardless of whether run is locally shadowed.";
 const MAX_INSTRUMENTED_SOURCE: usize = 2_000_000;
 const MAX_INSTRUMENTATION_RUN_CALLS: usize = 16_384;
 const SETUP_SCRIPT: &str = r#""use strict";
@@ -489,8 +489,9 @@ fn apply_edits(
 // Rewrite every direct lexical `run(...)` callee identifier to `__tagCall(run)(...)`
 // (also optional calls and tagged templates) so the runtime wrapper can record successful
 // calls by function identity, including lexically shadowed calls that receive the top-level
-// run function as a value. Calls through aliases, properties, `new run()`, and later async
-// callbacks are not observed; direct run calls inside `with` statements are rejected.
+// run function as a value. Calls through aliases, properties, getter-backed run properties
+// returning a fresh function on each read, `new run()`, and later async callbacks are not
+// observed; any direct run call inside `with` is rejected syntactically regardless of shadowing.
 fn instrument_script(code: &str, context: &mut Context) -> Result<(String, String), String> {
     if code.len() > MAX_INSTRUMENTED_SOURCE {
         return Err("JavaScript source is too large to instrument".into());
@@ -540,7 +541,7 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
     for call in run_calls {
         if call.in_with {
             return Err(
-                "`with` statements containing direct run(...) calls are not supported in code mode"
+                "Direct run(...) calls inside `with` statements are not supported in code mode (even when run is locally shadowed)"
                     .into(),
             );
         }
@@ -1062,12 +1063,12 @@ mod tests {
 
     #[tokio::test]
     #[rustfmt::skip]
-    async fn with_statements_are_rejected_only_when_they_wrap_direct_run_calls() {
+    async fn with_statements_are_rejected_when_they_wrap_direct_run_calls() {
         let error = run("with ({ __g0Call: () => () => 1 }) { run(); }").await.unwrap_err();
-        assert!(error.contains("`with` statements containing direct run(...) calls are not supported"), "{error}");
+        assert!(error.contains("Direct run(...) calls inside `with` statements are not supported in code mode (even when run is locally shadowed)"), "{error}");
         assert_eq!(run("with ({}) { 1; }\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
         let error = run("function helper(run) { with ({}) { return run(); } }\nhelper(async () => 99);\nasync function run() { return 42; }").await.unwrap_err();
-        assert!(error.contains("`with` statements containing direct run(...) calls are not supported"), "{error}");
+        assert!(error.contains("Direct run(...) calls inside `with` statements are not supported in code mode (even when run is locally shadowed)"), "{error}");
     }
 
     #[tokio::test]
