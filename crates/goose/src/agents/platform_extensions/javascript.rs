@@ -1,9 +1,21 @@
 use boa_engine::{
+    ast::{
+        expression::{
+            literal::{Literal, LiteralKind},
+            Call, New, Optional, OptionalOperation, OptionalOperationKind, TaggedTemplate,
+        },
+        scope::Scope,
+        statement::With,
+        visitor::{VisitWith, Visitor},
+        Expression, Position, Span, Spanned,
+    },
     builtins::promise::PromiseState,
+    interner::{Interner, Sym},
     job::{Job, JobExecutor},
     js_string,
     module::IdleModuleLoader,
     object::{builtins::JsPromise, ObjectInitializer},
+    parser::Parser,
     property::{Attribute, PropertyKey},
     Context, JsArgs, JsError, JsNativeError, JsResult, JsValue, NativeFunction, Script, Source,
 };
@@ -11,9 +23,11 @@ use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use serde_json::Value;
 use std::{
     cell::RefCell,
-    collections::{HashSet, VecDeque},
+    collections::{hash_map::DefaultHasher, HashSet, VecDeque},
     future::Future,
+    hash::{Hash, Hasher},
     io::{self, Write},
+    ops::ControlFlow,
     pin::Pin,
     rc::Rc,
     sync::Arc,
@@ -33,7 +47,49 @@ const OUTPUT_LIMIT_ERROR: &str =
     "Output limit exceeded; return or log only information needed for the next step";
 const ERROR_TRUNCATED: &str = "\n[Error truncated: output limit exceeded]";
 const RUN_ENTRYPOINT_HELP: &str =
-    "Define async function run() { ... } and await tool calls inside it. Goose calls run() automatically. Do not call run() yourself.";
+    "Define async function run() { ... } and await tool calls inside it. Goose calls run() automatically. Direct run(...), run?.(...), and tagged-template run`...` calls are observed during synchronous script evaluation. If the final top-level run function was called directly, its last recorded result is used; if a direct call threw synchronously (even if caught), it is not called again and the result is undefined; otherwise it is called once. Unobserved call forms (aliases such as const f = run; f(), property calls such as globalThis.run(), getter-backed run properties that return a fresh function on each read, new run(), later async callbacks, and indirect calls) are unsupported limitations. Direct run(...) calls inside `with` statements are rejected regardless of whether run is locally shadowed.";
+const MAX_INSTRUMENTED_SOURCE: usize = 2_000_000;
+const MAX_INSTRUMENTATION_RUN_CALLS: usize = 16_384;
+const SETUP_SCRIPT: &str = r#""use strict";
+(function() {
+  const apply = Reflect.apply;
+  const mapSet = Map.prototype.set;
+  const mapHas = Map.prototype.has;
+  const mapGet = Map.prototype.get;
+  const results = new Map();
+  const thrown = {};
+  const empty = Promise.resolve();
+  let active = true;
+  const call = function(fn) {
+    if (typeof fn !== 'function') return fn;
+    return function(...args) {
+      const on = active;
+      if (on) apply(mapSet, results, [fn, thrown]);
+      let result;
+      try {
+        result = apply(fn, undefined, args);
+      } catch (error) {
+        if (on) apply(mapSet, results, [fn, thrown]);
+        throw error;
+      }
+      if (on) apply(mapSet, results, [fn, result]);
+      return result;
+    };
+  };
+  Object.defineProperties(call, {
+    stop: { value: function() { active = false; } },
+    has: { value: function(fn) { return apply(mapHas, results, [fn]); } },
+    get: { value: function(fn) { return apply(mapGet, results, [fn]); } },
+    thrown: { value: thrown },
+    empty: { value: empty }
+  });
+  Object.defineProperty(globalThis, "__TAG__Call", {
+    configurable: false,
+    enumerable: false,
+    get: function() { return call; },
+    set: function() {}
+  });
+})();"#;
 
 pub(super) fn limit_error(mut error: String) -> String {
     if error.len() > OUTPUT_LIMIT {
@@ -213,6 +269,314 @@ fn console(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
     Ok(JsValue::undefined())
 }
 
+struct RunCall {
+    span: Span,
+    in_with: bool,
+}
+
+struct ScriptScan<'a> {
+    interner: &'a Interner,
+    identifiers: HashSet<String>,
+    strings: HashSet<String>,
+    run_calls: Vec<RunCall>,
+    with_depth: u32,
+    too_complex: bool,
+}
+
+impl<'a> ScriptScan<'a> {
+    fn record(&mut self, sym: Sym) {
+        if let Some(name) = self.interner.resolve(sym).and_then(|s| s.utf8()) {
+            self.identifiers.insert(name.to_owned());
+        }
+    }
+
+    fn is_run(&self, sym: Sym) -> bool {
+        self.interner.resolve(sym).and_then(|s| s.utf8()) == Some("run")
+    }
+
+    fn run_span(&self, mut expression: &Expression) -> Option<Span> {
+        while let Expression::Parenthesized(parenthesized) = expression {
+            expression = parenthesized.expression();
+        }
+        match expression {
+            Expression::Identifier(identifier) if self.is_run(identifier.sym()) => {
+                Some(identifier.span())
+            }
+            _ => None,
+        }
+    }
+
+    fn record_run_call(&mut self, span: Span) -> bool {
+        if self.run_calls.len() >= MAX_INSTRUMENTATION_RUN_CALLS {
+            self.too_complex = true;
+            return false;
+        }
+        self.run_calls.push(RunCall {
+            span,
+            in_with: self.with_depth > 0,
+        });
+        true
+    }
+}
+
+impl<'ast> Visitor<'ast> for ScriptScan<'_> {
+    type BreakTy = ();
+
+    fn visit_sym(&mut self, sym: &'ast Sym) -> ControlFlow<()> {
+        self.record(*sym);
+        ControlFlow::Continue(())
+    }
+
+    fn visit_literal(&mut self, node: &'ast Literal) -> ControlFlow<()> {
+        if let LiteralKind::String(sym) = node.kind() {
+            if let Some(value) = self.interner.resolve(*sym).and_then(|s| s.utf8()) {
+                self.strings.insert(value.to_owned());
+            }
+        }
+        node.visit_with(self)
+    }
+
+    fn visit_call(&mut self, node: &'ast Call) -> ControlFlow<()> {
+        if let Some(span) = self.run_span(node.function()) {
+            if !self.record_run_call(span) {
+                return ControlFlow::Break(());
+            }
+        }
+        node.visit_with(self)
+    }
+
+    fn visit_optional(&mut self, node: &'ast Optional) -> ControlFlow<()> {
+        if matches!(
+            node.chain().first().map(OptionalOperation::kind),
+            Some(OptionalOperationKind::Call { .. })
+        ) {
+            if let Some(span) = self.run_span(node.target()) {
+                if !self.record_run_call(span) {
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        node.visit_with(self)
+    }
+
+    fn visit_tagged_template(&mut self, node: &'ast TaggedTemplate) -> ControlFlow<()> {
+        if let Some(span) = self.run_span(node.tag()) {
+            if !self.record_run_call(span) {
+                return ControlFlow::Break(());
+            }
+        }
+        node.visit_with(self)
+    }
+
+    fn visit_with(&mut self, node: &'ast With) -> ControlFlow<()> {
+        let result = node.expression().visit_with(self);
+        if result.is_break() {
+            return result;
+        }
+        self.with_depth += 1;
+        let result = node.statement().visit_with(self);
+        self.with_depth -= 1;
+        result
+    }
+
+    fn visit_new(&mut self, node: &'ast New) -> ControlFlow<()> {
+        node.constructor().visit_with(self)?;
+        for argument in node.arguments() {
+            argument.visit_with(self)?;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+struct CharOffsets {
+    line_char_starts: Vec<usize>,
+    char_byte_offsets: Vec<usize>,
+}
+
+impl CharOffsets {
+    fn new(code: &str) -> Self {
+        let mut line_char_starts = vec![0];
+        let mut char_byte_offsets = Vec::with_capacity(code.len() + 1);
+        let mut chars = code.char_indices().peekable();
+        while let Some((byte, ch)) = chars.next() {
+            char_byte_offsets.push(byte);
+            match ch {
+                '\r' => {
+                    if matches!(chars.peek(), Some((_, '\n'))) {
+                        let (byte, _) = chars.next().expect("peeked character");
+                        char_byte_offsets.push(byte);
+                    }
+                    line_char_starts.push(char_byte_offsets.len());
+                }
+                '\n' | '\u{2028}' | '\u{2029}' => {
+                    line_char_starts.push(char_byte_offsets.len());
+                }
+                _ => {}
+            }
+        }
+        char_byte_offsets.push(code.len());
+        Self {
+            line_char_starts,
+            char_byte_offsets,
+        }
+    }
+
+    fn offset(&self, position: Position) -> Result<usize, String> {
+        let line = position
+            .line_number()
+            .checked_sub(1)
+            .ok_or_else(|| "Invalid source line in instrumentation position".to_string())?
+            as usize;
+        let column = position
+            .column_number()
+            .checked_sub(1)
+            .ok_or_else(|| "Invalid source column in instrumentation position".to_string())?
+            as usize;
+        let line_start = self.line_char_starts.get(line).copied().ok_or_else(|| {
+            "Source position line is out of range for instrumentation".to_string()
+        })?;
+        let index = line_start
+            .checked_add(column)
+            .ok_or_else(|| "Source position is out of range for instrumentation".to_string())?;
+        if self
+            .line_char_starts
+            .get(line + 1)
+            .is_some_and(|end| index >= *end)
+            || index >= self.char_byte_offsets.len()
+        {
+            return Err("Source position is out of range for instrumentation".into());
+        }
+        self.char_byte_offsets
+            .get(index)
+            .copied()
+            .ok_or_else(|| "Source position is out of range for instrumentation".to_string())
+    }
+}
+
+fn apply_edits(
+    code: &str,
+    edits: &[(usize, usize)],
+    replacement: &str,
+    suffix: &str,
+) -> Result<String, String> {
+    let mut removed = 0usize;
+    let mut previous_end = 0usize;
+    for &(start, end) in edits {
+        if start < previous_end {
+            return Err("Overlapping instrumentation edits".into());
+        }
+        if start >= end
+            || end > code.len()
+            || !code.is_char_boundary(start)
+            || !code.is_char_boundary(end)
+        {
+            return Err("Invalid instrumentation edit range".into());
+        }
+        removed = removed
+            .checked_add(end - start)
+            .ok_or_else(|| "JavaScript source is too large to instrument".to_string())?;
+        previous_end = end;
+    }
+    let total = code
+        .len()
+        .checked_sub(removed)
+        .and_then(|size| size.checked_add(edits.len().checked_mul(replacement.len())?))
+        .and_then(|size| size.checked_add(suffix.len()))
+        .ok_or_else(|| "JavaScript source is too large to instrument".to_string())?;
+    if total > MAX_INSTRUMENTED_SOURCE {
+        return Err("JavaScript source is too large to instrument".into());
+    }
+    let mut source = String::with_capacity(total);
+    let mut cursor = 0usize;
+    for &(start, end) in edits {
+        let segment = code
+            .get(cursor..start)
+            .ok_or_else(|| "Instrumentation edit is not on a character boundary".to_string())?;
+        source.push_str(segment);
+        source.push_str(replacement);
+        cursor = end;
+    }
+    let tail = code
+        .get(cursor..)
+        .ok_or_else(|| "Instrumentation edit is not on a character boundary".to_string())?;
+    source.push_str(tail);
+    source.push_str(suffix);
+    Ok(source)
+}
+
+// Rewrite every direct lexical `run(...)` callee identifier to `__tagCall(run)(...)`
+// (also optional calls and tagged templates) so the runtime wrapper can record successful
+// calls by function identity, including lexically shadowed calls that receive the top-level
+// run function as a value. Calls through aliases, properties, getter-backed run properties
+// returning a fresh function on each read, `new run()`, and later async callbacks are not
+// observed; any direct run call inside `with` is rejected syntactically regardless of shadowing.
+fn instrument_script(code: &str, context: &mut Context) -> Result<(String, String), String> {
+    if code.len() > MAX_INSTRUMENTED_SOURCE {
+        return Err("JavaScript source is too large to instrument".into());
+    }
+    let scope = Scope::new_global();
+    let mut parser =
+        Parser::new(Source::from_bytes(code).with_path(std::path::Path::new("code_mode.js")));
+    let script = parser
+        .parse_script(&scope, context.interner_mut())
+        .map_err(|e| format!("JavaScript syntax error: {e}. {RUN_ENTRYPOINT_HELP}"))?;
+    let mut scan = ScriptScan {
+        interner: context.interner(),
+        identifiers: HashSet::new(),
+        strings: HashSet::new(),
+        run_calls: Vec::new(),
+        with_depth: 0,
+        too_complex: false,
+    };
+    let _ = script.visit_with(&mut scan);
+    if scan.too_complex {
+        return Err("JavaScript script has too many run() calls to instrument".into());
+    }
+    let ScriptScan {
+        identifiers,
+        strings,
+        run_calls,
+        ..
+    } = scan;
+    let mut hasher = DefaultHasher::new();
+    code.hash(&mut hasher);
+    let base = format!("__g{:x}", hasher.finish());
+    let mut counter = 0usize;
+    let tag = loop {
+        let candidate = if counter == 0 {
+            base.clone()
+        } else {
+            format!("{base}_{counter}")
+        };
+        let global_name = format!("{candidate}Call");
+        if !identifiers.contains(&global_name) && !strings.contains(&global_name) {
+            break candidate;
+        }
+        counter += 1;
+    };
+    let offsets = CharOffsets::new(code);
+    let mut edits = Vec::new();
+    for call in run_calls {
+        if call.in_with {
+            return Err(
+                "Direct run(...) calls inside `with` statements are not supported in code mode (even when run is locally shadowed)"
+                    .into(),
+            );
+        }
+        edits.push((
+            offsets.offset(call.span.start())?,
+            offsets.offset(call.span.end())?,
+        ));
+    }
+    edits.sort_unstable_by_key(|&(start, _)| start);
+    let replacement = format!("{tag}Call(run)");
+    let suffix = format!(
+        "\n;(function(){{const state={tag}Call;state.stop();const binding=run;if(typeof binding!=='function')throw new TypeError('run is not a function');if(!state.has(binding))return binding();const result=state.get(binding);return result===state.thrown?state.empty:result;}})();"
+    );
+    let source = apply_edits(code, &edits, &replacement, &suffix)?;
+    Ok((tag, source))
+}
+
 async fn evaluate(
     code: &str,
     callback: ToolCallback,
@@ -255,7 +619,11 @@ async fn evaluate(
         .register_global_property(js_string!("console"), console_object, Attribute::READONLY)
         .map_err(|e| e.to_string())?;
 
-    let source = format!("{code}\n;run();");
+    let (tag, source) = instrument_script(code, &mut context)?;
+    let setup = SETUP_SCRIPT.replace("__TAG__", &tag);
+    let setup =
+        Script::parse(Source::from_bytes(&setup), None, &mut context).map_err(|e| e.to_string())?;
+    setup.evaluate(&mut context).map_err(|e| e.to_string())?;
     let script = Script::parse(
         Source::from_bytes(&source).with_path(std::path::Path::new("code_mode.js")),
         None,
@@ -626,6 +994,204 @@ mod tests {
             CancellationToken::new(),
         )
         .await
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn direct_run_calls_are_observed_once_with_last_result() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback: ToolCallback = Arc::new({ let calls = calls.clone(); move |_, args| { let calls = calls.clone(); Box::pin(async move { calls.fetch_add(1, Ordering::SeqCst); Ok(args) }) } });
+        let exec = |code: &str| execute(code.into(), callback.clone(), Duration::from_secs(2), CancellationToken::new(), CancellationToken::new());
+        assert_eq!(exec("async function run() { return await tools.call('echo', {n: 1}); }\nrun();").await.unwrap(), r#"Result: {"n":1}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(exec("let n = 0;\nasync function run() { return await tools.call('echo', {n: ++n}); }\nrun();\nrun();").await.unwrap(), r#"Result: {"n":2}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(exec("async function run() { return await tools.call('echo', {n: 3}); }\nrun?.();").await.unwrap(), r#"Result: {"n":3}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(exec("async function run() { return await tools.call('echo', {n: 4}); }\nrun`x`;").await.unwrap(), r#"Result: {"n":4}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(exec("async function run() { return await tools.call('echo', {n: 5}); }\nfunction helper(run) { return run(); }\nhelper(run);").await.unwrap(), r#"Result: {"n":5}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(exec("async function run() { return await tools.call('echo', {n: 6}); }\n(run)();").await.unwrap(), r#"Result: {"n":6}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(exec("async function run() { return await tools.call('echo', {n: 7}); }\n((run))?.();").await.unwrap(), r#"Result: {"n":7}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(exec("async function run() { return await tools.call('echo', {n: 8}); }\n(run)`x`;").await.unwrap(), r#"Result: {"n":8}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn entrypoint_contract_preserves_recursion_and_rebinding() {
+        assert_eq!(run("async function run(n = 0) { await Promise.resolve(); if (n < 2) return (await run(n + 1)) + 1; return 0; }\nrun();").await.unwrap(), "Result: 2");
+        assert_eq!(run("let n = 0;\nfunction run() { if (n++ === 0) throw new Error('first'); return Promise.resolve(42); }\ntry { run(); } catch {}").await.unwrap(), "");
+        assert_eq!(run("let n = 0;\nfunction run() { if (n++ === 0) throw new Error('first'); return Promise.resolve(42); }\ntry { run(); } catch {}\nrun();").await.unwrap(), "Result: 42");
+        let error = run("let run = async () => 42;\nrun();\nrun = null;").await.unwrap_err();
+        assert!(error.contains("run is not a function"), "{error}");
+        let error = run("let run;\nglobalThis.run = async () => 42;").await.unwrap_err();
+        assert!(error.contains("run is not a function"), "{error}");
+        assert_eq!(run("async function run() { return await tools.call('echo', {top: 1}); }\nfunction helper(run) { return run(); }\nhelper(async () => 99);").await.unwrap(), r#"Result: {"top":1}"#);
+        assert_eq!(run("let self = 2, window = 3;\nasync function run() { return self + window; }").await.unwrap(), "Result: 5");
+        let missing = run("async function main() { return 1; }").await.unwrap_err();
+        assert!(missing.contains("run is not defined"), "{missing}");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn strict_mode_and_class_methods_scope_run_correctly() {
+        assert_eq!(run("\"use strict\";\nlet n = 0;\nasync function run() { return ++n; }\nfunction f() { { function run() { return 99; } } return run(); }\nf();").await.unwrap(), "Result: 1");
+        assert_eq!(run("let n = 0;\nasync function run() { return ++n; }\nfunction f() { 'use strict'; { function run() { return 99; } } return run(); }\nf();").await.unwrap(), "Result: 1");
+        assert_eq!(run("async function run() { return 7; }\nclass C { m(run) { return run(); } }\nnew C().m(async () => 99);\nrun();").await.unwrap(), "Result: 7");
+        assert_eq!(run("let n = 0;\nasync function run() { return ++n; }\nconst o = { [run()](run) {} };").await.unwrap(), "Result: 1");
+        assert_eq!(run("let n = 0;\nasync function run() { return ++n; }\nclass C { [run()](run) {} }").await.unwrap(), "Result: 1");
+        assert_eq!(run("let n = 0;\nasync function run() { return ++n; }\nfunction f(a = run()) { var run = () => 99; return a; }\nf();").await.unwrap(), "Result: 1");
+        let shadowed_class = run("function f() { class run {}\nrun = () => 1;\nreturn run(); }\nf();").await.unwrap_err();
+        assert!(shadowed_class.contains("run is not defined"), "{shadowed_class}");
+        for source in [
+            "class C { m(run) { return run(); } }\nnew C().m(async () => 42);",
+            "class C { constructor(run) { this.value = run(); } }\nnew C(async () => 42);",
+            "class C { set m(run) { this.value = run(); } }\nnew C().m = async () => 42;",
+            "const o = { m(run) { return run(); } };\no.m(async () => 42);",
+            "class C { static { const run = () => 42; run(); } }",
+        ] {
+            let error = run(source).await.unwrap_err();
+            assert!(error.contains("run is not defined"), "{source}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn unicode_and_newline_positions_instrument_correctly() {
+        assert_eq!(run("const note = '😀 café';\nasync function run() { return 42; }\nrun();").await.unwrap(), "Result: 42");
+        assert_eq!(run("const s = '😀 café'; async function run() { return 45; } run();").await.unwrap(), "Result: 45");
+        assert_eq!(run("async function run() { return 43; }\r\nrun();").await.unwrap(), "Result: 43");
+        assert_eq!(run("async function run() { return 44; }\u{2028}run();").await.unwrap(), "Result: 44");
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn invalid_edits_and_positions_are_rejected() {
+        assert!(apply_edits("é", &[(1, 2)], "x", "").is_err());
+        assert!(apply_edits("abc", &[(0, 2), (1, 3)], "x", "").is_err());
+        assert!(apply_edits("abc", &[(0, 4)], "x", "").is_err());
+        assert!(apply_edits("abc", &[(0, 0)], "x", "").is_err());
+        let offsets = CharOffsets::new("a\nb");
+        assert!(offsets.offset(Position::new(1, 1)).is_ok());
+        assert!(offsets.offset(Position::new(1, 2)).is_ok());
+        assert!(offsets.offset(Position::new(1, 3)).is_err());
+        assert!(offsets.offset(Position::new(2, 1)).is_ok());
+        assert!(offsets.offset(Position::new(3, 1)).is_err());
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn with_statements_are_rejected_when_they_wrap_direct_run_calls() {
+        let error = run("with ({ __g0Call: () => () => 1 }) { run(); }").await.unwrap_err();
+        assert!(error.contains("Direct run(...) calls inside `with` statements are not supported in code mode (even when run is locally shadowed)"), "{error}");
+        assert_eq!(run("with ({}) { 1; }\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
+        let error = run("function helper(run) { with ({}) { return run(); } }\nhelper(async () => 99);\nasync function run() { return 42; }").await.unwrap_err();
+        assert!(error.contains("Direct run(...) calls inside `with` statements are not supported in code mode (even when run is locally shadowed)"), "{error}");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn captured_call_primitives_survive_user_mutation() {
+        let code = "Function.prototype.apply = () => { throw new Error('patched apply'); };\nReflect.apply = () => { throw new Error('patched reflect'); };\nPromise.prototype.then = () => { throw new Error('patched then'); };\nasync function run() { return 42; }\nrun();";
+        assert_eq!(run(code).await.unwrap(), "Result: 42");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn rejected_explicit_call_propagates_without_retry() {
+        let error = run("let n = 0;\nasync function run() { if (n++ === 0) throw new Error('first'); return 42; }\nrun().catch(() => {});").await.unwrap_err();
+        assert!(error.contains("first"), "{error}");
+        let error = run("let n = 0;\nasync function run() { if (n++ === 0) throw new Error('first'); return 43; }\nrun();").await.unwrap_err();
+        assert!(error.contains("first"), "{error}");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn binding_reads_avoid_extra_probe_side_effects() {
+        assert_eq!(run("let reads = 0;\nObject.defineProperty(globalThis, 'run', { configurable: true, get() { if (++reads === 3) throw new Error('too many reads'); return async () => 42; } });\nrun();").await.unwrap(), "Result: 42");
+        assert_eq!(run("let reads = 0;\nObject.defineProperty(globalThis, 'run', { configurable: true, get() { if (++reads === 2) throw new Error('extra read'); return async () => 7; } });\nfunction helper(run) { return run(); }\nhelper(async () => 99);").await.unwrap(), "Result: 7");
+        assert_eq!(run("let reads = 0;\nObject.defineProperty(globalThis, 'run', { configurable: true, get() { if (++reads === 2) throw new Error('extra read'); return async () => 7; } });\nconst helper = (run) => run();\nhelper(async () => 99);").await.unwrap(), "Result: 7");
+        let error = run("async function run() { return 42; }\nfunction helper(run) { return run(); }\nhelper(async () => 99);\nrun = null;").await.unwrap_err();
+        assert!(error.contains("run is not a function"), "{error}");
+        let error = run("let run = async () => 42;\n{ let run = async () => 99; run(); }\nrun = null;").await.unwrap_err();
+        assert!(error.contains("run is not a function"), "{error}");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn binding_read_rethrows_getter_errors() {
+        let error = run("let reads = 0;\nconst fn = async () => 42;\nObject.defineProperty(globalThis, 'run', { configurable: true, get() { if (++reads === 2) throw new Error('probe boom'); return fn; } });\nrun();").await.unwrap_err();
+        assert!(error.contains("probe boom"), "{error}");
+        let error = run("Object.defineProperty(globalThis, 'run', { configurable: true, get() { throw new ReferenceError('getter boom'); } });").await.unwrap_err();
+        assert!(error.contains("getter boom"), "{error}");
+        let error = run("let reads = 0;\nObject.defineProperty(globalThis, 'run', { configurable: true, get() { if (++reads === 2) throw new ReferenceError('probe boom'); if (reads === 3) throw new Error('extra read'); return async () => 42; } });\nrun();").await.unwrap_err();
+        assert!(error.contains("probe boom"), "{error}");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn block_var_run_is_instrumented_as_top_binding() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback: ToolCallback = Arc::new({ let calls = calls.clone(); move |_, _| { let calls = calls.clone(); Box::pin(async move { calls.fetch_add(1, Ordering::SeqCst); Ok(Value::Null) }) } });
+        let code = "{ var run = async () => { await tools.call('echo', {}); return 1; }; run(); }";
+        let result = execute(code.into(), callback, Duration::from_secs(2), CancellationToken::new(), CancellationToken::new()).await.unwrap();
+        assert_eq!(result, "Result: 1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn deep_nesting_and_many_calls_stay_bounded() {
+        let depth = 128usize;
+        let calls = 2000usize;
+        let mut code = String::from("async function run() { return 1; }\n");
+        code.push_str(&"{".repeat(depth));
+        code.push_str(&"run();".repeat(calls));
+        code.push_str(&"}".repeat(depth));
+        let result = execute(code, echo(), Duration::from_secs(5), CancellationToken::new(), CancellationToken::new()).await.unwrap();
+        assert_eq!(result, "Result: 1");
+        let too_many = format!("async function run() {{ return 1; }}\n{}", "run();".repeat(MAX_INSTRUMENTATION_RUN_CALLS + 1));
+        let error = execute(too_many, echo(), Duration::from_secs(5), CancellationToken::new(), CancellationToken::new()).await.unwrap_err();
+        assert!(error.contains("too many run() calls"), "{error}");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn optional_run_calls_are_observed_or_deferred_by_identity() {
+        assert_eq!(run("async function run() { return 42; }\nrun?.();").await.unwrap(), "Result: 42");
+        assert_eq!(run("async function run() { return 42; }\nconst x = null?.();").await.unwrap(), "Result: 42");
+        assert_eq!(run("function helper(run) { return run?.(); }\nhelper(() => 1);\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
+        assert_eq!(run("async function run() { return 42; }\n{ let run = () => 7; run?.(); }").await.unwrap(), "Result: 42");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn new_run_is_unobserved_and_tagged_and_shadowed_calls_work() {
+        assert_eq!(run("function run() { if (new.target) { this.x = 1; return 7; }\nreturn Promise.resolve(globalThis.instanceX === 1 ? 42 : 0); }\nglobalThis.instanceX = new run().x;").await.unwrap(), "Result: 42");
+        assert_eq!(run("async function run() { return 1; }\nrun`x`;").await.unwrap(), "Result: 1");
+        assert_eq!(run("function helper(run) { return new run(); }\nhelper(function() {});\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
+        assert_eq!(run("function helper(run) { return run`x`; }\nhelper(() => 1);\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn instrumentation_tag_is_unique_and_source_size_is_capped() {
+        assert_eq!(run("let __g0Call = 1, __g0Finish = 2, __g0TopRun = 3;\nasync function run() { return __g0Call + __g0Finish + __g0TopRun; }\nrun();").await.unwrap(), "Result: 6");
+        assert_eq!(run("globalThis['__g0Call'] = () => 1;\nglobalThis['__g0Finish'] = () => 2;\nasync function run() { return globalThis['__g0Call']() + globalThis['__g0Finish'](); }\nrun();").await.unwrap(), "Result: 3");
+        let oversized = " ".repeat(MAX_INSTRUMENTED_SOURCE + 1);
+        let error = execute(oversized, echo(), Duration::from_secs(2), CancellationToken::new(), CancellationToken::new()).await.unwrap_err();
+        assert!(error.contains("too large"), "{error}");
     }
 
     #[tokio::test]
