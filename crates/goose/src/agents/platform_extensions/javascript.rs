@@ -1,18 +1,8 @@
 use boa_engine::{
     ast::{
-        declaration::{Binding, VarDeclaration},
-        expression::{
-            literal::ObjectMethodDefinition, Call, New, Optional, OptionalOperation,
-            OptionalOperationKind, TaggedTemplate,
-        },
-        function::{
-            ArrowFunction, AsyncArrowFunction, AsyncFunctionDeclaration, AsyncFunctionExpression,
-            AsyncGeneratorDeclaration, AsyncGeneratorExpression, ClassDeclaration, ClassElement,
-            ClassElementName, ClassExpression, FunctionBody, FunctionDeclaration,
-            FunctionExpression, GeneratorDeclaration, GeneratorExpression,
-        },
+        expression::{Call, Optional, OptionalOperation, OptionalOperationKind, TaggedTemplate},
         scope::Scope,
-        statement::{Block, Catch, ForInLoop, ForLoop, ForOfLoop, Switch, With},
+        statement::With,
         visitor::{VisitWith, Visitor},
         Expression, Position, Span, Spanned,
     },
@@ -53,35 +43,29 @@ const OUTPUT_LIMIT_ERROR: &str =
     "Output limit exceeded; return or log only information needed for the next step";
 const ERROR_TRUNCATED: &str = "\n[Error truncated: output limit exceeded]";
 const RUN_ENTRYPOINT_HELP: &str =
-    "Define async function run() { ... } and await tool calls inside it. Goose calls run() automatically. Only direct run(...) calls evaluated synchronously during script evaluation are observed. Optional run?.(), new run(), and tagged-template run`...` forms are rejected; unobserved call forms (async continuations/callbacks, aliases such as const f = run; f(), property calls such as globalThis.run(), and indirect calls) are unsupported limitations: they are not detected and may coexist with Goose's automatic call.";
+    "Define async function run() { ... } and await tool calls inside it. Goose calls run() automatically. Direct run(...), run?.(...), and tagged-template run`...` calls are observed during synchronous script evaluation. If the final top-level run function was called directly, its last recorded result is used; otherwise it is called once. Unobserved call forms (aliases such as const f = run; f(), property calls such as globalThis.run(), new run(), later async callbacks, and indirect calls) and direct run calls inside `with` statements are unsupported limitations.";
 const MAX_INSTRUMENTED_SOURCE: usize = 2_000_000;
-const MAX_INSTRUMENTATION_SCOPES: usize = 4096;
 const MAX_INSTRUMENTATION_RUN_CALLS: usize = 16_384;
 const SETUP_SCRIPT: &str = r#""use strict";
 (function() {
   const apply = Reflect.apply;
-  const then = Promise.prototype.then;
   const mapSet = Map.prototype.set;
   const mapHas = Map.prototype.has;
   const mapGet = Map.prototype.get;
   const call = function(fn) {
+    if (typeof fn !== 'function') return fn;
     return function(...args) {
-      const result = apply(fn, this, args);
-      apply(mapSet, call.results, [fn, result]);
-      call.topResult = result;
-      call.hasTop = true;
+      const result = apply(fn, undefined, args);
+      if (call.active) apply(mapSet, call.results, [fn, result]);
       return result;
     };
   };
   call.results = new Map();
   call.apply = apply;
-  call.then = then;
   call.mapHas = mapHas;
   call.mapGet = mapGet;
-  call.Promise = Promise;
   call.Ref = ReferenceError;
-  call.topResult = undefined;
-  call.hasTop = false;
+  call.active = true;
   globalThis.__TAG__Call = call;
 })();"#;
 
@@ -263,29 +247,8 @@ fn console(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
     Ok(JsValue::undefined())
 }
 
-struct ScopeInfo {
-    parent: usize,
-    has_run: bool,
-    is_function: bool,
-    strict: bool,
-}
-
 struct RunCall {
     span: Span,
-    scope: usize,
-    in_with: bool,
-}
-
-#[derive(Clone, Copy)]
-enum UnsupportedKind {
-    Optional,
-    New,
-    TaggedTemplate,
-}
-
-struct UnsupportedSite {
-    kind: UnsupportedKind,
-    scope: usize,
     in_with: bool,
 }
 
@@ -293,11 +256,7 @@ struct ScriptScan<'a> {
     interner: &'a Interner,
     identifiers: HashSet<String>,
     run_calls: Vec<RunCall>,
-    unsupported: Vec<UnsupportedSite>,
-    scopes: Vec<ScopeInfo>,
-    active_scope: usize,
     with_depth: u32,
-    var_binding: bool,
     too_complex: bool,
 }
 
@@ -312,135 +271,17 @@ impl<'a> ScriptScan<'a> {
         self.interner.resolve(sym).and_then(|s| s.utf8()) == Some("run")
     }
 
-    fn push_scope(&mut self, is_function: bool) -> bool {
-        self.push_scope_with(is_function, false)
-    }
-
-    fn push_scope_with(&mut self, is_function: bool, strict: bool) -> bool {
-        if self.scopes.len() >= MAX_INSTRUMENTATION_SCOPES {
+    fn record_run_call(&mut self, span: Span) -> bool {
+        if self.run_calls.len() >= MAX_INSTRUMENTATION_RUN_CALLS {
             self.too_complex = true;
             return false;
         }
-        let id = self.scopes.len();
-        let strict = strict || self.scopes[self.active_scope].strict;
-        self.scopes.push(ScopeInfo {
-            parent: self.active_scope,
-            has_run: false,
-            is_function,
-            strict,
-        });
-        self.active_scope = id;
-        true
-    }
-
-    fn pop_scope(&mut self) {
-        self.active_scope = self.scopes[self.active_scope].parent;
-    }
-
-    fn mark_scope(&mut self, id: usize) {
-        if id != 0 {
-            self.scopes[id].has_run = true;
-        }
-    }
-
-    fn mark_current_scope(&mut self) {
-        self.mark_scope(self.active_scope);
-    }
-
-    fn mark_binding_scope(&mut self, var_like: bool) {
-        let mut id = self.active_scope;
-        if var_like {
-            while id != 0 && !self.scopes[id].is_function {
-                id = self.scopes[id].parent;
-            }
-        }
-        self.mark_scope(id);
-    }
-
-    fn mark_function_decl_scope(&mut self) {
-        let active = self.active_scope;
-        if self.scopes[active].is_function || self.scopes[active].strict {
-            self.mark_current_scope();
-        } else {
-            self.mark_binding_scope(true);
-        }
-    }
-
-    fn record_unsupported(&mut self, kind: UnsupportedKind, in_with: bool) -> bool {
-        if self.run_calls.len() + self.unsupported.len() >= MAX_INSTRUMENTATION_RUN_CALLS {
-            self.too_complex = true;
-            return false;
-        }
-        self.unsupported.push(UnsupportedSite {
-            kind,
-            scope: self.active_scope,
-            in_with,
+        self.run_calls.push(RunCall {
+            span,
+            in_with: self.with_depth > 0,
         });
         true
     }
-}
-
-macro_rules! visit_function_decl {
-    ($method:ident, $ty:ty) => {
-        fn $method(&mut self, node: &'ast $ty) -> ControlFlow<()> {
-            let name = node.name();
-            self.record(name.sym());
-            if self.is_run(name.sym()) {
-                self.mark_function_decl_scope();
-            }
-            if !self.push_scope_with(true, node.body().strict()) {
-                return ControlFlow::Break(());
-            }
-            let mut result = node.parameters().visit_with(self);
-            if result.is_continue() {
-                result = self.visit_function_body(node.body());
-            }
-            self.pop_scope();
-            result
-        }
-    };
-}
-
-macro_rules! visit_function_expr {
-    ($method:ident, $ty:ty) => {
-        fn $method(&mut self, node: &'ast $ty) -> ControlFlow<()> {
-            let name = node.name();
-            if !self.push_scope_with(true, node.body().strict()) {
-                return ControlFlow::Break(());
-            }
-            if let Some(id) = name {
-                self.record(id.sym());
-                if self.is_run(id.sym()) {
-                    self.mark_current_scope();
-                }
-            }
-            let mut result = node.parameters().visit_with(self);
-            if result.is_continue() {
-                result = self.visit_function_body(node.body());
-            }
-            self.pop_scope();
-            result
-        }
-    };
-}
-
-macro_rules! visit_arrow {
-    ($method:ident, $ty:ty) => {
-        fn $method(&mut self, node: &'ast $ty) -> ControlFlow<()> {
-            if let Some(id) = node.name() {
-                self.record(id.sym());
-            }
-            if !self.push_scope_with(true, node.body().strict()) {
-                return ControlFlow::Break(());
-            }
-            let mut result = node.parameters().visit_with(self);
-            if result.is_continue() {
-                result = self.visit_function_body(node.body());
-            }
-            self.pop_scope();
-            result
-        }
-    };
 }
 
 impl<'ast> Visitor<'ast> for ScriptScan<'_> {
@@ -453,16 +294,8 @@ impl<'ast> Visitor<'ast> for ScriptScan<'_> {
 
     fn visit_call(&mut self, node: &'ast Call) -> ControlFlow<()> {
         if let Expression::Identifier(callee) = node.function() {
-            if self.is_run(callee.sym()) {
-                if self.run_calls.len() >= MAX_INSTRUMENTATION_RUN_CALLS {
-                    self.too_complex = true;
-                    return ControlFlow::Break(());
-                }
-                self.run_calls.push(RunCall {
-                    span: callee.span(),
-                    scope: self.active_scope,
-                    in_with: self.with_depth > 0,
-                });
+            if self.is_run(callee.sym()) && !self.record_run_call(callee.span()) {
+                return ControlFlow::Break(());
             }
         }
         node.visit_with(self)
@@ -475,7 +308,7 @@ impl<'ast> Visitor<'ast> for ScriptScan<'_> {
                     node.chain().first().map(OptionalOperation::kind),
                     Some(OptionalOperationKind::Call { .. })
                 )
-                && !self.record_unsupported(UnsupportedKind::Optional, self.with_depth > 0)
+                && !self.record_run_call(callee.span())
             {
                 return ControlFlow::Break(());
             }
@@ -483,238 +316,13 @@ impl<'ast> Visitor<'ast> for ScriptScan<'_> {
         node.visit_with(self)
     }
 
-    fn visit_new(&mut self, node: &'ast New) -> ControlFlow<()> {
-        if let Expression::Identifier(callee) = node.constructor() {
-            if self.is_run(callee.sym()) {
-                self.record(callee.sym());
-                if !self.record_unsupported(UnsupportedKind::New, self.with_depth > 0) {
-                    return ControlFlow::Break(());
-                }
-                for arg in node.arguments() {
-                    let result = arg.visit_with(self);
-                    if result.is_break() {
-                        return result;
-                    }
-                }
-                return ControlFlow::Continue(());
-            }
-        }
-        node.visit_with(self)
-    }
-
     fn visit_tagged_template(&mut self, node: &'ast TaggedTemplate) -> ControlFlow<()> {
         if let Expression::Identifier(callee) = node.tag() {
-            if self.is_run(callee.sym()) {
-                self.record(callee.sym());
-                if !self.record_unsupported(UnsupportedKind::TaggedTemplate, self.with_depth > 0) {
-                    return ControlFlow::Break(());
-                }
-                for expr in node.exprs() {
-                    let result = expr.visit_with(self);
-                    if result.is_break() {
-                        return result;
-                    }
-                }
-                return ControlFlow::Continue(());
+            if self.is_run(callee.sym()) && !self.record_run_call(callee.span()) {
+                return ControlFlow::Break(());
             }
         }
         node.visit_with(self)
-    }
-
-    fn visit_function_body(&mut self, node: &'ast FunctionBody) -> ControlFlow<()> {
-        if !self.push_scope(true) {
-            return ControlFlow::Break(());
-        }
-        let result = node.statement_list().visit_with(self);
-        self.pop_scope();
-        result
-    }
-
-    fn visit_object_method_definition(
-        &mut self,
-        node: &'ast ObjectMethodDefinition,
-    ) -> ControlFlow<()> {
-        let result = node.name().visit_with(self);
-        if result.is_break() || !self.push_scope_with(true, node.body().strict()) {
-            return ControlFlow::Break(());
-        }
-        let mut result = node.parameters().visit_with(self);
-        if result.is_continue() {
-            result = self.visit_function_body(node.body());
-        }
-        self.pop_scope();
-        result
-    }
-
-    fn visit_class_declaration(&mut self, node: &'ast ClassDeclaration) -> ControlFlow<()> {
-        if self.is_run(node.name().sym()) {
-            self.mark_current_scope();
-        }
-        if !self.push_scope_with(false, true) {
-            return ControlFlow::Break(());
-        }
-        let result = node.visit_with(self);
-        self.pop_scope();
-        result
-    }
-
-    fn visit_class_expression(&mut self, node: &'ast ClassExpression) -> ControlFlow<()> {
-        if !self.push_scope_with(false, true) {
-            return ControlFlow::Break(());
-        }
-        if let Some(name) = node.name() {
-            if self.is_run(name.sym()) {
-                self.mark_current_scope();
-            }
-        }
-        let result = node.visit_with(self);
-        self.pop_scope();
-        result
-    }
-
-    fn visit_class_element(&mut self, node: &'ast ClassElement) -> ControlFlow<()> {
-        let ClassElement::MethodDefinition(method) = node else {
-            return node.visit_with(self);
-        };
-        let result = match method.name() {
-            ClassElementName::PropertyName(name) => name.visit_with(self),
-            ClassElementName::PrivateName(name) => name.visit_with(self),
-        };
-        if result.is_break() || !self.push_scope_with(true, true) {
-            return ControlFlow::Break(());
-        }
-        let mut result = method.parameters().visit_with(self);
-        if result.is_continue() {
-            result = self.visit_function_body(method.body());
-        }
-        self.pop_scope();
-        result
-    }
-
-    fn visit_binding(&mut self, node: &'ast Binding) -> ControlFlow<()> {
-        if let Binding::Identifier(id) = node {
-            if self.is_run(id.sym()) {
-                self.mark_binding_scope(self.var_binding);
-            }
-        }
-        node.visit_with(self)
-    }
-
-    fn visit_var_declaration(&mut self, node: &'ast VarDeclaration) -> ControlFlow<()> {
-        for variable in node.0.as_ref() {
-            let previous = self.var_binding;
-            self.var_binding = true;
-            let mut result = variable.binding().visit_with(self);
-            self.var_binding = previous;
-            if result.is_break() {
-                return result;
-            }
-            if let Some(init) = variable.init() {
-                result = init.visit_with(self);
-                if result.is_break() {
-                    return result;
-                }
-            }
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn visit_block(&mut self, node: &'ast Block) -> ControlFlow<()> {
-        if !self.push_scope(false) {
-            return ControlFlow::Break(());
-        }
-        let result = node.statement_list().visit_with(self);
-        self.pop_scope();
-        result
-    }
-
-    fn visit_catch(&mut self, node: &'ast Catch) -> ControlFlow<()> {
-        if !self.push_scope(false) {
-            return ControlFlow::Break(());
-        }
-        let mut result = ControlFlow::Continue(());
-        if let Some(parameter) = node.parameter() {
-            result = parameter.visit_with(self);
-        }
-        if result.is_continue() {
-            result = node.block().visit_with(self);
-        }
-        self.pop_scope();
-        result
-    }
-
-    fn visit_switch(&mut self, node: &'ast Switch) -> ControlFlow<()> {
-        let result = node.val().visit_with(self);
-        if result.is_break() {
-            return result;
-        }
-        if !self.push_scope(false) {
-            return ControlFlow::Break(());
-        }
-        let mut result = ControlFlow::Continue(());
-        for case in node.cases() {
-            result = case.visit_with(self);
-            if result.is_break() {
-                break;
-            }
-        }
-        self.pop_scope();
-        result
-    }
-
-    fn visit_for_loop(&mut self, node: &'ast ForLoop) -> ControlFlow<()> {
-        if !self.push_scope(false) {
-            return ControlFlow::Break(());
-        }
-        let mut result = ControlFlow::Continue(());
-        if let Some(init) = node.init() {
-            result = init.visit_with(self);
-        }
-        if result.is_continue() {
-            if let Some(condition) = node.condition() {
-                result = condition.visit_with(self);
-            }
-        }
-        if result.is_continue() {
-            if let Some(final_expr) = node.final_expr() {
-                result = final_expr.visit_with(self);
-            }
-        }
-        if result.is_continue() {
-            result = node.body().visit_with(self);
-        }
-        self.pop_scope();
-        result
-    }
-
-    fn visit_for_in_loop(&mut self, node: &'ast ForInLoop) -> ControlFlow<()> {
-        if !self.push_scope(false) {
-            return ControlFlow::Break(());
-        }
-        let mut result = node.initializer().visit_with(self);
-        if result.is_continue() {
-            result = node.target().visit_with(self);
-        }
-        if result.is_continue() {
-            result = node.body().visit_with(self);
-        }
-        self.pop_scope();
-        result
-    }
-
-    fn visit_for_of_loop(&mut self, node: &'ast ForOfLoop) -> ControlFlow<()> {
-        if !self.push_scope(false) {
-            return ControlFlow::Break(());
-        }
-        let mut result = node.initializer().visit_with(self);
-        if result.is_continue() {
-            result = node.iterable().visit_with(self);
-        }
-        if result.is_continue() {
-            result = node.body().visit_with(self);
-        }
-        self.pop_scope();
-        result
     }
 
     fn visit_with(&mut self, node: &'ast With) -> ControlFlow<()> {
@@ -727,17 +335,6 @@ impl<'ast> Visitor<'ast> for ScriptScan<'_> {
         self.with_depth -= 1;
         result
     }
-
-    visit_function_decl!(visit_function_declaration, FunctionDeclaration);
-    visit_function_decl!(visit_async_function_declaration, AsyncFunctionDeclaration);
-    visit_function_decl!(visit_generator_declaration, GeneratorDeclaration);
-    visit_function_decl!(visit_async_generator_declaration, AsyncGeneratorDeclaration);
-    visit_function_expr!(visit_function_expression, FunctionExpression);
-    visit_function_expr!(visit_async_function_expression, AsyncFunctionExpression);
-    visit_function_expr!(visit_generator_expression, GeneratorExpression);
-    visit_function_expr!(visit_async_generator_expression, AsyncGeneratorExpression);
-    visit_arrow!(visit_arrow_function, ArrowFunction);
-    visit_arrow!(visit_async_arrow_function, AsyncArrowFunction);
 }
 
 struct CharOffsets {
@@ -856,11 +453,11 @@ fn apply_edits(
     Ok(source)
 }
 
-// Only direct callee identifier `run(...)` calls resolved to the top-level/global
-// `run` binding and executed synchronously during script evaluation are observed,
-// via `__tagCall(run)(...)`. Lexically shadowed calls are left untouched.
-// Unobserved forms (async continuations/callbacks, aliases, property calls,
-// indirect calls) remain unsupported limitations.
+// Rewrite every direct lexical `run(...)` callee identifier to `__tagCall(run)(...)`
+// (also optional calls and tagged templates) so the runtime wrapper can record successful
+// calls by function identity, including lexically shadowed calls that receive the top-level
+// run function as a value. Calls through aliases, properties, `new run()`, and later async
+// callbacks are not observed; direct run calls inside `with` statements are rejected.
 fn instrument_script(code: &str, context: &mut Context) -> Result<(String, String), String> {
     if code.len() > MAX_INSTRUMENTED_SOURCE {
         return Err("JavaScript source is too large to instrument".into());
@@ -875,33 +472,18 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
         interner: context.interner(),
         identifiers: HashSet::new(),
         run_calls: Vec::new(),
-        unsupported: Vec::new(),
-        scopes: vec![ScopeInfo {
-            parent: 0,
-            has_run: false,
-            is_function: true,
-            strict: script.strict(),
-        }],
-        active_scope: 0,
         with_depth: 0,
-        var_binding: false,
         too_complex: false,
     };
     let _ = script.visit_with(&mut scan);
     if scan.too_complex {
-        return Err("JavaScript script has too many scopes or run() calls to instrument".into());
+        return Err("JavaScript script has too many run() calls to instrument".into());
     }
     let ScriptScan {
         identifiers,
         run_calls,
-        unsupported,
-        scopes,
         ..
     } = scan;
-    let mut shadowed = vec![false; scopes.len()];
-    for id in 1..scopes.len() {
-        shadowed[id] = scopes[id].has_run || shadowed[scopes[id].parent];
-    }
     let mut counter = 0usize;
     let tag = loop {
         let candidate = format!("__g{counter}");
@@ -913,32 +495,8 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
         counter += 1;
     };
     let offsets = CharOffsets::new(code);
-    for site in unsupported {
-        if shadowed[site.scope] {
-            continue;
-        }
-        let location = if site.in_with {
-            " inside a `with` statement"
-        } else {
-            ""
-        };
-        return Err(match site.kind {
-            UnsupportedKind::Optional => {
-                format!("Optional run?.() calls are not supported in code mode{location}")
-            }
-            UnsupportedKind::New => {
-                format!("`new run()` calls are not supported in code mode{location}")
-            }
-            UnsupportedKind::TaggedTemplate => {
-                format!("Tagged template calls run`...` are not supported in code mode{location}")
-            }
-        });
-    }
     let mut edits = Vec::new();
     for call in run_calls {
-        if shadowed[call.scope] {
-            continue;
-        }
         if call.in_with {
             return Err(
                 "`with` statements containing direct run(...) calls are not supported in code mode"
@@ -953,7 +511,7 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
     edits.sort_unstable_by_key(|&(start, _)| start);
     let replacement = format!("{tag}Call(run)");
     let suffix = format!(
-        "\n;function {tag}Finish(){{const state={tag}Call,apply=state.apply;let binding;try{{binding=run}}catch(e){{if(!(e instanceof state.Ref))throw e}}if(typeof binding==='function'){{if(apply(state.mapHas,state.results,[binding])){{const result=apply(state.mapGet,state.results,[binding]);return result instanceof state.Promise?apply(state.then,result,[v=>v,()=>binding()]):result}}return binding()}}if(state.hasTop)return state.topResult;throw new TypeError('run is not a function')}}\n;{tag}Finish();"
+        "\n;function {tag}Finish(){{const state={tag}Call,apply=state.apply;state.active=false;let binding;try{{binding=run}}catch(e){{if(!(e instanceof state.Ref))throw e}}if(typeof binding!=='function')throw new TypeError('run is not a function');if(apply(state.mapHas,state.results,[binding]))return apply(state.mapGet,state.results,[binding]);return binding()}}\n;{tag}Finish();"
     );
     let source = apply_edits(code, &edits, &replacement, &suffix)?;
     Ok((tag, source))
@@ -1389,6 +947,15 @@ mod tests {
         calls.store(0, Ordering::SeqCst);
         assert_eq!(exec("let n = 0;\nasync function run() { return await tools.call('echo', {n: ++n}); }\nrun();\nrun();").await.unwrap(), r#"Result: {"n":2}"#);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(exec("async function run() { return await tools.call('echo', {n: 3}); }\nrun?.();").await.unwrap(), r#"Result: {"n":3}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(exec("async function run() { return await tools.call('echo', {n: 4}); }\nrun`x`;").await.unwrap(), r#"Result: {"n":4}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(exec("async function run() { return await tools.call('echo', {n: 5}); }\nfunction helper(run) { return run(); }\nhelper(run);").await.unwrap(), r#"Result: {"n":5}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1396,7 +963,8 @@ mod tests {
     async fn entrypoint_contract_preserves_recursion_and_rebinding() {
         assert_eq!(run("async function run(n = 0) { await Promise.resolve(); if (n < 2) return (await run(n + 1)) + 1; return 0; }\nrun();").await.unwrap(), "Result: 2");
         assert_eq!(run("let n = 0;\nfunction run() { if (n++ === 0) throw new Error('first'); return Promise.resolve(42); }\ntry { run(); } catch {}").await.unwrap(), "Result: 42");
-        assert_eq!(run("let run = async () => 42;\nrun();\nrun = null;").await.unwrap(), "Result: 42");
+        let error = run("let run = async () => 42;\nrun();\nrun = null;").await.unwrap_err();
+        assert!(error.contains("run is not a function"), "{error}");
         let error = run("let run;\nglobalThis.run = async () => 42;").await.unwrap_err();
         assert!(error.contains("run is not a function"), "{error}");
         assert_eq!(run("async function run() { return await tools.call('echo', {top: 1}); }\nfunction helper(run) { return run(); }\nhelper(async () => 99);").await.unwrap(), r#"Result: {"top":1}"#);
@@ -1456,7 +1024,8 @@ mod tests {
         let error = run("with ({ __g0Call: () => () => 1 }) { run(); }").await.unwrap_err();
         assert!(error.contains("`with` statements containing direct run(...) calls are not supported"), "{error}");
         assert_eq!(run("with ({}) { 1; }\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
-        assert_eq!(run("function helper(run) { with ({}) { return run(); } }\nhelper(async () => 99);\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
+        let error = run("function helper(run) { with ({}) { return run(); } }\nhelper(async () => 99);\nasync function run() { return 42; }").await.unwrap_err();
+        assert!(error.contains("`with` statements containing direct run(...) calls are not supported"), "{error}");
     }
 
     #[tokio::test]
@@ -1468,9 +1037,11 @@ mod tests {
 
     #[tokio::test]
     #[rustfmt::skip]
-    async fn rejected_explicit_call_falls_back_to_entry() {
-        assert_eq!(run("let n = 0;\nasync function run() { if (n++ === 0) throw new Error('first'); return 42; }\nrun().catch(() => {});").await.unwrap(), "Result: 42");
-        assert_eq!(run("let n = 0;\nasync function run() { if (n++ === 0) throw new Error('first'); return 43; }\nrun();").await.unwrap(), "Result: 43");
+    async fn rejected_explicit_call_propagates_without_retry() {
+        let error = run("let n = 0;\nasync function run() { if (n++ === 0) throw new Error('first'); return 42; }\nrun().catch(() => {});").await.unwrap_err();
+        assert!(error.contains("first"), "{error}");
+        let error = run("let n = 0;\nasync function run() { if (n++ === 0) throw new Error('first'); return 43; }\nrun();").await.unwrap_err();
+        assert!(error.contains("first"), "{error}");
     }
 
     #[tokio::test]
@@ -1516,14 +1087,13 @@ mod tests {
         assert_eq!(result, "Result: 1");
         let too_many = format!("async function run() {{ return 1; }}\n{}", "run();".repeat(MAX_INSTRUMENTATION_RUN_CALLS + 1));
         let error = execute(too_many, echo(), Duration::from_secs(5), CancellationToken::new(), CancellationToken::new()).await.unwrap_err();
-        assert!(error.contains("too many scopes or run() calls"), "{error}");
+        assert!(error.contains("too many run() calls"), "{error}");
     }
 
     #[tokio::test]
     #[rustfmt::skip]
-    async fn optional_run_calls_are_rejected_only_when_unshadowed() {
-        let error = run("async function run() { return 42; }\nrun?.();").await.unwrap_err();
-        assert!(error.contains("Optional run?.() calls are not supported"), "{error}");
+    async fn optional_run_calls_are_observed_or_deferred_by_identity() {
+        assert_eq!(run("async function run() { return 42; }\nrun?.();").await.unwrap(), "Result: 42");
         assert_eq!(run("async function run() { return 42; }\nconst x = null?.();").await.unwrap(), "Result: 42");
         assert_eq!(run("function helper(run) { return run?.(); }\nhelper(() => 1);\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
         assert_eq!(run("async function run() { return 42; }\n{ let run = () => 7; run?.(); }").await.unwrap(), "Result: 42");
@@ -1531,11 +1101,9 @@ mod tests {
 
     #[tokio::test]
     #[rustfmt::skip]
-    async fn new_and_tagged_template_run_calls_are_rejected_or_shadowed() {
-        let error = run("function run() { return Promise.resolve(1); }\nnew run();").await.unwrap_err();
-        assert!(error.contains("`new run()` calls are not supported"), "{error}");
-        let error = run("async function run() { return 1; }\nrun`x`;").await.unwrap_err();
-        assert!(error.contains("Tagged template calls run`...` are not supported"), "{error}");
+    async fn new_run_is_unobserved_and_tagged_and_shadowed_calls_work() {
+        assert_eq!(run("function run() { return Promise.resolve(1); }\nnew run();").await.unwrap(), "Result: 1");
+        assert_eq!(run("async function run() { return 1; }\nrun`x`;").await.unwrap(), "Result: 1");
         assert_eq!(run("function helper(run) { return new run(); }\nhelper(function() {});\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
         assert_eq!(run("function helper(run) { return run`x`; }\nhelper(() => 1);\nasync function run() { return 42; }").await.unwrap(), "Result: 42");
     }
