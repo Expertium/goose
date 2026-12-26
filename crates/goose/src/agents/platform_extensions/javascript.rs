@@ -2,12 +2,14 @@ use boa_engine::{
     ast::{
         declaration::{Binding, VarDeclaration},
         expression::{
-            Call, New, Optional, OptionalOperation, OptionalOperationKind, TaggedTemplate,
+            literal::ObjectMethodDefinition, Call, New, Optional, OptionalOperation,
+            OptionalOperationKind, TaggedTemplate,
         },
         function::{
             ArrowFunction, AsyncArrowFunction, AsyncFunctionDeclaration, AsyncFunctionExpression,
-            AsyncGeneratorDeclaration, AsyncGeneratorExpression, FunctionDeclaration,
-            FunctionExpression, GeneratorDeclaration, GeneratorExpression,
+            AsyncGeneratorDeclaration, AsyncGeneratorExpression, ClassDeclaration, ClassElement,
+            ClassExpression, FunctionDeclaration, FunctionExpression, GeneratorDeclaration,
+            GeneratorExpression,
         },
         scope::Scope,
         statement::{Block, Catch, ForInLoop, ForLoop, ForOfLoop, Switch, With},
@@ -265,6 +267,7 @@ struct ScopeInfo {
     parent: usize,
     has_run: bool,
     is_function: bool,
+    strict: bool,
 }
 
 struct RunCall {
@@ -310,15 +313,21 @@ impl<'a> ScriptScan<'a> {
     }
 
     fn push_scope(&mut self, is_function: bool) -> bool {
+        self.push_scope_with(is_function, false)
+    }
+
+    fn push_scope_with(&mut self, is_function: bool, strict: bool) -> bool {
         if self.scopes.len() >= MAX_INSTRUMENTATION_SCOPES {
             self.too_complex = true;
             return false;
         }
         let id = self.scopes.len();
+        let strict = strict || self.scopes[self.active_scope].strict;
         self.scopes.push(ScopeInfo {
             parent: self.active_scope,
             has_run: false,
             is_function,
+            strict,
         });
         self.active_scope = id;
         true
@@ -348,6 +357,15 @@ impl<'a> ScriptScan<'a> {
         self.mark_scope(id);
     }
 
+    fn mark_function_decl_scope(&mut self) {
+        let active = self.active_scope;
+        if self.scopes[active].is_function || self.scopes[active].strict {
+            self.mark_current_scope();
+        } else {
+            self.mark_binding_scope(true);
+        }
+    }
+
     fn record_unsupported(&mut self, kind: UnsupportedKind, in_with: bool) -> bool {
         if self.run_calls.len() + self.unsupported.len() >= MAX_INSTRUMENTATION_RUN_CALLS {
             self.too_complex = true;
@@ -368,9 +386,9 @@ macro_rules! visit_function_decl {
             let name = node.name();
             self.record(name.sym());
             if self.is_run(name.sym()) {
-                self.mark_binding_scope(true);
+                self.mark_function_decl_scope();
             }
-            if !self.push_scope(true) {
+            if !self.push_scope_with(true, node.body().strict()) {
                 return ControlFlow::Break(());
             }
             let mut result = node.parameters().visit_with(self);
@@ -387,7 +405,7 @@ macro_rules! visit_function_expr {
     ($method:ident, $ty:ty) => {
         fn $method(&mut self, node: &'ast $ty) -> ControlFlow<()> {
             let name = node.name();
-            if !self.push_scope(true) {
+            if !self.push_scope_with(true, node.body().strict()) {
                 return ControlFlow::Break(());
             }
             if let Some(id) = name {
@@ -412,7 +430,7 @@ macro_rules! visit_arrow {
             if let Some(id) = node.name() {
                 self.record(id.sym());
             }
-            if !self.push_scope(true) {
+            if !self.push_scope_with(true, node.body().strict()) {
                 return ControlFlow::Break(());
             }
             let mut result = node.parameters().visit_with(self);
@@ -501,6 +519,51 @@ impl<'ast> Visitor<'ast> for ScriptScan<'_> {
             }
         }
         node.visit_with(self)
+    }
+
+    fn visit_object_method_definition(
+        &mut self,
+        node: &'ast ObjectMethodDefinition,
+    ) -> ControlFlow<()> {
+        if !self.push_scope_with(true, node.body().strict()) {
+            return ControlFlow::Break(());
+        }
+        let result = node.visit_with(self);
+        self.pop_scope();
+        result
+    }
+
+    fn visit_class_declaration(&mut self, node: &'ast ClassDeclaration) -> ControlFlow<()> {
+        if !self.push_scope_with(false, true) {
+            return ControlFlow::Break(());
+        }
+        let result = node.visit_with(self);
+        self.pop_scope();
+        result
+    }
+
+    fn visit_class_expression(&mut self, node: &'ast ClassExpression) -> ControlFlow<()> {
+        if !self.push_scope_with(false, true) {
+            return ControlFlow::Break(());
+        }
+        let result = node.visit_with(self);
+        self.pop_scope();
+        result
+    }
+
+    fn visit_class_element(&mut self, node: &'ast ClassElement) -> ControlFlow<()> {
+        if !matches!(
+            node,
+            ClassElement::MethodDefinition(_) | ClassElement::StaticBlock(_)
+        ) {
+            return node.visit_with(self);
+        }
+        if !self.push_scope_with(true, true) {
+            return ControlFlow::Break(());
+        }
+        let result = node.visit_with(self);
+        self.pop_scope();
+        result
     }
 
     fn visit_binding(&mut self, node: &'ast Binding) -> ControlFlow<()> {
@@ -792,6 +855,7 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
             parent: 0,
             has_run: false,
             is_function: true,
+            strict: script.strict(),
         }],
         active_scope: 0,
         with_depth: 0,
@@ -1312,6 +1376,24 @@ mod tests {
         assert!(error.contains("run is not a function"), "{error}");
         assert_eq!(run("async function run() { return await tools.call('echo', {top: 1}); }\nfunction helper(run) { return run(); }\nhelper(async () => 99);").await.unwrap(), r#"Result: {"top":1}"#);
         assert_eq!(run("let self = 2, window = 3;\nasync function run() { return self + window; }").await.unwrap(), "Result: 5");
+    }
+
+    #[tokio::test]
+    #[rustfmt::skip]
+    async fn strict_mode_and_class_methods_scope_run_correctly() {
+        assert_eq!(run("\"use strict\";\nlet n = 0;\nasync function run() { return ++n; }\nfunction f() { { function run() { return 99; } } return run(); }\nf();").await.unwrap(), "Result: 1");
+        assert_eq!(run("let n = 0;\nasync function run() { return ++n; }\nfunction f() { 'use strict'; { function run() { return 99; } } return run(); }\nf();").await.unwrap(), "Result: 1");
+        assert_eq!(run("async function run() { return 7; }\nclass C { m(run) { return run(); } }\nnew C().m(async () => 99);\nrun();").await.unwrap(), "Result: 7");
+        for source in [
+            "class C { m(run) { return run(); } }\nnew C().m(async () => 42);",
+            "class C { constructor(run) { this.value = run(); } }\nnew C(async () => 42);",
+            "class C { set m(run) { this.value = run(); } }\nnew C().m = async () => 42;",
+            "const o = { m(run) { return run(); } };\no.m(async () => 42);",
+            "class C { static { const run = () => 42; run(); } }",
+        ] {
+            let error = run(source).await.unwrap_err();
+            assert!(error.contains("run is not a function"), "{source}: {error}");
+        }
     }
 
     #[tokio::test]
