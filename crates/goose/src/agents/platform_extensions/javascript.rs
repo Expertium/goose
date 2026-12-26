@@ -511,7 +511,7 @@ fn instrument_script(code: &str, context: &mut Context) -> Result<(String, Strin
     edits.sort_unstable_by_key(|&(start, _)| start);
     let replacement = format!("{tag}Call(run)");
     let suffix = format!(
-        "\n;function {tag}Finish(){{const state={tag}Call,apply=state.apply;state.active=false;let binding;try{{binding=run}}catch(e){{if(!(e instanceof state.Ref))throw e}}if(typeof binding!=='function')throw new TypeError('run is not a function');if(apply(state.mapHas,state.results,[binding]))return apply(state.mapGet,state.results,[binding]);return binding()}}\n;{tag}Finish();"
+        "\n;function {tag}Finish(){{const state={tag}Call,apply=state.apply;state.active=false;let binding;try{{binding=run}}catch(e){{if(!(e instanceof state.Ref)||typeof run!=='undefined')throw e}}if(typeof binding!=='function')throw new TypeError('run is not a function');if(apply(state.mapHas,state.results,[binding]))return apply(state.mapGet,state.results,[binding]);return binding()}}\n;{tag}Finish();"
     );
     let source = apply_edits(code, &edits, &replacement, &suffix)?;
     Ok((tag, source))
@@ -1058,8 +1058,12 @@ mod tests {
 
     #[tokio::test]
     #[rustfmt::skip]
-    async fn binding_read_rethrows_non_reference_errors() {
+    async fn binding_read_rethrows_getter_errors() {
         let error = run("let reads = 0;\nconst fn = async () => 42;\nObject.defineProperty(globalThis, 'run', { configurable: true, get() { if (++reads === 2) throw new Error('probe boom'); return fn; } });\nrun();").await.unwrap_err();
+        assert!(error.contains("probe boom"), "{error}");
+        let error = run("Object.defineProperty(globalThis, 'run', { configurable: true, get() { throw new ReferenceError('getter boom'); } });").await.unwrap_err();
+        assert!(error.contains("getter boom"), "{error}");
+        let error = run("let reads = 0;\nObject.defineProperty(globalThis, 'run', { configurable: true, get() { if (++reads === 2) throw new ReferenceError('probe boom'); return async () => 42; } });\nrun();").await.unwrap_err();
         assert!(error.contains("probe boom"), "{error}");
     }
 
