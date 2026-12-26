@@ -8,8 +8,8 @@ use boa_engine::{
         function::{
             ArrowFunction, AsyncArrowFunction, AsyncFunctionDeclaration, AsyncFunctionExpression,
             AsyncGeneratorDeclaration, AsyncGeneratorExpression, ClassDeclaration, ClassElement,
-            ClassExpression, FunctionDeclaration, FunctionExpression, GeneratorDeclaration,
-            GeneratorExpression,
+            ClassElementName, ClassExpression, FunctionBody, FunctionDeclaration,
+            FunctionExpression, GeneratorDeclaration, GeneratorExpression,
         },
         scope::Scope,
         statement::{Block, Catch, ForInLoop, ForLoop, ForOfLoop, Switch, With},
@@ -393,7 +393,7 @@ macro_rules! visit_function_decl {
             }
             let mut result = node.parameters().visit_with(self);
             if result.is_continue() {
-                result = node.body().visit_with(self);
+                result = self.visit_function_body(node.body());
             }
             self.pop_scope();
             result
@@ -416,7 +416,7 @@ macro_rules! visit_function_expr {
             }
             let mut result = node.parameters().visit_with(self);
             if result.is_continue() {
-                result = node.body().visit_with(self);
+                result = self.visit_function_body(node.body());
             }
             self.pop_scope();
             result
@@ -435,7 +435,7 @@ macro_rules! visit_arrow {
             }
             let mut result = node.parameters().visit_with(self);
             if result.is_continue() {
-                result = node.body().visit_with(self);
+                result = self.visit_function_body(node.body());
             }
             self.pop_scope();
             result
@@ -521,19 +521,35 @@ impl<'ast> Visitor<'ast> for ScriptScan<'_> {
         node.visit_with(self)
     }
 
+    fn visit_function_body(&mut self, node: &'ast FunctionBody) -> ControlFlow<()> {
+        if !self.push_scope(true) {
+            return ControlFlow::Break(());
+        }
+        let result = node.statement_list().visit_with(self);
+        self.pop_scope();
+        result
+    }
+
     fn visit_object_method_definition(
         &mut self,
         node: &'ast ObjectMethodDefinition,
     ) -> ControlFlow<()> {
-        if !self.push_scope_with(true, node.body().strict()) {
+        let result = node.name().visit_with(self);
+        if result.is_break() || !self.push_scope_with(true, node.body().strict()) {
             return ControlFlow::Break(());
         }
-        let result = node.visit_with(self);
+        let mut result = node.parameters().visit_with(self);
+        if result.is_continue() {
+            result = self.visit_function_body(node.body());
+        }
         self.pop_scope();
         result
     }
 
     fn visit_class_declaration(&mut self, node: &'ast ClassDeclaration) -> ControlFlow<()> {
+        if self.is_run(node.name().sym()) {
+            self.mark_current_scope();
+        }
         if !self.push_scope_with(false, true) {
             return ControlFlow::Break(());
         }
@@ -546,22 +562,31 @@ impl<'ast> Visitor<'ast> for ScriptScan<'_> {
         if !self.push_scope_with(false, true) {
             return ControlFlow::Break(());
         }
+        if let Some(name) = node.name() {
+            if self.is_run(name.sym()) {
+                self.mark_current_scope();
+            }
+        }
         let result = node.visit_with(self);
         self.pop_scope();
         result
     }
 
     fn visit_class_element(&mut self, node: &'ast ClassElement) -> ControlFlow<()> {
-        if !matches!(
-            node,
-            ClassElement::MethodDefinition(_) | ClassElement::StaticBlock(_)
-        ) {
+        let ClassElement::MethodDefinition(method) = node else {
             return node.visit_with(self);
-        }
-        if !self.push_scope_with(true, true) {
+        };
+        let result = match method.name() {
+            ClassElementName::PropertyName(name) => name.visit_with(self),
+            ClassElementName::PrivateName(name) => name.visit_with(self),
+        };
+        if result.is_break() || !self.push_scope_with(true, true) {
             return ControlFlow::Break(());
         }
-        let result = node.visit_with(self);
+        let mut result = method.parameters().visit_with(self);
+        if result.is_continue() {
+            result = self.visit_function_body(method.body());
+        }
         self.pop_scope();
         result
     }
@@ -1384,6 +1409,11 @@ mod tests {
         assert_eq!(run("\"use strict\";\nlet n = 0;\nasync function run() { return ++n; }\nfunction f() { { function run() { return 99; } } return run(); }\nf();").await.unwrap(), "Result: 1");
         assert_eq!(run("let n = 0;\nasync function run() { return ++n; }\nfunction f() { 'use strict'; { function run() { return 99; } } return run(); }\nf();").await.unwrap(), "Result: 1");
         assert_eq!(run("async function run() { return 7; }\nclass C { m(run) { return run(); } }\nnew C().m(async () => 99);\nrun();").await.unwrap(), "Result: 7");
+        assert_eq!(run("let n = 0;\nasync function run() { return ++n; }\nconst o = { [run()](run) {} };").await.unwrap(), "Result: 1");
+        assert_eq!(run("let n = 0;\nasync function run() { return ++n; }\nclass C { [run()](run) {} }").await.unwrap(), "Result: 1");
+        assert_eq!(run("let n = 0;\nasync function run() { return ++n; }\nfunction f(a = run()) { var run = () => 99; return a; }\nf();").await.unwrap(), "Result: 1");
+        let shadowed_class = run("function f() { class run {}\nrun = () => 1;\nreturn run(); }\nf();").await.unwrap_err();
+        assert!(shadowed_class.contains("run is not a function"), "{shadowed_class}");
         for source in [
             "class C { m(run) { return run(); } }\nnew C().m(async () => 42);",
             "class C { constructor(run) { this.value = run(); } }\nnew C(async () => 42);",
