@@ -10,6 +10,8 @@ pub struct EndpointOption {
     pub completion: f64,
     pub cache_read: f64,
     pub cache_write: f64,
+    /// Advertised discount from OpenRouter; billed usage uses the listed rates.
+    pub discount: f64,
     pub context_length: Option<u64>,
     pub max_prompt_tokens: Option<u64>,
     pub max_completion_tokens: Option<u64>,
@@ -227,6 +229,12 @@ fn parse_endpoint(value: &Value) -> Option<EndpointOption> {
         .get("input_cache_write")
         .and_then(price_from_value)
         .unwrap_or(0.0);
+    let discount = pricing
+        .get("discount")
+        .and_then(price_from_value)
+        .or_else(|| value.get("discount").and_then(price_from_value))
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
     let overrides = pricing
         .get("overrides")
         .and_then(Value::as_array)
@@ -247,6 +255,7 @@ fn parse_endpoint(value: &Value) -> Option<EndpointOption> {
         completion,
         cache_read,
         cache_write,
+        discount,
         context_length: value.get("context_length").and_then(Value::as_u64),
         max_prompt_tokens: value.get("max_prompt_tokens").and_then(Value::as_u64),
         max_completion_tokens: value.get("max_completion_tokens").and_then(Value::as_u64),
@@ -355,6 +364,7 @@ mod tests {
             completion,
             cache_read,
             cache_write: 0.0,
+            discount: 0.0,
             context_length: Some(1_000_000),
             max_prompt_tokens: None,
             max_completion_tokens: None,
@@ -541,6 +551,7 @@ mod tests {
                 }]
             }
         }))[0];
+        assert_eq!(endpoint.discount, 0.5);
         let rates = rates_for(endpoint, 10_000, &fixed_time());
         assert!((rates.prompt - 100e-9).abs() < 1e-18);
         assert!((rates.completion - 200e-9).abs() < 1e-18);

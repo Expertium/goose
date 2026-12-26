@@ -831,6 +831,7 @@ mod tests {
             completion,
             cache_read,
             cache_write: 0.0,
+            discount: 0.0,
             context_length: Some(1_000_000),
             max_prompt_tokens: None,
             max_completion_tokens: None,
