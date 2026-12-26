@@ -37,6 +37,22 @@ if (mode === "prepare") {
   }
   const now = new Date(Date.now() + 2000); // strictly newer than restored files
   const current = {};
+  const dirtyDirs = new Set();
+  const allDirs = new Set();
+  const markParents = (rel, set) => {
+    let dir = path.dirname(rel);
+    while (dir !== "." && dir !== path.dirname(dir)) {
+      set.add(dir);
+      dir = path.dirname(dir);
+    }
+  };
+  const touch = (full, time) => {
+    try {
+      fs.utimesSync(full, time, time);
+    } catch {
+      // Missing files and permission errors are harmless for mtime bookkeeping.
+    }
+  };
   for (const rel of files) {
     const full = path.join(root, rel);
     let stat;
@@ -54,7 +70,22 @@ if (mode === "prepare") {
     }
     current[rel] = hash;
     const unchanged = previous && previous[rel] === hash;
-    fs.utimesSync(full, unchanged ? OLD : now, unchanged ? OLD : now);
+    touch(full, unchanged ? OLD : now);
+    markParents(rel, allDirs);
+    if (!unchanged) markParents(rel, dirtyDirs);
+  }
+  if (previous) {
+    for (const rel of Object.keys(previous)) {
+      if (!(rel in current)) markParents(rel, dirtyDirs);
+    }
+  }
+  // Cargo build scripts with `rerun-if-changed=<dir>` compare the directory's
+  // own mtime, so directories must follow the same old/new rule as their files.
+  for (const dir of allDirs) {
+    touch(path.join(root, dir), dirtyDirs.has(dir) ? now : OLD);
+  }
+  for (const dir of dirtyDirs) {
+    touch(path.join(root, dir), now);
   }
   fs.mkdirSync(targetDir, { recursive: true });
   fs.writeFileSync(nextManifest, JSON.stringify(current));
