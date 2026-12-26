@@ -831,7 +831,6 @@ mod tests {
             completion,
             cache_read,
             cache_write: 0.0,
-            discount: 0.0,
             context_length: Some(1_000_000),
             max_prompt_tokens: None,
             max_completion_tokens: None,
@@ -1275,6 +1274,43 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("unknown")));
+    }
+
+    #[test]
+    fn endpoint_discount_does_not_pin_expensive_provider() {
+        let endpoints = parse_endpoints(&json!({
+            "data": {
+                "endpoints": [
+                    {
+                        "tag": "stepfun/fp8",
+                        "provider_name": "StepFun",
+                        "quantization": "fp8",
+                        "pricing": {
+                            "prompt": "0.000000075",
+                            "completion": "0.0000003",
+                            "input_cache_read": "0.0000000015",
+                            "discount": 0.75
+                        }
+                    },
+                    {
+                        "tag": "fireworks/spot/flex",
+                        "provider_name": "Fireworks",
+                        "quantization": "unknown",
+                        "pricing": {
+                            "prompt": "0.0000000375",
+                            "completion": "0.0000003",
+                            "input_cache_read": "0"
+                        }
+                    }
+                ]
+            }
+        }));
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let block = routing
+            .decide_provider_block("discount-session", "model", &endpoints, None, fixed_time())
+            .unwrap()
+            .provider;
+        assert_eq!(block["order"][0], json!("fireworks/spot/flex"));
     }
 
     #[test]

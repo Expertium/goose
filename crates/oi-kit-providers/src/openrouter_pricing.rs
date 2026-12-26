@@ -10,7 +10,6 @@ pub struct EndpointOption {
     pub completion: f64,
     pub cache_read: f64,
     pub cache_write: f64,
-    pub discount: f64,
     pub context_length: Option<u64>,
     pub max_prompt_tokens: Option<u64>,
     pub max_completion_tokens: Option<u64>,
@@ -137,7 +136,7 @@ pub fn rates_for(
         cache_read: endpoint.cache_read,
         cache_write: endpoint.cache_write,
     };
-    let discount_factor = 1.0 - endpoint.discount.clamp(0.0, 1.0);
+    // prices used are the charged rates, not (1 - discount) * listed price
     for override_value in &endpoint.overrides {
         if let Some(min_prompt_tokens) = override_value
             .get("min_prompt_tokens")
@@ -169,10 +168,13 @@ pub fn rates_for(
             rates.cache_write = price;
         }
     }
-    rates.prompt *= discount_factor;
-    rates.completion *= discount_factor;
-    rates.cache_read *= discount_factor;
-    rates.cache_write *= discount_factor;
+    // OpenRouter's endpoint `pricing.discount` is advertised, but it is not
+    // reflected in billed costs: actual usage.cost and /generation
+    // cost_details equal the listed prompt/completion/cache rates (verified
+    // live for discount-bearing endpoints including StepFun 0.75, Parasail
+    // 0.5, Nex AGI 0.45 and Alchemy 0.7). Applying (1 - discount) here made
+    // StepFun/StreamLake look 4x cheaper than they bill and kept routing
+    // pinned to them. Route on the rates actually charged.
     rates
 }
 
@@ -225,12 +227,6 @@ fn parse_endpoint(value: &Value) -> Option<EndpointOption> {
         .get("input_cache_write")
         .and_then(price_from_value)
         .unwrap_or(0.0);
-    let discount = pricing
-        .get("discount")
-        .and_then(price_from_value)
-        .or_else(|| value.get("discount").and_then(price_from_value))
-        .unwrap_or(0.0)
-        .clamp(0.0, 1.0);
     let overrides = pricing
         .get("overrides")
         .and_then(Value::as_array)
@@ -251,7 +247,6 @@ fn parse_endpoint(value: &Value) -> Option<EndpointOption> {
         completion,
         cache_read,
         cache_write,
-        discount,
         context_length: value.get("context_length").and_then(Value::as_u64),
         max_prompt_tokens: value.get("max_prompt_tokens").and_then(Value::as_u64),
         max_completion_tokens: value.get("max_completion_tokens").and_then(Value::as_u64),
@@ -360,7 +355,6 @@ mod tests {
             completion,
             cache_read,
             cache_write: 0.0,
-            discount: 0.0,
             context_length: Some(1_000_000),
             max_prompt_tokens: None,
             max_completion_tokens: None,
@@ -532,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn discount_is_applied_to_rates() {
+    fn endpoint_discount_does_not_change_billed_rates() {
         let endpoint = &parse_endpoints(&json!({
             "data": {
                 "endpoints": [{
@@ -547,11 +541,10 @@ mod tests {
                 }]
             }
         }))[0];
-        assert_eq!(endpoint.discount, 0.5);
         let rates = rates_for(endpoint, 10_000, &fixed_time());
-        assert!((rates.prompt - 50e-9).abs() < 1e-18);
-        assert!((rates.completion - 100e-9).abs() < 1e-18);
-        assert!((rates.cache_read - 25e-9).abs() < 1e-18);
+        assert!((rates.prompt - 100e-9).abs() < 1e-18);
+        assert!((rates.completion - 200e-9).abs() < 1e-18);
+        assert!((rates.cache_read - 50e-9).abs() < 1e-18);
     }
 
     #[test]
