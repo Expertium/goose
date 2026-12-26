@@ -273,7 +273,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PREFIX: rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-
         run: |
-          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select(.key | startswith(\"$PREFIX\")) | .id" | while read -r id; do
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select((.key | startswith(\"$PREFIX\")) and .ref == \"${GITHUB_REF}\") | .id" | while read -r id; do
             [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
           done
 
