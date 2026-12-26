@@ -1278,6 +1278,43 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_discount_does_not_pin_expensive_provider() {
+        let endpoints = parse_endpoints(&json!({
+            "data": {
+                "endpoints": [
+                    {
+                        "tag": "stepfun/fp8",
+                        "provider_name": "StepFun",
+                        "quantization": "fp8",
+                        "pricing": {
+                            "prompt": "0.000000075",
+                            "completion": "0.0000003",
+                            "input_cache_read": "0.0000000015",
+                            "discount": 0.75
+                        }
+                    },
+                    {
+                        "tag": "fireworks/spot/flex",
+                        "provider_name": "Fireworks",
+                        "quantization": "unknown",
+                        "pricing": {
+                            "prompt": "0.0000000375",
+                            "completion": "0.0000003",
+                            "input_cache_read": "0"
+                        }
+                    }
+                ]
+            }
+        }));
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let block = routing
+            .decide_provider_block("discount-session", "model", &endpoints, None, fixed_time())
+            .unwrap()
+            .provider;
+        assert_eq!(block["order"][0], json!("fireworks/spot/flex"));
+    }
+
+    #[test]
     fn explicit_provider_constraints_disable_automatic_routing() {
         let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
         let endpoints = vec![endpoint("a", "A", 10.0e-9, 0.0, 20.0e-9)];
