@@ -77,10 +77,11 @@ if (mode === "prepare") {
       if (!(rel in current)) markParents(rel, dirtyDirs);
     }
   }
-  // Compute both timestamps after hashing so a slow prepare cannot put the
-  // target stamp ahead of changed sources (Cargo would treat them as fresh).
-  const stamp = new Date();
-  const now = new Date(stamp.getTime() + 5000);
+  // Compute both timestamps after hashing. Keep both in the past so outputs
+  // built later in this job are newer than changed sources, while changed
+  // sources stay strictly newer than restored target entries.
+  const stamp = new Date(Date.now() - 1000);
+  const now = new Date(stamp.getTime() + 1000);
   for (const { full, unchanged } of entries) {
     touch(full, unchanged ? OLD : now);
   }

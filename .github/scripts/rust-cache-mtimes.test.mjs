@@ -56,6 +56,10 @@ globalThis.Date = MockDate;
     `changed source (${changed}) must be newer than restored target (${restored})`,
   );
   assert.ok(
+    changed <= Date.now() + 1000,
+    `changed source (${changed}) must not be in the future (now ${Date.now()})`,
+  );
+  assert.ok(
     unchanged < restored,
     `unchanged source (${unchanged}) must be older than restored target (${restored})`,
   );
