@@ -57,6 +57,7 @@ jobs:
               - '.github/scripts/**'
               - '.github/workflows/ci.yml'
               - 'clippy.toml'
+              - 'documentation/scripts/**'
               - 'documentation/src/pages/recipes/data/recipes/**'
               - 'ui/goose-acp-client/**'
               - 'ui/package.json'
@@ -341,7 +342,10 @@ jobs:
           gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select((.key | startswith(\"$PREFIX\")) and .ref == \"${GITHUB_REF}\" and (.key | endswith(\"${GITHUB_SHA}\") | not)) | .id" | while read -r id; do
             [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
           done
+      # Opt-in one-time cleanup (set repository variable PRUNE_LEGACY_RUST_CACHES=true).
+      # Automatic pruning would delete caches saved by the Swatinem jobs above.
       - name: Delete legacy Swatinem v0-rust caches
+        if: vars.PRUNE_LEGACY_RUST_CACHES == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
