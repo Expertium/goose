@@ -1050,6 +1050,26 @@ describe('acpChatSessionStore', () => {
     expect(refreshed.earlierCursor).toBe('older-1');
   });
 
+  it('keeps earlier pages when a request arrives mid-replay', () => {
+    const id = sessionId('session-request-mid-replay');
+    const actions = acpChatSessionActions;
+    actions.startSessionLoad(id);
+    actions.applyAcpSessionNotification(agentMessageChunkNotification(id, 'tail-1', 'Tail one'));
+    actions.finishSessionLoad(id, session(id), true, false, 'tail-1');
+    actions.prependEarlierMessages(
+      id,
+      [agentMessageChunkNotification(id, 'older-1', 'O')],
+      true,
+      'older-1'
+    );
+    actions.startSessionLoad(id);
+    actions.applyAcpSessionNotification(agentMessageChunkNotification(id, 'tail-1', 'Tail one'));
+    actions.applyPermissionRequest(permissionRequest(id, 'tool-1'));
+    const refreshed = actions.finishSessionLoad(id, session(id), true, false, 'tail-1');
+    expect(refreshed.messages.slice(0, 2).map((item) => item.id)).toEqual(['older-1', 'tail-1']);
+    expect(refreshed.chatState).toBe(ChatState.WaitingForUserInput);
+  });
+
   it('drops earlier pages when a truncated reload no longer starts at the previous tail', () => {
     const id = sessionId('session-truncated-drop-earlier');
     acpChatSessionActions.startSessionLoad(id);

@@ -204,8 +204,7 @@ function settleWaitingForUserInput(entry: StoreEntry): boolean {
   return true;
 }
 
-// Only merge the user-loaded prefix when the replay starts at the previous tail
-// start; otherwise a truncated conversation could resurrect old messages.
+// Merge only when the replay starts at the previous tail; truncation could resurrect messages.
 function mergeEarlierHistory(
   previous: Message[],
   replayed: Message[],
@@ -415,7 +414,11 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     entry.chatState =
-      entry.activePromptAttemptId || entry.activeRunId ? ChatState.Streaming : ChatState.Idle;
+      entry.pendingUserInputRequestIds.size > 0
+        ? ChatState.WaitingForUserInput
+        : entry.activePromptAttemptId || entry.activeRunId
+          ? ChatState.Streaming
+          : ChatState.Idle;
     return notify(sessionId, entry);
   };
 
@@ -1020,8 +1023,10 @@ function applyChatStateChanges(entry: StoreEntry, changes: AcpChatStateChange[])
   for (const change of changes) {
     switch (change.type) {
       case 'messages':
-        entry.messages = cloneMessages(change.messages);
-        mergePendingLocalSteerMessages(entry);
+        if (!entry.replaying) {
+          entry.messages = cloneMessages(change.messages);
+          mergePendingLocalSteerMessages(entry);
+        }
         break;
       case 'tokenState':
         entry.tokenState = { ...entry.tokenState, ...change.tokenState };
