@@ -154,7 +154,6 @@ jobs:
         with:
           name: oi-kit-uniffi-bindgen-linux-x86-64
           path: target/release
-
       - name: Generate Kotlin bindings
         shell: bash
         run: |
