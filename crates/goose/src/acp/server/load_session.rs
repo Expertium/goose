@@ -48,6 +48,7 @@ pub(super) fn message_produces_replay_output(message: &Message) -> bool {
                 content,
                 MessageContent::Text(_)
                     | MessageContent::Image(_)
+                    | MessageContent::Document(_)
                     | MessageContent::ToolRequest(_)
                     | MessageContent::ToolResponse(_)
                     | MessageContent::Thinking(_)
@@ -1475,18 +1476,10 @@ mod tests {
 
     #[test]
     fn usage_bearing_redacted_messages_produce_replay_usage() {
-        let mut message = Message::assistant().with_content(MessageContent::RedactedThinking(
-            crate::conversation::message::RedactedThinkingContentBlock {
-                data: "opaque".to_string(),
-            },
-        ));
-        message.id = Some("m-usage".to_string());
-        message.metadata.usage = Some(Box::new(crate::conversation::message::MessageUsage {
-            input_tokens: Some(10),
-            output_tokens: Some(5),
-            total_tokens: Some(15),
-            ..Default::default()
-        }));
+        let mut message = Message::assistant()
+            .with_redacted_thinking("x")
+            .with_id("m");
+        message.metadata.usage = Some(Box::new(Default::default()));
         let filtered = messages_for_acp_replay_messages(&[message]);
         assert_eq!(filtered.len(), 1);
         let notifications =
@@ -1494,7 +1487,7 @@ mod tests {
         assert!(notifications
             .iter()
             .any(|n| n["update"]["sessionUpdate"] == "message_usage"
-                && n["update"]["messageId"] == "m-usage"));
+                && n["update"]["messageId"] == "m"));
     }
 
     #[test]
