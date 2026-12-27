@@ -30,6 +30,5 @@ jobs:
           P=$(find ~/.cargo/registry/src -maxdepth 2 -name 'rustc-stable-hash-0.1.2' | head -1)
           echo "srcpath=$P/src/lib.rs"
           cargo run -q -- "$P/src/lib.rs"
-          F=$(ls target/debug/.fingerprint/rustc-stable-hash-*/lib-rustc_stable_hash.json | head -1)
-          echo "fp=$F"
-          cat "$F" | head -c 600; echo
+          find target -name '*.json' | head -20
+          find target -name '*.json' -exec grep -l 'rustc_stable_hash' {} \; | head -5 | xargs -r cat | head -c 1200; echo
