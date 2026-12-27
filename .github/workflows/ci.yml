@@ -78,6 +78,7 @@ jobs:
             ui:
               - 'ui/**'
               - 'bin/**'
+              - 'Cargo.toml'
               - '.github/actions/**'
               - '.github/workflows/ci.yml'
             oi-kit-meta:
