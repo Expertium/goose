@@ -1,7 +1,8 @@
 use super::load_session::{collect_replay_notifications, messages_for_acp_replay_messages};
 use super::*;
-use crate::conversation::message::Message;
+use crate::conversation::message::{Message, MessageContent};
 use crate::session::SessionManager;
+use std::collections::HashSet;
 
 const DEFAULT_LOAD_AROUND_CONTEXT: usize = 20;
 const MAX_LOAD_AROUND_CONTEXT: usize = 200;
@@ -20,6 +21,19 @@ impl AcpConnection {
         )
         .await
     }
+}
+
+struct BackwardScan {
+    raw_before: Vec<Message>,
+    has_earlier: bool,
+}
+
+struct AfterScan {
+    messages: Vec<Message>,
+    cursor: Option<(i64, i64)>,
+    exhausted: bool,
+    scanned: usize,
+    limit: usize,
 }
 
 async fn load_messages_around(
@@ -43,66 +57,110 @@ async fn load_messages_around(
     else {
         return Err(invalid_anchor());
     };
-    let anchor_replay = messages_for_acp_replay_messages(std::slice::from_ref(&anchor_message));
-    if anchor_replay.is_empty() {
+    if !is_replayable_message(&anchor_message) {
         return Err(invalid_anchor());
     }
 
-    let (window_before, has_earlier) = scan_before(
+    let backward = scan_before_raw(
         session_manager,
         &request.session_id,
         anchor_cursor,
-        anchor_replay,
+        &anchor_message,
         before,
     )
     .await?;
-    let (window_after, has_later) =
-        scan_after(session_manager, &request.session_id, anchor_cursor, after).await?;
-
-    let mut window = window_before;
-    window.extend(window_after);
-    let earliest_cursor = window.first().and_then(|message| message.id.clone());
-    let latest_cursor = window.last().and_then(|message| message.id.clone());
+    let mut forward =
+        scan_after_raw(session_manager, &request.session_id, anchor_cursor, after).await?;
+    let mut window_raw = backward.raw_before;
+    let mut pending = HashSet::new();
+    for message in &window_raw {
+        update_pending_tool_requests(message, &mut pending);
+    }
+    update_pending_tool_requests(&anchor_message, &mut pending);
+    window_raw.push(anchor_message);
+    let mut consumed = 0usize;
+    let mut replay_count = 0usize;
+    while consumed < forward.messages.len() && replay_count < after {
+        if is_replayable_message(&forward.messages[consumed]) {
+            replay_count += 1;
+        }
+        consumed += 1;
+    }
+    for message in &forward.messages[..consumed] {
+        update_pending_tool_requests(message, &mut pending);
+    }
+    let has_later = extend_after_for_tool_pairs(
+        session_manager,
+        &request.session_id,
+        &mut forward,
+        &mut consumed,
+        &mut pending,
+    )
+    .await?;
+    window_raw.extend_from_slice(&forward.messages[..consumed]);
+    let replay_window = messages_for_acp_replay_messages(&window_raw);
+    let earliest_cursor = replay_window.first().and_then(|message| message.id.clone());
+    let latest_cursor = replay_window.last().and_then(|message| message.id.clone());
     let notifications = collect_replay_notifications(
         &SessionId::new(request.session_id),
-        &window,
+        &replay_window,
         client_requests_tool_call_label_enrichment,
     )?;
 
     Ok(LoadMessagesAroundResponse {
         notifications,
-        has_earlier,
+        has_earlier: backward.has_earlier,
         earliest_cursor,
         has_later,
         latest_cursor,
     })
 }
 
-async fn scan_before(
+async fn scan_before_raw(
     session_manager: &SessionManager,
     session_id: &str,
     anchor_cursor: (i64, i64),
-    anchor_replay: Vec<Message>,
+    anchor: &Message,
     before: usize,
-) -> Result<(Vec<Message>, bool), agent_client_protocol::Error> {
+) -> Result<BackwardScan, agent_client_protocol::Error> {
     let scan_limit = scan_limit_for(before);
-    let mut window_with_anchor = anchor_replay;
+    let mut raw_before: Vec<Message> = Vec::new();
     let mut scan_cursor = Some(anchor_cursor);
     let mut raw_scanned = 0usize;
     let mut exhausted = false;
-
     loop {
-        let anchor_pos = window_with_anchor.len() - 1;
-        let candidate = anchor_pos.saturating_sub(before);
-        let boundary = window_with_anchor[..=candidate]
+        let anchor_pos = raw_before
             .iter()
-            .rposition(is_turn_boundary);
+            .filter(|message| is_replayable_message(message))
+            .count();
+        let candidate = anchor_pos.saturating_sub(before);
+        let mut boundary = None;
+        let mut replay_index = 0usize;
+        for (raw_index, message) in raw_before.iter().enumerate() {
+            if !is_replayable_message(message) {
+                continue;
+            }
+            if replay_index > candidate {
+                break;
+            }
+            if is_turn_boundary(message) {
+                boundary = Some((raw_index, replay_index));
+            }
+            replay_index += 1;
+        }
+        if candidate == anchor_pos && is_turn_boundary(anchor) {
+            boundary = Some((raw_before.len(), anchor_pos));
+        }
         let capped = raw_scanned >= scan_limit;
-        let exact = boundary.is_some_and(|index| index > 0);
+        let exact = boundary.is_some_and(|(_, replay_index)| replay_index > 0);
         if exhausted || capped || (anchor_pos >= before && exact) {
-            let start = boundary.unwrap_or(0);
-            let has_earlier = start > 0 || (capped && !exhausted);
-            return Ok((window_with_anchor[start..].to_vec(), has_earlier));
+            let start = boundary.map(|(raw_index, _)| raw_index).unwrap_or(0);
+            let has_earlier =
+                raw_before[..start].iter().any(is_replayable_message) || (capped && !exhausted);
+            return Ok(BackwardScan {
+                raw_before: raw_before.split_off(start),
+                has_earlier,
+            });
         }
         let Some(cursor) = scan_cursor else {
             exhausted = true;
@@ -119,52 +177,138 @@ async fn scan_before(
         raw_scanned += older.len();
         exhausted = exhausted_now;
         scan_cursor = next_cursor;
-        let older_replay = messages_for_acp_replay_messages(&older);
-        if !older_replay.is_empty() {
-            let mut combined = older_replay;
-            combined.extend(window_with_anchor);
-            window_with_anchor = combined;
-        }
+        let mut combined = older;
+        combined.append(&mut raw_before);
+        raw_before = combined;
     }
 }
 
-async fn scan_after(
+async fn scan_after_raw(
     session_manager: &SessionManager,
     session_id: &str,
     anchor_cursor: (i64, i64),
     after: usize,
-) -> Result<(Vec<Message>, bool), agent_client_protocol::Error> {
-    let scan_limit = scan_limit_for(after);
-    let mut replay_after = Vec::new();
-    let mut scan_cursor = Some(anchor_cursor);
-    let mut raw_scanned = 0usize;
-    let mut exhausted = false;
-
+) -> Result<AfterScan, agent_client_protocol::Error> {
+    let mut scan = AfterScan {
+        messages: Vec::new(),
+        cursor: Some(anchor_cursor),
+        exhausted: false,
+        scanned: 0,
+        limit: scan_limit_for(after),
+    };
     loop {
-        let enough = replay_after.len() > after;
-        let capped = raw_scanned >= scan_limit;
-        if enough || exhausted || capped {
-            let take = after.min(replay_after.len());
-            let has_later = enough || (capped && !exhausted);
-            return Ok((replay_after[..take].to_vec(), has_later));
+        let replayable = scan
+            .messages
+            .iter()
+            .filter(|m| is_replayable_message(m))
+            .count();
+        if replayable > after || scan.exhausted || scan.scanned >= scan.limit {
+            return Ok(scan);
         }
-        let Some(cursor) = scan_cursor else {
-            exhausted = true;
-            continue;
-        };
-        let (newer, exhausted_now, next_cursor) = session_manager
-            .get_messages_after(session_id, LOAD_AROUND_SCAN_BATCH, Some(cursor))
-            .await
-            .map_err(storage_error)?;
-        if newer.is_empty() {
-            exhausted = true;
-            continue;
-        }
-        raw_scanned += newer.len();
-        exhausted = exhausted_now;
-        scan_cursor = next_cursor;
-        replay_after.extend(messages_for_acp_replay_messages(&newer));
+        fetch_after_batch(session_manager, session_id, &mut scan).await?;
     }
+}
+
+async fn fetch_after_batch(
+    session_manager: &SessionManager,
+    session_id: &str,
+    scan: &mut AfterScan,
+) -> Result<(), agent_client_protocol::Error> {
+    if scan.exhausted || scan.scanned >= scan.limit {
+        return Ok(());
+    }
+    let Some(cursor) = scan.cursor else {
+        scan.exhausted = true;
+        return Ok(());
+    };
+    let (batch, exhausted, next_cursor) = session_manager
+        .get_messages_after(session_id, LOAD_AROUND_SCAN_BATCH, Some(cursor))
+        .await
+        .map_err(storage_error)?;
+    if batch.is_empty() {
+        scan.exhausted = true;
+        scan.cursor = None;
+        return Ok(());
+    }
+    scan.scanned += batch.len();
+    scan.exhausted = exhausted;
+    scan.cursor = next_cursor;
+    scan.messages.extend(batch);
+    Ok(())
+}
+
+async fn extend_after_for_tool_pairs(
+    session_manager: &SessionManager,
+    session_id: &str,
+    forward: &mut AfterScan,
+    consumed: &mut usize,
+    pending: &mut HashSet<String>,
+) -> Result<bool, agent_client_protocol::Error> {
+    loop {
+        let mut stopped_at_boundary = false;
+        while !pending.is_empty() && *consumed < forward.messages.len() {
+            let message = &forward.messages[*consumed];
+            if is_replayable_turn_boundary(message) {
+                stopped_at_boundary = true;
+                break;
+            }
+            *consumed += 1;
+            update_pending_tool_requests(message, pending);
+        }
+        if pending.is_empty() {
+            if forward.messages[*consumed..]
+                .iter()
+                .any(is_replayable_message)
+            {
+                return Ok(true);
+            }
+            if forward.exhausted {
+                return Ok(false);
+            }
+            if forward.scanned >= forward.limit {
+                return Ok(true);
+            }
+            fetch_after_batch(session_manager, session_id, forward).await?;
+            continue;
+        }
+        if stopped_at_boundary {
+            return Ok(true);
+        }
+        if forward.exhausted {
+            return Ok(false);
+        }
+        if forward.scanned >= forward.limit {
+            return Ok(true);
+        }
+        fetch_after_batch(session_manager, session_id, forward).await?;
+    }
+}
+
+fn update_pending_tool_requests(message: &Message, pending: &mut HashSet<String>) {
+    if !message.is_user_visible() {
+        return;
+    }
+    for content in message.user_visible_content().content {
+        match content {
+            MessageContent::ToolRequest(request) => {
+                pending.insert(request.id);
+            }
+            MessageContent::ToolResponse(response) => {
+                pending.remove(&response.id);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_replayable_message(message: &Message) -> bool {
+    message.is_user_visible()
+        && (!message.user_visible_content().content.is_empty()
+            || (message.role == Role::Assistant && message.metadata.output_token_limit_reached))
+}
+
+fn is_replayable_turn_boundary(message: &Message) -> bool {
+    is_replayable_message(message) && is_turn_boundary(message)
 }
 
 fn context_count(value: Option<u32>) -> usize {
@@ -201,7 +345,7 @@ mod tests {
     use crate::config::GooseMode;
     use crate::session::{SessionManager, SessionType};
 
-    async fn manager_with_turns() -> (tempfile::TempDir, SessionManager) {
+    async fn manager_with_session() -> (tempfile::TempDir, SessionManager) {
         let dir = tempfile::tempdir().unwrap();
         let manager = SessionManager::new(dir.path().to_path_buf());
         manager
@@ -214,28 +358,40 @@ mod tests {
             )
             .await
             .unwrap();
-        let messages = [
-            Message::user().with_text("Turn one question").with_id("u1"),
-            Message::assistant()
-                .with_text("Turn one reply")
-                .with_id("a1"),
-            Message::user().with_text("Turn two question").with_id("u2"),
-            Message::assistant()
-                .with_text("Turn two first assistant")
-                .with_id("a2a"),
-            Message::assistant()
-                .with_text("Turn two second assistant")
-                .with_id("a2b"),
-            Message::user()
-                .with_text("Turn three question")
-                .with_id("u3"),
-            Message::assistant()
-                .with_text("Turn three reply")
-                .with_id("a3"),
-        ];
+        (dir, manager)
+    }
+
+    async fn add_messages(manager: &SessionManager, messages: impl IntoIterator<Item = Message>) {
         for message in messages {
             manager.add_message("s1", &message).await.unwrap();
         }
+    }
+
+    async fn manager_with_turns() -> (tempfile::TempDir, SessionManager) {
+        let (dir, manager) = manager_with_session().await;
+        add_messages(
+            &manager,
+            [
+                Message::user().with_text("Turn one question").with_id("u1"),
+                Message::assistant()
+                    .with_text("Turn one reply")
+                    .with_id("a1"),
+                Message::user().with_text("Turn two question").with_id("u2"),
+                Message::assistant()
+                    .with_text("Turn two first assistant")
+                    .with_id("a2a"),
+                Message::assistant()
+                    .with_text("Turn two second assistant")
+                    .with_id("a2b"),
+                Message::user()
+                    .with_text("Turn three question")
+                    .with_id("u3"),
+                Message::assistant()
+                    .with_text("Turn three reply")
+                    .with_id("a3"),
+            ],
+        )
+        .await;
         (dir, manager)
     }
 
@@ -280,7 +436,6 @@ mod tests {
         assert!(!first.has_earlier);
         assert!(first.has_later);
         assert_eq!(first.earliest_cursor.as_deref(), Some("u1"));
-
         let last = load_messages_around(&manager, request("a3", Some(0), Some(5)), false)
             .await
             .unwrap();
@@ -288,6 +443,73 @@ mod tests {
         assert!(last.has_earlier);
         assert!(!last.has_later);
         assert_eq!(last.latest_cursor.as_deref(), Some("a3"));
+    }
+
+    #[tokio::test]
+    async fn keeps_tool_pairs_together_at_the_window_edge() {
+        let (_dir, manager) = manager_with_session().await;
+        add_messages(
+            &manager,
+            [
+                Message::user().with_text("Question").with_id("q"),
+                Message::assistant().with_id("request").with_tool_request(
+                    "call-1",
+                    Ok(rmcp::model::CallToolRequestParams::new("shell")),
+                ),
+                Message::user()
+                    .with_id("response")
+                    .with_tool_response("call-1", Ok(rmcp::model::CallToolResult::success(vec![]))),
+                Message::assistant().with_text("Done").with_id("done"),
+            ],
+        )
+        .await;
+        let updates = |response: &LoadMessagesAroundResponse| {
+            response
+                .notifications
+                .iter()
+                .filter_map(|n| n["update"]["sessionUpdate"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let from_question = load_messages_around(&manager, request("q", Some(0), Some(1)), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            updates(&from_question),
+            ["user_message_chunk", "tool_call", "tool_call_update"]
+        );
+        assert!(from_question.has_later);
+        let from_request =
+            load_messages_around(&manager, request("request", Some(1), Some(0)), false)
+                .await
+                .unwrap();
+        assert_eq!(
+            updates(&from_request),
+            ["user_message_chunk", "tool_call", "tool_call_update"]
+        );
+    }
+
+    #[tokio::test]
+    async fn classifies_output_limit_marker_with_preceding_anchor_window() {
+        let (_dir, manager) = manager_with_session().await;
+        let mut marker = Message::assistant().with_id("marker");
+        marker.metadata.output_token_limit_reached = true;
+        add_messages(
+            &manager,
+            [
+                Message::user().with_text("Question").with_id("q"),
+                Message::assistant()
+                    .with_thinking("used the whole budget", "")
+                    .with_id("thinking"),
+                marker,
+            ],
+        )
+        .await;
+        let response = load_messages_around(&manager, request("marker", Some(0), Some(0)), false)
+            .await
+            .unwrap();
+        let json = serde_json::to_string(&response.notifications).unwrap();
+        assert!(json.contains("Reasoning used the model's output-token budget"));
+        assert!(json.contains("\"reasoning\""));
     }
 
     #[tokio::test]
@@ -300,8 +522,7 @@ mod tests {
             missing.data.as_ref().and_then(|value| value.as_str()),
             Some("anchorMessageId was not found in this session")
         );
-        let hidden = Message::user().with_text("hidden").with_id("hidden");
-        let mut hidden = hidden;
+        let mut hidden = Message::user().with_text("hidden").with_id("hidden");
         hidden.metadata.user_visible = false;
         manager.add_message("s1", &hidden).await.unwrap();
         let hidden = load_messages_around(&manager, request("hidden", None, None), false)
