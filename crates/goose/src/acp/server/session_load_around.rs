@@ -156,6 +156,13 @@ async fn scan_before_raw(
         let capped = raw_scanned >= scan_limit;
         let exact = boundary.is_some_and(|(_, replay_index)| replay_index > 0);
         if exhausted || capped || (anchor_pos >= before && exact) {
+            if capped && boundary.is_none() {
+                let has_earlier = raw_before.iter().any(is_replayable_message) || !exhausted;
+                return Ok(BackwardScan {
+                    raw_before: Vec::new(),
+                    has_earlier,
+                });
+            }
             let start = boundary.map(|(raw_index, _)| raw_index).unwrap_or(0);
             let has_earlier =
                 raw_before[..start].iter().any(is_replayable_message) || (capped && !exhausted);
@@ -560,6 +567,45 @@ mod tests {
         assert_eq!(response.latest_cursor.as_deref(), Some("a"));
         assert!(!response.has_earlier);
         assert!(!response.has_later);
+    }
+
+    #[tokio::test]
+    async fn capped_backward_scan_does_not_start_inside_a_long_turn() {
+        let (_dir, manager) = manager_with_session().await;
+        let mut messages = vec![Message::user().with_text("Long turn").with_id("q")];
+        for index in 0..130 {
+            messages.push(
+                Message::assistant()
+                    .with_id(format!("req-{index}"))
+                    .with_tool_request(
+                        format!("call-{index}"),
+                        Ok(rmcp::model::CallToolRequestParams::new("shell")),
+                    ),
+            );
+            messages.push(
+                Message::user()
+                    .with_id(format!("res-{index}"))
+                    .with_tool_response(
+                        format!("call-{index}"),
+                        Ok(rmcp::model::CallToolResult::success(vec![])),
+                    ),
+            );
+        }
+        messages.push(
+            Message::assistant()
+                .with_text("Mid-turn answer")
+                .with_id("anchor"),
+        );
+        add_messages(&manager, messages).await;
+        let response = load_messages_around(&manager, request("anchor", Some(0), Some(0)), false)
+            .await
+            .unwrap();
+        assert_eq!(chunk_message_ids(&response), ["anchor"]);
+        assert!(response.has_earlier);
+        assert!(!response
+            .notifications
+            .iter()
+            .any(|n| n["update"]["sessionUpdate"] == "tool_call_update"));
     }
 
     #[tokio::test]

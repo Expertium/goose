@@ -2637,6 +2637,7 @@ impl SessionStorage {
                 if limit > 0 && after.is_none_or(|after| cursor > after) && hits.len() <= limit {
                     hits.push(SessionMessageSearchHit { message, cursor });
                 }
+            }
             scan_after = Some(last);
         }
         let has_more = hits.len() > limit;
