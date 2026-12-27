@@ -25,6 +25,7 @@ pub(crate) enum StartRunError {
 
 #[derive(Default)]
 pub struct ActiveRunRegistry {
+    transition: Mutex<()>,
     runs_by_session: Mutex<HashMap<String, SessionRunState>>,
     services: OnceLock<Weak<StateMachineServices>>,
 }
@@ -36,12 +37,17 @@ impl ActiveRunRegistry {
             .unwrap_or_else(|_| panic!("active run services already set"));
     }
 
+    pub(super) fn lock_transition(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.transition.lock().expect("active run lock poisoned")
+    }
+
     pub(crate) fn start_prompt_run(
         &self,
         session_id: &str,
         run_id: String,
         cancel_token: CancellationToken,
     ) -> Result<(), StartRunError> {
+        let _transition = self.lock_transition();
         let mut runs = self
             .runs_by_session
             .lock()
@@ -69,16 +75,13 @@ impl ActiveRunRegistry {
         Ok(())
     }
 
-    /// Registers a run that has no requesting connection (an agent message waking an idle
-    /// chat, for example). Unlike `start_prompt_run` it keeps a Live conversation recorded on
-    /// the session: a background turn does not take the Live session away. It still refuses
-    /// an active agent run, so two turns never run on one session.
     pub(crate) fn start_background_run(
         &self,
         session_id: &str,
         run_id: String,
         cancel_token: CancellationToken,
     ) -> Result<(), StartRunError> {
+        let _transition = self.lock_transition();
         let mut runs = self
             .runs_by_session
             .lock()
@@ -107,6 +110,7 @@ impl ActiveRunRegistry {
         run_id: String,
         cancel_token: CancellationToken,
     ) -> Result<(), StartRunError> {
+        let _transition = self.lock_transition();
         let mut runs = self
             .runs_by_session
             .lock()
@@ -150,7 +154,6 @@ impl ActiveRunRegistry {
         }
     }
 
-    /// Whether the session's run was `run_id` and is now removed.
     pub(crate) fn remove_agent_run(&self, session_id: &str, run_id: &str) -> bool {
         let mut runs = self
             .runs_by_session
@@ -173,7 +176,22 @@ impl ActiveRunRegistry {
         true
     }
 
+    pub(super) fn finish_agent_run(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        cleanup: impl FnOnce(),
+    ) -> bool {
+        let _transition = self.lock_transition();
+        if !self.remove_agent_run(session_id, run_id) {
+            return false;
+        }
+        cleanup();
+        true
+    }
+
     pub(crate) fn start_live(&self, session_id: &str) -> bool {
+        let _transition = self.lock_transition();
         let mut runs = self
             .runs_by_session
             .lock()
@@ -192,6 +210,7 @@ impl ActiveRunRegistry {
     }
 
     pub(crate) fn finish_live(&self, session_id: &str) {
+        let _transition = self.lock_transition();
         let mut runs = self
             .runs_by_session
             .lock()
@@ -286,5 +305,33 @@ mod tests {
 
         registry.finish_live("session");
         assert_eq!(registry.agent_run_id("session"), Some("delegated".into()));
+    }
+
+    #[test]
+    fn finish_blocks_new_runs_until_cleanup_finishes() {
+        let registry = std::sync::Arc::new(ActiveRunRegistry::default());
+        registry
+            .start_background_run("session", "old".into(), CancellationToken::new())
+            .unwrap();
+        let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finishing = std::thread::spawn({
+            let (registry, entered) = (std::sync::Arc::clone(&registry), entered.clone());
+            move || {
+                registry.finish_agent_run("session", "old", || {
+                    entered.store(true, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                })
+            }
+        });
+        while !entered.load(std::sync::atomic::Ordering::SeqCst) {}
+        let starting = std::thread::spawn({
+            let registry = std::sync::Arc::clone(&registry);
+            move || registry.start_background_run("session", "new".into(), CancellationToken::new())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!starting.is_finished());
+        assert!(finishing.join().unwrap());
+        starting.join().unwrap().unwrap();
+        assert_eq!(registry.agent_run_id("session"), Some("new".into()));
     }
 }

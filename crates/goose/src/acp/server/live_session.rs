@@ -1,10 +1,6 @@
-//! Renders events of turns that have no requesting connection (for example an agent
-//! message waking an idle chat) as notifications on every open connection for the session.
 use super::*;
 use crate::agents::SessionLiveEvent;
 
-/// Creates the per-connection forwarder task and returns the sender stored in the
-/// session attachment. Dropping the sender ends the task.
 pub(super) fn spawn_live_session_forwarder(
     cx: ConnectionTo<Client>,
     services: Arc<StateMachineServices>,
@@ -149,8 +145,6 @@ impl LiveSessionForwarder {
         .map(|_| ())
     }
 
-    /// Mirrors the message part of `handle_message_content`; background turns answer
-    /// their own confirmations, so there are no client permission requests to route.
     async fn forward_message(
         &mut self,
         message: &Message,
@@ -219,4 +213,124 @@ impl LiveSessionForwarder {
         }
         Ok(())
     }
+}
+
+fn message_content_update(
+    content_item: &MessageContent,
+    message: &Message,
+) -> Option<SessionUpdate> {
+    let role_chunk_update = |block| match message.role {
+        Role::User => SessionUpdate::UserMessageChunk(content_chunk_for_message(message, block)),
+        Role::Assistant => {
+            SessionUpdate::AgentMessageChunk(content_chunk_for_message(message, block))
+        }
+    };
+    match content_item {
+        MessageContent::Text(text) => Some(role_chunk_update(ContentBlock::Text(
+            TextContent::new(text.text.clone()),
+        ))),
+        MessageContent::AgentMessage(agent) => {
+            Some(SessionUpdate::UserMessageChunk(content_chunk_for_message(
+                message,
+                ContentBlock::Text(TextContent::new(agent.to_model_text())),
+            )))
+        }
+        MessageContent::Thinking(thinking) => {
+            Some(SessionUpdate::AgentThoughtChunk(content_chunk_for_message(
+                message,
+                ContentBlock::Text(TextContent::new(thinking.thinking.clone())),
+            )))
+        }
+        MessageContent::Image(image) => {
+            let mut image_content = ImageContent::new(image.data.clone(), image.mime_type.clone());
+            if let Some(audience) = image.annotations.as_ref().and_then(|a| a.audience.as_ref()) {
+                image_content = image_content.annotations(
+                    Annotations::new().audience(
+                        audience
+                            .iter()
+                            .map(|r| match r {
+                                Role::Assistant => {
+                                    agent_client_protocol::schema::v1::Role::Assistant
+                                }
+                                Role::User => agent_client_protocol::schema::v1::Role::User,
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                );
+            }
+            Some(role_chunk_update(ContentBlock::Image(image_content)))
+        }
+        MessageContent::Error(error) => {
+            Some(SessionUpdate::AgentMessageChunk(content_chunk_for_message(
+                message,
+                ContentBlock::Text(TextContent::new(error.message.clone())),
+            )))
+        }
+        _ => None,
+    }
+}
+
+async fn send_session_usage_updates_for_connection(
+    cx: &ConnectionTo<Client>,
+    services: &Arc<StateMachineServices>,
+    supports_goose_custom_notifications: bool,
+    acp_session_id: &SessionId,
+    session_id: &str,
+    cached_context_limit: &mut Option<usize>,
+    cached_local_tokens: &mut Option<u64>,
+) -> Result<(Session, usize, u64), agent_client_protocol::Error> {
+    let session = services
+        .session_manager
+        .get_session(session_id, false)
+        .await
+        .internal_err_ctx("Failed to load session")?;
+    let totals = services
+        .session_manager
+        .get_session_usage_totals(session_id)
+        .await
+        .unwrap_or_default();
+    let context_limit = match *cached_context_limit {
+        Some(limit) => limit,
+        None => {
+            let limit = AcpConnection::resolve_context_limit(&session, services).await?;
+            *cached_context_limit = Some(limit);
+            limit
+        }
+    };
+    let use_local = session.usage_estimated || session.usage.total_tokens.unwrap_or(0) <= 0;
+    let unreported_tool_tokens = if use_local {
+        0
+    } else {
+        crate::context_mgmt::estimate_session_unreported_tool_tokens(
+            &services.session_manager,
+            session_id,
+        )
+        .await
+    };
+    let local_request_tokens = if use_local {
+        if cached_local_tokens.is_none() {
+            let estimate = services.estimate_context_tokens(session_id).await;
+            cache_local_estimate(cached_local_tokens, estimate);
+        }
+        *cached_local_tokens
+    } else {
+        None
+    };
+    let updates = build_usage_updates(
+        &session,
+        &totals,
+        context_limit,
+        unreported_tool_tokens,
+        local_request_tokens,
+    );
+    let used_tokens = updates.standard.used;
+    if supports_goose_custom_notifications {
+        cx.send_notification(updates.custom)?;
+    }
+    cx.send_notification(SessionNotification::new(
+        acp_session_id.clone(),
+        SessionUpdate::UsageUpdate(updates.standard),
+    ))?;
+
+    Ok((session, context_limit, used_tokens))
 }

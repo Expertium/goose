@@ -644,6 +644,16 @@ impl StateMachineServices {
         Ok(())
     }
 
+    pub async fn steer_if_active(&self, session_id: &str, message: Message) -> Result<bool> {
+        let session = self.session_manager.get_session(session_id, false).await?;
+        let prompt = agent_visible_message_text(&message);
+        if !self.runtime.steer_if_active(session_id, message).await {
+            return Ok(false);
+        }
+        self.emit_user_prompt_submit(&session, prompt).await;
+        Ok(true)
+    }
+
     pub fn discard_pending_steers(&self, session_id: &str) {
         self.runtime.discard_pending_steers(session_id);
     }
@@ -720,7 +730,6 @@ impl StateMachineServices {
         Ok(())
     }
 
-    /// Registers a connection-less turn; fails when another run is active.
     pub(crate) async fn start_background_run(
         &self,
         session_id: &str,
@@ -738,20 +747,12 @@ impl StateMachineServices {
         Ok(())
     }
 
-    /// Sends a live session event to the connections that have the session open.
     pub(crate) fn publish_live_event(&self, session_id: &str, event: SessionLiveEvent) {
         self.runtime.publish(session_id, event);
     }
 
-    /// Ends a background run (dropping steers) and publishes idle after earlier events.
     pub(crate) fn clear_background_run(&self, session_id: &str, run_id: &str) -> bool {
-        if !self.runtime.runs.remove_agent_run(session_id, run_id) {
-            return false;
-        }
-        self.discard_pending_steers(session_id);
-        self.runtime
-            .publish(session_id, SessionLiveEvent::ActiveRun(None));
-        true
+        self.runtime.finish_run(session_id, run_id, true)
     }
 
     pub async fn touch_session(&self, session_id: &str) {
@@ -2154,6 +2155,9 @@ mod tests {
                 .await
                 .unwrap();
             assert!(services.session_is_busy("s"));
+            let steer = Message::user().with_text("steer");
+            assert!(services.runtime.steer_if_active("s", steer.clone()).await);
+            assert_eq!(services.runtime.steer_queue("s").lock().await.len(), 1);
             let duplicate = services
                 .start_background_run("s", "run_2".to_string(), CancellationToken::new())
                 .await
@@ -2169,6 +2173,8 @@ mod tests {
             );
             assert!(services.clear_background_run("s", "run_1"));
             assert!(!services.session_is_busy("s"));
+            assert!(!services.runtime.steer_if_active("s", steer).await);
+            assert!(services.runtime.steer_queue("s").lock().await.is_empty());
             assert!(!services.clear_background_run("s", "run_1"));
             assert!(
                 services
@@ -2210,6 +2216,22 @@ mod tests {
 
             assert_eq!(events.len(), 1, "a stale clear must not publish idle");
             assert!(matches!(events[0], SessionLiveEvent::ActiveRun(None)));
+        }
+
+        #[tokio::test]
+        async fn reattaching_a_connection_keeps_its_live_forwarder() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 100);
+            let (first, mut first_rx) = live_attachment("client");
+            services.attach_session("s", 1, first).await;
+            let (second, mut second_rx) = live_attachment("client");
+            services.attach_session("s", 1, second).await;
+            services.publish_live_event("s", SessionLiveEvent::ActiveRun(Some("run_1".into())));
+            assert!(matches!(
+                first_rx.try_recv().unwrap(),
+                SessionLiveEvent::ActiveRun(Some(_))
+            ));
+            assert!(second_rx.try_recv().is_err());
         }
 
         #[tokio::test]
