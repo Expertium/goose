@@ -1285,6 +1285,168 @@ describe('acpChatSessionStore', () => {
     expect(snapshot.hasEarlier).toBe(false);
     expect(snapshot.earlierCursor).toBeUndefined();
   });
+
+  it('drops a pending earlier page when the reloaded tail cursor shifted', () => {
+    const id = sessionId('session-shifted-pending-page');
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-101', 'One')
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-102', 'Two')
+    );
+    acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-101');
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.prependEarlierMessages(
+      id,
+      [agentMessageChunkNotification(id, 'earlier-1', 'Earlier')],
+      false,
+      'earlier-1',
+      'tail-101'
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-102', 'Two')
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-103', 'Three')
+    );
+
+    const snapshot = acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-102');
+
+    expect(snapshot.messages.map((item) => item.id)).toEqual(['tail-102', 'tail-103']);
+    expect(snapshot.hasEarlier).toBe(true);
+    expect(snapshot.earlierCursor).toBe('tail-102');
+  });
+
+  it('drops a pending earlier page when the reloaded transcript was truncated', () => {
+    const id = sessionId('session-truncated-pending-page');
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-101', 'One')
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-102', 'Two')
+    );
+    acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-101');
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.prependEarlierMessages(
+      id,
+      [agentMessageChunkNotification(id, 'earlier-1', 'Earlier')],
+      false,
+      'earlier-1',
+      'tail-101'
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'truncated-201', 'New start')
+    );
+
+    const snapshot = acpChatSessionActions.finishSessionLoad(
+      id,
+      s,
+      true,
+      false,
+      'truncated-201'
+    );
+
+    expect(snapshot.messages.map((item) => item.id)).toEqual(['truncated-201']);
+    expect(snapshot.hasEarlier).toBe(true);
+    expect(snapshot.earlierCursor).toBe('truncated-201');
+  });
+
+  it('applies a pending earlier page when the reloaded tail cursor is unchanged', () => {
+    const id = sessionId('session-unchanged-pending-page');
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-101', 'One')
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-102', 'Two')
+    );
+    acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-101');
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.prependEarlierMessages(
+      id,
+      [agentMessageChunkNotification(id, 'earlier-1', 'Earlier')],
+      false,
+      'earlier-1',
+      'tail-101'
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-101', 'One')
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-102', 'Two')
+    );
+
+    const snapshot = acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-101');
+
+    expect(snapshot.messages.map((item) => item.id)).toEqual([
+      'earlier-1',
+      'tail-101',
+      'tail-102',
+    ]);
+    expect(snapshot.hasEarlier).toBe(false);
+    expect(snapshot.earlierCursor).toBe('earlier-1');
+  });
+
+  function startExternalRunSession(id: string) {
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-1', 'Tail')
+    );
+    acpChatSessionActions.finishSessionLoad(id, s, false, false);
+    acpChatSessionActions.applyAcpSessionNotification(activeRunNotification(id, 'run_bg'));
+    return s;
+  }
+
+  function enterWaitingForUserInput(id: string) {
+    const request = permissionRequest(id, 'tool-1');
+    acpChatSessionActions.applyPermissionRequest(request);
+    acpChatSessionActions.cancelPermissionRequest(id, 'tool-1', request.generation);
+  }
+
+  it('clears WaitingForUserInput when an external run ends with no pending requests', () => {
+    const id = sessionId('session-external-waiting-idle');
+    startExternalRunSession(id);
+    enterWaitingForUserInput(id);
+    expect(acpChatSessionStore.getSnapshot(id)?.chatState).toBe(ChatState.WaitingForUserInput);
+
+    acpChatSessionActions.applyAcpSessionNotification(activeRunNotification(id, null));
+
+    const snapshot = acpChatSessionStore.getSnapshot(id);
+    expect(snapshot?.chatState).toBe(ChatState.Idle);
+    expect(snapshot?.progressMessage).toBeUndefined();
+  });
+
+  it('clears WaitingForUserInput when the synced active run clears to null', () => {
+    const id = sessionId('session-synced-waiting-idle');
+    startExternalRunSession(id);
+    enterWaitingForUserInput(id);
+
+    acpChatSessionActions.setSessionActiveRunId(id, null);
+
+    const snapshot = acpChatSessionStore.getSnapshot(id);
+    expect(snapshot?.chatState).toBe(ChatState.Idle);
+    expect(snapshot?.progressMessage).toBeUndefined();
+  });
+
+  it('keeps WaitingForUserInput when an external run ends with a pending request', () => {
+    const id = sessionId('session-external-waiting-still-pending');
+    startExternalRunSession(id);
+    acpChatSessionActions.applyPermissionRequest(permissionRequest(id, 'tool-1'));
+
+    acpChatSessionActions.applyAcpSessionNotification(activeRunNotification(id, null));
+
+    expect(acpChatSessionStore.getSnapshot(id)?.chatState).toBe(ChatState.WaitingForUserInput);
+  });
 });
 
 describe('useAcpChatSessionSnapshot', () => {

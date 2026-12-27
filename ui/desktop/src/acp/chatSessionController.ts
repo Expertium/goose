@@ -219,7 +219,8 @@ async function loadEarlierMessagesFromServer(sessionId: string): Promise<void> {
       sessionId,
       result.notifications,
       result.hasEarlier,
-      result.earlierCursor
+      result.earlierCursor,
+      cursor
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -282,13 +283,32 @@ async function loadSessionFromServer(
 // background (agent message / phone) turn is running would look idle until the
 // next poll. One session-info lookup right after loading picks the run up.
 async function syncSessionActiveRun(sessionId: string): Promise<void> {
+  const before = acpChatSessionStore.getSnapshot(sessionId);
+  if (
+    !before ||
+    before.replaying ||
+    before.activePromptAttemptId ||
+    before.pendingCancelPromptAttemptId
+  ) {
+    return;
+  }
   try {
     const item = await acpGetSessionListItem(sessionId);
     if (typeof item.activeRunId === 'undefined') {
       return;
     }
     const snapshot = acpChatSessionStore.getSnapshot(sessionId);
-    if (!snapshot || snapshot.replaying || snapshot.activePromptAttemptId) {
+    if (
+      !snapshot ||
+      snapshot.replaying ||
+      snapshot.activePromptAttemptId ||
+      snapshot.pendingCancelPromptAttemptId
+    ) {
+      return;
+    }
+    // A steer, cancel or notification can change the run while the lookup is
+    // in flight; never let the older response overwrite that newer state.
+    if (snapshot.activeRunId !== before.activeRunId || snapshot.chatState !== before.chatState) {
       return;
     }
     if (snapshot.activeRunId !== item.activeRunId) {

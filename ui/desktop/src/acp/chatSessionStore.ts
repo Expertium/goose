@@ -71,6 +71,10 @@ interface PendingEarlierPage {
   messages: Message[];
   hasEarlier: boolean;
   earlierCursor?: string;
+  // Cursor the page was fetched from: the first message id of the tail at
+  // fetch time. The page is only safe to prepend if the reloaded tail still
+  // starts at that same message.
+  beforeMessageId: string;
 }
 
 const initialTokenState: TokenState = {
@@ -120,7 +124,8 @@ export interface AcpChatSessionActions {
     sessionId: string,
     notifications: AcpReplayNotification[],
     hasEarlier: boolean,
-    earlierCursor?: string
+    earlierCursor?: string,
+    beforeMessageId?: string
   ): AcpChatSessionSnapshot;
   setEarlierHistoryError(
     sessionId: string,
@@ -376,6 +381,12 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       }
     }
     for (const page of fullHistory ? [] : pendingEarlierPages) {
+      // Only prepend when the reloaded tail still starts at the message the page
+      // was fetched from; otherwise the page would leave a gap (tail shifted) or
+      // resurrect messages from before a truncation.
+      if (page.beforeMessageId !== nextEarlierCursor) {
+        continue;
+      }
       nextMessages = prependUniqueMessages(nextMessages, page.messages);
       nextHasEarlier = page.hasEarlier;
       nextEarlierCursor = page.earlierCursor;
@@ -397,7 +408,8 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     sessionId,
     notifications,
     hasEarlier,
-    earlierCursor
+    earlierCursor,
+    beforeMessageId
   ) => {
     const entry = getOrCreateEntry(sessionId);
     const earlierAdapter = createAcpSessionNotificationAdapter();
@@ -412,7 +424,12 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     if (entry.replaying) {
       // A reload started while the earlier page was in flight: keep the page and
       // prepend it once the replayed tail has been materialized.
-      entry.pendingEarlierPages.push({ messages: earlierMessages, hasEarlier, earlierCursor });
+      entry.pendingEarlierPages.push({
+        messages: earlierMessages,
+        hasEarlier,
+        earlierCursor,
+        beforeMessageId: beforeMessageId ?? entry.earlierCursor ?? '',
+      });
       return notify(sessionId, entry);
     }
     entry.adapter.prependMessages(earlierMessages);
@@ -521,10 +538,9 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     activeRunId
   ) => {
     const entry = getOrCreateEntry(sessionId);
-    if (entry.activeRunId === activeRunId) {
-      return snapshotFromEntry(entry);
-    }
+    const activeRunChanged = entry.activeRunId !== activeRunId;
     entry.activeRunId = activeRunId;
+    let chatStateChanged = false;
     if (!entry.activePromptAttemptId) {
       if (
         activeRunId !== null &&
@@ -534,10 +550,20 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
         // wake-up): show the session as busy until the run ends.
         entry.chatState = ChatState.Streaming;
         entry.progressMessage = undefined;
-      } else if (activeRunId === null && entry.chatState === ChatState.Streaming) {
+        chatStateChanged = true;
+      } else if (
+        activeRunId === null &&
+        (entry.chatState === ChatState.Streaming ||
+          (entry.chatState === ChatState.WaitingForUserInput &&
+            entry.pendingUserInputRequestIds.size === 0))
+      ) {
         entry.chatState = ChatState.Idle;
         entry.progressMessage = undefined;
+        chatStateChanged = true;
       }
+    }
+    if (!activeRunChanged && !chatStateChanged) {
+      return snapshotFromEntry(entry);
     }
     return notify(sessionId, entry);
   };
@@ -1006,7 +1032,12 @@ function applyChatStateChanges(entry: StoreEntry, changes: AcpChatStateChange[])
             ) {
               entry.chatState = ChatState.Streaming;
               entry.progressMessage = undefined;
-            } else if (change.activeRunId === null && entry.chatState === ChatState.Streaming) {
+            } else if (
+              change.activeRunId === null &&
+              (entry.chatState === ChatState.Streaming ||
+                (entry.chatState === ChatState.WaitingForUserInput &&
+                  entry.pendingUserInputRequestIds.size === 0))
+            ) {
               entry.chatState = ChatState.Idle;
               entry.progressMessage = undefined;
             }

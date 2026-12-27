@@ -195,6 +195,51 @@ describe('acpChatSessionController.loadSession', () => {
     });
   });
 
+  it('ignores a stale session-info response after the run state changed', async () => {
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    let resolveInfo: (value: unknown) => void = () => {};
+    vi.mocked(acpGetSessionListItem).mockReturnValue(
+      new Promise((resolve) => {
+        resolveInfo = resolve;
+      }) as never
+    );
+    const initialSnapshot = {
+      ...snapshotWithActivePrompt(null),
+      activeRunId: null,
+      chatState: ChatState.Idle,
+    };
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(initialSnapshot as never);
+
+    await acpChatSessionController.loadSession(SESSION_ID);
+
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...initialSnapshot,
+      activeRunId: 'run_new',
+      chatState: ChatState.Streaming,
+    } as never);
+    resolveInfo({ activeRunId: null });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(acpChatSessionActions.setSessionActiveRunId).not.toHaveBeenCalled();
+  });
+
+  it('skips syncing active run while a prompt cancellation is pending', async () => {
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    vi.mocked(acpGetSessionListItem).mockResolvedValue({ activeRunId: 'run_bg' } as never);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      pendingCancelPromptAttemptId: 'attempt-1',
+    } as never);
+
+    await acpChatSessionController.loadSession(SESSION_ID);
+    await Promise.resolve();
+
+    expect(acpGetSessionListItem).not.toHaveBeenCalled();
+    expect(acpChatSessionActions.setSessionActiveRunId).not.toHaveBeenCalled();
+  });
+
   it('persists full-history mode for later reloads', async () => {
     vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
     vi.mocked(acpLoadSession).mockResolvedValueOnce(mockLoadResult(true));
@@ -936,7 +981,8 @@ describe('acpChatSessionController.updateMessage', () => {
       SESSION_ID,
       [],
       true,
-      'msg-1'
+      'msg-1',
+      'msg-2'
     );
   });
 
@@ -965,7 +1011,8 @@ describe('acpChatSessionController.updateMessage', () => {
       SESSION_ID,
       [],
       false,
-      'msg-1'
+      'msg-1',
+      'msg-2'
     );
   });
 
@@ -1007,7 +1054,8 @@ describe('acpChatSessionController.updateMessage', () => {
       SESSION_ID,
       [],
       true,
-      'msg-1'
+      'msg-1',
+      'msg-2'
     );
   });
 
