@@ -1,4 +1,4 @@
-﻿use super::load_session::{
+use super::load_session::{
     collect_replay_notifications, message_produces_replay_output, messages_for_acp_replay_messages,
 };
 use super::*;
@@ -149,8 +149,11 @@ async fn scan_before_raw(
         let exact = boundary.is_some_and(|(_, replay_index)| replay_index > 0);
         if exhausted || capped || (anchor_pos >= before && exact) {
             if capped && !exhausted && boundary.is_none() {
+                raw_before
+                    .iter_mut()
+                    .for_each(|m| m.metadata.user_visible = false);
                 return Ok(BackwardScan {
-                    raw_before: Vec::new(),
+                    raw_before,
                     has_earlier: true,
                 });
             }
@@ -304,14 +307,12 @@ fn is_replayable_turn_boundary(message: &Message) -> bool {
 }
 fn context_count(value: Option<u32>) -> usize {
     value
-        .map(|value| value as usize)
-        .unwrap_or(DEFAULT_LOAD_AROUND_CONTEXT)
+        .map_or(DEFAULT_LOAD_AROUND_CONTEXT, |value| value as usize)
         .min(MAX_LOAD_AROUND_CONTEXT)
 }
 fn scan_limit_for(context: usize) -> usize {
-    context
-        .saturating_mul(8)
-        .saturating_add(256)
+    let limit = context.saturating_mul(8).saturating_add(256);
+    limit
         .min(LOAD_AROUND_SCAN_CAP)
         .max(context.saturating_add(1))
 }
@@ -384,6 +385,10 @@ mod tests {
             before,
             after,
         }
+    }
+    fn assert_missing_anchor(error: agent_client_protocol::Error) {
+        let data = error.data.as_ref().and_then(|value| value.as_str());
+        assert_eq!(data, Some("anchorMessageId was not found in this session"));
     }
     fn chunk_message_ids(response: &LoadMessagesAroundResponse) -> Vec<&str> {
         response
@@ -542,15 +547,21 @@ mod tests {
         }
         messages.push(
             Message::assistant()
-                .with_text("Mid-turn answer")
-                .with_id("anchor"),
+                .with_thinking("used budget", "")
+                .with_id("thinking"),
         );
+        let mut marker = Message::assistant().with_id("anchor");
+        marker.metadata.output_token_limit_reached = true;
+        messages.push(marker);
         add_messages(&manager, messages).await;
         let response = load_messages_around(&manager, request("anchor", Some(0), Some(0)), false)
             .await
             .unwrap();
         assert_eq!(chunk_message_ids(&response), ["anchor"]);
         assert!(response.has_earlier);
+        assert!(serde_json::to_string(&response.notifications)
+            .unwrap()
+            .contains("\"reasoning\""));
         assert!(!response
             .notifications
             .iter()
@@ -577,23 +588,15 @@ mod tests {
         let missing = load_messages_around(&manager, request("missing", None, None), false)
             .await
             .unwrap_err();
-        assert_eq!(
-            missing.data.as_ref().and_then(|value| value.as_str()),
-            Some("anchorMessageId was not found in this session")
-        );
+        assert_missing_anchor(missing);
         let mut hidden = Message::user().with_text("hidden").with_id("hidden");
         hidden.metadata.user_visible = false;
         manager.add_message("s1", &hidden).await.unwrap();
         let hidden = load_messages_around(&manager, request("hidden", None, None), false)
             .await
             .unwrap_err();
-        assert_eq!(
-            hidden.data.as_ref().and_then(|value| value.as_str()),
-            Some("anchorMessageId was not found in this session")
-        );
-        let doc = Message::user()
-            .with_document("data", "text/plain", None)
-            .with_id("doc");
+        assert_missing_anchor(hidden);
+        let doc = Message::user().with_document("d", "t", None).with_id("doc");
         let reply = Message::assistant().with_text("reply").with_id("reply");
         add_messages(&manager, [doc, reply]).await;
         let response = load_messages_around(&manager, request("reply", Some(0), Some(0)), false)
