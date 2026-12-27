@@ -9,10 +9,10 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
         with:
           cache: false
-      - name: Hash paths
+      - name: Hash check
         run: |
           mkdir -p /tmp/hp/src
-          printf '[package]\nname="hp"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nrustc-stable-hash="0.1.2"\n' > /tmp/hp/Cargo.toml
+          printf '[package]\nname="hp"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nrustc-stable-hash="0.1.2"\ncfg-if="1.0.0"\n' > /tmp/hp/Cargo.toml
           cat > /tmp/hp/src/main.rs <<'EOF'
           use std::hash::{Hash, Hasher};
           fn h(c: &str) -> u64 {
@@ -22,12 +22,12 @@ jobs:
               Hasher::finish(&s)
           }
           fn main() {
-              for c in [
-                  "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/proc-macro2-1.0.107/src/lib.rs",
-                  "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/proc-macro2-1.0.107",
-                  "src/lib.rs",
-              ] { println!("{} {}", c, h(c)); }
-              println!("target {}", 1064673541392006416u64);
+              let a = std::env::args().nth(1).unwrap();
+              println!("path {} hash {}", a, h(&a));
           }
           EOF
-          cd /tmp/hp && cargo run --quiet
+          cd /tmp/hp && cargo check -q
+          P=$(find ~/.cargo/registry/src -maxdepth 2 -name 'cfg-if-1.0.0' | head -1)
+          echo "cfgif=$P/src/lib.rs"
+          cargo run -q -- "$P/src/lib.rs"
+          cat target/debug/.fingerprint/cfg-if-*/lib-cfg_if.json | head -c 500; echo
