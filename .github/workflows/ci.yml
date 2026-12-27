@@ -9,26 +9,9 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
         with:
           cache: false
-      - name: Hash check
+      - name: Build
         run: |
-          mkdir -p /tmp/hp/src
-          printf '[package]\nname="hp"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nrustc-stable-hash="0.1.2"\n' > /tmp/hp/Cargo.toml
-          cat > /tmp/hp/src/main.rs <<'EOF'
-          use std::hash::{Hash, Hasher};
-          fn h(c: &str) -> u64 {
-              let p = std::path::PathBuf::from(c);
-              let mut s = rustc_stable_hash::StableSipHasher128::new();
-              p.hash(&mut s);
-              Hasher::finish(&s)
-          }
-          fn main() {
-              let a = std::env::args().nth(1).unwrap();
-              println!("path {} hash {}", a, h(&a));
-          }
-          EOF
-          cd /tmp/hp && cargo check -q
-          P=$(find ~/.cargo/registry/src -maxdepth 2 -name 'rustc-stable-hash-0.1.2' | head -1)
-          echo "srcpath=$P/src/lib.rs"
-          cargo run -q -- "$P/src/lib.rs"
-          find target -name '*.json' | head -20
-          find target -name '*.json' -exec grep -l 'rustc_stable_hash' {} \; | head -5 | xargs -r cat | head -c 1200; echo
+          cd crates && cargo test -p oi-kit-provider-types --no-run -q
+          cd .. && for f in target/debug/.fingerprint/proc-macro2-*/lib-proc_macro2.json; do echo "FILE $f"; grep -o '"path":[0-9]*' "$f"; done
+          ls target/debug/.fingerprint/proc-macro2-*/dep-lib-proc_macro2 | head
+          strings target/debug/.fingerprint/proc-macro2-*/dep-lib-proc_macro2 | grep -m2 proc-macro2-1.0.107
