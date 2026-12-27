@@ -11,25 +11,16 @@ use super::tool_confirmation_coordinator::ToolConfirmationCoordinator;
 use crate::conversation::message::{Message, MessageUsage};
 use crate::session::SessionNameUpdate;
 
-/// Live events from a turn that is not streaming to the connection that started it
-/// (for example an agent message waking an idle chat). Every connection that has the
-/// session open gets them so its chat updates without a reload.
 #[derive(Clone)]
 pub enum SessionLiveEvent {
-    /// A run without a requesting connection started (`Some`) or finished (`None`).
     ActiveRun(Option<String>),
-    /// A message the agent loop persisted and streamed.
     Message(Arc<Message>),
-    /// Usage recorded for one message.
     MessageUsage {
         message_id: Option<String>,
         usage: MessageUsage,
     },
-    /// A notification from an MCP tool server (tool progress and similar).
     McpNotification((String, rmcp::model::ServerNotification)),
-    /// The session's token usage changed, so clients should refresh usage display.
     Usage,
-    /// Conversation history was replaced (compaction), so clients should reload.
     HistoryReplaced,
 }
 
@@ -118,9 +109,15 @@ impl SessionRuntime {
         }
     }
 
-    pub(super) fn attach(&self, session_id: &str, connection: u64, attachment: Attachment) {
+    pub(super) fn attach(&self, session_id: &str, connection: u64, mut attachment: Attachment) {
         let mut attachments = self.attachments.lock().expect("session runtime poisoned");
         let connections = attachments.entry(session_id.to_string()).or_default();
+        if let Some(existing) = connections
+            .get(&connection)
+            .and_then(|old| old.live_events.clone())
+        {
+            attachment.live_events = Some(existing);
+        }
         connections.shift_remove(&connection);
         connections.insert(connection, attachment);
     }
@@ -175,9 +172,6 @@ impl SessionRuntime {
             .and_then(|(_, attachment)| attachment.session_names.clone())
     }
 
-    /// Sends a live event to every connection that has the session open. Connections
-    /// whose receiver is gone are skipped, so a headless session (no attachments) is a
-    /// no-op.
     pub(super) fn publish(&self, session_id: &str, event: SessionLiveEvent) {
         let attachments = self.attachments.lock().expect("session runtime poisoned");
         let Some(connections) = attachments.get(session_id) else {
@@ -201,6 +195,32 @@ impl SessionRuntime {
 
     pub(super) async fn steer(&self, session_id: &str, message: Message) {
         self.steer_queue(session_id).lock().await.push_back(message);
+    }
+
+    pub(super) async fn steer_if_active(&self, session_id: &str, message: Message) -> bool {
+        let queue = {
+            let _transition = self.runs.lock_transition();
+            if !self.runs.is_active(session_id) {
+                return false;
+            }
+            self.steer_queue(session_id)
+        };
+        let mut pending = queue.lock().await;
+        let _transition = self.runs.lock_transition();
+        if !self.runs.is_active(session_id) || !Arc::ptr_eq(&queue, &self.steer_queue(session_id)) {
+            return false;
+        }
+        pending.push_back(message);
+        true
+    }
+
+    pub(crate) fn finish_run(&self, session_id: &str, run_id: &str, publish_idle: bool) -> bool {
+        self.runs.finish_agent_run(session_id, run_id, || {
+            self.discard_pending_steers(session_id);
+            if publish_idle {
+                self.publish(session_id, SessionLiveEvent::ActiveRun(None));
+            }
+        })
     }
 
     pub(super) fn discard_pending_steers(&self, session_id: &str) {
