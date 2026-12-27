@@ -226,6 +226,8 @@ jobs:
         continue-on-error: true
         run: |
           source ./bin/activate-hermit
+          # use the setup-rust-toolchain cargo so it reuses the shared target cache
+          hermit uninstall rustup
           just check-acp-artifacts
 
       - name: Check ACP Client SDK
