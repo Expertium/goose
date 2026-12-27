@@ -179,10 +179,7 @@ impl SessionRuntime {
     /// whose receiver is gone are skipped, so a headless session (no attachments) is a
     /// no-op.
     pub(super) fn publish(&self, session_id: &str, event: SessionLiveEvent) {
-        let attachments = self
-            .attachments
-            .lock()
-            .expect("session runtime poisoned");
+        let attachments = self.attachments.lock().expect("session runtime poisoned");
         let Some(connections) = attachments.get(session_id) else {
             return;
         };

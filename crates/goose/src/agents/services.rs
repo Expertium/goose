@@ -1871,7 +1871,9 @@ mod tests {
         use tokio_util::sync::CancellationToken;
 
         use crate::agents::extension::ExtensionConfig;
-        use crate::agents::{GoosePlatform, SessionLiveEvent, StateMachineServices, StateMachineServicesConfig};
+        use crate::agents::{
+            GoosePlatform, SessionLiveEvent, StateMachineServices, StateMachineServicesConfig,
+        };
         use crate::config::permission::PermissionManager;
         use crate::config::GooseMode;
         use crate::session::{EnabledExtensionsState, ExtensionState, SessionManager, SessionType};
