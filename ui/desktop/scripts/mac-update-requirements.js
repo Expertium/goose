@@ -25,10 +25,12 @@ function macUpdateRequirements(appMinimum, deploymentTarget) {
 
 if (require.main === module) {
   const [appPath, outputPath] = process.argv.slice(2);
-  const appMinimum = execFileSync(
-    '/usr/bin/plutil',
-    ['-extract', 'LSMinimumSystemVersion', 'raw', path.join(appPath, 'Contents', 'Info.plist')],
-    { encoding: 'utf8' }
+  const args = ['-extract', 'LSMinimumSystemVersion', 'raw', path.join(appPath, 'Contents', 'Info.plist')];
+  // The fixture script lets the packaging test run on non-macOS hosts too.
+  const plutilFixture = process.env.GOOSE_PLUTIL_FIXTURE;
+  const appMinimum = (plutilFixture
+    ? execFileSync(process.execPath, [plutilFixture, ...args], { encoding: 'utf8' })
+    : execFileSync('/usr/bin/plutil', args, { encoding: 'utf8' })
   ).trim();
   const requirements = macUpdateRequirements(appMinimum, process.env.MACOSX_DEPLOYMENT_TARGET);
   fs.writeFileSync(outputPath, `${JSON.stringify(requirements)}\n`);

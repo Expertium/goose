@@ -1,0 +1,36 @@
+name: Set up Rust on macOS
+description: Install the pinned Rust toolchain and optional target without setup-rust-toolchain's slow Homebrew bash upgrade.
+inputs:
+  target:
+    description: Optional Rust target triple to add.
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain
+      shell: bash
+      env:
+        RUST_TARGET: ${{ inputs.target }}
+      run: |
+        if ! command -v rustup >/dev/null 2>&1; then
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/rustup-init" https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-apple-darwin/rustup-init
+          echo "9c331076f62b4d0edeae63d9d1c9442d5fe39b37b05025ec8d41c5ed35486496  $RUNNER_TEMP/rustup-init" | shasum -a 256 -c -
+          chmod +x "$RUNNER_TEMP/rustup-init" && "$RUNNER_TEMP/rustup-init" -y --profile minimal --default-toolchain none
+        fi
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        export PATH="$HOME/.cargo/bin:$PATH"
+        retry() {
+          local attempt
+          for attempt in 1 2 3 4 5; do
+            if "$@"; then
+              return 0
+            fi
+            sleep 10
+          done
+          return 1
+        }
+        retry rustup show active-toolchain
+        if [ -n "$RUST_TARGET" ]; then
+          retry rustup target add "$RUST_TARGET"
+        fi

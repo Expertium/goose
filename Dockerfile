@@ -2,10 +2,8 @@
 # goose CLI and Server Docker Image
 # Multi-stage build for minimal final image size
 
-# Build stage
-FROM rust:1.82-bookworm AS builder
-
-# Install build dependencies
+# Build dependencies shared by planner and builder
+FROM rust:1.99-bookworm AS chef
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     build-essential \
@@ -19,20 +17,27 @@ RUN apt-get update && \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Create app directory
+RUN cargo install cargo-chef --version 0.1.79 --locked
 WORKDIR /build
-
-# Copy source code
+# Create app directory
+FROM chef AS planner
 COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
 
-# Build release binaries with optimizations
+# Build stage
+FROM chef AS builder
 ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
 ENV CARGO_PROFILE_RELEASE_LTO=true
 ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 ENV CARGO_PROFILE_RELEASE_OPT_LEVEL=z
 ENV CARGO_PROFILE_RELEASE_STRIP=true
+# Build dependencies independently of source changes; this layer is reused from
+# the GitHub Actions build cache on subsequent commits.
+COPY --from=planner /build/recipe.json recipe.json
+RUN cargo chef cook --release --package goose-cli --recipe-path recipe.json
+# Copy source code and build the workspace crates.
+COPY . .
 RUN cargo build --release --package goose-cli
-
 # Runtime stage - minimal Debian
 FROM debian:bookworm-slim@sha256:b1a741487078b369e78119849663d7f1a5341ef2768798f7b7406c4240f86aef
 
