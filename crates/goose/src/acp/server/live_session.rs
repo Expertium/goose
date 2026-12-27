@@ -173,7 +173,6 @@ impl LiveSessionForwarder {
     ) -> Result<(), agent_client_protocol::Error> {
         match content_item {
             MessageContent::ToolRequest(tool_request) => {
-                // Label enrichment needs a requesting client; use the default title.
                 let initial_tool_call =
                     build_initial_tool_call_with_message_meta(tool_request, message, false);
                 self.cx.send_notification(SessionNotification::new(
@@ -201,7 +200,6 @@ impl LiveSessionForwarder {
                     notification,
                 )?;
             }
-            // ActionRequired is answered by the background turn itself.
             other => {
                 if let Some(update) = message_content_update(other, message) {
                     self.cx.send_notification(SessionNotification::new(

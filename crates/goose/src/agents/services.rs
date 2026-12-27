@@ -1863,12 +1863,13 @@ mod tests {
 
         use goose_test_support::mcp::McpFixtureServer;
         use rmcp::ServiceExt;
-        use tokio::sync::Barrier;
+        use tokio::sync::{mpsc::UnboundedReceiver, Barrier};
         use tokio_util::sync::CancellationToken;
 
         use crate::agents::extension::ExtensionConfig;
         use crate::agents::{
-            GoosePlatform, SessionLiveEvent, StateMachineServices, StateMachineServicesConfig,
+            Attachment, GoosePlatform, SessionLiveEvent, StateMachineServices,
+            StateMachineServicesConfig,
         };
         use crate::config::permission::PermissionManager;
         use crate::config::GooseMode;
@@ -1998,12 +1999,7 @@ mod tests {
             }
         }
 
-        fn live_attachment(
-            name: &str,
-        ) -> (
-            crate::agents::Attachment,
-            tokio::sync::mpsc::UnboundedReceiver<crate::agents::SessionLiveEvent>,
-        ) {
+        fn live_attachment(name: &str) -> (Attachment, UnboundedReceiver<SessionLiveEvent>) {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             let mut attachment = attachment(name);
             attachment.live_events = Some(tx);
@@ -2216,6 +2212,16 @@ mod tests {
 
             assert_eq!(events.len(), 1, "a stale clear must not publish idle");
             assert!(matches!(events[0], SessionLiveEvent::ActiveRun(None)));
+        }
+
+        #[tokio::test]
+        async fn steer_if_active_accepts_a_turn_without_a_registered_run() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 100);
+            let _turn = services.hold_turn_for_test("s");
+            let message = crate::conversation::message::Message::user().with_text("hi");
+            assert!(services.runtime.steer_if_active("s", message).await);
+            assert_eq!(services.runtime.steer_queue("s").lock().await.len(), 1);
         }
 
         #[tokio::test]
