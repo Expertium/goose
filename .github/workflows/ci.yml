@@ -1,31 +1,23 @@
-name: Hash Probe
-
-on: workflow_dispatch
-
-permissions:
-  contents: read
-
+name: Probe
+on:
+  workflow_dispatch:
 jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+        with:
+          cache: false
       - name: Hash paths
         run: |
           mkdir -p /tmp/hp/src
-          cat > /tmp/hp/Cargo.toml <<'EOF'
-          [package]
-          name = "hp"
-          version = "0.1.0"
-          edition = "2021"
-          [dependencies]
-          rustc-stable-hash = "0.1.2"
-          EOF
+          printf '[package]\nname="hp"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nrustc-stable-hash="0.1.2"\n' > /tmp/hp/Cargo.toml
           cat > /tmp/hp/src/main.rs <<'EOF'
           use std::hash::{Hash, Hasher};
           fn h(c: &str) -> u64 {
               let p = std::path::PathBuf::from(c);
-              let mut s = rustc_stable_hash::StableSipHasher128::default();
+              let mut s = rustc_stable_hash::StableSipHasher128::new();
               p.hash(&mut s);
               Hasher::finish(&s)
           }
@@ -33,6 +25,7 @@ jobs:
               for c in [
                   "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/proc-macro2-1.0.107/src/lib.rs",
                   "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/proc-macro2-1.0.107",
+                  "src/lib.rs",
               ] { println!("{} {}", c, h(c)); }
               println!("target {}", 1064673541392006416u64);
           }
