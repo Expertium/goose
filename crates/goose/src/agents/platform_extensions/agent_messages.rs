@@ -385,7 +385,6 @@ impl BackgroundRunGuard {
         {
             self.services.trim_sessions().await;
         }
-        std::mem::forget(self);
     }
 }
 

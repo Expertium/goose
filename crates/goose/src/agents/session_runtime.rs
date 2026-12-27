@@ -200,14 +200,14 @@ impl SessionRuntime {
     pub(super) async fn steer_if_active(&self, session_id: &str, message: Message) -> bool {
         let queue = {
             let _transition = self.runs.lock_transition();
-            if !self.runs.is_active(session_id) {
+            if !self.is_busy(session_id) {
                 return false;
             }
             self.steer_queue(session_id)
         };
         let mut pending = queue.lock().await;
         let _transition = self.runs.lock_transition();
-        if !self.runs.is_active(session_id) || !Arc::ptr_eq(&queue, &self.steer_queue(session_id)) {
+        if !self.is_busy(session_id) || !Arc::ptr_eq(&queue, &self.steer_queue(session_id)) {
             return false;
         }
         pending.push_back(message);
