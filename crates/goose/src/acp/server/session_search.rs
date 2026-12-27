@@ -32,7 +32,7 @@ async fn search_session_messages(
     session_manager: &SessionManager,
     request: SearchSessionMessagesRequest,
 ) -> std::result::Result<SearchSessionMessagesResponse, agent_client_protocol::Error> {
-    let query = request.query.trim().to_string();
+    let query = sanitize_unicode_tags(request.query.trim());
     if query.is_empty() {
         return Err(invalid_search_params("query must not be empty"));
     }
@@ -47,69 +47,35 @@ async fn search_session_messages(
         .unwrap_or(DEFAULT_SEARCH_LIMIT as u32)
         .min(MAX_SEARCH_LIMIT as u32) as usize;
     let cursor_hash = search_cursor_fingerprint(&request.session_id, &query, case_sensitive);
-    let mut scan_after = request
+    let scan_after = request
         .cursor
         .as_deref()
         .map(|cursor| decode_search_cursor(cursor, &cursor_hash))
         .transpose()?;
-    if limit == 0 {
-        let batch = session_manager
-            .search_session_messages(&request.session_id, &query, case_sensitive, 0, scan_after)
-            .await
-            .map_err(|error| {
-                agent_client_protocol::Error::internal_error()
-                    .data(format!("Failed to search session messages: {error}"))
-            })?;
-        return Ok(SearchSessionMessagesResponse {
-            matches: Vec::new(),
-            total_matches: u32::try_from(batch.total_matches).unwrap_or(u32::MAX),
-            has_more: false,
-            next_cursor: None,
-        });
-    }
-
-    let mut matches = Vec::new();
-    let mut next_cursor_row = None;
-    let mut total_matches = None;
-    let mut has_more = false;
-    loop {
-        let batch = session_manager
-            .search_session_messages(
-                &request.session_id,
-                &query,
-                case_sensitive,
-                limit.saturating_add(1),
-                scan_after,
-            )
-            .await
-            .map_err(|error| {
-                agent_client_protocol::Error::internal_error()
-                    .data(format!("Failed to search session messages: {error}"))
-            })?;
-        if total_matches.is_none() {
-            total_matches = Some(batch.total_matches);
-        }
-        let batch_has_more = batch.has_more;
-        let batch_next_cursor = batch.next_cursor;
-        for hit in batch.hits {
-            let Some(found) = match_from_message(&hit.message, &query, case_sensitive) else {
-                continue;
-            };
-            if matches.len() == limit {
-                has_more = true;
-                break;
-            }
-            next_cursor_row = Some(hit.cursor);
-            matches.push(found);
-        }
-        if has_more || !batch_has_more {
-            break;
-        }
-        scan_after = batch_next_cursor;
-    }
-
-    let next_cursor = if has_more {
-        next_cursor_row.map(|cursor| {
+    let matcher = |message: &crate::conversation::message::Message| {
+        match_from_message(message, &query, case_sensitive).is_some()
+    };
+    let batch = session_manager
+        .search_session_messages(
+            &request.session_id,
+            &query,
+            case_sensitive,
+            limit,
+            scan_after,
+            &matcher,
+        )
+        .await
+        .map_err(|error| {
+            agent_client_protocol::Error::internal_error()
+                .data(format!("Failed to search session messages: {error}"))
+        })?;
+    let matches = batch
+        .hits
+        .iter()
+        .filter_map(|hit| match_from_message(&hit.message, &query, case_sensitive))
+        .collect();
+    let next_cursor = if batch.has_more {
+        batch.next_cursor.map(|cursor| {
             encode_search_cursor(&cursor_hash, cursor)
                 .expect("search cursor payload serializes to JSON")
         })
@@ -118,7 +84,7 @@ async fn search_session_messages(
     };
     Ok(SearchSessionMessagesResponse {
         matches,
-        total_matches: u32::try_from(total_matches.unwrap_or(0)).unwrap_or(u32::MAX),
+        total_matches: u32::try_from(batch.total_matches).unwrap_or(u32::MAX),
         has_more: next_cursor.is_some(),
         next_cursor,
     })
@@ -390,6 +356,57 @@ mod tests {
             .unwrap();
         assert_eq!(accented.matches.len(), 1);
         assert_eq!(accented.matches[0].message_id, "m-accent");
+    }
+
+    #[tokio::test]
+    async fn search_matches_canonical_sanitized_legacy_and_null_audience_messages() {
+        let (_dir, manager) = manager_with_messages().await;
+        let pool = manager.storage().pool().await.unwrap();
+        let metadata = r#"{"userVisible":true,"agentVisible":true}"#;
+        let tagged =
+            serde_json::to_string(&serde_json::json!([{"type":"text","text":"foo\u{E0041}bar"}]))
+                .unwrap();
+        let legacy_content =
+            serde_json::to_string(&serde_json::json!([{"type":"text","text":"unrelated"}]))
+                .unwrap();
+        let legacy_metadata = r#"{"userVisible":true,"agentVisible":true,"agentMessage":{"fromSessionId":"other","fromTitle":"Other","body":"legacy needle body"}}"#;
+        let null_audience = serde_json::to_string(&serde_json::json!([{
+            "type":"text","text":"audience needle","annotations":{"audience":null}
+        }]))
+        .unwrap();
+        for (created, (message_id, content_json, metadata_json)) in [
+            ("m-tag", tagged.as_str(), metadata),
+            ("m-legacy", legacy_content.as_str(), legacy_metadata),
+            ("m-null-audience", null_audience.as_str(), metadata),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES (?, 's1', 'user', ?, ?, ?)",
+            )
+            .bind(message_id)
+            .bind(content_json)
+            .bind(100 + created as i64)
+            .bind(metadata_json)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        for (query, message_id, snippet) in [
+            ("foobar", "m-tag", "foobar"),
+            ("foo\u{E0041}bar", "m-tag", "foobar"),
+            ("legacy needle", "m-legacy", "legacy needle body"),
+            ("audience needle", "m-null-audience", "audience needle"),
+        ] {
+            let response = search_session_messages(&manager, request(query))
+                .await
+                .unwrap();
+            assert_eq!(response.total_matches, 1, "{query}");
+            assert_eq!(response.matches.len(), 1, "{query}");
+            assert_eq!(response.matches[0].message_id, message_id, "{query}");
+            assert_eq!(response.matches[0].snippet, snippet, "{query}");
+        }
     }
 
     #[tokio::test]
