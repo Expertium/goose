@@ -1872,18 +1872,18 @@ fn message_content_update(
         MessageContent::Text(text) => Some(role_chunk_update(ContentBlock::Text(
             TextContent::new(text.text.clone()),
         ))),
-        MessageContent::AgentMessage(agent) => Some(SessionUpdate::UserMessageChunk(
-            content_chunk_for_message(
+        MessageContent::AgentMessage(agent) => {
+            Some(SessionUpdate::UserMessageChunk(content_chunk_for_message(
                 message,
                 ContentBlock::Text(TextContent::new(agent.to_model_text())),
-            ),
-        )),
-        MessageContent::Thinking(thinking) => Some(SessionUpdate::AgentThoughtChunk(
-            content_chunk_for_message(
+            )))
+        }
+        MessageContent::Thinking(thinking) => {
+            Some(SessionUpdate::AgentThoughtChunk(content_chunk_for_message(
                 message,
                 ContentBlock::Text(TextContent::new(thinking.thinking.clone())),
-            ),
-        )),
+            )))
+        }
         MessageContent::Image(image) => {
             let mut image_content = ImageContent::new(image.data.clone(), image.mime_type.clone());
             if let Some(audience) = image.annotations.as_ref().and_then(|a| a.audience.as_ref()) {
@@ -1903,12 +1903,12 @@ fn message_content_update(
             }
             Some(role_chunk_update(ContentBlock::Image(image_content)))
         }
-        MessageContent::Error(error) => Some(SessionUpdate::AgentMessageChunk(
-            content_chunk_for_message(
+        MessageContent::Error(error) => {
+            Some(SessionUpdate::AgentMessageChunk(content_chunk_for_message(
                 message,
                 ContentBlock::Text(TextContent::new(error.message.clone())),
-            ),
-        )),
+            )))
+        }
         _ => None,
     }
 }

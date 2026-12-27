@@ -65,11 +65,18 @@ struct LiveSessionForwarder {
 }
 
 impl LiveSessionForwarder {
-    async fn handle(&mut self, event: SessionLiveEvent) -> Result<(), agent_client_protocol::Error> {
+    async fn handle(
+        &mut self,
+        event: SessionLiveEvent,
+    ) -> Result<(), agent_client_protocol::Error> {
         match event {
             SessionLiveEvent::ActiveRun(run_id) => {
                 self.reset_for_turn();
-                AcpConnection::send_active_run_update(&self.cx, &self.acp_session_id, run_id.as_deref())
+                AcpConnection::send_active_run_update(
+                    &self.cx,
+                    &self.acp_session_id,
+                    run_id.as_deref(),
+                )
             }
             SessionLiveEvent::Message(message) => self.forward_message(&message).await,
             SessionLiveEvent::McpNotification((request_id, notification)) => {
@@ -156,7 +163,10 @@ impl LiveSessionForwarder {
     /// Mirrors the message part of `AcpConnection::handle_message_content` without the
     /// interactive branches: a background turn answers its own confirmations, so there
     /// are no permission or elicitation requests to route to a client.
-    async fn forward_message(&mut self, message: &Message) -> Result<(), agent_client_protocol::Error> {
+    async fn forward_message(
+        &mut self,
+        message: &Message,
+    ) -> Result<(), agent_client_protocol::Error> {
         self.local_tokens = None;
         update_output_token_limit_reached(&mut self.output_token_limit_reached, message);
 
