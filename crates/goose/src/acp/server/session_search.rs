@@ -147,6 +147,7 @@ fn match_from_message(
         let text = match block.user_visible_content()? {
             MessageContent::Text(text) => text.text,
             MessageContent::AgentMessage(agent) => agent.body,
+            MessageContent::Error(error) => error.message,
             _ => return None,
         };
         if text.is_empty() {
@@ -209,7 +210,9 @@ fn build_snippet(text: &str, match_start: usize, match_len: usize) -> (String, u
 mod tests {
     use super::*;
     use crate::config::GooseMode;
-    use crate::conversation::message::AgentMessageContent;
+    use crate::conversation::message::{
+        AgentMessageContent, ErrorContent, Message, MessageErrorKind,
+    };
     use crate::session::session_manager::SessionManager;
     use crate::session::SessionType;
 
@@ -374,10 +377,12 @@ mod tests {
             "type":"text","text":"audience needle","annotations":{"audience":null}
         }]))
         .unwrap();
+        let malformed = r#"[{"type":"text","text":"malformed needle"}]"#;
         for (created, (message_id, content_json, metadata_json)) in [
             ("m-tag", tagged.as_str(), metadata),
             ("m-legacy", legacy_content.as_str(), legacy_metadata),
             ("m-null-audience", null_audience.as_str(), metadata),
+            ("m-malformed", malformed, "{not json"),
         ]
         .into_iter()
         .enumerate()
@@ -398,6 +403,7 @@ mod tests {
             ("foo\u{E0041}bar", "m-tag", "foobar"),
             ("legacy needle", "m-legacy", "legacy needle body"),
             ("audience needle", "m-null-audience", "audience needle"),
+            ("malformed needle", "m-malformed", "malformed needle"),
         ] {
             let response = search_session_messages(&manager, request(query))
                 .await
@@ -407,6 +413,18 @@ mod tests {
             assert_eq!(response.matches[0].message_id, message_id, "{query}");
             assert_eq!(response.matches[0].snippet, snippet, "{query}");
         }
+        let error = Message::assistant()
+            .with_content(MessageContent::Error(ErrorContent {
+                kind: MessageErrorKind::Other,
+                message: "error needle".to_string(),
+            }))
+            .with_id("m-error");
+        manager.add_message("s1", &error).await.unwrap();
+        let response = search_session_messages(&manager, request("error needle"))
+            .await
+            .unwrap();
+        assert_eq!(response.matches[0].message_id, "m-error");
+        assert_eq!(response.matches[0].snippet, "error needle");
     }
 
     #[tokio::test]

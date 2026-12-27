@@ -1046,11 +1046,12 @@ fn searchable_message_text_sql(field: &str, case_sensitive: bool) -> String {
 fn searchable_message_sql(case_sensitive: bool) -> String {
     let audience_visible = "(json_type(c.value, '$.annotations.audience') IS NULL OR json_type(c.value, '$.annotations.audience') = 'null' OR EXISTS (SELECT 1 FROM json_each(c.value, '$.annotations.audience') AS audience WHERE audience.value = 'user'))";
     let conditions = format!(
-        "(json_extract(c.value, '$.type') = 'text' AND {audience_visible} AND {}) OR (json_extract(c.value, '$.type') = 'agentMessage' AND {})",
+        "(json_extract(c.value, '$.type') = 'text' AND {audience_visible} AND {}) OR (json_extract(c.value, '$.type') = 'agentMessage' AND {}) OR (json_extract(c.value, '$.type') = 'error' AND {})",
         searchable_message_text_sql("text", case_sensitive),
-        searchable_message_text_sql("body", case_sensitive)
+        searchable_message_text_sql("body", case_sensitive),
+        searchable_message_text_sql("message", case_sensitive)
     );
-    format!("json_valid(m.content_json) AND (json_type(m.metadata_json, '$.agentMessage') = 'object' OR EXISTS (SELECT 1 FROM json_each(m.content_json) AS c WHERE {conditions}))")
+    format!("json_valid(m.content_json) AND (CASE WHEN m.metadata_json IS NOT NULL AND json_valid(m.metadata_json) THEN json_type(m.metadata_json, '$.agentMessage') = 'object' ELSE 0 END OR EXISTS (SELECT 1 FROM json_each(m.content_json) AS c WHERE {conditions}))")
 }
 
 fn session_sort_at(session: &Session) -> DateTime<Utc> {
@@ -2514,10 +2515,7 @@ impl SessionStorage {
     ) -> Result<SessionMessageSearchBatch> {
         let pool = self.pool().await?;
         let predicate = searchable_message_sql(case_sensitive);
-        let metadata_filter = format!(
-            "{} AND COALESCE(json_extract(m.metadata_json, '$.turnContext'), 0) = 0",
-            user_visible_message_sql("m.metadata_json")
-        );
+        let metadata_filter = "CASE WHEN m.metadata_json IS NULL OR NOT json_valid(m.metadata_json) THEN 1 WHEN COALESCE(json_extract(m.metadata_json, '$.userVisible'), 1) != 0 AND COALESCE(json_extract(m.metadata_json, '$.turnContext'), 0) = 0 THEN 1 ELSE 0 END";
         let bind_query = if case_sensitive {
             query.to_string()
         } else {
@@ -2537,6 +2535,7 @@ impl SessionStorage {
                 (String, String, i64, Option<String>, Option<String>, i64),
             >(AssertSqlSafe(scan_sql.clone()))
             .bind(session_id)
+            .bind(&bind_query)
             .bind(&bind_query)
             .bind(&bind_query)
             .bind(scan_ts)
