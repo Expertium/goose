@@ -1103,6 +1103,44 @@ describe('acpChatSessionStore', () => {
     expect(idle.chatState).toBe(ChatState.Idle);
   });
 
+  it('clears external busy state on cancellation or error via activeRunId sync', () => {
+    const id = sessionId('session-external-busy-clear');
+
+    acpChatSessionActions.setSessionMetadata(id, session(id));
+    acpChatSessionActions.applyAcpSessionNotification(activeRunNotification(id, 'run_bg'));
+    expect(acpChatSessionStore.getSnapshot(id)?.chatState).toBe(ChatState.Streaming);
+
+    acpChatSessionActions.setSessionActiveRunId(id, null);
+
+    expect(acpChatSessionStore.getSnapshot(id)?.activeRunId).toBeNull();
+    expect(acpChatSessionStore.getSnapshot(id)?.chatState).toBe(ChatState.Idle);
+  });
+
+  it('keeps external busy state across a reload and clears it when the server reports idle', () => {
+    const id = sessionId('session-external-busy-reload');
+    const s = session(id);
+
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-1', 'Tail')
+    );
+    acpChatSessionActions.finishSessionLoad(id, s);
+    acpChatSessionActions.applyAcpSessionNotification(activeRunNotification(id, 'run_bg'));
+
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-1', 'Tail')
+    );
+    acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-1');
+
+    expect(acpChatSessionStore.getSnapshot(id)?.activeRunId).toBe('run_bg');
+    expect(acpChatSessionStore.getSnapshot(id)?.chatState).toBe(ChatState.Streaming);
+
+    acpChatSessionActions.setSessionActiveRunId(id, null);
+
+    expect(acpChatSessionStore.getSnapshot(id)?.chatState).toBe(ChatState.Idle);
+  });
+
   it('renders an incoming agent message from an external run immediately', () => {
     const id = sessionId('session-agent-message');
     acpChatSessionActions.startSessionLoad(id);
