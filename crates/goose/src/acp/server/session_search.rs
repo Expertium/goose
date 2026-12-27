@@ -204,8 +204,8 @@ fn find_match(text: &str, query: &str, case_sensitive: bool) -> Option<(usize, u
 
 fn build_snippet(text: &str, match_start: usize, match_len: usize) -> (String, usize, usize) {
     let match_end = match_start + match_len;
-    let before = &text[..match_start];
-    let after = &text[match_end..];
+    let before = text.get(..match_start).unwrap_or_default();
+    let after = text.get(match_end..).unwrap_or_default();
     let before_start = before
         .char_indices()
         .rev()
@@ -217,18 +217,19 @@ fn build_snippet(text: &str, match_start: usize, match_len: usize) -> (String, u
         .nth(SNIPPET_CONTEXT_CHARS)
         .map(|(index, _)| match_end + index)
         .unwrap_or(text.len());
+    let matched = text.get(match_start..match_end).unwrap_or_default();
     let mut snippet = String::new();
     if before_start > 0 {
         snippet.push('…');
     }
-    snippet.push_str(&text[before_start..match_start]);
+    snippet.push_str(text.get(before_start..match_start).unwrap_or_default());
     let match_start_utf16 = snippet.encode_utf16().count();
-    snippet.push_str(&text[match_start..match_end]);
-    snippet.push_str(&text[match_end..after_end]);
+    snippet.push_str(matched);
+    snippet.push_str(text.get(match_end..after_end).unwrap_or_default());
     if after_end < text.len() {
         snippet.push('…');
     }
-    let match_len_utf16 = text[match_start..match_end].encode_utf16().count();
+    let match_len_utf16 = matched.encode_utf16().count();
     (snippet, match_start_utf16, match_len_utf16)
 }
 
@@ -314,9 +315,11 @@ mod tests {
         assert_eq!(response.matches[2].role, SessionMessageRole::User);
         let user_match = &response.matches[0];
         assert_eq!(
-            &user_match.snippet[user_match.match_start as usize
-                ..user_match.match_start as usize + user_match.match_length as usize],
-            "Needle"
+            user_match.snippet.get(
+                user_match.match_start as usize
+                    ..user_match.match_start as usize + user_match.match_length as usize
+            ),
+            Some("Needle")
         );
 
         let mut page_request = request("needle");
