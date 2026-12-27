@@ -50,6 +50,7 @@ pub use schedule_tool::ScheduleTool;
 pub(crate) use services::model_selection_changed;
 pub use services::{GoosePlatform, StateMachineServices, StateMachineServicesConfig, TurnSettings};
 pub use session_runtime::{Attachment, SessionRuntime};
+pub(crate) use session_runtime::SessionLiveEvent;
 pub use subagent_handler::SUBAGENT_TOOL_REQUEST_TYPE;
 pub use subagent_task_config::TaskConfig;
 pub use tool_execution::ToolCallContext;

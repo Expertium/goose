@@ -16,6 +16,7 @@ struct SessionRunState {
     live_active: bool,
 }
 
+#[derive(Debug)]
 pub(crate) enum StartRunError {
     AgentRunExists { run_id: String },
     LiveVoiceInteractionExists,
@@ -65,6 +66,38 @@ impl ActiveRunRegistry {
                 live_active: false,
             },
         );
+        Ok(())
+    }
+
+    /// Registers a run that has no requesting connection (an agent message waking an idle
+    /// chat, for example). Unlike `start_prompt_run` it keeps a Live conversation recorded on
+    /// the session: a background turn does not take the Live session away. It still refuses
+    /// an active agent run, so two turns never run on one session.
+    pub(crate) fn start_background_run(
+        &self,
+        session_id: &str,
+        run_id: String,
+        cancel_token: CancellationToken,
+    ) -> Result<(), StartRunError> {
+        let mut runs = self
+            .runs_by_session
+            .lock()
+            .expect("active run lock poisoned");
+        let state = runs
+            .entry(session_id.to_string())
+            .or_insert(SessionRunState {
+                agent_run: None,
+                live_active: false,
+            });
+        if let Some(agent_run) = &state.agent_run {
+            return Err(StartRunError::AgentRunExists {
+                run_id: agent_run.run_id.clone(),
+            });
+        }
+        state.agent_run = Some(ActiveRun {
+            run_id,
+            cancel_token,
+        });
         Ok(())
     }
 
@@ -216,6 +249,28 @@ mod tests {
             registry.start_prompt_run("session", "run".into(), CancellationToken::new(),),
             Err(StartRunError::LiveVoiceInteractionExists)
         ));
+    }
+
+    #[tokio::test]
+    async fn background_run_conflicts_with_agent_runs_and_keeps_live_state() {
+        let registry = ActiveRunRegistry::default();
+        assert!(registry.start_live("session"));
+        assert!(registry
+            .start_background_run("session", "background".into(), CancellationToken::new())
+            .is_ok());
+        assert!(matches!(
+            registry.start_background_run("session", "second".into(), CancellationToken::new()),
+            Err(StartRunError::AgentRunExists { .. })
+        ));
+        assert!(matches!(
+            registry.start_prompt_run("session", "prompt".into(), CancellationToken::new()),
+            Err(StartRunError::AgentRunExists { .. })
+        ));
+
+        registry.finish_live("session");
+        assert_eq!(registry.agent_run_id("session"), Some("background".into()));
+        assert!(registry.remove_agent_run("session", "background"));
+        assert!(!registry.is_active("session"));
     }
 
     #[tokio::test]

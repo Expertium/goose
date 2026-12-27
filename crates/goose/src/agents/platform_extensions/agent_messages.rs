@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agents::platform_extensions::{PlatformExtension, PlatformExtensionContext};
 use crate::agents::tool_execution::ToolCallContext;
-use crate::agents::{AgentEvent, SessionConfig, StateMachineServices};
+use crate::agents::{AgentEvent, SessionConfig, SessionLiveEvent, StateMachineServices};
 use crate::conversation::message::{
     ActionRequiredData, AgentMessageContent, Message, MessageContent,
 };
@@ -363,35 +363,112 @@ fn build_agent_message(from_session_id: &str, from_title: &str, body: &str) -> M
     message
 }
 
+/// Clears the background run when its task ends. `finish` is awaited so idle is ordered
+/// after the turn's usage event; `Drop` covers early returns and an aborted task.
+struct BackgroundRunGuard {
+    services: Arc<StateMachineServices>,
+    session_id: String,
+    run_id: String,
+    finished: bool,
+}
+
+impl BackgroundRunGuard {
+    async fn finish(mut self) {
+        if !self
+            .services
+            .clear_background_run(&self.session_id, &self.run_id)
+        {
+            self.finished = true;
+            return;
+        }
+        self.finished = true;
+        self.services.trim_sessions().await;
+    }
+}
+
+impl Drop for BackgroundRunGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if !self
+            .services
+            .clear_background_run(&self.session_id, &self.run_id)
+        {
+            return;
+        }
+        let services = Arc::clone(&self.services);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                services.trim_sessions().await;
+            });
+        }
+    }
+}
+
 async fn run_background_reply(
     services: Arc<StateMachineServices>,
     session_id: String,
     message: Message,
     started: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 ) {
+    let message = message.with_generated_id_if_missing();
+    let run_id = format!("run_{}", uuid::Uuid::new_v4());
+    let cancel_token = CancellationToken::new();
+    if let Err(error) = services
+        .start_background_run(&session_id, run_id.clone(), cancel_token.clone())
+        .await
+    {
+        // Another turn started between the busy check and this point (for example a prompt
+        // typed into the chat window): steer the message into it instead of running two
+        // turns at once.
+        tracing::debug!(session_id = %session_id, ?error, "agent message: recipient became busy, steering instead");
+        let result = services
+            .steer(&session_id, message)
+            .await
+            .map_err(|error| error.to_string());
+        if let Some(sender) = started {
+            let _ = sender.send(result);
+        }
+        return;
+    }
+
+    let guard = BackgroundRunGuard {
+        services: Arc::clone(&services),
+        session_id: session_id.clone(),
+        run_id: run_id.clone(),
+        finished: false,
+    };
+    // Announce busy before anything the turn produces, so watchers show the working
+    // indicator before the first chunk arrives.
+    services.publish_live_event(&session_id, SessionLiveEvent::ActiveRun(Some(run_id)));
+
     let session_config = SessionConfig {
         id: session_id.clone(),
         schedule_id: None,
         max_turns: None,
     };
     let mut stream = match services
-        .reply(message, session_config, Some(CancellationToken::new()))
+        .reply(message.clone(), session_config, Some(cancel_token))
         .await
     {
-        Ok(stream) => {
-            if let Some(sender) = started {
-                let _ = sender.send(Ok(()));
-            }
-            stream
-        }
+        Ok(stream) => stream,
         Err(error) => {
             tracing::warn!(session_id = %session_id, error = %error, "agent message: could not start reply");
+            guard.finish().await;
             if let Some(sender) = started {
                 let _ = sender.send(Err(error.to_string()));
             }
             return;
         }
     };
+
+    // `reply` persists the incoming message but does not stream it back the way it streams
+    // replies, so publish it first: watchers render the agent message before the reply.
+    services.publish_live_event(&session_id, SessionLiveEvent::Message(Arc::new(message)));
+    if let Some(sender) = started {
+        let _ = sender.send(Ok(()));
+    }
 
     while let Some(event) = stream.next().await {
         match event {
@@ -408,14 +485,36 @@ async fn run_background_reply(
                         }
                     }
                 }
+                services.publish_live_event(&session_id, SessionLiveEvent::Message(Arc::new(msg)));
+            }
+            Ok(AgentEvent::MessageUsage { message_id, usage }) => {
+                services.publish_live_event(
+                    &session_id,
+                    SessionLiveEvent::MessageUsage { message_id, usage },
+                );
+            }
+            Ok(AgentEvent::Usage(_)) => {
+                services.publish_live_event(&session_id, SessionLiveEvent::Usage);
+            }
+            Ok(AgentEvent::McpNotification(notification)) => {
+                services.publish_live_event(
+                    &session_id,
+                    SessionLiveEvent::McpNotification(notification),
+                );
+            }
+            Ok(AgentEvent::HistoryReplaced(_)) => {
+                services.publish_live_event(&session_id, SessionLiveEvent::HistoryReplaced);
             }
             Err(error) => {
                 tracing::warn!(session_id = %session_id, error = %error, "agent message: reply failed");
                 break;
             }
-            _ => {}
         }
     }
+
+    // Refresh usage, then announce idle; the spinner clears after the final updates.
+    services.publish_live_event(&session_id, SessionLiveEvent::Usage);
+    guard.finish().await;
     tracing::debug!(session_id = %session_id, "agent message: reply finished");
 }
 
@@ -515,5 +614,112 @@ mod tests {
         assert_eq!(agent.body, "helloworld");
         assert!(!agent.to_model_text().contains('\u{E0041}'));
         assert!(!agent.to_model_text().contains('\u{E0043}'));
+    }
+
+    async fn services_with_live_attachment() -> (
+        Arc<StateMachineServices>,
+        tempfile::TempDir,
+        tokio::sync::mpsc::UnboundedReceiver<SessionLiveEvent>,
+    ) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config = crate::agents::StateMachineServicesConfig::new(
+            Arc::new(crate::session::SessionManager::new(
+                temp_dir.path().to_path_buf(),
+            )),
+            crate::config::permission::PermissionManager::instance(),
+            None,
+            true,
+            crate::agents::GoosePlatform::GooseDesktop,
+        );
+        let services = StateMachineServices::with_config(config);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = crate::agents::extension_manager::client_context(
+            &crate::agents::GoosePlatform::GooseDesktop,
+            None,
+        );
+        let attachment = crate::agents::Attachment {
+            client,
+            session_names: None,
+            live_events: Some(tx),
+        };
+        services.attach_session("s", 1, attachment).await;
+        (services, temp_dir, rx)
+    }
+
+    #[tokio::test]
+    async fn dropped_background_guard_clears_the_run_and_announces_idle() {
+        let (services, _dir, mut rx) = services_with_live_attachment().await;
+        services
+            .start_background_run("s", "run_1".into(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(services.session_is_busy("s"));
+
+        drop(BackgroundRunGuard {
+            services: Arc::clone(&services),
+            session_id: "s".into(),
+            run_id: "run_1".into(),
+            finished: false,
+        });
+
+        assert!(!services.session_is_busy("s"));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            SessionLiveEvent::ActiveRun(None)
+        ));
+        assert!(rx.try_recv().is_err(), "idle is announced only once");
+    }
+
+    #[tokio::test]
+    async fn finishing_a_background_guard_does_not_repeat_on_drop() {
+        let (services, _dir, mut rx) = services_with_live_attachment().await;
+        services
+            .start_background_run("s", "run_1".into(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        let guard = BackgroundRunGuard {
+            services: Arc::clone(&services),
+            session_id: "s".into(),
+            run_id: "run_1".into(),
+            finished: false,
+        };
+        guard.finish().await;
+        services
+            .start_background_run("s", "run_2".into(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(services.session_is_busy("s"));
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], SessionLiveEvent::ActiveRun(None)));
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_cannot_start_announces_idle_and_reports_the_error() {
+        let (services, _dir, mut rx) = services_with_live_attachment().await;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        run_background_reply(
+            Arc::clone(&services),
+            "s".into(),
+            build_agent_message("other", "Other Chat", "hello"),
+            Some(started_tx),
+        )
+        .await;
+
+        assert!(!services.session_is_busy("s"));
+        assert!(started_rx.await.unwrap().is_err());
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let active: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                SessionLiveEvent::ActiveRun(run_id) => Some(run_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(active.len(), 2);
+        assert!(active[0].is_some());
+        assert!(active[1].is_none());
     }
 }

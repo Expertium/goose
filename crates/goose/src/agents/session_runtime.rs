@@ -8,14 +8,37 @@ use tokio::sync::mpsc;
 use super::active_run::ActiveRunRegistry;
 use super::extension_manager::ClientContext;
 use super::tool_confirmation_coordinator::ToolConfirmationCoordinator;
-use crate::conversation::message::Message;
+use crate::conversation::message::{Message, MessageUsage};
 use crate::session::SessionNameUpdate;
+
+/// Live events from a turn that is not streaming to the connection that started it
+/// (for example an agent message waking an idle chat). Every connection that has the
+/// session open gets them so its chat updates without a reload.
+#[derive(Clone)]
+pub enum SessionLiveEvent {
+    /// A run without a requesting connection started (`Some`) or finished (`None`).
+    ActiveRun(Option<String>),
+    /// A message the agent loop persisted and streamed.
+    Message(Arc<Message>),
+    /// Usage recorded for one message.
+    MessageUsage {
+        message_id: Option<String>,
+        usage: MessageUsage,
+    },
+    /// A notification from an MCP tool server (tool progress and similar).
+    McpNotification((String, rmcp::model::ServerNotification)),
+    /// The session's token usage changed, so clients should refresh usage display.
+    Usage,
+    /// Conversation history was replaced (compaction), so clients should reload.
+    HistoryReplaced,
+}
 
 /// A client connection that has a session open.
 #[derive(Clone)]
 pub struct Attachment {
     pub client: ClientContext,
     pub session_names: Option<mpsc::UnboundedSender<SessionNameUpdate>>,
+    pub live_events: Option<mpsc::UnboundedSender<SessionLiveEvent>>,
 }
 
 /// Everything goose keeps for a live session besides its record: which connections have it
@@ -150,6 +173,24 @@ impl SessionRuntime {
             .get(session_id)
             .and_then(|connections| connections.last())
             .and_then(|(_, attachment)| attachment.session_names.clone())
+    }
+
+    /// Sends a live event to every connection that has the session open. Connections
+    /// whose receiver is gone are skipped, so a headless session (no attachments) is a
+    /// no-op.
+    pub(super) fn publish(&self, session_id: &str, event: SessionLiveEvent) {
+        let attachments = self
+            .attachments
+            .lock()
+            .expect("session runtime poisoned");
+        let Some(connections) = attachments.get(session_id) else {
+            return;
+        };
+        for attachment in connections.values() {
+            if let Some(sender) = &attachment.live_events {
+                let _ = sender.send(event.clone());
+            }
+        }
     }
 
     pub(super) fn steer_queue(&self, session_id: &str) -> SteerQueue {

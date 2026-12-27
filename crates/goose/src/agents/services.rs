@@ -18,7 +18,7 @@ use crate::agents::extension_manager::{
 };
 use crate::agents::platform_extensions::{PlatformExtensionContext, PlatformExtensions};
 use crate::agents::provider_manager::{model_config_for, provider_name_for, ProviderManager};
-use crate::agents::session_runtime::{Attachment, SessionRuntime};
+use crate::agents::session_runtime::{Attachment, SessionLiveEvent, SessionRuntime};
 use crate::agents::state_machine::{
     has_unapplied_tool_confirmation_response, pending_tool_confirmations,
     persist_tool_confirmation_decision, run_goose, AutoEffortOperation, Emitter, GooseEffect,
@@ -718,6 +718,45 @@ impl StateMachineServices {
         };
         self.evict(evicted).await;
         Ok(())
+    }
+
+    /// Registers a turn that has no requesting connection, such as an agent message waking
+    /// an idle chat. Fails with the active run when one already exists, so the caller can
+    /// steer into it instead of running two turns at once.
+    pub(crate) async fn start_background_run(
+        &self,
+        session_id: &str,
+        run_id: String,
+        cancel_token: CancellationToken,
+    ) -> std::result::Result<(), super::active_run::StartRunError> {
+        let evicted = {
+            let _lifetime = self.runtime.lock_lifetime(session_id).await;
+            self.runtime
+                .runs
+                .start_background_run(session_id, run_id, cancel_token)?;
+            self.runtime.touch(session_id)
+        };
+        self.evict(evicted).await;
+        Ok(())
+    }
+
+    /// Sends a live session event to the connections that have the session open.
+    pub(crate) fn publish_live_event(&self, session_id: &str, event: SessionLiveEvent) {
+        self.runtime.publish(session_id, event);
+    }
+
+    /// Ends a background run: drops its unread steers, then tells open chats the session is
+    /// idle. Events published before this call (messages, usage) are delivered first because
+    /// each connection reads its session events in order. Returns false when the run was
+    /// already cleared or cancelled.
+    pub(crate) fn clear_background_run(&self, session_id: &str, run_id: &str) -> bool {
+        if !self.runtime.runs.remove_agent_run(session_id, run_id) {
+            return false;
+        }
+        self.discard_pending_steers(session_id);
+        self.runtime
+            .publish(session_id, SessionLiveEvent::ActiveRun(None));
+        true
     }
 
     pub async fn touch_session(&self, session_id: &str) {
@@ -1829,9 +1868,10 @@ mod tests {
         use goose_test_support::mcp::McpFixtureServer;
         use rmcp::ServiceExt;
         use tokio::sync::Barrier;
+        use tokio_util::sync::CancellationToken;
 
         use crate::agents::extension::ExtensionConfig;
-        use crate::agents::{GoosePlatform, StateMachineServices, StateMachineServicesConfig};
+        use crate::agents::{GoosePlatform, SessionLiveEvent, StateMachineServices, StateMachineServicesConfig};
         use crate::config::permission::PermissionManager;
         use crate::config::GooseMode;
         use crate::session::{EnabledExtensionsState, ExtensionState, SessionManager, SessionType};
@@ -1956,7 +1996,20 @@ mod tests {
             crate::agents::Attachment {
                 client,
                 session_names: None,
+                live_events: None,
             }
+        }
+
+        fn live_attachment(
+            name: &str,
+        ) -> (
+            crate::agents::Attachment,
+            tokio::sync::mpsc::UnboundedReceiver<crate::agents::SessionLiveEvent>,
+        ) {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut attachment = attachment(name);
+            attachment.live_events = Some(tx);
+            (attachment, rx)
         }
 
         #[tokio::test]
@@ -2082,6 +2135,99 @@ mod tests {
                 2,
                 "the evicted idle session starts its extensions again"
             );
+        }
+
+        #[tokio::test]
+        async fn background_run_streams_to_every_open_connection_and_ends_them_once() {
+            use crate::conversation::message::Message;
+
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 100);
+            let (first, mut first_rx) = live_attachment("first");
+            let (second, mut second_rx) = live_attachment("second");
+            services.attach_session("s", 1, first).await;
+            services.attach_session("s", 2, second).await;
+            let (gone, gone_rx) = live_attachment("gone");
+            drop(gone_rx);
+            services.attach_session("s", 3, gone).await;
+
+            let token = CancellationToken::new();
+            services
+                .start_background_run("s", "run_1".to_string(), token.clone())
+                .await
+                .unwrap();
+            assert!(services.session_is_busy("s"));
+            let duplicate = services
+                .start_background_run("s", "run_2".to_string(), CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                duplicate,
+                crate::agents::active_run::StartRunError::AgentRunExists { .. }
+            ));
+
+            services.publish_live_event("s", SessionLiveEvent::ActiveRun(Some("run_1".into())));
+            services.publish_live_event(
+                "s",
+                SessionLiveEvent::Message(Arc::new(Message::assistant().with_text("hi"))),
+            );
+            assert!(services.clear_background_run("s", "run_1"));
+            assert!(!services.session_is_busy("s"));
+            assert!(!services.clear_background_run("s", "run_1"));
+            assert!(
+                services
+                    .start_background_run("s", "run_3".to_string(), token)
+                    .await
+                    .is_ok(),
+                "a finished run frees the session for the next background turn"
+            );
+
+            for rx in [&mut first_rx, &mut second_rx] {
+                let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+                assert_eq!(events.len(), 3);
+                assert!(matches!(
+                    events[0],
+                    SessionLiveEvent::ActiveRun(Some(ref id)) if id == "run_1"
+                ));
+                assert!(matches!(events[1], SessionLiveEvent::Message(_)));
+                assert!(matches!(events[2], SessionLiveEvent::ActiveRun(None)));
+            }
+        }
+
+        #[tokio::test]
+        async fn clearing_one_background_run_leaves_a_newer_run_busy() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 100);
+            let (attachment, mut rx) = live_attachment("client");
+            services.attach_session("s", 1, attachment).await;
+            services
+                .start_background_run("s", "run_1".to_string(), CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(services.clear_background_run("s", "run_1"));
+
+            services
+                .start_background_run("s", "run_2".to_string(), CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(!services.clear_background_run("s", "run_1"));
+            assert!(services.session_is_busy("s"));
+            let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            assert_eq!(events.len(), 1, "a stale clear must not publish idle");
+            assert!(matches!(events[0], SessionLiveEvent::ActiveRun(None)));
+        }
+
+        #[tokio::test]
+        async fn background_run_without_open_connections_cleans_up() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 100);
+            services
+                .start_background_run("headless", "run_1".to_string(), CancellationToken::new())
+                .await
+                .unwrap();
+            services.publish_live_event("headless", SessionLiveEvent::ActiveRun(None));
+            assert!(services.clear_background_run("headless", "run_1"));
+            assert!(!services.session_is_busy("headless"));
         }
     }
 
