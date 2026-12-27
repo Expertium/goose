@@ -221,8 +221,9 @@ jobs:
         continue-on-error: true
         run: |
           source ./bin/activate-hermit
-          # use the setup-rust-toolchain cargo so it reuses the shared target cache
+          # setup-rust-toolchain cargo + CARGO_HOME so fingerprints match the shared cache
           hermit uninstall rustup
+          unset CARGO_HOME
           just check-acp-artifacts
       - name: Check ACP Client SDK
         id: acpclient
@@ -238,7 +239,7 @@ jobs:
         if: success()
         run: node .github/scripts/rust-cache-mtimes.mjs finalize
       - name: Save shared Rust cache
-        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.shared-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: |

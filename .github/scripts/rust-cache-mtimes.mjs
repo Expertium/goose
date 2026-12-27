@@ -85,9 +85,8 @@ if (mode === "prepare") {
   for (const dir of dirtyDirs) {
     touch(path.join(root, dir), now);
   }
-  // Cache archives do not restore files in build order, and Cargo marks a crate
-  // stale when a dependency's output is newer. Equal mtimes are not stale, so
-  // stamp every restored target entry once; changed sources above are 2s newer.
+  // Cache archives do not restore files in build order; Cargo marks a crate stale
+  // when a dependency's output is newer, so stamp every target entry once.
   if (previous && fs.existsSync(targetDir)) {
     const stamp = new Date();
     const stack = [targetDir];
