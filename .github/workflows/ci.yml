@@ -12,7 +12,7 @@ jobs:
       - name: Hash check
         run: |
           mkdir -p /tmp/hp/src
-          printf '[package]\nname="hp"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nrustc-stable-hash="0.1.2"\ncfg-if="1.0.0"\n' > /tmp/hp/Cargo.toml
+          printf '[package]\nname="hp"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nrustc-stable-hash="0.1.2"\n' > /tmp/hp/Cargo.toml
           cat > /tmp/hp/src/main.rs <<'EOF'
           use std::hash::{Hash, Hasher};
           fn h(c: &str) -> u64 {
@@ -27,7 +27,9 @@ jobs:
           }
           EOF
           cd /tmp/hp && cargo check -q
-          P=$(find ~/.cargo/registry/src -maxdepth 2 -name 'cfg-if-1.0.0' | head -1)
-          echo "cfgif=$P/src/lib.rs"
+          P=$(find ~/.cargo/registry/src -maxdepth 2 -name 'rustc-stable-hash-0.1.2' | head -1)
+          echo "srcpath=$P/src/lib.rs"
           cargo run -q -- "$P/src/lib.rs"
-          cat target/debug/.fingerprint/cfg-if-*/lib-cfg_if.json | head -c 500; echo
+          F=$(ls target/debug/.fingerprint/rustc-stable-hash-*/lib-rustc_stable_hash.json | head -1)
+          echo "fp=$F"
+          cat "$F" | head -c 600; echo
