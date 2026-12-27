@@ -720,9 +720,7 @@ impl StateMachineServices {
         Ok(())
     }
 
-    /// Registers a turn that has no requesting connection, such as an agent message waking
-    /// an idle chat. Fails with the active run when one already exists, so the caller can
-    /// steer into it instead of running two turns at once.
+    /// Registers a connection-less turn; fails when another run is active.
     pub(crate) async fn start_background_run(
         &self,
         session_id: &str,
@@ -745,10 +743,7 @@ impl StateMachineServices {
         self.runtime.publish(session_id, event);
     }
 
-    /// Ends a background run: drops its unread steers, then tells open chats the session is
-    /// idle. Events published before this call (messages, usage) are delivered first because
-    /// each connection reads its session events in order. Returns false when the run was
-    /// already cleared or cancelled.
+    /// Ends a background run (dropping steers) and publishes idle after earlier events.
     pub(crate) fn clear_background_run(&self, session_id: &str, run_id: &str) -> bool {
         if !self.runtime.runs.remove_agent_run(session_id, run_id) {
             return false;
@@ -2167,7 +2162,6 @@ mod tests {
                 duplicate,
                 crate::agents::active_run::StartRunError::AgentRunExists { .. }
             ));
-
             services.publish_live_event("s", SessionLiveEvent::ActiveRun(Some("run_1".into())));
             services.publish_live_event(
                 "s",
@@ -2183,7 +2177,6 @@ mod tests {
                     .is_ok(),
                 "a finished run frees the session for the next background turn"
             );
-
             for rx in [&mut first_rx, &mut second_rx] {
                 let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
                 assert_eq!(events.len(), 3);
@@ -2207,7 +2200,6 @@ mod tests {
                 .await
                 .unwrap();
             assert!(services.clear_background_run("s", "run_1"));
-
             services
                 .start_background_run("s", "run_2".to_string(), CancellationToken::new())
                 .await
@@ -2215,6 +2207,7 @@ mod tests {
             assert!(!services.clear_background_run("s", "run_1"));
             assert!(services.session_is_busy("s"));
             let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
             assert_eq!(events.len(), 1, "a stale clear must not publish idle");
             assert!(matches!(events[0], SessionLiveEvent::ActiveRun(None)));
         }

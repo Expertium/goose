@@ -1,16 +1,5 @@
-//! Live notifications for turns that have no requesting connection.
-//!
-//! A foreground prompt answers on the connection that sent it: `forward_agent_stream`
-//! writes `session/update` notifications straight to that connection. A turn started
-//! without a requesting connection (an agent message waking an idle chat, and other
-//! headless callers of the same reply path) publishes its events through the session
-//! runtime instead. Every connection that has the session open owns one
-//! `LiveSessionForwarder` task that renders those events with the same notification
-//! shapes a foreground prompt produces.
-//!
-//! Foreground prompts never publish to this channel, so a prompting connection gets
-//! exactly one stream. A background turn only starts when no other run is active, so
-//! there is never both a foreground stream and a background forwarder for one session.
+//! Renders events of turns that have no requesting connection (for example an agent
+//! message waking an idle chat) as notifications on every open connection for the session.
 use super::*;
 use crate::agents::SessionLiveEvent;
 
@@ -160,9 +149,8 @@ impl LiveSessionForwarder {
         .map(|_| ())
     }
 
-    /// Mirrors the message part of `AcpConnection::handle_message_content` without the
-    /// interactive branches: a background turn answers its own confirmations, so there
-    /// are no permission or elicitation requests to route to a client.
+    /// Mirrors the message part of `handle_message_content`; background turns answer
+    /// their own confirmations, so there are no client permission requests to route.
     async fn forward_message(
         &mut self,
         message: &Message,
@@ -191,8 +179,7 @@ impl LiveSessionForwarder {
     ) -> Result<(), agent_client_protocol::Error> {
         match content_item {
             MessageContent::ToolRequest(tool_request) => {
-                // Label enrichment is a foreground-only nicety (it needs a client that
-                // asked for it); the default title is enough for a live background view.
+                // Label enrichment needs a requesting client; use the default title.
                 let initial_tool_call =
                     build_initial_tool_call_with_message_meta(tool_request, message, false);
                 self.cx.send_notification(SessionNotification::new(
@@ -220,9 +207,7 @@ impl LiveSessionForwarder {
                     notification,
                 )?;
             }
-            // ActionRequired is answered by the background turn itself; there is no
-            // permission prompt or form to send. Variants without a live update are
-            // skipped by `message_content_update`, as in the foreground stream.
+            // ActionRequired is answered by the background turn itself.
             other => {
                 if let Some(update) = message_content_update(other, message) {
                     self.cx.send_notification(SessionNotification::new(

@@ -363,8 +363,7 @@ fn build_agent_message(from_session_id: &str, from_title: &str, body: &str) -> M
     message
 }
 
-/// Clears the background run when its task ends. `finish` is awaited so idle is ordered
-/// after the turn's usage event; `Drop` covers early returns and an aborted task.
+/// Clears the background run on finish (ordered after usage) or drop (error/abort).
 struct BackgroundRunGuard {
     services: Arc<StateMachineServices>,
     session_id: String,
@@ -419,9 +418,7 @@ async fn run_background_reply(
         .start_background_run(&session_id, run_id.clone(), cancel_token.clone())
         .await
     {
-        // Another turn started between the busy check and this point (for example a prompt
-        // typed into the chat window): steer the message into it instead of running two
-        // turns at once.
+        // Another turn won the race: steer into it instead of running two turns.
         tracing::debug!(session_id = %session_id, ?error, "agent message: recipient became busy, steering instead");
         let result = services
             .steer(&session_id, message)
@@ -439,8 +436,7 @@ async fn run_background_reply(
         run_id: run_id.clone(),
         finished: false,
     };
-    // Announce busy before anything the turn produces, so watchers show the working
-    // indicator before the first chunk arrives.
+    // Announce busy before anything the turn produces.
     services.publish_live_event(&session_id, SessionLiveEvent::ActiveRun(Some(run_id)));
 
     let session_config = SessionConfig {
@@ -463,8 +459,7 @@ async fn run_background_reply(
         }
     };
 
-    // `reply` persists the incoming message but does not stream it back the way it streams
-    // replies, so publish it first: watchers render the agent message before the reply.
+    // `reply` does not stream the incoming message back, so publish it here.
     services.publish_live_event(&session_id, SessionLiveEvent::Message(Arc::new(message)));
     if let Some(sender) = started {
         let _ = sender.send(Ok(()));
@@ -654,14 +649,12 @@ mod tests {
             .await
             .unwrap();
         assert!(services.session_is_busy("s"));
-
         drop(BackgroundRunGuard {
             services: Arc::clone(&services),
             session_id: "s".into(),
             run_id: "run_1".into(),
             finished: false,
         });
-
         assert!(!services.session_is_busy("s"));
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -677,7 +670,6 @@ mod tests {
             .start_background_run("s", "run_1".into(), CancellationToken::new())
             .await
             .unwrap();
-
         let guard = BackgroundRunGuard {
             services: Arc::clone(&services),
             session_id: "s".into(),
@@ -689,7 +681,6 @@ mod tests {
             .start_background_run("s", "run_2".into(), CancellationToken::new())
             .await
             .unwrap();
-
         assert!(services.session_is_busy("s"));
         let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert_eq!(events.len(), 1);
@@ -707,7 +698,6 @@ mod tests {
             Some(started_tx),
         )
         .await;
-
         assert!(!services.session_is_busy("s"));
         assert!(started_rx.await.unwrap().is_err());
         let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
