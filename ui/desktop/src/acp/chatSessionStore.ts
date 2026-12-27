@@ -65,6 +65,7 @@ interface StoreEntry extends AcpChatSessionSnapshot {
   // Earlier pages that finished loading while a session-load replay was in
   // flight; applied on top of the replayed messages in finishSessionLoad.
   pendingEarlierPages: PendingEarlierPage[];
+  tailStartMessageId?: string | null;
 }
 
 interface PendingEarlierPage {
@@ -187,25 +188,34 @@ function prependUniqueMessages(existing: Message[], earlier: Message[]): Message
   return uniqueEarlier.length === 0 ? existing : [...uniqueEarlier, ...existing];
 }
 
-// Keep the older, user-loaded prefix when a background reload brings a fresh tail.
-// Returns null when the replayed tail does not overlap the previous messages, so
-// keeping the old prefix would produce a stale or duplicated history.
-function mergeEarlierHistory(previous: Message[], replayed: Message[]): Message[] | null {
-  if (previous.length === 0 || replayed.length === 0) {
+function settleWaitingForUserInput(entry: StoreEntry): boolean {
+  if (
+    entry.chatState !== ChatState.WaitingForUserInput ||
+    entry.pendingUserInputRequestIds.size > 0
+  ) {
+    return false;
+  }
+  if (entry.activePromptAttemptId || entry.activeRunId) {
+    entry.chatState = ChatState.Streaming;
+  } else {
+    entry.chatState = ChatState.Idle;
+    entry.progressMessage = undefined;
+  }
+  return true;
+}
+
+// Only merge the user-loaded prefix when the replay starts at the previous tail
+// start; otherwise a truncated conversation could resurrect old messages.
+function mergeEarlierHistory(
+  previous: Message[],
+  replayed: Message[],
+  tailStartMessageId: string
+): Message[] | null {
+  if (replayed[0]?.id !== tailStartMessageId) {
     return null;
   }
-  const replayedIds = new Set(replayed.map((message) => message.id).filter(Boolean));
-  if (replayedIds.size === 0) {
-    return null;
-  }
-  const overlapIndex = previous.findIndex((message) => message.id && replayedIds.has(message.id));
-  if (overlapIndex < 0) {
-    return null;
-  }
-  if (overlapIndex === 0 && previous.length <= replayed.length) {
-    return replayed;
-  }
-  return [...previous.slice(0, overlapIndex), ...replayed];
+  const overlapIndex = previous.findIndex((message) => message.id === tailStartMessageId);
+  return overlapIndex < 0 ? null : [...previous.slice(0, overlapIndex), ...replayed];
 }
 
 function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
@@ -355,6 +365,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     const previousHasEarlier = entry.hasEarlier;
     const previousEarlierCursor = entry.earlierCursor;
     const previousHistoryExtended = entry.historyExtended;
+    const previousTailStartMessageId = entry.tailStartMessageId;
     const pendingEarlierPages = entry.pendingEarlierPages;
     entry.pendingEarlierPages = [];
     entry.replaying = false;
@@ -372,7 +383,10 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     let nextEarlierCursor = earlierCursor;
     let nextHistoryExtended = fullHistory;
     if (!fullHistory && previousHistoryExtended) {
-      const merged = mergeEarlierHistory(previousMessages, replayedMessages);
+      const merged =
+        hasEarlier && previousTailStartMessageId
+          ? mergeEarlierHistory(previousMessages, replayedMessages, previousTailStartMessageId)
+          : null;
       if (merged) {
         nextMessages = merged;
         nextHasEarlier = previousHasEarlier ?? false;
@@ -397,6 +411,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.earlierCursor = nextEarlierCursor;
     entry.historyExtended = nextHistoryExtended;
     entry.fullHistory = fullHistory;
+    entry.tailStartMessageId = fullHistory ? undefined : replayedMessages[0]?.id;
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     entry.chatState =
@@ -579,12 +594,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
     entry.pendingUserInputRequestIds.delete(userInputRequestId);
 
-    if (
-      entry.chatState === ChatState.WaitingForUserInput &&
-      entry.pendingUserInputRequestIds.size === 0 &&
-      (entry.activePromptAttemptId || entry.activeRunId)
-    ) {
-      entry.chatState = ChatState.Streaming;
+    if (settleWaitingForUserInput(entry)) {
       return notify(sessionId, entry);
     }
 
@@ -857,6 +867,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     const changes = entry.adapter.cancelPermissionRequest(toolCallId, generation);
     applyChatStateChanges(entry, changes);
     entry.pendingUserInputRequestIds.delete(acpPermissionUserInputRequestId(toolCallId));
+    settleWaitingForUserInput(entry);
     return notify(sessionId, entry);
   };
 
