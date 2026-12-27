@@ -535,6 +535,23 @@ impl SessionManager {
             .await
     }
 
+    pub async fn get_messages_after(
+        &self,
+        id: &str,
+        limit: usize,
+        after: Option<(i64, i64)>,
+    ) -> Result<(Vec<Message>, bool, Option<(i64, i64)>)> {
+        self.storage.get_messages_after(id, limit, after).await
+    }
+
+    pub async fn get_message_by_id(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<Option<Message>> {
+        self.storage.get_message_by_id(session_id, message_id).await
+    }
+
     pub async fn get_latest_inference_message(&self, id: &str) -> Result<Option<Message>> {
         self.storage.get_latest_inference_message(id).await
     }
@@ -2453,30 +2470,25 @@ impl SessionStorage {
             return Ok((Vec::new(), true, None));
         }
         let pool = self.pool().await?;
-        let before_ts = before.map(|(timestamp, _)| timestamp);
-        let before_id = before.map(|(_, id)| id);
         let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
-        let mut rows = sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                i64,
-                Option<String>,
-                Option<String>,
-                i64,
-            ),
-        >(
-            "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') AND (? IS NULL OR created_timestamp < ? OR (created_timestamp = ? AND id < ?)) ORDER BY created_timestamp DESC, id DESC LIMIT ?",
-        )
-        .bind(session_id)
-        .bind(before_ts)
-        .bind(before_ts)
-        .bind(before_ts)
-        .bind(before_id)
-        .bind(sql_limit)
-        .fetch_all(pool)
-        .await?;
+        let mut rows = match before {
+            Some((ts, id)) => sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>, i64)>(
+                "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') AND (created_timestamp, id) < (?, ?) ORDER BY created_timestamp DESC, id DESC LIMIT ?",
+            )
+            .bind(session_id)
+            .bind(ts)
+            .bind(id)
+            .bind(sql_limit)
+            .fetch_all(pool)
+            .await?,
+            None => sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>, i64)>(
+                "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') ORDER BY created_timestamp DESC, id DESC LIMIT ?",
+            )
+            .bind(session_id)
+            .bind(sql_limit)
+            .fetch_all(pool)
+            .await?,
+        };
         let exhausted = rows.len() <= limit;
         rows.truncate(limit);
         let cursor = rows.last().map(|row| (row.2, row.5));
@@ -2502,6 +2514,65 @@ impl SessionStorage {
         .fetch_optional(pool)
         .await?;
         Ok(cursor)
+    }
+
+    async fn get_messages_after(
+        &self,
+        session_id: &str,
+        limit: usize,
+        after: Option<(i64, i64)>,
+    ) -> Result<(Vec<Message>, bool, Option<(i64, i64)>)> {
+        if limit == 0 {
+            return Ok((Vec::new(), true, None));
+        }
+        let pool = self.pool().await?;
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
+        let mut rows = match after {
+            Some((ts, id)) => sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>, i64)>(
+                "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') AND (created_timestamp, id) > (?, ?) ORDER BY created_timestamp ASC, id ASC LIMIT ?",
+            )
+            .bind(session_id)
+            .bind(ts)
+            .bind(id)
+            .bind(sql_limit)
+            .fetch_all(pool)
+            .await?,
+            None => sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>, i64)>(
+                "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') ORDER BY created_timestamp ASC, id ASC LIMIT ?",
+            )
+            .bind(session_id)
+            .bind(sql_limit)
+            .fetch_all(pool)
+            .await?,
+        };
+        let exhausted = rows.len() <= limit;
+        rows.truncate(limit);
+        let cursor = rows.last().map(|row| (row.2, row.5));
+        let stored = rows
+            .into_iter()
+            .map(|row| (row.0, row.1, row.2, row.3, row.4))
+            .collect();
+        let messages = parse_stored_messages(stored)?;
+        Ok((messages, exhausted, cursor))
+    }
+
+    async fn get_message_by_id(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<Option<Message>> {
+        let pool = self.pool().await?;
+        let row = sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>)>(
+            "SELECT role, content_json, created_timestamp, metadata_json, message_id FROM messages WHERE session_id = ? AND message_id = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(message_id)
+        .fetch_optional(pool)
+        .await?;
+        match row {
+            Some(row) => parse_stored_message(row),
+            None => Ok(None),
+        }
     }
 
     async fn search_session_messages(

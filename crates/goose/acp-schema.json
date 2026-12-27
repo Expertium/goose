@@ -5222,6 +5222,72 @@
         "assistant"
       ]
     },
+    "LoadMessagesAroundRequest_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "anchorMessageId": {
+          "type": "string"
+        },
+        "before": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "after": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "sessionId",
+        "anchorMessageId"
+      ],
+      "description": "Load a replay window centered on a specific message (for search-result jumps).",
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/messages/load-around"
+    },
+    "LoadMessagesAroundResponse_unstable": {
+      "type": "object",
+      "properties": {
+        "notifications": {
+          "type": "array",
+          "items": {}
+        },
+        "hasEarlier": {
+          "type": "boolean"
+        },
+        "earliestCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hasLater": {
+          "type": "boolean"
+        },
+        "latestCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "notifications",
+        "hasEarlier",
+        "hasLater"
+      ],
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/messages/load-around"
+    },
     "TruncateSessionConversationRequest_unstable": {
       "type": "object",
       "properties": {
@@ -8116,6 +8182,15 @@
                 {
                   "allOf": [
                     {
+                      "$ref": "#/$defs/LoadMessagesAroundRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/messages/load-around",
+                  "title": "LoadMessagesAroundRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
                       "$ref": "#/$defs/TruncateSessionConversationRequest_unstable"
                     }
                   ],
@@ -8901,6 +8976,14 @@
                         }
                       ],
                       "title": "SearchSessionMessagesResponse_unstable"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/LoadMessagesAroundResponse_unstable"
+                        }
+                      ],
+                      "title": "LoadMessagesAroundResponse_unstable"
                     },
                     {
                       "allOf": [

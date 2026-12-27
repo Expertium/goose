@@ -1755,5 +1755,17 @@ fn test_session_message_search_rpc() {
             error.data.as_ref().and_then(serde_json::Value::as_str),
             Some("query must not be empty")
         );
+
+        let error = send_custom(
+            conn.cx(),
+            "_goose/unstable/session/messages/load-around",
+            serde_json::json!({"sessionId": session_id, "anchorMessageId": "missing"}),
+        )
+        .await
+        .expect_err("missing anchor must fail");
+        assert_eq!(
+            error.data.as_ref().and_then(serde_json::Value::as_str),
+            Some("anchorMessageId was not found in this session")
+        );
     });
 }

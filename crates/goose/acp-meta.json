@@ -411,6 +411,11 @@
       "responseType": "SearchSessionMessagesResponse_unstable"
     },
     {
+      "method": "_goose/unstable/session/messages/load-around",
+      "requestType": "LoadMessagesAroundRequest_unstable",
+      "responseType": "LoadMessagesAroundResponse_unstable"
+    },
+    {
       "method": "_goose/unstable/session/conversation/truncate",
       "requestType": "TruncateSessionConversationRequest_unstable",
       "responseType": "EmptyResponse"
