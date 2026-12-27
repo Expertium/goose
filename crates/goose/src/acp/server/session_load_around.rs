@@ -1,4 +1,4 @@
-use super::load_session::{
+﻿use super::load_session::{
     collect_replay_notifications, message_produces_replay_output, messages_for_acp_replay_messages,
 };
 use super::*;
@@ -311,35 +311,17 @@ fn update_pending_tool_requests(message: &Message, pending: &mut HashSet<String>
 }
 
 fn is_replayable_message(message: &Message) -> bool {
-    if !message.is_user_visible() {
-        return false;
-    }
-    let visible = message.user_visible_content();
-    if message_produces_replay_output(&visible) {
-        return true;
-    }
-    message.role == Role::Assistant
-        && message.metadata.output_token_limit_reached
-        && (visible.content.is_empty()
-            || visible.content.iter().any(|content| {
-                matches!(
-                    content,
-                    MessageContent::RedactedThinking(thinking) if !thinking.data.is_empty()
-                )
-            }))
+    message.is_user_visible() && message_produces_replay_output(&message.user_visible_content())
 }
-
 fn is_replayable_turn_boundary(message: &Message) -> bool {
     is_replayable_message(message) && is_turn_boundary(message)
 }
-
 fn context_count(value: Option<u32>) -> usize {
     value
         .map(|value| value as usize)
         .unwrap_or(DEFAULT_LOAD_AROUND_CONTEXT)
         .min(MAX_LOAD_AROUND_CONTEXT)
 }
-
 fn scan_limit_for(context: usize) -> usize {
     context
         .saturating_mul(8)
@@ -347,26 +329,21 @@ fn scan_limit_for(context: usize) -> usize {
         .min(LOAD_AROUND_SCAN_CAP)
         .max(context.saturating_add(1))
 }
-
 fn is_turn_boundary(message: &Message) -> bool {
     message.role == Role::User && !message.is_tool_response()
 }
-
 fn invalid_anchor() -> agent_client_protocol::Error {
     agent_client_protocol::Error::invalid_params()
         .data("anchorMessageId was not found in this session")
 }
-
 fn storage_error(error: anyhow::Error) -> agent_client_protocol::Error {
     agent_client_protocol::Error::internal_error().data(error.to_string())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::GooseMode;
     use crate::session::{SessionManager, SessionType};
-
     async fn manager_with_session() -> (tempfile::TempDir, SessionManager) {
         let dir = tempfile::tempdir().unwrap();
         let manager = SessionManager::new(dir.path().to_path_buf());
@@ -382,13 +359,11 @@ mod tests {
             .unwrap();
         (dir, manager)
     }
-
     async fn add_messages(manager: &SessionManager, messages: impl IntoIterator<Item = Message>) {
         for message in messages {
             manager.add_message("s1", &message).await.unwrap();
         }
     }
-
     async fn manager_with_turns() -> (tempfile::TempDir, SessionManager) {
         let (dir, manager) = manager_with_session().await;
         add_messages(
@@ -416,7 +391,6 @@ mod tests {
         .await;
         (dir, manager)
     }
-
     fn request(anchor: &str, before: Option<u32>, after: Option<u32>) -> LoadMessagesAroundRequest {
         LoadMessagesAroundRequest {
             session_id: "s1".to_string(),
@@ -425,7 +399,6 @@ mod tests {
             after,
         }
     }
-
     fn chunk_message_ids(response: &LoadMessagesAroundResponse) -> Vec<&str> {
         response
             .notifications
@@ -434,7 +407,6 @@ mod tests {
             .filter_map(|n| n["update"]["messageId"].as_str())
             .collect()
     }
-
     #[tokio::test]
     async fn loads_window_expanded_to_turn_boundary_with_cursors() {
         let (_dir, manager) = manager_with_turns().await;
@@ -447,7 +419,6 @@ mod tests {
         assert!(response.has_earlier);
         assert!(response.has_later);
     }
-
     #[tokio::test]
     async fn reports_edges_and_limits_the_context_budget() {
         let (_dir, manager) = manager_with_turns().await;
@@ -466,7 +437,6 @@ mod tests {
         assert!(!last.has_later);
         assert_eq!(last.latest_cursor.as_deref(), Some("a3"));
     }
-
     #[tokio::test]
     async fn keeps_tool_pairs_together_at_the_window_edge() {
         let (_dir, manager) = manager_with_session().await;
@@ -509,7 +479,6 @@ mod tests {
             ["user_message_chunk", "tool_call", "tool_call_update"]
         );
     }
-
     #[tokio::test]
     async fn classifies_output_limit_marker_with_preceding_anchor_window() {
         let (_dir, manager) = manager_with_session().await;
@@ -533,7 +502,6 @@ mod tests {
         assert!(json.contains("Reasoning used the model's output-token budget"));
         assert!(json.contains("\"reasoning\""));
     }
-
     #[tokio::test]
     async fn ignores_non_emitting_messages_for_anchors_cursors_and_has_later() {
         let (_dir, manager) = manager_with_session().await;
@@ -568,7 +536,6 @@ mod tests {
         assert!(!response.has_earlier);
         assert!(!response.has_later);
     }
-
     #[tokio::test]
     async fn capped_backward_scan_does_not_start_inside_a_long_turn() {
         let (_dir, manager) = manager_with_session().await;
@@ -607,7 +574,6 @@ mod tests {
             .iter()
             .any(|n| n["update"]["sessionUpdate"] == "tool_call_update"));
     }
-
     #[tokio::test]
     async fn rejects_a_missing_or_unreplayable_anchor() {
         let (_dir, manager) = manager_with_turns().await;
@@ -628,5 +594,28 @@ mod tests {
             hidden.data.as_ref().and_then(|value| value.as_str()),
             Some("anchorMessageId was not found in this session")
         );
+    }
+    #[tokio::test]
+    async fn keeps_redacted_output_limit_anchor_with_earlier_visible_output() {
+        let (_dir, manager) = manager_with_session().await;
+        let mut marker = Message::assistant()
+            .with_redacted_thinking("opaque")
+            .with_id("anchor");
+        marker.metadata.output_token_limit_reached = true;
+        add_messages(
+            &manager,
+            [
+                Message::user().with_text("Question").with_id("q"),
+                Message::assistant()
+                    .with_text("Visible answer")
+                    .with_id("visible"),
+                marker,
+            ],
+        )
+        .await;
+        let response = load_messages_around(&manager, request("anchor", Some(0), Some(0)), false)
+            .await
+            .unwrap();
+        assert_eq!(response.latest_cursor.as_deref(), Some("anchor"));
     }
 }

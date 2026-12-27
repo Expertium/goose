@@ -55,6 +55,15 @@ pub(super) fn message_produces_replay_output(message: &Message) -> bool {
                     | MessageContent::AgentMessage(_)
             )
         })
+        || (message.role == Role::Assistant
+            && message.metadata.output_token_limit_reached
+            && (message.content.is_empty()
+                || message.content.iter().any(|content| {
+                    matches!(
+                        content,
+                        MessageContent::RedactedThinking(thinking) if !thinking.data.is_empty()
+                    )
+                })))
 }
 
 fn resumed_turn_footer_notification(
