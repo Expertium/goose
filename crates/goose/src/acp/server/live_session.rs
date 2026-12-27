@@ -332,3 +332,328 @@ async fn send_session_usage_updates_for_connection(
 
     Ok((session, context_limit, used_tokens))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conversation::message::MessageUsage;
+    use crate::providers::base::MessageStream;
+    use agent_client_protocol::{ByteStreams, Client, ConnectionTo};
+    use rmcp::model::{
+        NumberOrString, ProgressNotificationParam, ProgressToken, ServerNotification,
+    };
+    use std::sync::Mutex;
+    use tokio::sync::watch;
+
+    struct MockProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for MockProvider {
+        fn get_name(&self) -> &str {
+            "mock"
+        }
+
+        async fn get_context_limit(&self, _model: &str, _override_limit: Option<usize>) -> usize {
+            4096
+        }
+
+        async fn stream(
+            &self,
+            _model_config: &oi_kit_providers::model::ModelConfig,
+            _system: &str,
+            _messages: &[Message],
+            _tools: &[rmcp::model::Tool],
+        ) -> Result<MessageStream, ProviderError> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+    }
+
+    async fn forward(
+        supports_custom: bool,
+        expected: (usize, usize),
+        events: Vec<SessionLiveEvent>,
+    ) -> (String, Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        let root = tempfile::tempdir().unwrap();
+        let services = StateMachineServices::with_config(super::super::acp_services_config(
+            Arc::new(SessionManager::new(root.path().to_path_buf())),
+            root.path().to_path_buf(),
+            true,
+            GoosePlatform::GooseCli,
+        ));
+        let session = services
+            .session_manager
+            .create_session(
+                root.path().to_path_buf(),
+                "live session".into(),
+                SessionType::Acp,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        services
+            .providers
+            .set_provider(&session.id, Arc::new(MockProvider))
+            .await;
+        services
+            .session_manager
+            .update_model_config_and_extension_data(
+                &session.id,
+                Some("mock"),
+                &oi_kit_providers::model::ModelConfig::new("mock-model"),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let goose_session_id = session.id.clone();
+        let (client_read, server_write) = tokio::io::duplex(64 * 1024);
+        let (server_read, client_write) = tokio::io::duplex(64 * 1024);
+        let sessions = Arc::new(Mutex::new(Vec::new()));
+        let customs = Arc::new(Mutex::new(Vec::new()));
+        let (session_count_tx, session_count_rx) = watch::channel(0usize);
+        let (custom_count_tx, custom_count_rx) = watch::channel(0usize);
+        let client_sessions = Arc::clone(&sessions);
+        let client_customs = Arc::clone(&customs);
+        let client = tokio::spawn(async move {
+            Client
+                .builder()
+                .on_receive_notification(
+                    async move |notification: SessionNotification, _cx| {
+                        let value = serde_json::to_value(notification).unwrap();
+                        let count = {
+                            let mut sessions = client_sessions.lock().unwrap();
+                            sessions.push(value);
+                            sessions.len()
+                        };
+                        session_count_tx.send(count).ok();
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .on_receive_notification(
+                    async move |notification: GooseSessionNotification, _cx| {
+                        let value = serde_json::to_value(notification).unwrap();
+                        let count = {
+                            let mut customs = client_customs.lock().unwrap();
+                            customs.push(value);
+                            customs.len()
+                        };
+                        custom_count_tx.send(count).ok();
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .connect_to(ByteStreams::new(
+                    client_write.compat_write(),
+                    client_read.compat(),
+                ))
+                .await
+        });
+        let services_for_forwarder = Arc::clone(&services);
+        let goose_session_for_forwarder = goose_session_id.clone();
+        SacpAgent
+            .builder()
+            .name("live-session-test")
+            .connect_with(
+                ByteStreams::new(server_write.compat_write(), server_read.compat()),
+                async move |cx: ConnectionTo<Client>| {
+                    let mut forwarder = LiveSessionForwarder {
+                        cx,
+                        services: services_for_forwarder,
+                        acp_session_id: SessionId::new("acp-live".to_string()),
+                        goose_session_id: goose_session_for_forwarder,
+                        supports_goose_custom_notifications: supports_custom,
+                        output_token_limit_reached: false,
+                        output_limit: OutputTokenLimitTracker::default(),
+                        tool_requests: HashMap::new(),
+                        context_limit: None,
+                        local_tokens: None,
+                    };
+                    for event in events {
+                        forwarder.handle(event).await?;
+                    }
+                    let mut session_count_rx = session_count_rx;
+                    let mut custom_count_rx = custom_count_rx;
+                    while *session_count_rx.borrow() < expected.0 {
+                        session_count_rx.changed().await.unwrap();
+                    }
+                    while *custom_count_rx.borrow() < expected.1 {
+                        custom_count_rx.changed().await.unwrap();
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        client.await.unwrap().unwrap();
+        let sessions = sessions.lock().unwrap().clone();
+        let customs = customs.lock().unwrap().clone();
+        (goose_session_id, sessions, customs)
+    }
+
+    #[tokio::test]
+    async fn forwards_active_run_metadata() {
+        let (_, sessions, _) = forward(
+            false,
+            (2, 0),
+            vec![
+                SessionLiveEvent::ActiveRun(Some("run-1".into())),
+                SessionLiveEvent::ActiveRun(None),
+            ],
+        )
+        .await;
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0]["sessionId"], "acp-live");
+        assert_eq!(
+            sessions[0]["update"]["sessionUpdate"],
+            "session_info_update"
+        );
+        assert_eq!(
+            sessions[0]["update"]["_meta"]["goose"]["activeRunId"],
+            "run-1"
+        );
+        assert_eq!(
+            sessions[1]["update"]["_meta"]["goose"]["activeRunId"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[tokio::test]
+    async fn forwards_message_chunks_tool_calls_and_responses() {
+        let message = Arc::new(
+            Message::assistant()
+                .with_id("msg-1")
+                .with_text("hello")
+                .with_tool_request(
+                    "call-1",
+                    Ok(rmcp::model::CallToolRequestParams::new("developer__shell")),
+                ),
+        );
+        let response = Arc::new(
+            Message::user()
+                .with_id("msg-2")
+                .with_tool_response("call-1", Ok(rmcp::model::CallToolResult::success(vec![]))),
+        );
+        let (_, sessions, _) = forward(
+            false,
+            (3, 0),
+            vec![
+                SessionLiveEvent::Message(message),
+                SessionLiveEvent::Message(response),
+            ],
+        )
+        .await;
+        assert_eq!(sessions.len(), 3);
+        let chunk = &sessions[0]["update"];
+        assert_eq!(chunk["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(chunk["content"]["text"], "hello");
+        assert_eq!(chunk["messageId"], "msg-1");
+        assert_eq!(chunk["_meta"]["goose"]["messageId"], "msg-1");
+        let call = &sessions[1]["update"];
+        assert_eq!(call["sessionUpdate"], "tool_call");
+        assert_eq!(call["toolCallId"], "call-1");
+        assert_eq!(call["_meta"]["goose"]["messageId"], "msg-1");
+        let update = &sessions[2]["update"];
+        assert_eq!(update["sessionUpdate"], "tool_call_update");
+        assert_eq!(update["toolCallId"], "call-1");
+        assert_eq!(update["status"], "completed");
+    }
+
+    #[tokio::test]
+    async fn message_usage_requires_custom_notification_support() {
+        let event = || SessionLiveEvent::MessageUsage {
+            message_id: Some("msg-1".into()),
+            usage: MessageUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                ..Default::default()
+            },
+        };
+        let (_, sessions, customs) = forward(true, (0, 1), vec![event()]).await;
+        assert!(sessions.is_empty());
+        assert_eq!(customs.len(), 1);
+        assert_eq!(customs[0]["update"]["sessionUpdate"], "message_usage");
+        assert_eq!(customs[0]["update"]["messageId"], "msg-1");
+        assert_eq!(customs[0]["update"]["usage"]["inputTokens"], 10);
+        assert_eq!(customs[0]["update"]["usage"]["outputTokens"], 5);
+        let (_, sessions, customs) = forward(
+            false,
+            (1, 0),
+            vec![event(), SessionLiveEvent::ActiveRun(None)],
+        )
+        .await;
+        assert_eq!(sessions.len(), 1);
+        assert!(customs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_and_history_replaced_emit_usage_updates_and_notice() {
+        let (goose_id, sessions, customs) =
+            forward(true, (1, 1), vec![SessionLiveEvent::Usage]).await;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["sessionId"], "acp-live");
+        assert_eq!(sessions[0]["update"]["sessionUpdate"], "usage_update");
+        assert!(sessions[0]["update"]["used"].as_u64().unwrap() > 0);
+        assert_eq!(sessions[0]["update"]["size"], 4096);
+        assert_eq!(customs.len(), 1);
+        assert_eq!(customs[0]["sessionId"], goose_id);
+        assert_eq!(customs[0]["update"]["sessionUpdate"], "usage_update");
+        assert_eq!(customs[0]["update"]["contextLimit"], 4096);
+        let (_, sessions, customs) =
+            forward(true, (1, 2), vec![SessionLiveEvent::HistoryReplaced]).await;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["update"]["sessionUpdate"], "usage_update");
+        assert_eq!(sessions[0]["update"]["size"], 4096);
+        assert_eq!(customs.len(), 2);
+        assert_eq!(customs[0]["update"]["sessionUpdate"], "usage_update");
+        assert_eq!(customs[1]["update"]["sessionUpdate"], "status_message");
+        assert_eq!(customs[1]["update"]["status"]["type"], "notice");
+        assert_eq!(
+            customs[1]["update"]["status"]["message"],
+            "Context compacted — earlier messages archived"
+        );
+        let (_, sessions, customs) = forward(
+            false,
+            (2, 0),
+            vec![
+                SessionLiveEvent::HistoryReplaced,
+                SessionLiveEvent::ActiveRun(None),
+            ],
+        )
+        .await;
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0]["update"]["sessionUpdate"], "usage_update");
+        assert!(customs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mcp_notifications_forward_tool_call_updates() {
+        let notification =
+            ServerNotification::ProgressNotification(rmcp::model::Notification::new(
+                ProgressNotificationParam::new(
+                    ProgressToken(NumberOrString::String(Arc::from("scan-repo"))),
+                    3.0,
+                )
+                .with_total(10.0)
+                .with_message("Scanned 3 of 10 directories"),
+            ));
+        let (_, sessions, _) = forward(
+            false,
+            (1, 0),
+            vec![SessionLiveEvent::McpNotification((
+                "call-1".into(),
+                notification,
+            ))],
+        )
+        .await;
+        assert_eq!(sessions.len(), 1);
+        let update = &sessions[0]["update"];
+        assert_eq!(update["sessionUpdate"], "tool_call_update");
+        assert_eq!(update["toolCallId"], "call-1");
+        assert_eq!(update["status"], "in_progress");
+        assert_eq!(update["_meta"]["toolNotification"]["type"], "progress");
+        assert_eq!(
+            update["_meta"]["toolNotification"]["params"]["progressToken"],
+            "scan-repo"
+        );
+    }
+}
