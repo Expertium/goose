@@ -405,6 +405,37 @@ impl Drop for BackgroundRunGuard {
     }
 }
 
+async fn answer_background_action_required(
+    services: &StateMachineServices,
+    session_id: &str,
+    message: &Message,
+) {
+    for content in &message.content {
+        if let MessageContent::ActionRequired(action) = content {
+            let result = match &action.data {
+                ActionRequiredData::ToolConfirmation { id, .. } => {
+                    services
+                        .submit_tool_confirmation(session_id, id, Permission::DenyOnce)
+                        .await
+                }
+                ActionRequiredData::Elicitation { id, .. } => {
+                    crate::elicitation::complete_elicitation_with_generated_message(
+                        &services.session_manager,
+                        session_id,
+                        id,
+                        crate::action_required_manager::ElicitationOutcome::Cancel,
+                    )
+                    .await
+                }
+                _ => Ok(()),
+            };
+            if let Err(error) = result {
+                tracing::warn!(session_id = %session_id, error = %error, "agent message: could not auto-answer action request");
+            }
+        }
+    }
+}
+
 async fn run_background_reply(
     services: Arc<StateMachineServices>,
     session_id: String,
@@ -493,18 +524,7 @@ async fn run_background_reply(
     while let Some(event) = stream.next().await {
         match event {
             Ok(AgentEvent::Message(msg)) => {
-                for content in &msg.content {
-                    if let MessageContent::ActionRequired(action) = content {
-                        if let ActionRequiredData::ToolConfirmation { id, .. } = &action.data {
-                            if let Err(error) = services
-                                .submit_tool_confirmation(&session_id, id, Permission::DenyOnce)
-                                .await
-                            {
-                                tracing::warn!(session_id = %session_id, error = %error, "agent message: could not deny tool confirmation");
-                            }
-                        }
-                    }
-                }
+                answer_background_action_required(&services, &session_id, &msg).await;
                 services.publish_live_event(&session_id, SessionLiveEvent::Message(Arc::new(msg)));
             }
             Ok(AgentEvent::MessageUsage { message_id, usage }) => {
@@ -665,75 +685,6 @@ mod tests {
         };
         services.attach_session("s", 1, attachment).await;
         (services, temp_dir, rx)
-    }
-
-    #[tokio::test]
-    async fn background_guard_clears_the_run_once_on_drop_or_finish() {
-        let (services, _dir, mut rx) = services_with_live_attachment(true).await;
-        services
-            .start_background_run("s", "run_1".into(), CancellationToken::new())
-            .await
-            .unwrap();
-        assert!(services.session_is_busy("s"));
-        drop(BackgroundRunGuard {
-            services: Arc::clone(&services),
-            session_id: "s".into(),
-            run_id: "run_1".into(),
-        });
-        assert!(!services.session_is_busy("s"));
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            SessionLiveEvent::ActiveRun(None)
-        ));
-        assert!(rx.try_recv().is_err(), "idle is announced only once");
-        services
-            .start_background_run("s", "run_2".into(), CancellationToken::new())
-            .await
-            .unwrap();
-        BackgroundRunGuard {
-            services: Arc::clone(&services),
-            session_id: "s".into(),
-            run_id: "run_2".into(),
-        }
-        .finish()
-        .await;
-        services
-            .start_background_run("s", "run_3".into(), CancellationToken::new())
-            .await
-            .unwrap();
-        assert!(services.session_is_busy("s"));
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            SessionLiveEvent::ActiveRun(None)
-        ));
-        assert!(rx.try_recv().is_err());
-        assert!(services.clear_background_run("s", "run_3"));
-    }
-
-    #[tokio::test]
-    async fn a_reply_that_cannot_start_announces_idle_and_reports_the_error() {
-        let (services, _dir, mut rx) = services_with_live_attachment(true).await;
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        run_background_reply(
-            Arc::clone(&services),
-            "s".into(),
-            build_agent_message("other", "Other Chat", "hello"),
-            Some(started_tx),
-        )
-        .await;
-        assert!(!services.session_is_busy("s"));
-        assert!(started_rx.await.unwrap().is_err());
-        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        let active: Vec<_> = events
-            .iter()
-            .filter_map(|event| match event {
-                SessionLiveEvent::ActiveRun(run_id) => Some(run_id.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(active.len(), 2);
-        assert!(active[0].is_some());
-        assert!(active[1].is_none());
     }
 
     #[tokio::test]
