@@ -27,6 +27,7 @@ import { cancelAcpPermissionRequestsForSession } from './permissionRequests';
 import { acpCancelPrompt, acpPromptSession, acpSteerSession } from './prompt';
 import {
   acpForkSession,
+  acpGetSessionListItem,
   acpLoadEarlierMessages,
   acpLoadSession,
   acpNewSession,
@@ -264,6 +265,7 @@ async function loadSessionFromServer(
       );
     }
     options.onSessionLoaded?.();
+    void syncSessionActiveRun(sessionId);
   } catch (error) {
     console.error('Failed to load ACP session:', error);
     const message = formatAcpError(error);
@@ -273,6 +275,27 @@ async function loadSessionFromServer(
     } else {
       acpChatSessionActions.failSessionLoad(sessionId, message);
     }
+  }
+}
+
+// session/load does not carry the active run id, so a chat opened while a
+// background (agent message / phone) turn is running would look idle until the
+// next poll. One session-info lookup right after loading picks the run up.
+async function syncSessionActiveRun(sessionId: string): Promise<void> {
+  try {
+    const item = await acpGetSessionListItem(sessionId);
+    if (typeof item.activeRunId === 'undefined') {
+      return;
+    }
+    const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+    if (!snapshot || snapshot.replaying || snapshot.activePromptAttemptId) {
+      return;
+    }
+    if (snapshot.activeRunId !== item.activeRunId) {
+      acpChatSessionActions.setSessionActiveRunId(sessionId, item.activeRunId);
+    }
+  } catch {
+    // The mirror poll retries the lookup.
   }
 }
 

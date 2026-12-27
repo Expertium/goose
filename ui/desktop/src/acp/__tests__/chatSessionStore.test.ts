@@ -4,7 +4,7 @@ import type {
 } from '@agentclientprotocol/sdk/unstable';
 import type { GooseSessionNotification_unstable } from '@aaif/goose-acp-client';
 import { act, renderHook } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Message } from '../../types/message';
 import { ChatState } from '../../types/chatState';
 import type { Session } from '../../types/session';
@@ -1001,6 +1001,138 @@ describe('acpChatSessionStore', () => {
         requester: 'Calendar',
       },
     });
+  });
+
+  it('keeps earlier-loaded pages when a background refresh replaces the tail', () => {
+    const id = sessionId('session-preserve-earlier');
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-1', 'Tail one')
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-2', 'Tail two')
+    );
+    acpChatSessionActions.finishSessionLoad(id, session(id), true, false, 'tail-1');
+
+    acpChatSessionActions.prependEarlierMessages(
+      id,
+      [agentMessageChunkNotification(id, 'older-1', 'Older')],
+      true,
+      'older-1'
+    );
+
+    // A window focus or poll refreshes the bounded tail again.
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-1', 'Tail one')
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-2', 'Tail two')
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-3', 'Tail three')
+    );
+    const refreshed = acpChatSessionActions.finishSessionLoad(
+      id,
+      session(id),
+      true,
+      false,
+      'tail-1'
+    );
+
+    expect(refreshed.messages.map((item) => item.id)).toEqual([
+      'older-1',
+      'tail-1',
+      'tail-2',
+      'tail-3',
+    ]);
+    expect(refreshed.hasEarlier).toBe(true);
+    expect(refreshed.earlierCursor).toBe('older-1');
+  });
+
+  it('keeps an earlier page that finishes while a reload is replaying', () => {
+    const id = sessionId('session-earlier-during-reload');
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-1', 'Tail')
+    );
+    acpChatSessionActions.finishSessionLoad(id, session(id), true, false, 'tail-1');
+
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-1', 'Tail')
+    );
+    acpChatSessionActions.prependEarlierMessages(
+      id,
+      [agentMessageChunkNotification(id, 'older-1', 'Older')],
+      false,
+      undefined
+    );
+    const finished = acpChatSessionActions.finishSessionLoad(
+      id,
+      session(id),
+      true,
+      false,
+      'tail-1'
+    );
+
+    expect(finished.messages.map((item) => item.id)).toEqual(['older-1', 'tail-1']);
+    expect(finished.hasEarlier).toBe(false);
+  });
+
+  it('marks the session busy for an external active run and idle when it ends', () => {
+    const id = sessionId('session-external-run');
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-1', 'Tail')
+    );
+    acpChatSessionActions.finishSessionLoad(id, session(id));
+
+    const busy = acpChatSessionActions.applyAcpSessionNotification(
+      activeRunNotification(id, 'run_background')
+    );
+
+    expect(busy.activeRunId).toBe('run_background');
+    expect(busy.chatState).toBe(ChatState.Streaming);
+
+    const idle = acpChatSessionActions.applyAcpSessionNotification(
+      activeRunNotification(id, null)
+    );
+
+    expect(idle.activeRunId).toBeNull();
+    expect(idle.chatState).toBe(ChatState.Idle);
+  });
+
+  it('renders an incoming agent message from an external run immediately', () => {
+    const id = sessionId('session-agent-message');
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.finishSessionLoad(id, session(id));
+    const listener = vi.fn();
+    const unsubscribe = acpChatSessionStore.subscribe(id, listener);
+
+    acpChatSessionActions.applyAcpSessionNotification(
+      activeRunNotification(id, 'run_background')
+    );
+    const snapshot = acpChatSessionActions.applyAcpSessionNotification({
+      sessionId: id,
+      update: {
+        sessionUpdate: 'user_message_chunk',
+        messageId: 'agent-msg-1',
+        content: { type: 'text', text: 'Hello from another chat' },
+        _meta: {
+          goose: {
+            messageId: 'agent-msg-1',
+            agentMessage: { fromSessionId: 'other', fromTitle: 'Other chat', body: 'Hello' },
+          },
+        },
+      },
+    } as SessionNotification);
+
+    expect(snapshot.messages.map((item) => item.id)).toEqual(['agent-msg-1']);
+    expect(snapshot.chatState).toBe(ChatState.Streaming);
+    expect(listener).toHaveBeenCalled();
+
+    unsubscribe();
   });
 
   it('stores cancelled elicitation status', () => {

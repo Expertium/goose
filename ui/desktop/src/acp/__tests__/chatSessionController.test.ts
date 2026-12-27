@@ -12,6 +12,7 @@ import {
 import { acpCancelPrompt, acpPromptSession, acpSteerSession } from '../prompt';
 import {
   acpForkSession,
+  acpGetSessionListItem,
   acpLoadEarlierMessages,
   acpLoadSession,
   acpTruncateSessionConversation,
@@ -55,6 +56,7 @@ vi.mock('../chatSessionStore', () => ({
 }));
 
 vi.mock('../sessions', () => ({
+  acpGetSessionListItem: vi.fn(),
   acpLoadEarlierMessages: vi.fn(),
   acpLoadSession: vi.fn(),
   isAcpSessionLoadInFlight: vi.fn(),
@@ -170,6 +172,27 @@ describe('acpChatSessionController.loadSession', () => {
       false,
       false
     );
+  });
+
+  it('picks up an already-running background turn right after loading', async () => {
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    vi.mocked(acpGetSessionListItem).mockResolvedValue({
+      activeRunId: 'run_bg',
+    } as never);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      replaying: false,
+      activePromptAttemptId: null,
+      activeRunId: null,
+    } as never);
+
+    await acpChatSessionController.loadSession(SESSION_ID);
+
+    await vi.waitFor(() => {
+      expect(acpChatSessionActions.setSessionActiveRunId).toHaveBeenCalledWith(
+        SESSION_ID,
+        'run_bg'
+      );
+    });
   });
 
   it('persists full-history mode for later reloads', async () => {
