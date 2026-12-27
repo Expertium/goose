@@ -20,11 +20,9 @@ const targetDir = path.join(root, "target");
 const manifest = path.join(targetDir, ".ci-source-manifest.json");
 const nextManifest = `${manifest}.next`;
 const OLD = new Date("2000-01-01T00:00:00.000Z");
-
 function hashFile(file) {
   return crypto.createHash("sha1").update(fs.readFileSync(file)).digest("hex");
 }
-
 if (mode === "prepare") {
   const files = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8" })
     .split("\0")
@@ -86,6 +84,22 @@ if (mode === "prepare") {
   }
   for (const dir of dirtyDirs) {
     touch(path.join(root, dir), now);
+  }
+  // Cache archives do not restore files in build order, and Cargo marks a crate
+  // stale when a dependency's output is newer. Equal mtimes are not stale, so
+  // stamp every restored target entry once; changed sources above are 2s newer.
+  if (previous && fs.existsSync(targetDir)) {
+    const stamp = new Date();
+    const stack = [targetDir];
+    while (stack.length) {
+      const dir = stack.pop();
+      touch(dir, stamp);
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        touch(full, stamp);
+        if (entry.isDirectory()) stack.push(full);
+      }
+    }
   }
   fs.mkdirSync(targetDir, { recursive: true });
   fs.writeFileSync(nextManifest, JSON.stringify(current));

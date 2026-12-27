@@ -15,15 +15,12 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
-
 permissions:
   contents: read
-
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -65,7 +62,6 @@ jobs:
           key: ci-pnpm-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
           restore-keys: |
             ci-pnpm-${{ runner.os }}-
-
       - name: Install dependencies
         run: source bin/activate-hermit && pnpm --dir ui install --frozen-lockfile
 
@@ -102,7 +98,6 @@ jobs:
             ui/goose-acp-client/node_modules
             .hermit
           key: ci-pnpm-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
-
   rust-checks:
     name: Rust Checks
     runs-on: ubuntu-latest
@@ -124,7 +119,6 @@ jobs:
           sudo apt update -y
           sudo apt install -y libdbus-1-dev libxcb1-dev
           rustup target add wasm32-unknown-unknown
-
       - name: Restore shared Rust cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
@@ -135,10 +129,13 @@ jobs:
           key: rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
           restore-keys: |
             rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-
-
       - name: Prepare Rust cache mtimes
         run: node .github/scripts/rust-cache-mtimes.mjs prepare
-
+      - name: Diagnose Rust cache freshness
+        if: hashFiles('target/.ci-source-manifest.json') != ''
+        run: |
+          cargo test --locked --no-run -v > /tmp/cargo-fresh.log 2>&1 || true
+          grep -E "^ +(Fresh|Dirty)" /tmp/cargo-fresh.log | head -40 || true
       - name: Restore pnpm dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
@@ -151,7 +148,6 @@ jobs:
           key: ci-pnpm-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
           restore-keys: |
             ci-pnpm-${{ runner.os }}-
-
       - name: Check Rust Code Format
         id: fmt
         continue-on-error: true
@@ -214,14 +210,12 @@ jobs:
         id: clippy
         continue-on-error: true
         run: cargo clippy --workspace --all-targets -- -D warnings
-
       - name: Install Node.js Dependencies
         id: node
         continue-on-error: true
         run: |
           source ./bin/activate-hermit
           cd ui/desktop && pnpm install --frozen-lockfile
-
       - name: Check Generated Schemas are Up-to-Date
         id: schema
         continue-on-error: true
@@ -230,7 +224,6 @@ jobs:
           # use the setup-rust-toolchain cargo so it reuses the shared target cache
           hermit uninstall rustup
           just check-acp-artifacts
-
       - name: Check ACP Client SDK
         id: acpclient
         continue-on-error: true
@@ -238,15 +231,12 @@ jobs:
           source ./bin/activate-hermit
           cd ui/goose-acp-client
           pnpm run lint
-
       - name: Fail if any Rust check failed
         if: steps.fmt.outcome == 'failure' || steps.test.outcome == 'failure' || steps.tls.outcome == 'failure' || steps.roaming.outcome == 'failure' || steps.uniffi.outcome == 'failure' || steps.wasm.outcome == 'failure' || steps.clippy.outcome == 'failure' || steps.node.outcome == 'failure' || steps.schema.outcome == 'failure' || steps.acpclient.outcome == 'failure'
         run: exit 1
-
       - name: Commit Rust cache manifest
         if: success()
         run: node .github/scripts/rust-cache-mtimes.mjs finalize
-
       - name: Save shared Rust cache
         if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -256,7 +246,6 @@ jobs:
             ~/.cargo/git
             target
           key: rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
-
   prune-rust-cache:
     needs: rust-checks
     if: needs.rust-checks.result == 'success' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
@@ -359,7 +348,6 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.msrv }}
           cache: false
-
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
@@ -411,7 +399,6 @@ jobs:
           key: ci-pnpm-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
           restore-keys: |
             ci-pnpm-${{ runner.os }}-
-
       - name: Install Dependencies
         run: source ../../bin/activate-hermit && pnpm install --frozen-lockfile
         working-directory: ui/desktop
