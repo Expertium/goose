@@ -36,9 +36,24 @@ pub(super) fn messages_for_acp_replay_messages(messages: &[Message]) -> Vec<Mess
             }
             let mut message = message.user_visible_content();
             populate_output_token_limit_content(&mut message, limit);
-            (!message.content.is_empty()).then_some(message)
+            message_produces_replay_output(&message).then_some(message)
         })
         .collect()
+}
+
+pub(super) fn message_produces_replay_output(message: &Message) -> bool {
+    message.content.iter().any(|content| {
+        matches!(
+            content,
+            MessageContent::Text(_)
+                | MessageContent::Image(_)
+                | MessageContent::ToolRequest(_)
+                | MessageContent::ToolResponse(_)
+                | MessageContent::Thinking(_)
+                | MessageContent::Error(_)
+                | MessageContent::AgentMessage(_)
+        )
+    })
 }
 
 fn resumed_turn_footer_notification(

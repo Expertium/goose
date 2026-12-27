@@ -1,4 +1,6 @@
-use super::load_session::{collect_replay_notifications, messages_for_acp_replay_messages};
+use super::load_session::{
+    collect_replay_notifications, message_produces_replay_output, messages_for_acp_replay_messages,
+};
 use super::*;
 use crate::conversation::message::{Message, MessageContent};
 use crate::session::SessionManager;
@@ -302,9 +304,22 @@ fn update_pending_tool_requests(message: &Message, pending: &mut HashSet<String>
 }
 
 fn is_replayable_message(message: &Message) -> bool {
-    message.is_user_visible()
-        && (!message.user_visible_content().content.is_empty()
-            || (message.role == Role::Assistant && message.metadata.output_token_limit_reached))
+    if !message.is_user_visible() {
+        return false;
+    }
+    let visible = message.user_visible_content();
+    if message_produces_replay_output(&visible) {
+        return true;
+    }
+    message.role == Role::Assistant
+        && message.metadata.output_token_limit_reached
+        && (visible.content.is_empty()
+            || visible.content.iter().any(|content| {
+                matches!(
+                    content,
+                    MessageContent::RedactedThinking(thinking) if !thinking.data.is_empty()
+                )
+            }))
 }
 
 fn is_replayable_turn_boundary(message: &Message) -> bool {
@@ -510,6 +525,41 @@ mod tests {
         let json = serde_json::to_string(&response.notifications).unwrap();
         assert!(json.contains("Reasoning used the model's output-token budget"));
         assert!(json.contains("\"reasoning\""));
+    }
+
+    #[tokio::test]
+    async fn ignores_non_emitting_messages_for_anchors_cursors_and_has_later() {
+        let (_dir, manager) = manager_with_session().await;
+        let note = Message::assistant()
+            .with_id("note")
+            .with_system_notification(
+                crate::conversation::message::SystemNotificationType::InlineMessage,
+                "nudge",
+            );
+        add_messages(
+            &manager,
+            [
+                Message::user().with_text("Question").with_id("q"),
+                Message::assistant().with_text("Answer").with_id("a"),
+                note,
+            ],
+        )
+        .await;
+        let err = load_messages_around(&manager, request("note", None, None), false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.data.as_ref().and_then(|value| value.as_str()),
+            Some("anchorMessageId was not found in this session")
+        );
+        let response = load_messages_around(&manager, request("a", Some(0), Some(0)), false)
+            .await
+            .unwrap();
+        assert_eq!(chunk_message_ids(&response), ["q", "a"]);
+        assert_eq!(response.earliest_cursor.as_deref(), Some("q"));
+        assert_eq!(response.latest_cursor.as_deref(), Some("a"));
+        assert!(!response.has_earlier);
+        assert!(!response.has_later);
     }
 
     #[tokio::test]
