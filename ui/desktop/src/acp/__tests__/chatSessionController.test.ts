@@ -994,6 +994,23 @@ describe('acpChatSessionController.updateMessage', () => {
     expect(acpChatSessionActions.prependEarlierMessages).not.toHaveBeenCalled();
   });
 
+  it('keeps an earlier message page when a reload starts while it is in flight', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(earlierSnapshot('msg-2'));
+    const pending = pendingEarlier();
+    vi.mocked(acpLoadEarlierMessages).mockReturnValue(pending.promise);
+    const load = acpChatSessionController.loadEarlierMessages(SESSION_ID);
+    await Promise.resolve();
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(earlierSnapshot('msg-2', true));
+    pending.resolve({ notifications: [], hasEarlier: true, earlierCursor: 'msg-1' });
+    await load;
+    expect(acpChatSessionActions.prependEarlierMessages).toHaveBeenCalledWith(
+      SESSION_ID,
+      [],
+      true,
+      'msg-1'
+    );
+  });
+
   it('does not load earlier messages while replaying or without a cursor', async () => {
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(earlierSnapshot('msg-2', true));
     await acpChatSessionController.loadEarlierMessages(SESSION_ID);

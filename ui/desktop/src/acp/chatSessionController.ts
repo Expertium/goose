@@ -212,7 +212,7 @@ async function loadEarlierMessagesFromServer(sessionId: string): Promise<void> {
   try {
     const result = await acpLoadEarlierMessages(sessionId, cursor);
     const latest = acpChatSessionStore.getSnapshot(sessionId);
-    if (!latest || latest.replaying || latest.earlierCursor !== cursor) {
+    if (!latest || latest.earlierCursor !== cursor) {
       return;
     }
     acpChatSessionActions.prependEarlierMessages(

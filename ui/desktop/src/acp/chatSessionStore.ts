@@ -375,7 +375,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
         nextHistoryExtended = true;
       }
     }
-    for (const page of pendingEarlierPages) {
+    for (const page of fullHistory ? [] : pendingEarlierPages) {
       nextMessages = prependUniqueMessages(nextMessages, page.messages);
       nextHasEarlier = page.hasEarlier;
       nextEarlierCursor = page.earlierCursor;
@@ -448,11 +448,13 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     }
     entry.replayFallback = null;
     entry.replaying = false;
+    entry.pendingEarlierPages = [];
     entry.sessionLoadError = sessionLoadError;
     entry.sessionRefreshError = undefined;
     entry.earlierHistoryError = undefined;
     entry.progressMessage = undefined;
-    entry.chatState = ChatState.Idle;
+    entry.chatState =
+      entry.activePromptAttemptId || entry.activeRunId ? ChatState.Streaming : ChatState.Idle;
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     return notify(sessionId, entry);
@@ -472,10 +474,13 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     }
     entry.replayFallback = null;
     entry.replaying = false;
+    entry.pendingEarlierPages = [];
+    entry.progressMessage = undefined;
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     entry.sessionRefreshError = sessionRefreshError;
-    entry.chatState = entry.activePromptAttemptId ? ChatState.Streaming : ChatState.Idle;
+    entry.chatState =
+      entry.activePromptAttemptId || entry.activeRunId ? ChatState.Streaming : ChatState.Idle;
     return notify(sessionId, entry);
   };
 
@@ -1035,6 +1040,7 @@ function resetReplayState(entry: StoreEntry): void {
   entry.notifications = [];
   entry.progressMessage = undefined;
   entry.activeRunId = null;
+  entry.pendingEarlierPages = [];
   entry.pendingCancelPromptAttemptId = null;
   entry.promptCancellationRestoreState = null;
   entry.pendingUserInputRequestIds.clear();

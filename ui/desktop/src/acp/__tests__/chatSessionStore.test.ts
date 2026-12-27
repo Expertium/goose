@@ -1195,6 +1195,96 @@ describe('acpChatSessionStore', () => {
       },
     });
   });
+
+  it('keeps an external run busy when a session refresh fails', () => {
+    const id = sessionId('session-failed-refresh-busy');
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-1', 'Tail')
+    );
+    acpChatSessionActions.finishSessionLoad(id, s);
+    acpChatSessionActions.applyAcpSessionNotification(activeRunNotification(id, 'run_bg'));
+    acpChatSessionActions.startSessionLoad(id);
+
+    const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
+
+    expect(snapshot.activeRunId).toBe('run_bg');
+    expect(snapshot.chatState).toBe(ChatState.Streaming);
+  });
+
+  it('keeps an external run busy when a session load fails', () => {
+    const id = sessionId('session-failed-load-busy');
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-1', 'Tail')
+    );
+    acpChatSessionActions.finishSessionLoad(id, s);
+    acpChatSessionActions.applyAcpSessionNotification(activeRunNotification(id, 'run_bg'));
+    acpChatSessionActions.startSessionLoad(id);
+
+    const snapshot = acpChatSessionActions.failSessionLoad(id, 'load failed');
+
+    expect(snapshot.activeRunId).toBe('run_bg');
+    expect(snapshot.chatState).toBe(ChatState.Streaming);
+  });
+
+  it('drops queued earlier pages when a reload fails', () => {
+    const id = sessionId('session-failed-drop-earlier');
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-1', 'Tail')
+    );
+    acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-1');
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.prependEarlierMessages(
+      id,
+      [agentMessageChunkNotification(id, 'earlier-1', 'Earlier')],
+      false,
+      'earlier-1'
+    );
+    acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
+
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-1', 'Tail')
+    );
+    const snapshot = acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-1');
+
+    expect(snapshot.messages.map((item) => item.id)).toEqual(['tail-1']);
+  });
+
+  it('ignores queued earlier pages when a full history load finishes', () => {
+    const id = sessionId('session-full-ignores-earlier');
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-1', 'Tail')
+    );
+    acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-1');
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.prependEarlierMessages(
+      id,
+      [agentMessageChunkNotification(id, 'earlier-1', 'Earlier')],
+      false,
+      'earlier-1'
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'all-1', 'Full history')
+    );
+
+    const snapshot = acpChatSessionActions.finishSessionLoad(id, s, false, true);
+
+    expect(snapshot.messages.map((item) => item.id)).toEqual(['all-1']);
+    expect(snapshot.hasEarlier).toBe(false);
+    expect(snapshot.earlierCursor).toBeUndefined();
+  });
 });
 
 describe('useAcpChatSessionSnapshot', () => {
