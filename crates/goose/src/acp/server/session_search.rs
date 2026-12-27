@@ -1,0 +1,385 @@
+use super::*;
+use crate::conversation::message::MessageContent;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const DEFAULT_SEARCH_LIMIT: usize = 50;
+const MAX_SEARCH_LIMIT: usize = 200;
+const MAX_QUERY_CHARS: usize = 512;
+const SNIPPET_CONTEXT_CHARS: usize = 60;
+const SEARCH_CURSOR_VERSION: u8 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SearchCursorPayload {
+    v: u8,
+    h: String,
+    t: i64,
+    i: i64,
+}
+
+impl AcpConnection {
+    pub(super) async fn on_search_session_messages(
+        &self,
+        request: SearchSessionMessagesRequest,
+    ) -> std::result::Result<SearchSessionMessagesResponse, agent_client_protocol::Error> {
+        search_session_messages(&self.services.session_manager, request).await
+    }
+}
+
+async fn search_session_messages(
+    session_manager: &SessionManager,
+    request: SearchSessionMessagesRequest,
+) -> std::result::Result<SearchSessionMessagesResponse, agent_client_protocol::Error> {
+    let query = request.query.trim().to_string();
+    if query.is_empty() {
+        return Err(invalid_search_params("query must not be empty"));
+    }
+    if query.chars().count() > MAX_QUERY_CHARS {
+        return Err(invalid_search_params(
+            "query is too long (max 512 characters)",
+        ));
+    }
+    let case_sensitive = request.case_sensitive.unwrap_or(false);
+    let limit = request
+        .limit
+        .unwrap_or(DEFAULT_SEARCH_LIMIT as u32)
+        .clamp(1, MAX_SEARCH_LIMIT as u32) as usize;
+    let cursor_hash = search_cursor_fingerprint(&request.session_id, &query, case_sensitive);
+    let mut scan_after = request
+        .cursor
+        .as_deref()
+        .map(|cursor| decode_search_cursor(cursor, &cursor_hash))
+        .transpose()?;
+
+    let mut matches = Vec::new();
+    let mut next_cursor_row = None;
+    let mut total_matches = None;
+    let mut has_more = false;
+    loop {
+        let batch = session_manager
+            .search_session_messages(
+                &request.session_id,
+                &query,
+                case_sensitive,
+                limit.saturating_add(1),
+                scan_after,
+            )
+            .await
+            .map_err(|error| {
+                agent_client_protocol::Error::internal_error()
+                    .data(format!("Failed to search session messages: {error}"))
+            })?;
+        if total_matches.is_none() {
+            total_matches = Some(batch.total_matches);
+        }
+        let batch_has_more = batch.has_more;
+        let batch_next_cursor = batch.next_cursor;
+        for hit in batch.hits {
+            let Some(found) = match_from_message(&hit.message, &query, case_sensitive) else {
+                continue;
+            };
+            if matches.len() == limit {
+                has_more = true;
+                break;
+            }
+            next_cursor_row = Some(hit.cursor);
+            matches.push(found);
+        }
+        if has_more || !batch_has_more {
+            break;
+        }
+        scan_after = batch_next_cursor;
+    }
+
+    let next_cursor = if has_more {
+        next_cursor_row.map(|cursor| {
+            encode_search_cursor(&cursor_hash, cursor)
+                .expect("search cursor payload serializes to JSON")
+        })
+    } else {
+        None
+    };
+    Ok(SearchSessionMessagesResponse {
+        matches,
+        total_matches: u32::try_from(total_matches.unwrap_or(0)).unwrap_or(u32::MAX),
+        has_more: next_cursor.is_some(),
+        next_cursor,
+    })
+}
+
+fn invalid_search_params(message: &str) -> agent_client_protocol::Error {
+    agent_client_protocol::Error::invalid_params().data(message)
+}
+
+fn search_cursor_fingerprint(session_id: &str, query: &str, case_sensitive: bool) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(session_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(query.as_bytes());
+    hasher.update([0, u8::from(case_sensitive)]);
+    URL_SAFE_NO_PAD.encode(hasher.finalize())
+}
+
+fn encode_search_cursor(
+    fingerprint: &str,
+    cursor: (i64, i64),
+) -> std::result::Result<String, serde_json::Error> {
+    let payload = SearchCursorPayload {
+        v: SEARCH_CURSOR_VERSION,
+        h: fingerprint.to_string(),
+        t: cursor.0,
+        i: cursor.1,
+    };
+    let json = serde_json::to_vec(&payload)?;
+    Ok(URL_SAFE_NO_PAD.encode(json))
+}
+
+fn decode_search_cursor(
+    cursor: &str,
+    expected_fingerprint: &str,
+) -> std::result::Result<(i64, i64), agent_client_protocol::Error> {
+    let invalid = || invalid_search_params("invalid search cursor");
+    let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
+    let payload: SearchCursorPayload = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if payload.v != SEARCH_CURSOR_VERSION || payload.h != expected_fingerprint {
+        return Err(invalid());
+    }
+    Ok((payload.t, payload.i))
+}
+
+fn match_from_message(
+    message: &crate::conversation::message::Message,
+    query: &str,
+    case_sensitive: bool,
+) -> Option<SessionMessageMatch> {
+    if !message.is_user_visible() || message.is_turn_context() {
+        return None;
+    }
+    let message_id = message.id.clone()?;
+    let role = match message.role {
+        Role::User => SessionMessageRole::User,
+        Role::Assistant => SessionMessageRole::Assistant,
+    };
+    let text = searchable_text(&message.user_visible_content());
+    if text.is_empty() {
+        return None;
+    }
+    let (match_start, match_len) = find_match(&text, query, case_sensitive)?;
+    let (snippet, snippet_match_start, snippet_match_len) =
+        build_snippet(&text, match_start, match_len);
+    Some(SessionMessageMatch {
+        message_id,
+        role,
+        snippet,
+        match_start: u32::try_from(snippet_match_start).unwrap_or(u32::MAX),
+        match_length: u32::try_from(snippet_match_len).unwrap_or(u32::MAX),
+    })
+}
+
+fn searchable_text(content: &crate::conversation::message::Message) -> String {
+    content
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            MessageContent::Text(text) => Some(text.text.as_str()),
+            MessageContent::AgentMessage(agent) => Some(agent.body.as_str()),
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn find_match(text: &str, query: &str, case_sensitive: bool) -> Option<(usize, usize)> {
+    if case_sensitive {
+        text.find(query).map(|start| (start, query.len()))
+    } else {
+        text.to_ascii_lowercase()
+            .find(&query.to_ascii_lowercase())
+            .map(|start| (start, query.len()))
+    }
+}
+
+fn build_snippet(text: &str, match_start: usize, match_len: usize) -> (String, usize, usize) {
+    let match_end = match_start + match_len;
+    let before = &text[..match_start];
+    let after = &text[match_end..];
+    let before_start = before
+        .char_indices()
+        .rev()
+        .nth(SNIPPET_CONTEXT_CHARS - 1)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    let after_end = after
+        .char_indices()
+        .nth(SNIPPET_CONTEXT_CHARS)
+        .map(|(index, _)| match_end + index)
+        .unwrap_or(text.len());
+    let mut snippet = String::new();
+    if before_start > 0 {
+        snippet.push('…');
+    }
+    snippet.push_str(&text[before_start..match_start]);
+    let match_start_utf16 = snippet.encode_utf16().count();
+    snippet.push_str(&text[match_start..match_end]);
+    snippet.push_str(&text[match_end..after_end]);
+    if after_end < text.len() {
+        snippet.push('…');
+    }
+    let match_len_utf16 = text[match_start..match_end].encode_utf16().count();
+    (snippet, match_start_utf16, match_len_utf16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GooseMode;
+    use crate::conversation::message::AgentMessageContent;
+    use crate::session::session_manager::SessionManager;
+    use crate::session::SessionType;
+
+    fn request(query: &str) -> SearchSessionMessagesRequest {
+        SearchSessionMessagesRequest {
+            session_id: "s1".to_string(),
+            query: query.to_string(),
+            case_sensitive: None,
+            limit: None,
+            cursor: None,
+        }
+    }
+
+    async fn manager_with_messages() -> (tempfile::TempDir, SessionManager) {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(dir.path().to_path_buf());
+        let working_dir = dir.path().to_path_buf();
+        manager
+            .create_session_with_id(
+                "s1",
+                working_dir,
+                "Test".to_string(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let mut user = crate::conversation::message::Message::user()
+            .with_text("Hello Needle world, needle appears twice");
+        user = user.with_id("m-user");
+        manager.add_message("s1", &user).await.unwrap();
+        let assistant = crate::conversation::message::Message::assistant()
+            .with_text("Assistant says NEEDLE")
+            .with_id("m-assistant");
+        manager.add_message("s1", &assistant).await.unwrap();
+        let peer = crate::conversation::message::Message::user()
+            .with_content(MessageContent::AgentMessage(Box::new(
+                AgentMessageContent {
+                    from_session_id: "other".to_string(),
+                    from_title: "Other".to_string(),
+                    body: "peer needle message".to_string(),
+                },
+            )))
+            .with_id("m-peer");
+        manager.add_message("s1", &peer).await.unwrap();
+        let mut hidden = crate::conversation::message::Message::user()
+            .with_text("hidden needle")
+            .with_id("m-hidden");
+        hidden.metadata.user_visible = false;
+        manager.add_message("s1", &hidden).await.unwrap();
+        let mut context = crate::conversation::message::Message::user()
+            .with_text("context needle")
+            .with_id("m-context");
+        context.metadata.turn_context = true;
+        manager.add_message("s1", &context).await.unwrap();
+        (dir, manager)
+    }
+
+    #[tokio::test]
+    async fn searches_visible_text_and_agent_messages_in_order_with_pagination() {
+        let (_dir, manager) = manager_with_messages().await;
+        let response = search_session_messages(&manager, request("needle"))
+            .await
+            .unwrap();
+        assert_eq!(response.total_matches, 3);
+        assert!(!response.has_more);
+        let ids: Vec<_> = response
+            .matches
+            .iter()
+            .map(|m| m.message_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["m-user", "m-assistant", "m-peer"]);
+        assert_eq!(response.matches[0].role, SessionMessageRole::User);
+        assert_eq!(response.matches[1].role, SessionMessageRole::Assistant);
+        assert_eq!(response.matches[2].role, SessionMessageRole::User);
+        let user_match = &response.matches[0];
+        assert_eq!(
+            &user_match.snippet[user_match.match_start as usize
+                ..user_match.match_start as usize + user_match.match_length as usize],
+            "Needle"
+        );
+
+        let mut page_request = request("needle");
+        page_request.limit = Some(2);
+        let page = search_session_messages(&manager, page_request)
+            .await
+            .unwrap();
+        assert_eq!(page.matches.len(), 2);
+        assert!(page.has_more);
+        assert_eq!(page.total_matches, 3);
+        let cursor = page.next_cursor.clone().unwrap();
+        let mut next_request = request("needle");
+        next_request.cursor = Some(cursor);
+        let second = search_session_messages(&manager, next_request)
+            .await
+            .unwrap();
+        assert_eq!(second.matches.len(), 1);
+        assert!(!second.has_more);
+        assert_eq!(second.matches[0].message_id, "m-peer");
+    }
+
+    #[tokio::test]
+    async fn respects_case_sensitivity_and_rejects_bad_queries_and_cursors() {
+        let (_dir, manager) = manager_with_messages().await;
+        let mut case_request = request("NEEDLE");
+        case_request.case_sensitive = Some(true);
+        let case_response = search_session_messages(&manager, case_request)
+            .await
+            .unwrap();
+        assert_eq!(case_response.total_matches, 1);
+        assert_eq!(case_response.matches[0].message_id, "m-assistant");
+
+        let err = search_session_messages(&manager, request("   "))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.data.as_ref().and_then(serde_json::Value::as_str),
+            Some("query must not be empty")
+        );
+
+        let mut cursor_request = request("needle");
+        cursor_request.cursor = Some("not-a-cursor".to_string());
+        let err = search_session_messages(&manager, cursor_request)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.data.as_ref().and_then(serde_json::Value::as_str),
+            Some("invalid search cursor")
+        );
+
+        let mut first_request = request("needle");
+        first_request.limit = Some(1);
+        let first = search_session_messages(&manager, first_request)
+            .await
+            .unwrap();
+        let mut mismatch_request = request("other");
+        mismatch_request.cursor = first.next_cursor;
+        let mismatch = search_session_messages(&manager, mismatch_request)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            mismatch.data.as_ref().and_then(serde_json::Value::as_str),
+            Some("invalid search cursor")
+        );
+    }
+}

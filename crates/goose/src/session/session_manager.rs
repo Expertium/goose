@@ -385,6 +385,20 @@ pub(crate) struct SessionListPage {
     pub(crate) next_cursor: Option<SessionListCursor>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct SessionMessageSearchHit {
+    pub(crate) message: Message,
+    pub(crate) cursor: (i64, i64),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SessionMessageSearchBatch {
+    pub(crate) hits: Vec<SessionMessageSearchHit>,
+    pub(crate) has_more: bool,
+    pub(crate) next_cursor: Option<(i64, i64)>,
+    pub(crate) total_matches: usize,
+}
+
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SessionListFilters<'a> {
     pub(crate) types: Option<&'a [SessionType]>,
@@ -523,6 +537,19 @@ impl SessionManager {
 
     pub async fn get_latest_inference_message(&self, id: &str) -> Result<Option<Message>> {
         self.storage.get_latest_inference_message(id).await
+    }
+
+    pub(crate) async fn search_session_messages(
+        &self,
+        id: &str,
+        query: &str,
+        case_sensitive: bool,
+        limit: usize,
+        after: Option<(i64, i64)>,
+    ) -> Result<SessionMessageSearchBatch> {
+        self.storage
+            .search_session_messages(id, query, case_sensitive, limit, after)
+            .await
     }
 
     pub fn update(&self, id: &str) -> SessionUpdateBuilder<'_> {
@@ -1005,6 +1032,28 @@ fn user_visible_message_sql(column: &str) -> String {
     format!("COALESCE(json_extract({column}, '$.userVisible'), 1) != 0")
 }
 
+fn searchable_message_sql(case_sensitive: bool) -> String {
+    let compare = |field: &str| {
+        if case_sensitive {
+            format!("instr(json_extract(c.value, '$.{field}'), ?) > 0")
+        } else {
+            format!("instr(LOWER(json_extract(c.value, '$.{field}')), ?) > 0")
+        }
+    };
+    let audience_visible = "(json_type(c.value, '$.annotations.audience') IS NULL OR EXISTS (SELECT 1 FROM json_each(c.value, '$.annotations.audience') AS audience WHERE audience.value = 'user'))";
+    let conditions = [("text", "text"), ("agentMessage", "body")]
+        .iter()
+        .map(|(kind, field)| {
+            format!(
+                "(json_extract(c.value, '$.type') = '{kind}' AND {} AND {audience_visible})",
+                compare(field)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    format!("json_valid(m.content_json) AND EXISTS (SELECT 1 FROM json_each(m.content_json) AS c WHERE {conditions})")
+}
+
 fn session_sort_at(session: &Session) -> DateTime<Utc> {
     session.last_message_at.unwrap_or(session.updated_at)
 }
@@ -1213,26 +1262,29 @@ async fn insert_usage_ledger_row(
 
 type StoredMessageRow = (String, String, i64, Option<String>, Option<String>);
 
-fn parse_stored_messages(rows: Vec<StoredMessageRow>) -> Result<Vec<Message>> {
-    let mut messages = Vec::with_capacity(rows.len());
-    for (role_str, content_json, created_timestamp, metadata_json, message_id) in rows {
-        let role = match role_str.as_str() {
-            "user" => Role::User,
-            "assistant" => Role::Assistant,
-            _ => continue,
-        };
-        let content = serde_json::from_str(&content_json)?;
-        let metadata = metadata_json
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_default();
-        let mut message = Message::new(role, created_timestamp, content);
-        message.metadata = metadata;
-        if let Some(id) = message_id {
-            message = message.with_id(id);
-        }
-        messages.push(message);
+fn parse_stored_message(row: StoredMessageRow) -> Result<Option<Message>> {
+    let (role_str, content_json, created_timestamp, metadata_json, message_id) = row;
+    let role = match role_str.as_str() {
+        "user" => Role::User,
+        "assistant" => Role::Assistant,
+        _ => return Ok(None),
+    };
+    let content = serde_json::from_str(&content_json)?;
+    let metadata = metadata_json
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    let mut message = Message::new(role, created_timestamp, content);
+    message.metadata = metadata;
+    if let Some(id) = message_id {
+        message = message.with_id(id);
     }
-    Ok(messages)
+    Ok(Some(message))
+}
+
+fn parse_stored_messages(rows: Vec<StoredMessageRow>) -> Result<Vec<Message>> {
+    rows.into_iter()
+        .filter_map(|row| parse_stored_message(row).transpose())
+        .collect()
 }
 
 impl SessionStorage {
@@ -2428,6 +2480,85 @@ impl SessionStorage {
         .fetch_optional(pool)
         .await?;
         Ok(cursor)
+    }
+
+    async fn search_session_messages(
+        &self,
+        session_id: &str,
+        query: &str,
+        case_sensitive: bool,
+        limit: usize,
+        after: Option<(i64, i64)>,
+    ) -> Result<SessionMessageSearchBatch> {
+        let pool = self.pool().await?;
+        let predicate = searchable_message_sql(case_sensitive);
+        let metadata_filter = format!(
+            "{} AND COALESCE(json_extract(m.metadata_json, '$.turnContext'), 0) = 0",
+            user_visible_message_sql("m.metadata_json")
+        );
+        let bind_query = if case_sensitive {
+            query.to_string()
+        } else {
+            query.to_ascii_lowercase()
+        };
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM messages m WHERE m.session_id = ? AND m.role IN ('user', 'assistant') AND m.message_id IS NOT NULL AND {metadata_filter} AND {predicate}"
+        );
+        let total_matches = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql))
+            .bind(session_id)
+            .bind(&bind_query)
+            .bind(&bind_query)
+            .fetch_one(pool)
+            .await?
+            .max(0) as usize;
+        if limit == 0 {
+            return Ok(SessionMessageSearchBatch {
+                hits: Vec::new(),
+                has_more: false,
+                next_cursor: None,
+                total_matches,
+            });
+        }
+        let after_ts = after.map(|(timestamp, _)| timestamp);
+        let after_id = after.map(|(_, id)| id);
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
+        let page_sql = format!(
+            "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages m WHERE m.session_id = ? AND m.role IN ('user', 'assistant') AND m.message_id IS NOT NULL AND {metadata_filter} AND (? IS NULL OR m.created_timestamp > ? OR (m.created_timestamp = ? AND m.id > ?)) AND {predicate} ORDER BY m.created_timestamp ASC, m.id ASC LIMIT ?"
+        );
+        let mut rows = sqlx::query_as::<
+            _,
+            (String, String, i64, Option<String>, Option<String>, i64),
+        >(AssertSqlSafe(page_sql))
+        .bind(session_id)
+        .bind(after_ts)
+        .bind(after_ts)
+        .bind(after_ts)
+        .bind(after_id)
+        .bind(&bind_query)
+        .bind(&bind_query)
+        .bind(sql_limit)
+        .fetch_all(pool)
+        .await?;
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
+        let next_cursor = rows.last().map(|row| (row.2, row.5));
+        let mut hits = Vec::with_capacity(rows.len());
+        for (role, content, created_timestamp, metadata_json, message_id, row_id) in rows {
+            if let Some(message) =
+                parse_stored_message((role, content, created_timestamp, metadata_json, message_id))?
+            {
+                hits.push(SessionMessageSearchHit {
+                    message,
+                    cursor: (created_timestamp, row_id),
+                });
+            }
+        }
+        Ok(SessionMessageSearchBatch {
+            hits,
+            has_more,
+            next_cursor,
+            total_matches,
+        })
     }
 
     async fn get_latest_inference_message(&self, session_id: &str) -> Result<Option<Message>> {

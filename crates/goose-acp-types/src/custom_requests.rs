@@ -863,6 +863,50 @@ pub struct LoadEarlierMessagesResponse {
     pub earliest_cursor: Option<String>,
 }
 
+/// Search replayable message text in a session, oldest match first.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[request(
+    method = "_goose/unstable/session/messages/search",
+    response = SearchSessionMessagesResponse
+)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchSessionMessagesRequest {
+    pub session_id: String,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_sensitive: Option<bool>,
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchSessionMessagesResponse {
+    pub matches: Vec<SessionMessageMatch>,
+    pub total_matches: u32,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMessageMatch {
+    pub message_id: String,
+    pub role: SessionMessageRole,
+    pub snippet: String,
+    pub match_start: u32,
+    pub match_length: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMessageRole {
+    User,
+    Assistant,
+}
+
 /// Truncate a session conversation from the given message timestamp onward.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
 #[request(

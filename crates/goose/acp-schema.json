@@ -5115,6 +5115,110 @@
       "x-side": "agent",
       "x-method": "_goose/unstable/session/messages/load-earlier"
     },
+    "SearchSessionMessagesRequest_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        },
+        "caseSensitive": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "sessionId",
+        "query"
+      ],
+      "description": "Search replayable message text in a session, oldest match first.",
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/messages/search"
+    },
+    "SearchSessionMessagesResponse_unstable": {
+      "type": "object",
+      "properties": {
+        "matches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionMessageMatch"
+          }
+        },
+        "totalMatches": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "matches",
+        "totalMatches",
+        "hasMore"
+      ],
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/messages/search"
+    },
+    "SessionMessageMatch": {
+      "type": "object",
+      "properties": {
+        "messageId": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/SessionMessageRole"
+        },
+        "snippet": {
+          "type": "string"
+        },
+        "matchStart": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "matchLength": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "messageId",
+        "role",
+        "snippet",
+        "matchStart",
+        "matchLength"
+      ]
+    },
+    "SessionMessageRole": {
+      "type": "string",
+      "enum": [
+        "user",
+        "assistant"
+      ]
+    },
     "TruncateSessionConversationRequest_unstable": {
       "type": "object",
       "properties": {
@@ -8000,6 +8104,15 @@
                 {
                   "allOf": [
                     {
+                      "$ref": "#/$defs/SearchSessionMessagesRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/messages/search",
+                  "title": "SearchSessionMessagesRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
                       "$ref": "#/$defs/TruncateSessionConversationRequest_unstable"
                     }
                   ],
@@ -8777,6 +8890,14 @@
                         }
                       ],
                       "title": "LoadEarlierMessagesResponse_unstable"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/SearchSessionMessagesResponse_unstable"
+                        }
+                      ],
+                      "title": "SearchSessionMessagesResponse_unstable"
                     },
                     {
                       "allOf": [

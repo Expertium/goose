@@ -1656,6 +1656,34 @@ export const zLoadEarlierMessagesResponse_unstable = z.object({
 });
 
 /**
+ * Search replayable message text in a session, oldest match first.
+ */
+export const zSearchSessionMessagesRequest_unstable = z.object({
+    sessionId: z.string(),
+    query: z.string(),
+    caseSensitive: z.boolean().nullish(),
+    limit: z.int().gte(0).nullish(),
+    cursor: z.string().nullish()
+});
+
+export const zSessionMessageRole = z.enum(['user', 'assistant']);
+
+export const zSessionMessageMatch = z.object({
+    messageId: z.string(),
+    role: zSessionMessageRole,
+    snippet: z.string(),
+    matchStart: z.int().gte(0),
+    matchLength: z.int().gte(0)
+});
+
+export const zSearchSessionMessagesResponse_unstable = z.object({
+    matches: z.array(zSessionMessageMatch),
+    totalMatches: z.int().gte(0),
+    hasMore: z.boolean(),
+    nextCursor: z.string().nullish()
+});
+
+/**
  * Truncate a session conversation from the given message timestamp onward.
  */
 export const zTruncateSessionConversationRequest_unstable = z.object({
@@ -2455,6 +2483,7 @@ export const zExtRequest = z.object({
             zInspectRunningJobRequest_unstable,
             zGetSessionInfoRequest_unstable,
             zLoadEarlierMessagesRequest_unstable,
+            zSearchSessionMessagesRequest_unstable,
             zTruncateSessionConversationRequest_unstable,
             zUpdateSessionProjectRequest_unstable,
             zRenameSessionRequest_unstable,
@@ -2555,6 +2584,7 @@ export const zExtResponse = z.union([
                 zInspectRunningJobResponse_unstable,
                 zGetSessionInfoResponse_unstable,
                 zLoadEarlierMessagesResponse_unstable,
+                zSearchSessionMessagesResponse_unstable,
                 zCreateSourceResponse_unstable,
                 zListSourcesResponse_unstable,
                 zListAgentMentionsResponse_unstable,
