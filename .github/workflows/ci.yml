@@ -13,10 +13,11 @@ jobs:
           cache: false
       - run: |
           source ./bin/activate-hermit
+          echo "BEFORE CARGO_HOME=$CARGO_HOME RUSTUP_HOME=$RUSTUP_HOME"
           hermit uninstall rustup
-          which cargo
-          cargo --version
-          rustc --version
-          just --version
-          node --version
-          just --dry-run check-acp-artifacts
+          echo "AFTER CARGO_HOME=$CARGO_HOME RUSTUP_HOME=$RUSTUP_HOME"
+          ls -la bin/cargo || true
+          which -a cargo || true
+          bash -c 'which cargo; echo "recipe CARGO_HOME=$CARGO_HOME"; cargo --version'
+          ls -d ~/.cargo/registry/src/* 2>/dev/null | head -3 || true
+          env | grep -i -E 'cargo|rust|hermit' | sort || true
