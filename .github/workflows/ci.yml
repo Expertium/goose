@@ -55,6 +55,12 @@ jobs:
               - '.github/workflows/ci.yml'
               - 'clippy.toml'
               - 'documentation/src/pages/recipes/data/recipes/**'
+              - 'ui/goose-acp-client/**'
+              - 'ui/package.json'
+              - 'ui/pnpm-lock.yaml'
+              - 'ui/pnpm-workspace.yaml'
+              - 'ui/*/package.json'
+              - 'ui/scripts/**'
             oi-kit:
               - 'crates/oi-kit-*/**'
               - 'crates/goose-acp-types/**'
@@ -73,9 +79,14 @@ jobs:
             oi-kit-meta:
               - 'crates/oi-kit-*/**'
               - 'crates/goose-acp-types/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - '.cargo/**'
               - 'release-plz.toml'
               - 'documentation/automation/oi-kit-api/**'
               - 'documentation/src/data/oi-kit-api.json'
+              - '.github/workflows/oi-kit-release-pr.yml'
               - '.github/workflows/ci.yml'
 
   goose-acp-npm-packages:
@@ -270,6 +281,8 @@ jobs:
         continue-on-error: true
         run: |
           source ./bin/activate-hermit
+          # rustup may already be uninstalled by the schema step above
+          hermit uninstall rustup || true
           unset CARGO_HOME
           just mcp-conformance-build
       - name: Run Conformance Suites
