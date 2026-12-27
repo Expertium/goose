@@ -4,14 +4,36 @@ on:
 jobs:
   probe:
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUST_MIN_STACK: "8388608"
+      GOOSE_DISABLE_KEYRING: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
         with:
           cache: false
+      - name: Restore shared cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
+          restore-keys: |
+            rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-
+      - name: Prepare
+        run: node .github/scripts/rust-cache-mtimes.mjs prepare
+      - name: Inspect before
+        run: |
+          for f in target/debug/.fingerprint/proc-macro2-*/lib-proc_macro2.json; do echo "BEFORE $f"; grep -o '"path":[0-9]*' "$f"; done
+          ls -l target/debug/.fingerprint/proc-macro2-*/dep-lib-proc_macro2 | head
+          strings target/debug/.fingerprint/proc-macro2-*/dep-lib-proc_macro2 | grep -m4 proc-macro2-1.0.107
       - name: Build
         run: |
-          cd crates && cargo test -p oi-kit-provider-types --no-run -q
-          cd .. && for f in target/debug/.fingerprint/proc-macro2-*/lib-proc_macro2.json; do echo "FILE $f"; grep -o '"path":[0-9]*' "$f"; done
-          ls target/debug/.fingerprint/proc-macro2-*/dep-lib-proc_macro2 | head
-          strings target/debug/.fingerprint/proc-macro2-*/dep-lib-proc_macro2 | grep -m2 proc-macro2-1.0.107
+          cargo test -p oi-kit-provider-types --no-run -vv 2>&1 | grep -E "Dirty|Fresh|Compiling|Finished" | head -80 || true
+          for f in target/debug/.fingerprint/proc-macro2-*/lib-proc_macro2.json; do echo "AFTER $f"; grep -o '"path":[0-9]*' "$f"; done
