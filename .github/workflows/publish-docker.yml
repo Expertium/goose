@@ -22,6 +22,8 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
+    outputs:
+      image: ${{ steps.image.outputs.name }}
     strategy:
       fail-fast: false
       matrix:
@@ -84,7 +86,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p digests
-          echo "${{ steps.docker-push.outputs.digest }}" > "digests/digest-${{ matrix.suffix }}.txt"
+          echo "${{ steps.image.outputs.name }}@${{ steps.docker-push.outputs.digest }}" > "digests/digest-${{ matrix.suffix }}.txt"
 
       - name: Upload image digest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
@@ -122,7 +124,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
         with:
-          images: ghcr.io/${{ github.repository_owner }}/goose
+          images: ${{ needs.build.outputs.image }}
           tags: |
             # For main branch: latest, main, and sha
             type=ref,event=branch
@@ -156,6 +158,6 @@ jobs:
       - name: Attest Docker image
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
-          subject-name: ghcr.io/${{ github.repository_owner }}/goose
+          subject-name: ${{ needs.build.outputs.image }}
           subject-digest: ${{ steps.manifest.outputs.digest }}
           push-to-registry: true

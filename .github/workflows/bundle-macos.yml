@@ -242,10 +242,10 @@ jobs:
         with:
           path: |
             ui/desktop/node_modules
-            .hermit/node/cache
-          key: ${{ inputs.target == 'x86_64-apple-darwin' && 'intel-pnpm-cache-v1' || 'macos-pnpm-cache-v1' }}-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
+            .hermit
+          key: pnpm-${{ inputs.target }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
           restore-keys: |
-            ${{ inputs.target == 'x86_64-apple-darwin' && 'intel-pnpm-cache-v1' || 'macos-pnpm-cache-v1' }}-${{ runner.os }}-
+            pnpm-${{ inputs.target }}-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install dependencies
         run: source ../../bin/activate-hermit && pnpm install --frozen-lockfile
