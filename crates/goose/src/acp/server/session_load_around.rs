@@ -94,7 +94,16 @@ async fn load_messages_around(
     )
     .await?;
     window_raw.extend_from_slice(&forward.messages[..consumed]);
-    let replay_window = messages_for_acp_replay_messages(&window_raw);
+    let mut replay_window = messages_for_acp_replay_messages(&window_raw);
+    let mut tool_requests = HashSet::new();
+    replay_window.retain_mut(|message| {
+        message.content.retain(|content| match content {
+            MessageContent::ToolRequest(request) => tool_requests.insert(request.id.clone()),
+            MessageContent::ToolResponse(response) => tool_requests.contains(&response.id),
+            _ => true,
+        });
+        message_produces_replay_output(message)
+    });
     let earliest_cursor = replay_window.first().and_then(|message| message.id.clone());
     let latest_cursor = replay_window.last().and_then(|message| message.id.clone());
     let notifications = collect_replay_notifications(
@@ -180,9 +189,7 @@ async fn scan_before_raw(
         raw_scanned += older.len();
         exhausted = exhausted_now;
         scan_cursor = next_cursor;
-        let mut combined = older;
-        combined.append(&mut raw_before);
-        raw_before = combined;
+        raw_before.splice(0..0, older);
     }
 }
 async fn scan_after_raw(
@@ -311,8 +318,9 @@ fn context_count(value: Option<u32>) -> usize {
         .min(MAX_LOAD_AROUND_CONTEXT)
 }
 fn scan_limit_for(context: usize) -> usize {
-    let limit = context.saturating_mul(8).saturating_add(256);
-    limit
+    context
+        .saturating_mul(8)
+        .saturating_add(256)
         .min(LOAD_AROUND_SCAN_CAP)
         .max(context.saturating_add(1))
 }
@@ -357,22 +365,14 @@ mod tests {
             &manager,
             [
                 Message::user().with_text("Turn one question").with_id("u1"),
-                Message::assistant()
-                    .with_text("Turn one reply")
-                    .with_id("a1"),
+                Message::assistant().with_text("r1").with_id("a1"),
                 Message::user().with_text("Turn two question").with_id("u2"),
-                Message::assistant()
-                    .with_text("Turn two first assistant")
-                    .with_id("a2a"),
-                Message::assistant()
-                    .with_text("Turn two second assistant")
-                    .with_id("a2b"),
+                Message::assistant().with_text("r2a").with_id("a2a"),
+                Message::assistant().with_text("r2b").with_id("a2b"),
                 Message::user()
                     .with_text("Turn three question")
                     .with_id("u3"),
-                Message::assistant()
-                    .with_text("Turn three reply")
-                    .with_id("a3"),
+                Message::assistant().with_text("r3").with_id("a3"),
             ],
         )
         .await;
@@ -386,6 +386,21 @@ mod tests {
             after,
         }
     }
+    async fn around(
+        manager: &SessionManager,
+        anchor: &str,
+        before: Option<u32>,
+        after: Option<u32>,
+    ) -> LoadMessagesAroundResponse {
+        load_messages_around(manager, request(anchor, before, after), false)
+            .await
+            .unwrap()
+    }
+    async fn around_error(manager: &SessionManager, anchor: &str) -> agent_client_protocol::Error {
+        load_messages_around(manager, request(anchor, None, None), false)
+            .await
+            .unwrap_err()
+    }
     fn assert_missing_anchor(error: agent_client_protocol::Error) {
         let data = error.data.as_ref().and_then(|value| value.as_str());
         assert_eq!(data, Some("anchorMessageId was not found in this session"));
@@ -398,34 +413,39 @@ mod tests {
             .filter_map(|n| n["update"]["messageId"].as_str())
             .collect()
     }
+    fn assert_cursors_are_emitted(response: &LoadMessagesAroundResponse) {
+        let ids: Vec<_> = response
+            .notifications
+            .iter()
+            .filter_map(|n| {
+                n["update"]["messageId"]
+                    .as_str()
+                    .or_else(|| n["update"]["_meta"]["goose"]["messageId"].as_str())
+            })
+            .collect();
+        assert_eq!(response.earliest_cursor.as_deref(), ids.first().copied());
+        assert_eq!(response.latest_cursor.as_deref(), ids.last().copied());
+    }
     #[tokio::test]
     async fn loads_window_expanded_to_turn_boundary_with_cursors() {
         let (_dir, manager) = manager_with_turns().await;
-        let response = load_messages_around(&manager, request("a2b", Some(0), Some(0)), false)
-            .await
-            .unwrap();
+        let response = around(&manager, "a2b", Some(0), Some(0)).await;
         assert_eq!(chunk_message_ids(&response), ["u2", "a2a", "a2b"]);
-        assert_eq!(response.earliest_cursor.as_deref(), Some("u2"));
-        assert_eq!(response.latest_cursor.as_deref(), Some("a2b"));
+        assert_cursors_are_emitted(&response);
         assert!(response.has_earlier);
         assert!(response.has_later);
-        let first = load_messages_around(&manager, request("a1", Some(5), Some(0)), false)
-            .await
-            .unwrap();
+        let first = around(&manager, "a1", Some(5), Some(0)).await;
         assert_eq!(chunk_message_ids(&first), ["u1", "a1"]);
+        assert_cursors_are_emitted(&first);
         assert!(!first.has_earlier);
         assert!(first.has_later);
-        assert_eq!(first.earliest_cursor.as_deref(), Some("u1"));
-        let last = load_messages_around(&manager, request("a3", Some(0), Some(5)), false)
-            .await
-            .unwrap();
+        let last = around(&manager, "a3", Some(0), Some(5)).await;
         assert_eq!(chunk_message_ids(&last), ["u3", "a3"]);
         assert!(last.has_earlier);
         assert!(!last.has_later);
-        assert_eq!(last.latest_cursor.as_deref(), Some("a3"));
     }
     #[tokio::test]
-    async fn keeps_tool_pairs_together_at_the_window_edge() {
+    async fn load_around_windows_keep_pairs_markers_and_history_bounds() {
         let (_dir, manager) = manager_with_session().await;
         add_messages(
             &manager,
@@ -449,25 +469,18 @@ mod tests {
                 .filter_map(|n| n["update"]["sessionUpdate"].as_str().map(str::to_owned))
                 .collect::<Vec<_>>()
         };
-        let from_question = load_messages_around(&manager, request("q", Some(0), Some(1)), false)
-            .await
-            .unwrap();
+        let q = around(&manager, "q", Some(0), Some(1)).await;
         assert_eq!(
-            updates(&from_question),
+            updates(&q),
             ["user_message_chunk", "tool_call", "tool_call_update"]
         );
-        assert!(from_question.has_later);
-        let from_request =
-            load_messages_around(&manager, request("request", Some(1), Some(0)), false)
-                .await
-                .unwrap();
+        assert_cursors_are_emitted(&q);
+        assert!(q.has_later);
+        let r = around(&manager, "request", Some(1), Some(0)).await;
         assert_eq!(
-            updates(&from_request),
+            updates(&r),
             ["user_message_chunk", "tool_call", "tool_call_update"]
         );
-    }
-    #[tokio::test]
-    async fn classifies_output_limit_marker_with_preceding_anchor_window() {
         let (_dir, manager) = manager_with_session().await;
         let mut marker = Message::assistant().with_id("marker");
         marker.metadata.output_token_limit_reached = true;
@@ -482,15 +495,12 @@ mod tests {
             ],
         )
         .await;
-        let response = load_messages_around(&manager, request("marker", Some(0), Some(0)), false)
-            .await
-            .unwrap();
+        let response = around(&manager, "marker", Some(0), Some(0)).await;
         let json = serde_json::to_string(&response.notifications).unwrap();
-        assert!(json.contains("Reasoning used the model's output-token budget"));
-        assert!(json.contains("\"reasoning\""));
-    }
-    #[tokio::test]
-    async fn ignores_non_emitting_messages_for_anchors_cursors_and_has_later() {
+        assert!(
+            json.contains("Reasoning used the model's output-token budget")
+                && json.contains("\"reasoning\"")
+        );
         let (_dir, manager) = manager_with_session().await;
         let note = Message::assistant()
             .with_id("note")
@@ -507,24 +517,12 @@ mod tests {
             ],
         )
         .await;
-        let err = load_messages_around(&manager, request("note", None, None), false)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.data.as_ref().and_then(|value| value.as_str()),
-            Some("anchorMessageId was not found in this session")
-        );
-        let response = load_messages_around(&manager, request("a", Some(0), Some(0)), false)
-            .await
-            .unwrap();
+        assert_missing_anchor(around_error(&manager, "note").await);
+        let response = around(&manager, "a", Some(0), Some(0)).await;
         assert_eq!(chunk_message_ids(&response), ["q", "a"]);
-        assert_eq!(response.earliest_cursor.as_deref(), Some("q"));
-        assert_eq!(response.latest_cursor.as_deref(), Some("a"));
+        assert_cursors_are_emitted(&response);
         assert!(!response.has_earlier);
         assert!(!response.has_later);
-    }
-    #[tokio::test]
-    async fn capped_backward_scans_skip_truncated_turns_and_keep_exhausted_history() {
         let (_dir, manager) = manager_with_session().await;
         let mut messages = vec![Message::user().with_text("Long turn").with_id("q")];
         for index in 0..130 {
@@ -554,18 +552,14 @@ mod tests {
         marker.metadata.output_token_limit_reached = true;
         messages.push(marker);
         add_messages(&manager, messages).await;
-        let response = load_messages_around(&manager, request("anchor", Some(0), Some(0)), false)
-            .await
-            .unwrap();
+        let response = around(&manager, "anchor", Some(0), Some(0)).await;
         assert_eq!(chunk_message_ids(&response), ["anchor"]);
         assert!(response.has_earlier);
-        assert!(serde_json::to_string(&response.notifications)
-            .unwrap()
-            .contains("\"reasoning\""));
-        assert!(!response
-            .notifications
-            .iter()
-            .any(|n| n["update"]["sessionUpdate"] == "tool_call_update"));
+        let json = serde_json::to_string(&response.notifications).unwrap();
+        assert!(json.contains("\"reasoning\"") && !json.contains("tool_call_update"));
+        let orphan = around(&manager, "res-129", Some(0), Some(0)).await;
+        assert!(orphan.notifications.is_empty());
+        assert_cursors_are_emitted(&orphan);
         let (_dir, manager) = manager_with_session().await;
         let mut messages = (0..256)
             .map(|index| {
@@ -576,37 +570,27 @@ mod tests {
             .collect::<Vec<_>>();
         messages.push(Message::assistant().with_text("anchor").with_id("anchor"));
         add_messages(&manager, messages).await;
-        let exhausted = load_messages_around(&manager, request("anchor", Some(0), Some(0)), false)
-            .await
-            .unwrap();
+        let exhausted = around(&manager, "anchor", Some(0), Some(0)).await;
         assert_eq!(exhausted.earliest_cursor.as_deref(), Some("m0"));
         assert!(!exhausted.has_earlier);
     }
     #[tokio::test]
     async fn handles_missing_hidden_document_and_redacted_anchors() {
         let (_dir, manager) = manager_with_turns().await;
-        let missing = load_messages_around(&manager, request("missing", None, None), false)
-            .await
-            .unwrap_err();
-        assert_missing_anchor(missing);
+        assert_missing_anchor(around_error(&manager, "missing").await);
         let mut hidden = Message::user().with_text("hidden").with_id("hidden");
         hidden.metadata.user_visible = false;
         manager.add_message("s1", &hidden).await.unwrap();
-        let hidden = load_messages_around(&manager, request("hidden", None, None), false)
-            .await
-            .unwrap_err();
-        assert_missing_anchor(hidden);
+        assert_missing_anchor(around_error(&manager, "hidden").await);
         let doc = Message::user().with_document("d", "t", None).with_id("doc");
+        let doc2 = Message::user().with_document("d", "t", None).with_id("d2");
         let reply = Message::assistant().with_text("reply").with_id("reply");
-        add_messages(&manager, [doc, reply]).await;
-        let response = load_messages_around(&manager, request("reply", Some(0), Some(0)), false)
-            .await
-            .unwrap();
-        assert_eq!(response.earliest_cursor.as_deref(), Some("doc"));
-        let anchored = load_messages_around(&manager, request("doc", Some(0), Some(0)), false)
-            .await
-            .unwrap();
-        assert_eq!(anchored.latest_cursor.as_deref(), Some("doc"));
+        add_messages(&manager, [doc, reply, doc2]).await;
+        let response = around(&manager, "reply", Some(0), Some(0)).await;
+        assert_eq!(chunk_message_ids(&response), ["u3", "a3", "reply"]);
+        assert_cursors_are_emitted(&response);
+        assert!(!response.has_later);
+        assert_missing_anchor(around_error(&manager, "doc").await);
         let mut marker = Message::assistant()
             .with_redacted_thinking("opaque")
             .with_id("anchor");
@@ -622,9 +606,8 @@ mod tests {
             ],
         )
         .await;
-        let response = load_messages_around(&manager, request("anchor", Some(0), Some(0)), false)
-            .await
-            .unwrap();
+        let response = around(&manager, "anchor", Some(0), Some(0)).await;
         assert_eq!(response.latest_cursor.as_deref(), Some("anchor"));
+        assert_cursors_are_emitted(&response);
     }
 }

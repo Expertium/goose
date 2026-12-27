@@ -7,6 +7,7 @@ use super::tool_calls::conversion::{
 };
 use super::tool_calls::enrichment::tool_chain_summary;
 use super::*;
+use crate::output_token_limit::OutputTokenLimit;
 use agent_client_protocol::schema::v1::ToolCall;
 
 fn replay_audience_annotations(audience: &[Role]) -> Annotations {
@@ -36,6 +37,7 @@ pub(super) fn messages_for_acp_replay_messages(messages: &[Message]) -> Vec<Mess
             }
             let mut message = message.user_visible_content();
             populate_output_token_limit_content(&mut message, limit);
+            add_redacted_limit_fallback(&mut message);
             message_produces_replay_output(&message).then_some(message)
         })
         .collect()
@@ -48,7 +50,6 @@ pub(super) fn message_produces_replay_output(message: &Message) -> bool {
                 content,
                 MessageContent::Text(_)
                     | MessageContent::Image(_)
-                    | MessageContent::Document(_)
                     | MessageContent::ToolRequest(_)
                     | MessageContent::ToolResponse(_)
                     | MessageContent::Thinking(_)
@@ -65,6 +66,21 @@ pub(super) fn message_produces_replay_output(message: &Message) -> bool {
                         MessageContent::RedactedThinking(thinking) if !thinking.data.is_empty()
                     )
                 })))
+}
+
+fn add_redacted_limit_fallback(message: &mut Message) {
+    let redacted_limit = message.role == Role::Assistant
+        && message.metadata.output_token_limit_reached
+        && !message.content.is_empty()
+        && message
+            .content
+            .iter()
+            .all(|content| matches!(content, MessageContent::RedactedThinking(_)));
+    if redacted_limit {
+        let mut fallback = Message::assistant();
+        populate_output_token_limit_content(&mut fallback, Some(OutputTokenLimit::Partial));
+        message.content.extend(fallback.content);
+    }
 }
 
 fn resumed_turn_footer_notification(
