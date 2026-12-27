@@ -15,8 +15,8 @@ use std::time::Duration;
 use agent_client_protocol::schema::v1::{ContentBlock, SessionNotification, SessionUpdate};
 use common_tests::fixtures::server::AcpServerConnection;
 use common_tests::fixtures::{
-    Connection, OpenAiFixture, PermissionDecision, Session, SessionData, TestConnectionConfig,
-    run_test, send_custom,
+    run_test, send_custom, Connection, OpenAiFixture, PermissionDecision, Session, SessionData,
+    TestConnectionConfig,
 };
 use goose_test_support::IgnoreSessionId;
 use serial_test::serial;
@@ -70,8 +70,7 @@ fn active_run_id(update: &SessionUpdate) -> Option<Option<String>> {
 }
 
 fn chunk_text(update: &SessionUpdate) -> Option<String> {
-    let (SessionUpdate::AgentMessageChunk(chunk) | SessionUpdate::UserMessageChunk(chunk)) =
-        update
+    let (SessionUpdate::AgentMessageChunk(chunk) | SessionUpdate::UserMessageChunk(chunk)) = update
     else {
         return None;
     };
@@ -91,7 +90,10 @@ async fn rename_session(connection: &AcpServerConnection, session_id: &str, titl
     .expect("rename session");
 }
 
-async fn session_active_run_id(connection: &AcpServerConnection, session_id: &str) -> Option<String> {
+async fn session_active_run_id(
+    connection: &AcpServerConnection,
+    session_id: &str,
+) -> Option<String> {
     let info = send_custom(
         connection.cx(),
         "_goose/unstable/session/info",
@@ -140,9 +142,7 @@ fn background_agent_message_streams_to_open_chats_exactly_once() {
 
         // The inbox chat is created on the watcher and also opened on the starter, so
         // two connections watch the same recipient session.
-        let SessionData {
-            session: inbox, ..
-        } = watcher.new_session().await.unwrap();
+        let SessionData { session: inbox, .. } = watcher.new_session().await.unwrap();
         let inbox_id = inbox.session_id().0.to_string();
         rename_session(&watcher, &inbox_id, INBOX_TITLE).await;
         starter.load_session(&inbox_id, Vec::new()).await.unwrap();
@@ -182,7 +182,9 @@ fn background_agent_message_streams_to_open_chats_exactly_once() {
             // updates from opening the session may still arrive just before the turn.
             let busy_index = updates
                 .iter()
-                .position(|notification| matches!(active_run_id(&notification.update), Some(Some(_))))
+                .position(|notification| {
+                    matches!(active_run_id(&notification.update), Some(Some(_)))
+                })
                 .unwrap_or_else(|| {
                     panic!(
                         "{label}: inbox run never announced busy, got {:?}",

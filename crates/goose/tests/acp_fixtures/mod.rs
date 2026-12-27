@@ -294,9 +294,9 @@ impl OpenAiFixture {
                     // See if the actual request matches the expected pattern
                     let mut q = queue.lock().unwrap();
                     let (expected_body, response) = if unordered {
-                        let index = q
-                            .iter()
-                            .position(|(expected, _)| !expected.is_empty() && body.contains(expected.as_str()));
+                        let index = q.iter().position(|(expected, _)| {
+                            !expected.is_empty() && body.contains(expected.as_str())
+                        });
                         match index {
                             Some(index) => q.remove(index).unwrap_or_default(),
                             None => q.front().cloned().unwrap_or_default(),
