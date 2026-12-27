@@ -266,7 +266,6 @@ mod tests {
             registry.start_prompt_run("session", "prompt".into(), CancellationToken::new()),
             Err(StartRunError::AgentRunExists { .. })
         ));
-
         registry.finish_live("session");
         assert_eq!(registry.agent_run_id("session"), Some("background".into()));
         assert!(registry.remove_agent_run("session", "background"));
