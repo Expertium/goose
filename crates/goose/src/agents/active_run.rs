@@ -309,29 +309,32 @@ mod tests {
 
     #[test]
     fn finish_blocks_new_runs_until_cleanup_finishes() {
-        let registry = std::sync::Arc::new(ActiveRunRegistry::default());
+        let registry = ActiveRunRegistry::default();
         registry
             .start_background_run("session", "old".into(), CancellationToken::new())
             .unwrap();
-        let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let finishing = std::thread::spawn({
-            let (registry, entered) = (std::sync::Arc::clone(&registry), entered.clone());
-            move || {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let registry = &registry;
+            let finishing = scope.spawn(move || {
                 registry.finish_agent_run("session", "old", || {
-                    entered.store(true, std::sync::atomic::Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
                 })
-            }
+            });
+            entered_rx.recv().unwrap();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let starting = scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                registry.start_background_run("session", "new".into(), CancellationToken::new())
+            });
+            started_rx.recv().unwrap();
+            assert!(!starting.is_finished());
+            release_tx.send(()).unwrap();
+            assert!(finishing.join().unwrap());
+            starting.join().unwrap().unwrap();
         });
-        while !entered.load(std::sync::atomic::Ordering::SeqCst) {}
-        let starting = std::thread::spawn({
-            let registry = std::sync::Arc::clone(&registry);
-            move || registry.start_background_run("session", "new".into(), CancellationToken::new())
-        });
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!starting.is_finished());
-        assert!(finishing.join().unwrap());
-        starting.join().unwrap().unwrap();
         assert_eq!(registry.agent_run_id("session"), Some("new".into()));
     }
 }
