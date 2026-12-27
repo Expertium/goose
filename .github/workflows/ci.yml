@@ -1,15 +1,40 @@
-name: CI
+name: Hash Probe
 
-on:
-  workflow_dispatch:
+on: workflow_dispatch
+
+permissions:
+  contents: read
 
 jobs:
   probe:
-    strategy:
-      fail-fast: false
-      matrix:
-        label: [macos-13, macos-14, macos-15, macos-latest, macos-15-intel]
-    runs-on: ${{ matrix.label }}
-    timeout-minutes: 25
+    runs-on: ubuntu-latest
     steps:
-      - run: uname -m && sw_vers
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - name: Hash paths
+        run: |
+          mkdir -p /tmp/hp/src
+          cat > /tmp/hp/Cargo.toml <<'EOF'
+          [package]
+          name = "hp"
+          version = "0.1.0"
+          edition = "2021"
+          [dependencies]
+          rustc-stable-hash = "0.1.2"
+          EOF
+          cat > /tmp/hp/src/main.rs <<'EOF'
+          use std::hash::{Hash, Hasher};
+          fn h(c: &str) -> u64 {
+              let p = std::path::PathBuf::from(c);
+              let mut s = rustc_stable_hash::StableSipHasher128::default();
+              p.hash(&mut s);
+              Hasher::finish(&s)
+          }
+          fn main() {
+              for c in [
+                  "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/proc-macro2-1.0.107/src/lib.rs",
+                  "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/proc-macro2-1.0.107",
+              ] { println!("{} {}", c, h(c)); }
+              println!("target {}", 1064673541392006416u64);
+          }
+          EOF
+          cd /tmp/hp && cargo run --quiet
