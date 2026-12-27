@@ -912,6 +912,34 @@ pub enum SessionMessageRole {
     Assistant,
 }
 
+/// Load a replay window centered on a specific message (for search-result jumps).
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[request(
+    method = "_goose/unstable/session/messages/load-around",
+    response = LoadMessagesAroundResponse
+)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadMessagesAroundRequest {
+    pub session_id: String,
+    pub anchor_message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadMessagesAroundResponse {
+    pub notifications: Vec<serde_json::Value>,
+    pub has_earlier: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_cursor: Option<String>,
+    pub has_later: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_cursor: Option<String>,
+}
+
 /// Truncate a session conversation from the given message timestamp onward.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
 #[request(

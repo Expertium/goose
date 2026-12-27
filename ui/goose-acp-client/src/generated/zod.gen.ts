@@ -1684,6 +1684,24 @@ export const zSearchSessionMessagesResponse_unstable = z.object({
 });
 
 /**
+ * Load a replay window centered on a specific message (for search-result jumps).
+ */
+export const zLoadMessagesAroundRequest_unstable = z.object({
+    sessionId: z.string(),
+    anchorMessageId: z.string(),
+    before: z.int().gte(0).nullish(),
+    after: z.int().gte(0).nullish()
+});
+
+export const zLoadMessagesAroundResponse_unstable = z.object({
+    notifications: z.array(z.unknown()),
+    hasEarlier: z.boolean(),
+    earliestCursor: z.string().nullish(),
+    hasLater: z.boolean(),
+    latestCursor: z.string().nullish()
+});
+
+/**
  * Truncate a session conversation from the given message timestamp onward.
  */
 export const zTruncateSessionConversationRequest_unstable = z.object({
@@ -2484,6 +2502,7 @@ export const zExtRequest = z.object({
             zGetSessionInfoRequest_unstable,
             zLoadEarlierMessagesRequest_unstable,
             zSearchSessionMessagesRequest_unstable,
+            zLoadMessagesAroundRequest_unstable,
             zTruncateSessionConversationRequest_unstable,
             zUpdateSessionProjectRequest_unstable,
             zRenameSessionRequest_unstable,
@@ -2585,6 +2604,7 @@ export const zExtResponse = z.union([
                 zGetSessionInfoResponse_unstable,
                 zLoadEarlierMessagesResponse_unstable,
                 zSearchSessionMessagesResponse_unstable,
+                zLoadMessagesAroundResponse_unstable,
                 zCreateSourceResponse_unstable,
                 zListSourcesResponse_unstable,
                 zListAgentMentionsResponse_unstable,

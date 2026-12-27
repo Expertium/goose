@@ -25,7 +25,7 @@ fn messages_for_acp_replay(conversation: &Conversation) -> Vec<Message> {
     messages_for_acp_replay_messages(conversation.messages())
 }
 
-fn messages_for_acp_replay_messages(messages: &[Message]) -> Vec<Message> {
+pub(super) fn messages_for_acp_replay_messages(messages: &[Message]) -> Vec<Message> {
     let mut output_limit = OutputTokenLimitTracker::default();
     messages
         .iter()
@@ -461,7 +461,7 @@ fn replay_messages(
     Ok(())
 }
 
-fn collect_replay_notifications(
+pub(super) fn collect_replay_notifications(
     session_id: &SessionId,
     messages: &[Message],
     client_requests_tool_call_label_enrichment: bool,
