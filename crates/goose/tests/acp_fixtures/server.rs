@@ -647,4 +647,9 @@ impl AcpServerConnection {
             _temp_dir: temp_dir,
         }
     }
+
+    /// Snapshot of every `session/update` notification received on this connection.
+    pub fn raw_updates(&self) -> Vec<SessionNotification> {
+        self.updates.lock().unwrap().clone()
+    }
 }
