@@ -175,6 +175,8 @@ import type {
   ScanRecipeRequest_unstable,
   ScanRecipeResponse_unstable,
   ScheduleRecipeRequest_unstable,
+  SearchSessionMessagesRequest_unstable,
+  SearchSessionMessagesResponse_unstable,
   SetConfigExtensionEnabledRequest_unstable,
   SetRecipeSlashCommandRequest_unstable,
   SetSessionSystemPromptRequest_unstable,
@@ -266,6 +268,7 @@ import {
   zRunScheduleNowResponse_unstable,
   zSaveRecipeResponse_unstable,
   zScanRecipeResponse_unstable,
+  zSearchSessionMessagesResponse_unstable,
   zSetToolPermissionsResponse_unstable,
   zSteerSessionResponse_unstable,
   zUpdateScheduleResponse_unstable,
@@ -1110,6 +1113,18 @@ export class GooseExtClient {
     return zLoadEarlierMessagesResponse_unstable.parse(
       raw,
     ) as LoadEarlierMessagesResponse_unstable;
+  }
+
+  async sessionMessagesSearch_unstable(
+    params: SearchSessionMessagesRequest_unstable,
+  ): Promise<SearchSessionMessagesResponse_unstable> {
+    const raw = await this.conn.request(
+      "_goose/unstable/session/messages/search",
+      params,
+    );
+    return zSearchSessionMessagesResponse_unstable.parse(
+      raw,
+    ) as SearchSessionMessagesResponse_unstable;
   }
 
   async sessionConversationTruncate_unstable(

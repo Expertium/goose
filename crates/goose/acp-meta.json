@@ -406,6 +406,11 @@
       "responseType": "LoadEarlierMessagesResponse_unstable"
     },
     {
+      "method": "_goose/unstable/session/messages/search",
+      "requestType": "SearchSessionMessagesRequest_unstable",
+      "responseType": "SearchSessionMessagesResponse_unstable"
+    },
+    {
       "method": "_goose/unstable/session/conversation/truncate",
       "requestType": "TruncateSessionConversationRequest_unstable",
       "responseType": "EmptyResponse"
