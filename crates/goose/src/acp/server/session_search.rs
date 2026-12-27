@@ -378,11 +378,16 @@ mod tests {
         }]))
         .unwrap();
         let malformed = r#"[{"type":"text","text":"malformed needle"}]"#;
+        let bad = r#"[{"type":"text","text":"marker"}]"#;
+        let bad_meta = r#"{"userVisible":true,"agentVisible":true,"agentMessage":{}}"#;
+        let good = r#"[{"type":"text","text":"good marker"}]"#;
         for (created, (message_id, content_json, metadata_json)) in [
             ("m-tag", tagged.as_str(), metadata),
             ("m-legacy", legacy_content.as_str(), legacy_metadata),
             ("m-null-audience", null_audience.as_str(), metadata),
             ("m-malformed", malformed, "{not json"),
+            ("m-bad-legacy", bad, bad_meta),
+            ("m-good-marker", good, metadata),
         ]
         .into_iter()
         .enumerate()
@@ -404,6 +409,7 @@ mod tests {
             ("legacy needle", "m-legacy", "legacy needle body"),
             ("audience needle", "m-null-audience", "audience needle"),
             ("malformed needle", "m-malformed", "malformed needle"),
+            ("marker", "m-good-marker", "good marker"),
         ] {
             let response = search_session_messages(&manager, request(query))
                 .await

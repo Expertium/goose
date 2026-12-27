@@ -2550,14 +2550,13 @@ impl SessionStorage {
             };
             for (role, content, created_timestamp, metadata_json, message_id, row_id) in rows {
                 let cursor = (created_timestamp, row_id);
-                let Some(message) = parse_search_message((
+                let Ok(Some(message)) = parse_search_message((
                     role,
                     content,
                     created_timestamp,
                     metadata_json,
                     message_id,
-                ))?
-                else {
+                )) else {
                     continue;
                 };
                 if !matches(&message) {
