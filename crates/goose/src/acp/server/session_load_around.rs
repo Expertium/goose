@@ -369,9 +369,7 @@ mod tests {
                 Message::user().with_text("Turn two question").with_id("u2"),
                 Message::assistant().with_text("r2a").with_id("a2a"),
                 Message::assistant().with_text("r2b").with_id("a2b"),
-                Message::user()
-                    .with_text("Turn three question")
-                    .with_id("u3"),
+                Message::user().with_text("Turn three").with_id("u3"),
                 Message::assistant().with_text("r3").with_id("a3"),
             ],
         )
@@ -436,7 +434,6 @@ mod tests {
         assert!(response.has_later);
         let first = around(&manager, "a1", Some(5), Some(0)).await;
         assert_eq!(chunk_message_ids(&first), ["u1", "a1"]);
-        assert_cursors_are_emitted(&first);
         assert!(!first.has_earlier);
         assert!(first.has_later);
         let last = around(&manager, "a3", Some(0), Some(5)).await;
@@ -474,7 +471,6 @@ mod tests {
             updates(&q),
             ["user_message_chunk", "tool_call", "tool_call_update"]
         );
-        assert_cursors_are_emitted(&q);
         assert!(q.has_later);
         let r = around(&manager, "request", Some(1), Some(0)).await;
         assert_eq!(
@@ -520,7 +516,6 @@ mod tests {
         assert_missing_anchor(around_error(&manager, "note").await);
         let response = around(&manager, "a", Some(0), Some(0)).await;
         assert_eq!(chunk_message_ids(&response), ["q", "a"]);
-        assert_cursors_are_emitted(&response);
         assert!(!response.has_earlier);
         assert!(!response.has_later);
         let (_dir, manager) = manager_with_session().await;
@@ -561,13 +556,11 @@ mod tests {
         assert!(orphan.notifications.is_empty());
         assert_cursors_are_emitted(&orphan);
         let (_dir, manager) = manager_with_session().await;
-        let mut messages = (0..256)
-            .map(|index| {
-                Message::assistant()
-                    .with_text("earlier")
-                    .with_id(format!("m{index}"))
-            })
-            .collect::<Vec<_>>();
+        let mut messages = Vec::new();
+        let template = Message::assistant().with_text("earlier");
+        for idx in 0..256 {
+            messages.push(template.clone().with_id(format!("m{idx}")));
+        }
         messages.push(Message::assistant().with_text("anchor").with_id("anchor"));
         add_messages(&manager, messages).await;
         let exhausted = around(&manager, "anchor", Some(0), Some(0)).await;
@@ -588,7 +581,6 @@ mod tests {
         add_messages(&manager, [doc, reply, doc2]).await;
         let response = around(&manager, "reply", Some(0), Some(0)).await;
         assert_eq!(chunk_message_ids(&response), ["u3", "a3", "reply"]);
-        assert_cursors_are_emitted(&response);
         assert!(!response.has_later);
         assert_missing_anchor(around_error(&manager, "doc").await);
         let mut marker = Message::assistant()

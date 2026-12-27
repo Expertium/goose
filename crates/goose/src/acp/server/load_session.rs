@@ -44,7 +44,7 @@ pub(super) fn messages_for_acp_replay_messages(messages: &[Message]) -> Vec<Mess
 }
 
 pub(super) fn message_produces_replay_output(message: &Message) -> bool {
-    message.metadata.usage.is_some()
+    (message.metadata.usage.is_some() && !message.content.is_empty())
         || message.content.iter().any(|content| {
             matches!(
                 content,
@@ -1488,6 +1488,17 @@ mod tests {
         ];
         let filtered = messages_for_acp_replay_messages(&raw);
         assert!(!tail_window_is_complete(&filtered, 1, false));
+    }
+
+    #[test]
+    fn usage_with_filtered_content_is_not_replayable() {
+        let hidden = crate::conversation::message::MessageContentBlock::Text(
+            RmcpTextContent::new("hidden")
+                .with_annotations(RmcpAnnotations::default().with_audience(vec![Role::Assistant])),
+        );
+        let mut message = Message::assistant().with_content(hidden);
+        message.metadata.usage = Some(Box::new(Default::default()));
+        assert!(messages_for_acp_replay_messages(&[message]).is_empty());
     }
 
     #[test]
