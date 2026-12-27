@@ -270,7 +270,6 @@ jobs:
         continue-on-error: true
         run: |
           source ./bin/activate-hermit
-          hermit uninstall rustup
           unset CARGO_HOME
           just mcp-conformance-build
       - name: Run Conformance Suites
@@ -278,6 +277,7 @@ jobs:
         continue-on-error: true
         run: |
           source ./bin/activate-hermit
+          unset CARGO_HOME
           status=0
           run_suite() {
             name="$1"
