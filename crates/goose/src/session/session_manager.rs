@@ -1041,16 +1041,11 @@ fn searchable_message_sql(case_sensitive: bool) -> String {
         }
     };
     let audience_visible = "(json_type(c.value, '$.annotations.audience') IS NULL OR EXISTS (SELECT 1 FROM json_each(c.value, '$.annotations.audience') AS audience WHERE audience.value = 'user'))";
-    let conditions = [("text", "text"), ("agentMessage", "body")]
-        .iter()
-        .map(|(kind, field)| {
-            format!(
-                "(json_extract(c.value, '$.type') = '{kind}' AND {} AND {audience_visible})",
-                compare(field)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" OR ");
+    let conditions = format!(
+        "(json_extract(c.value, '$.type') = 'text' AND {audience_visible} AND {}) OR (json_extract(c.value, '$.type') = 'agentMessage' AND {})",
+        compare("text"),
+        compare("body")
+    );
     format!("json_valid(m.content_json) AND EXISTS (SELECT 1 FROM json_each(m.content_json) AS c WHERE {conditions})")
 }
 

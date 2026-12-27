@@ -872,9 +872,14 @@ pub struct LoadEarlierMessagesResponse {
 #[serde(rename_all = "camelCase")]
 pub struct SearchSessionMessagesRequest {
     pub session_id: String,
+    /// Literal substring to search for (trimmed; max 512 characters).
     pub query: String,
+    /// Case-insensitive by default with ASCII-only case folding: ASCII
+    /// letters fold, while non-ASCII letters must match exactly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_sensitive: Option<bool>,
+    /// Maximum matches to return (default 50, max 200). Zero returns only
+    /// `totalMatches` with no matches or cursor.
     pub limit: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,

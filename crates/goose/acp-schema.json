@@ -5122,19 +5122,22 @@
           "type": "string"
         },
         "query": {
-          "type": "string"
+          "type": "string",
+          "description": "Literal substring to search for (trimmed; max 512 characters)."
         },
         "caseSensitive": {
           "type": [
             "boolean",
             "null"
-          ]
+          ],
+          "description": "Case-insensitive by default with ASCII-only case folding: ASCII\nletters fold, while non-ASCII letters must match exactly."
         },
         "limit": {
           "type": [
             "integer",
             "null"
           ],
+          "description": "Maximum matches to return (default 50, max 200). Zero returns only\n`totalMatches` with no matches or cursor.",
           "minimum": 0
         },
         "cursor": {

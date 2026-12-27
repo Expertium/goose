@@ -2077,8 +2077,19 @@ export type LoadEarlierMessagesResponse_unstable = {
  */
 export type SearchSessionMessagesRequest_unstable = {
     sessionId: string;
+    /**
+     * Literal substring to search for (trimmed; max 512 characters).
+     */
     query: string;
+    /**
+     * Case-insensitive by default with ASCII-only case folding: ASCII
+     * letters fold, while non-ASCII letters must match exactly.
+     */
     caseSensitive?: boolean | null;
+    /**
+     * Maximum matches to return (default 50, max 200). Zero returns only
+     * `totalMatches` with no matches or cursor.
+     */
     limit?: number | null;
     cursor?: string | null;
 };

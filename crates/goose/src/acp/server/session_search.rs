@@ -45,13 +45,28 @@ async fn search_session_messages(
     let limit = request
         .limit
         .unwrap_or(DEFAULT_SEARCH_LIMIT as u32)
-        .clamp(1, MAX_SEARCH_LIMIT as u32) as usize;
+        .min(MAX_SEARCH_LIMIT as u32) as usize;
     let cursor_hash = search_cursor_fingerprint(&request.session_id, &query, case_sensitive);
     let mut scan_after = request
         .cursor
         .as_deref()
         .map(|cursor| decode_search_cursor(cursor, &cursor_hash))
         .transpose()?;
+    if limit == 0 {
+        let batch = session_manager
+            .search_session_messages(&request.session_id, &query, case_sensitive, 0, scan_after)
+            .await
+            .map_err(|error| {
+                agent_client_protocol::Error::internal_error()
+                    .data(format!("Failed to search session messages: {error}"))
+            })?;
+        return Ok(SearchSessionMessagesResponse {
+            matches: Vec::new(),
+            total_matches: u32::try_from(batch.total_matches).unwrap_or(u32::MAX),
+            has_more: false,
+            next_cursor: None,
+        });
+    }
 
     let mut matches = Vec::new();
     let mut next_cursor_row = None;
@@ -162,34 +177,25 @@ fn match_from_message(
         Role::User => SessionMessageRole::User,
         Role::Assistant => SessionMessageRole::Assistant,
     };
-    let text = searchable_text(&message.user_visible_content());
-    if text.is_empty() {
-        return None;
-    }
-    let (match_start, match_len) = find_match(&text, query, case_sensitive)?;
-    let (snippet, snippet_match_start, snippet_match_len) =
-        build_snippet(&text, match_start, match_len);
+    let (snippet, match_start, match_len) = message.content.iter().find_map(|block| {
+        let text = match block.user_visible_content()? {
+            MessageContent::Text(text) => text.text,
+            MessageContent::AgentMessage(agent) => agent.body,
+            _ => return None,
+        };
+        if text.is_empty() {
+            return None;
+        }
+        let (start, len) = find_match(&text, query, case_sensitive)?;
+        Some(build_snippet(&text, start, len))
+    })?;
     Some(SessionMessageMatch {
         message_id,
         role,
         snippet,
-        match_start: u32::try_from(snippet_match_start).unwrap_or(u32::MAX),
-        match_length: u32::try_from(snippet_match_len).unwrap_or(u32::MAX),
+        match_start: u32::try_from(match_start).unwrap_or(u32::MAX),
+        match_length: u32::try_from(match_len).unwrap_or(u32::MAX),
     })
-}
-
-fn searchable_text(content: &crate::conversation::message::Message) -> String {
-    content
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            MessageContent::Text(text) => Some(text.text.as_str()),
-            MessageContent::AgentMessage(agent) => Some(agent.body.as_str()),
-            _ => None,
-        })
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn find_match(text: &str, query: &str, case_sensitive: bool) -> Option<(usize, usize)> {
@@ -293,6 +299,19 @@ mod tests {
             .with_id("m-context");
         context.metadata.turn_context = true;
         manager.add_message("s1", &context).await.unwrap();
+        let split = crate::conversation::message::Message::user()
+            .with_text("foo")
+            .with_text("bar")
+            .with_id("m-split");
+        manager.add_message("s1", &split).await.unwrap();
+        let accent = crate::conversation::message::Message::user()
+            .with_text("Café")
+            .with_id("m-accent");
+        manager.add_message("s1", &accent).await.unwrap();
+        let upper_accent = crate::conversation::message::Message::user()
+            .with_text("CAFÉ")
+            .with_id("m-upper-accent");
+        manager.add_message("s1", &upper_accent).await.unwrap();
         (dir, manager)
     }
 
@@ -339,6 +358,38 @@ mod tests {
         assert_eq!(second.matches.len(), 1);
         assert!(!second.has_more);
         assert_eq!(second.matches[0].message_id, "m-peer");
+    }
+
+    #[tokio::test]
+    async fn matches_inside_single_blocks_and_supports_zero_limit_and_ascii_folding() {
+        let (_dir, manager) = manager_with_messages().await;
+        let single = search_session_messages(&manager, request("bar"))
+            .await
+            .unwrap();
+        assert_eq!(single.matches.len(), 1);
+        assert_eq!(single.matches[0].message_id, "m-split");
+        assert_eq!(single.matches[0].snippet, "bar");
+        assert_eq!(single.matches[0].match_start, 0);
+        let joined = search_session_messages(&manager, request("foobar"))
+            .await
+            .unwrap();
+        assert_eq!(joined.total_matches, 0);
+
+        let mut zero_request = request("needle");
+        zero_request.limit = Some(0);
+        let zero = search_session_messages(&manager, zero_request)
+            .await
+            .unwrap();
+        assert!(zero.matches.is_empty());
+        assert_eq!(zero.total_matches, 3);
+        assert!(!zero.has_more);
+        assert!(zero.next_cursor.is_none());
+
+        let accented = search_session_messages(&manager, request("café"))
+            .await
+            .unwrap();
+        assert_eq!(accented.matches.len(), 1);
+        assert_eq!(accented.matches[0].message_id, "m-accent");
     }
 
     #[tokio::test]
