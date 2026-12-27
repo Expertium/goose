@@ -134,8 +134,8 @@ jobs:
       - name: Diagnose Rust cache freshness
         if: hashFiles('target/.ci-source-manifest.json') != ''
         run: |
-          cargo test --locked --no-run -v > /tmp/cargo-fresh.log 2>&1 || true
-          grep -E "^ +(Fresh|Dirty)" /tmp/cargo-fresh.log | head -40 || true
+          CARGO_TERM_COLOR=never cargo test --locked --no-run -v > /tmp/cargo-fresh.log 2>&1 || true
+          echo "fresh=$(grep -cE '^ +Fresh' /tmp/cargo-fresh.log || true) dirty=$(grep -cE '^ +Dirty' /tmp/cargo-fresh.log || true)"; grep -E "^ +Dirty" /tmp/cargo-fresh.log | head -25 || true
       - name: Restore pnpm dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
