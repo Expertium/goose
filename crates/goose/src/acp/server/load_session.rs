@@ -1497,7 +1497,7 @@ mod tests {
                 .with_annotations(RmcpAnnotations::default().with_audience(vec![Role::Assistant])),
         );
         let mut message = Message::assistant().with_content(hidden);
-        message.metadata.usage = Some(Box::new(Default::default()));
+        message.metadata.usage = Some(Box::default());
         assert!(messages_for_acp_replay_messages(&[message]).is_empty());
     }
 
@@ -1506,7 +1506,7 @@ mod tests {
         let mut message = Message::assistant()
             .with_redacted_thinking("x")
             .with_id("m");
-        message.metadata.usage = Some(Box::new(Default::default()));
+        message.metadata.usage = Some(Box::default());
         let filtered = messages_for_acp_replay_messages(&[message]);
         assert_eq!(filtered.len(), 1);
         let notifications =
