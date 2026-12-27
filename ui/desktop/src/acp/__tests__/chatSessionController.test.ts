@@ -184,9 +184,7 @@ describe('acpChatSessionController.loadSession', () => {
       activePromptAttemptId: null,
       activeRunId: null,
     } as never);
-
     await acpChatSessionController.loadSession(SESSION_ID);
-
     await vi.waitFor(() => {
       expect(acpChatSessionActions.setSessionActiveRunId).toHaveBeenCalledWith(
         SESSION_ID,
@@ -194,7 +192,6 @@ describe('acpChatSessionController.loadSession', () => {
       );
     });
   });
-
   it('ignores a stale session-info response after the run state changed', async () => {
     vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
     let resolveInfo: (value: unknown) => void = () => {};
@@ -209,9 +206,7 @@ describe('acpChatSessionController.loadSession', () => {
       chatState: ChatState.Idle,
     };
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(initialSnapshot as never);
-
     await acpChatSessionController.loadSession(SESSION_ID);
-
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
       ...initialSnapshot,
       activeRunId: 'run_new',
@@ -224,7 +219,34 @@ describe('acpChatSessionController.loadSession', () => {
 
     expect(acpChatSessionActions.setSessionActiveRunId).not.toHaveBeenCalled();
   });
-
+  it('ignores a stale session-info response when run state changed and reverted', async () => {
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    let resolveInfo: (value: unknown) => void = () => {};
+    vi.mocked(acpGetSessionListItem).mockReturnValue(
+      new Promise((resolve) => {
+        resolveInfo = resolve;
+      }) as never
+    );
+    const snapshot = {
+      ...snapshotWithActivePrompt(null),
+      activeRunId: null,
+      chatState: ChatState.Idle,
+    };
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshot,
+      stateVersion: 1,
+    } as never);
+    await acpChatSessionController.loadSession(SESSION_ID);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshot,
+      stateVersion: 3,
+    } as never);
+    resolveInfo({ activeRunId: 'run_stale' });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(acpChatSessionActions.setSessionActiveRunId).not.toHaveBeenCalled();
+  });
   it('skips syncing active run while a prompt cancellation is pending', async () => {
     vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
     vi.mocked(acpGetSessionListItem).mockResolvedValue({ activeRunId: 'run_bg' } as never);
@@ -232,14 +254,11 @@ describe('acpChatSessionController.loadSession', () => {
       ...snapshotWithActivePrompt(null),
       pendingCancelPromptAttemptId: 'attempt-1',
     } as never);
-
     await acpChatSessionController.loadSession(SESSION_ID);
     await Promise.resolve();
-
     expect(acpGetSessionListItem).not.toHaveBeenCalled();
     expect(acpChatSessionActions.setSessionActiveRunId).not.toHaveBeenCalled();
   });
-
   it('persists full-history mode for later reloads', async () => {
     vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
     vi.mocked(acpLoadSession).mockResolvedValueOnce(mockLoadResult(true));

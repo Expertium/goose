@@ -3,12 +3,10 @@ import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatState } from '../types/chatState';
 import type { LiveVoiceController } from '../liveVoice/useLiveVoice';
-
 const loadEarlierMessages = vi.fn().mockResolvedValue(undefined);
 const loadFullHistory = vi.fn().mockResolvedValue(undefined);
 let chatState = ChatState.Idle;
 let earlierCursor: string | undefined = 'cursor-1';
-
 vi.mock('../i18n', () => ({
   defineMessages: (messages: Record<string, unknown>) => messages,
   useIntl: () => ({ formatMessage: ({ id }: { id: string }) => id }),
@@ -112,7 +110,6 @@ vi.mock('../acp/liveVoice', () => ({
   acpGetLiveVoiceAvailability: vi.fn().mockResolvedValue(null),
 }));
 vi.mock('../acp/sessions', () => ({ acpUpdateWorkingDir: vi.fn() }));
-
 import BaseChat from './BaseChat';
 
 const liveVoice: LiveVoiceController = {
@@ -124,7 +121,6 @@ const liveVoice: LiveVoiceController = {
   stop: vi.fn(),
   toggleMute: vi.fn(),
 };
-
 function renderBaseChat() {
   render(
     <BaseChat
@@ -136,7 +132,6 @@ function renderBaseChat() {
     />
   );
 }
-
 describe('BaseChat earlier history loading', () => {
   beforeEach(() => {
     chatState = ChatState.Idle;
@@ -144,19 +139,16 @@ describe('BaseChat earlier history loading', () => {
     loadEarlierMessages.mockClear();
     loadFullHistory.mockClear();
   });
-
   it('allows loading earlier messages while the agent is streaming', async () => {
     chatState = ChatState.Streaming;
     renderBaseChat();
 
     const button = screen.getByRole('button', { name: 'Load earlier messages' });
     expect(button).toBeEnabled();
-
     fireEvent.click(button);
     await waitFor(() => expect(loadEarlierMessages).toHaveBeenCalledTimes(1));
     expect(loadFullHistory).not.toHaveBeenCalled();
   });
-
   it('still disables full-history loading while streaming', () => {
     chatState = ChatState.Streaming;
     earlierCursor = undefined;

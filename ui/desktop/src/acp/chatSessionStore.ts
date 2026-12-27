@@ -33,6 +33,7 @@ export interface AcpChatSessionSnapshot {
   activePromptAttemptId: string | null;
   activeRunId: string | null;
   pendingCancelPromptAttemptId: string | null;
+  stateVersion?: number;
 }
 
 type SnapshotListener = (snapshot: AcpChatSessionSnapshot) => void;
@@ -299,6 +300,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   };
 
   const notify = (sessionId: string, entry: StoreEntry): AcpChatSessionSnapshot => {
+    entry.stateVersion = (entry.stateVersion ?? 0) + 1;
     const snapshot = snapshotFromEntry(entry);
     entry.lastSnapshot = snapshot;
     const listeners = listenersBySessionId.get(sessionId);
@@ -413,12 +415,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.tailStartMessageId = fullHistory ? undefined : replayedMessages[0]?.id;
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
-    entry.chatState =
-      entry.pendingUserInputRequestIds.size > 0
-        ? ChatState.WaitingForUserInput
-        : entry.activePromptAttemptId || entry.activeRunId
-          ? ChatState.Streaming
-          : ChatState.Idle;
+    entry.chatState = pendingRequestChatState(entry);
     return notify(sessionId, entry);
   };
 
@@ -468,6 +465,15 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     return notify(sessionId, entry);
   };
 
+  const preservePendingRequestMessages = (entry: StoreEntry) => {
+    if (!entry.pendingUserInputRequestIds.size) return;
+    const knownIds = new Set(entry.messages.map((message) => message.id));
+    for (const message of entry.adapter.getMessages()) {
+      const isAction = message.content.some((part) => part.type === 'actionRequired');
+      if (isAction && !knownIds.has(message.id)) entry.messages.push(cloneMessage(message));
+    }
+  };
+
   const failSessionLoad: AcpChatSessionActions['failSessionLoad'] = (
     sessionId,
     sessionLoadError
@@ -488,8 +494,8 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.sessionRefreshError = undefined;
     entry.earlierHistoryError = undefined;
     entry.progressMessage = undefined;
-    entry.chatState =
-      entry.activePromptAttemptId || entry.activeRunId ? ChatState.Streaming : ChatState.Idle;
+    entry.chatState = pendingRequestChatState(entry);
+    preservePendingRequestMessages(entry);
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     return notify(sessionId, entry);
@@ -511,11 +517,11 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.replaying = false;
     entry.pendingEarlierPages = [];
     entry.progressMessage = undefined;
+    entry.chatState = pendingRequestChatState(entry);
+    preservePendingRequestMessages(entry);
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     entry.sessionRefreshError = sessionRefreshError;
-    entry.chatState =
-      entry.activePromptAttemptId || entry.activeRunId ? ChatState.Streaming : ChatState.Idle;
     return notify(sessionId, entry);
   };
 
@@ -1174,6 +1180,11 @@ const isGooseReplayNotification = (
   (notification as { update?: { sessionUpdate?: string } }).update?.sessionUpdate ===
   'message_usage';
 
+function pendingRequestChatState(entry: StoreEntry): ChatState {
+  if (entry.pendingUserInputRequestIds.size > 0) return ChatState.WaitingForUserInput;
+  return entry.activePromptAttemptId || entry.activeRunId ? ChatState.Streaming : ChatState.Idle;
+}
+
 function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
   return {
     session: entry.session,
@@ -1193,6 +1204,7 @@ function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
     activePromptAttemptId: entry.activePromptAttemptId,
     activeRunId: entry.activeRunId,
     pendingCancelPromptAttemptId: entry.pendingCancelPromptAttemptId,
+    stateVersion: entry.stateVersion ?? 0,
   };
 }
 

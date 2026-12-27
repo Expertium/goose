@@ -308,7 +308,11 @@ async function syncSessionActiveRun(sessionId: string): Promise<void> {
     }
     // A steer, cancel or notification can change the run while the lookup is
     // in flight; never let the older response overwrite that newer state.
-    if (snapshot.activeRunId !== before.activeRunId || snapshot.chatState !== before.chatState) {
+    if (
+      snapshot.stateVersion !== before.stateVersion ||
+      snapshot.activeRunId !== before.activeRunId ||
+      snapshot.chatState !== before.chatState
+    ) {
       return;
     }
     if (snapshot.activeRunId !== item.activeRunId) {
