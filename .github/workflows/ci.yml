@@ -163,7 +163,6 @@ jobs:
         run: |
           cargo test --locked || status=1
           exit ${status:-0}
-
       - name: Build and Test TLS Backends
         id: tls
         continue-on-error: true
@@ -176,7 +175,6 @@ jobs:
             echo "::endgroup::"
           done
           exit ${status:-0}
-
       - name: Build and Test with roaming
         id: roaming
         continue-on-error: true
@@ -185,7 +183,6 @@ jobs:
           cargo build -p goose-cli --features roaming || status=1
           cargo test -p goose-cli --features roaming --test roam_acp_client || status=1
           exit ${status:-0}
-
       - name: Check UniFFI feature
         id: uniffi
         continue-on-error: true
@@ -193,22 +190,26 @@ jobs:
           cargo check -p oi-kit-bindings --features uniffi --locked || status=1
           cargo test -p oi-kit-bindings --features uniffi --locked || status=1
           exit ${status:-0}
-
       - name: Check oi-kit Agent on wasm32
         id: wasm
         continue-on-error: true
         run: |
           wasm_bindgen_version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p}' Cargo.lock)
+          # Pinned release digests; add the new version here when Cargo.lock bumps wasm-bindgen
+          case $wasm_bindgen_version in
+            0.2.128) wasm_bindgen_sha256=b51f0208fdff83515a787bd8ab9ac5865ed84dabb66d0c709957bb59793c645f ;;
+            *) echo "Pin the wasm-bindgen $wasm_bindgen_version tarball sha256 first" >&2; exit 1 ;;
+          esac
           mkdir -p "$HOME/.cargo/bin" "$RUNNER_TEMP/wasm-bindgen"
-          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${wasm_bindgen_version}/wasm-bindgen-${wasm_bindgen_version}-x86_64-unknown-linux-musl.tar.gz" \
-            | tar xz --strip-components=1 -C "$RUNNER_TEMP/wasm-bindgen"
+          curl -fsSL -o "$RUNNER_TEMP/wasm-bindgen.tgz" "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${wasm_bindgen_version}/wasm-bindgen-${wasm_bindgen_version}-x86_64-unknown-linux-musl.tar.gz"
+          echo "${wasm_bindgen_sha256}  $RUNNER_TEMP/wasm-bindgen.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/wasm-bindgen.tgz" --strip-components=1 -C "$RUNNER_TEMP/wasm-bindgen"
           install -m 755 "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen"* "$HOME/.cargo/bin/"
           cargo check --locked --target wasm32-unknown-unknown -p oi-kit-agent -p oi-kit-provider-types || status=1
           cargo test --locked --target wasm32-unknown-unknown -p oi-kit-agent --test wasm || status=1
           exit ${status:-0}
         env:
           RUSTFLAGS: "-D warnings"
-
       - name: Lint Rust Code
         id: clippy
         continue-on-error: true

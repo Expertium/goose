@@ -4,7 +4,6 @@
 
 # Build dependencies shared by planner and builder
 FROM rust:1.99-bookworm AS chef
-
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     build-essential \
@@ -19,7 +18,6 @@ RUN apt-get update && \
     && rm -rf /var/lib/apt/lists/*
 
 RUN cargo install cargo-chef --version 0.1.79 --locked
-
 WORKDIR /build
 
 # Create app directory
