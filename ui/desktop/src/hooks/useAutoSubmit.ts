@@ -38,14 +38,12 @@ export function useAutoSubmit({
   const [searchParams, setSearchParams] = useSearchParams();
   const hasAutoSubmittedRef = useRef(false);
   const inFlightRef = useRef(false);
-  const attemptedKeyRef = useRef<string | null>(null);
   const lastMessageRole = messages[messages.length - 1]?.role;
 
   // Reset auto-submit flag when session changes
   useEffect(() => {
     hasAutoSubmittedRef.current = false;
     inFlightRef.current = false;
-    attemptedKeyRef.current = null;
   }, [sessionId]);
 
   const clearInitialMessage = useCallback(() => {
@@ -74,20 +72,6 @@ export function useAutoSubmit({
       return;
     }
 
-    const attemptKey = [
-      sessionId,
-      messages.length,
-      lastMessageRole,
-      chatState,
-      canAutoSubmit,
-      shouldStartAgent,
-      initialMessage?.msg ?? '',
-      initialMessage?.images.length ?? 0,
-    ].join('|');
-    if (attemptedKeyRef.current === attemptKey) {
-      return;
-    }
-
     // The ref resets when the chat remounts (opening Settings does that), so
     // shouldStartAgent must also leave the URL to stay a one-shot trigger.
     const markAutoSubmitted = () => {
@@ -105,17 +89,19 @@ export function useAutoSubmit({
     };
 
     const submit = (input: UserInput, clear = true) => {
-      attemptedKeyRef.current = attemptKey;
       inFlightRef.current = true;
-      const settle = (accepted?: boolean | void) => {
+      const settle = () => {
         inFlightRef.current = false;
-        if (accepted === false) return;
         markAutoSubmitted();
         if (clear) clearInitialMessage();
       };
       const result = handleSubmit(input);
-      if (result instanceof Promise) void result.then(settle, () => settle(false));
-      else settle(result);
+      if (result instanceof Promise)
+        void result.then(
+          () => settle(),
+          () => settle()
+        );
+      else settle();
     };
 
     // Scenario 1: New session with initial message from Hub

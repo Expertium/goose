@@ -179,7 +179,7 @@ describe('useAutoSubmit', () => {
     expect(router.search).toBe('?resumeSessionId=sess-1');
   });
 
-  it('keeps a refused auto-submit pending', async () => {
+  it('settles a refused auto-submit so it cannot fire again', async () => {
     const handleSubmit = vi.fn().mockResolvedValue(false);
     const dispatchEventSpy = vi.spyOn(window, 'dispatchEvent');
     const { router } = renderChatWithSettingsRoute({
@@ -197,8 +197,10 @@ describe('useAutoSubmit', () => {
     });
 
     expect(handleSubmit).toHaveBeenCalledTimes(1);
-    expect(dispatchEventSpy).not.toHaveBeenCalled();
-    expect(router.search).toBe('?resumeSessionId=sess-1&shouldStartAgent=true');
+    expect(dispatchEventSpy).toHaveBeenCalledTimes(1);
+    expect(router.search).toBe('?resumeSessionId=sess-1');
+    openSettingsAndGoBack(router);
+    expect(handleSubmit).toHaveBeenCalledTimes(1);
   });
 
   it('does not retry a refused auto-submit after its optimistic message rolls back', async () => {
@@ -226,6 +228,7 @@ describe('useAutoSubmit', () => {
       resolve(false);
       await Promise.resolve();
     });
+    rerender({ messages: [createUserMessage('Another')], chatState: ChatState.Idle });
     expect(handleSubmit).toHaveBeenCalledTimes(1);
   });
 
