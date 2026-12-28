@@ -382,14 +382,18 @@ jobs:
         with:
           cache: false
 
-      - name: Prepare Rust cache mtimes
-        run: node .github/scripts/rust-cache-mtimes.mjs prepare
       - name: Restore lean Rust cache
         id: lean-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          path: target
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
           key: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
+
+      - name: Prepare Rust cache mtimes
+        run: node .github/scripts/rust-cache-mtimes.mjs prepare
 
       - name: Build lean configuration and check its size budget
         run: |
@@ -407,7 +411,10 @@ jobs:
         if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.lean-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          path: target
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
           key: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
 
   kotlin-oi-kit-smoke-test:
@@ -470,14 +477,18 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.msrv }}
           cache: false
-      - name: Prepare Rust cache mtimes
-        run: node .github/scripts/rust-cache-mtimes.mjs prepare
       - name: Restore MSRV Rust cache
         id: msrv-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          path: target
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
           key: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
+
+      - name: Prepare Rust cache mtimes
+        run: node .github/scripts/rust-cache-mtimes.mjs prepare
 
       - name: Install Dependencies
         run: |
@@ -498,7 +509,10 @@ jobs:
         if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.msrv-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          path: target
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
           key: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
 
   oi-kit-meta-checks:
