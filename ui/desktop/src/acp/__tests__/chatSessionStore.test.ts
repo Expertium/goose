@@ -1424,6 +1424,20 @@ describe('acpChatSessionStore', () => {
     actions.cancelPermissionRequest(id, 'tool-1', request.generation);
     expect(acpChatSessionStore.getSnapshot(id)?.chatState).toBe(ChatState.Idle);
   });
+  it('ignores a stale cancellation for a request applied during replay', () => {
+    const a = acpChatSessionActions;
+    const id = sessionId('session-replay-stale-cancel');
+    startExternalRunSession(id);
+    const first = permissionRequest(id, 'tool-1');
+    a.applyPermissionRequest(first);
+    a.startSessionLoad(id);
+    const live = { ...first, generation: 'generation-live' };
+    a.applyPermissionRequest(live);
+    const stale = a.cancelPermissionRequest(id, 'tool-1', first.generation);
+    expect(stale?.chatState).toBe(ChatState.WaitingForUserInput);
+    const matched = a.cancelPermissionRequest(id, 'tool-1', live.generation);
+    expect(matched?.chatState).not.toBe(ChatState.WaitingForUserInput);
+  });
 });
 
 describe('useAcpChatSessionSnapshot', () => {

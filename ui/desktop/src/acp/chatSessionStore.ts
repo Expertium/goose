@@ -3,7 +3,7 @@ import type { GooseSessionNotification_unstable } from '@aaif/goose-acp-client';
 import type { SessionNotification } from '@agentclientprotocol/sdk/unstable';
 import type { TokenState } from '../types/chat';
 import { ChatState } from '../types/chatState';
-import type { Message, NotificationEvent } from '../types/message';
+import { getToolConfirmationContent, type Message, type NotificationEvent } from '../types/message';
 import type { Session } from '../types/session';
 import {
   createAcpSessionNotificationAdapter,
@@ -884,24 +884,21 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       return undefined;
     }
 
-    const changes = entry.adapter.cancelPermissionRequest(toolCallId, generation);
     const cardMessage = entry.messages.find(
       (message) => message.id === `acp_permission_${toolCallId}`
     );
-    if (changes.length === 0) {
-      const card = cardMessage?.content.find((part) => part.type === 'actionRequired');
-      if (
-        card?.type === 'actionRequired' &&
-        card.data.actionType === 'toolConfirmation' &&
-        card.data.generation !== generation
-      ) {
-        return snapshotFromEntry(entry);
-      }
-      if (cardMessage) {
-        entry.messages = entry.messages.filter((message) => message.id !== cardMessage.id);
-      }
-    } else {
-      applyChatStateChanges(entry, changes);
+    const adapterCard = entry.adapter
+      .getMessages()
+      .map(getToolConfirmationContent)
+      .find((card) => card?.data.id === toolCallId);
+    const card = adapterCard ?? (cardMessage ? getToolConfirmationContent(cardMessage) : undefined);
+    if (card?.data.actionType === 'toolConfirmation' && card.data.generation !== generation) {
+      return snapshotFromEntry(entry);
+    }
+    const changes = entry.adapter.cancelPermissionRequest(toolCallId, generation);
+    applyChatStateChanges(entry, changes);
+    if (cardMessage) {
+      entry.messages = entry.messages.filter((message) => message.id !== cardMessage.id);
     }
     entry.pendingUserInputRequestIds.delete(acpPermissionUserInputRequestId(toolCallId));
     settleWaitingForUserInput(entry);
