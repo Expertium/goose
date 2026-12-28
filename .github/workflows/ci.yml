@@ -343,6 +343,15 @@ jobs:
           gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select((.key | startswith(\"$PREFIX\")) and .ref == \"${GITHUB_REF}\" and (.key | endswith(\"${GITHUB_SHA}\") | not)) | .id" | while read -r id; do
             [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
           done
+      - name: Delete superseded MSRV and lean Rust caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MSRV_KEY: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
+          LEAN_KEY: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
+        run: |
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select((.key | startswith(\"rust-ci-msrv-v1-\") or startswith(\"rust-ci-lean-v1-\")) and .ref == \"${GITHUB_REF}\" and .key != \"${MSRV_KEY}\" and .key != \"${LEAN_KEY}\") | .id" | while read -r id; do
+            [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
+          done
       # Opt-in one-time cleanup (set repository variable PRUNE_LEGACY_RUST_CACHES=true).
       # Automatic pruning would delete caches saved by the Swatinem jobs above.
       - name: Delete legacy Swatinem v0-rust caches
@@ -367,20 +376,39 @@ jobs:
         with:
           cache: false
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: Prepare Rust cache mtimes
+        run: node .github/scripts/rust-cache-mtimes.mjs prepare
+      - name: Restore lean Rust cache
+        id: lean-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          key: lean-acp
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          path: target
+          key: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
 
       - name: Build lean configuration and check its size budget
         run: |
           source ./bin/activate-hermit
-          # use the non-hermit rust toolchain because the rust-cache action does not
-          # play nicely with hermit-managed rust
-          hermit uninstall rustup
+          # use the non-hermit rust toolchain so the cached target uses the system cargo
+          hermit uninstall rustup || true
           unset CARGO_HOME
           just check-lean-size
+
+      - name: Finalize Rust cache mtimes
+        if: success()
+        run: node .github/scripts/rust-cache-mtimes.mjs finalize
+
+      - name: Measure target cache size
+        run: |
+          du -sh target
+          tar --zstd -cf /tmp/lean-cache-size.tar.zst target
+          du -h /tmp/lean-cache-size.tar.zst
+
+      - name: Save lean Rust cache
+        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.lean-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: target
+          key: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
 
   kotlin-oi-kit-smoke-test:
     name: Test Kotlin oi-kit package
@@ -442,11 +470,14 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.msrv }}
           cache: false
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: Prepare Rust cache mtimes
+        run: node .github/scripts/rust-cache-mtimes.mjs prepare
+      - name: Restore MSRV Rust cache
+        id: msrv-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          key: msrv
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          path: target
+          key: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
 
       - name: Install Dependencies
         run: |
@@ -458,6 +489,23 @@ jobs:
         env:
           CARGO_INCREMENTAL: "0"
           RUSTFLAGS: "-D warnings"
+
+      - name: Finalize Rust cache mtimes
+        if: success()
+        run: node .github/scripts/rust-cache-mtimes.mjs finalize
+
+      - name: Measure target cache size
+        run: |
+          du -sh target
+          tar --zstd -cf /tmp/msrv-cache-size.tar.zst target
+          du -h /tmp/msrv-cache-size.tar.zst
+
+      - name: Save MSRV Rust cache
+        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.msrv-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: target
+          key: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
 
   oi-kit-meta-checks:
     name: Check oi-kit Metadata
