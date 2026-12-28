@@ -162,6 +162,13 @@ const mergeById = <T extends { id: string }>(submitted: T[], current: T[]) =>
     ? submitted
     : [...submitted, ...current.filter((item) => !submitted.some((other) => other.id === item.id))];
 
+const hashImageData = (data: string) => {
+  let hash = 2166136261;
+  for (let index = 0; index < data.length; index++)
+    hash = Math.imul(hash ^ data.charCodeAt(index), 16777619);
+  return (hash >>> 0).toString(36);
+};
+
 interface ChatInputProps {
   sessionId: string | null;
   handleSubmit: (input: UserInput) => void | boolean | Promise<boolean | void>;
@@ -592,7 +599,7 @@ export default function ChatInput({
     }
     if (restoredInput.images.length > 0) {
       const restoredImages = restoredInput.images.map((image, index) => ({
-        id: `restored-${image.mimeType}-${image.data.slice(0, 32)}-${index}`,
+        id: `restored-${image.mimeType}-${image.data.length}-${hashImageData(image.data)}-${index}`,
         dataUrl: `data:${image.mimeType};base64,${image.data}`,
         isLoading: false,
       }));

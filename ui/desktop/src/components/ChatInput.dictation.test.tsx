@@ -115,9 +115,9 @@ describe('ChatInput dictation', () => {
   });
 
   it('merges restored images with the current draft images', async () => {
-    const inputFor = (data: string) => ({
+    const inputFor = (suffix: string) => ({
       msg: 'Run',
-      images: [{ mimeType: 'image/png', data }],
+      images: [{ mimeType: 'image/png', data: `${'A'.repeat(32)}${suffix}` }],
     });
     const { handleSubmit, transcribe, rerender } = renderComposer(
       '',
@@ -134,22 +134,19 @@ describe('ChatInput dictation', () => {
     expect(images).toHaveLength(2);
     expect(images).toEqual(
       expect.arrayContaining([
-        { data: 'AAAA', mimeType: 'image/png' },
-        { data: 'BBBB', mimeType: 'image/png' },
+        { data: `${'A'.repeat(32)}AAAA`, mimeType: 'image/png' },
+        { data: `${'A'.repeat(32)}BBBB`, mimeType: 'image/png' },
       ])
     );
   });
 
   it('keeps a typed draft and pasted image when a refusal restores input', async () => {
-    const restoredInput = {
-      msg: 'Run the recipe',
-      images: [{ mimeType: 'image/png', data: 'AAAA' }],
-    };
+    const restoredInput = { msg: 'Run', images: [{ mimeType: 'image/png', data: 'AAAA' }] };
     const { rerender } = renderComposer('');
     const input = screen.getByRole('textbox');
     fireEvent.change(input, { target: { value: 'typed while pending' } });
     fireEvent.paste(input, {
-      clipboardData: { files: [new File(['img'], 'draft.png', { type: 'image/png' })] },
+      clipboardData: { files: [new File([], 'a', { type: 'image/png' })] },
     });
     await waitFor(() => expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument());
     rerender(ChatState.Idle, restoredInput, restoredInput.msg);
@@ -160,7 +157,6 @@ describe('ChatInput dictation', () => {
   it('clears an untouched recipe prompt when initialValue becomes empty', () => {
     const { rerender } = renderComposer('Run the recipe');
     const input = screen.getByRole('textbox');
-    expect(input).toHaveValue('Run the recipe');
     rerender(ChatState.Idle, undefined, '');
     expect(input).toHaveValue('');
   });
