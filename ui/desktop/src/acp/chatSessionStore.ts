@@ -60,9 +60,7 @@ interface StoreEntry extends AcpChatSessionSnapshot {
   // in flight so per-notification reads don't deep-clone the growing message
   // array (see applyAcpSessionNotification / getSnapshot).
   lastSnapshot?: AcpChatSessionSnapshot;
-  // True once older pages/full history are loaded: background reloads keep them.
   historyExtended: boolean;
-  // Earlier pages loaded during a replay; prepended in finishSessionLoad.
   pendingEarlierPages: PendingEarlierPage[];
   tailStartMessageId?: string | null;
 }
@@ -70,7 +68,6 @@ interface PendingEarlierPage {
   messages: Message[];
   hasEarlier: boolean;
   earlierCursor?: string;
-  // First message id of the tail when fetched; only prepend if the tail still starts there.
   beforeMessageId: string;
 }
 
@@ -198,7 +195,6 @@ function settleWaitingForUserInput(entry: StoreEntry): boolean {
   }
   return true;
 }
-// Merge only when the replay starts at the previous tail; truncation could resurrect messages.
 function mergeEarlierHistory(
   previous: Message[],
   replayed: Message[],
@@ -398,7 +394,6 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       }
     }
     for (const page of fullHistory ? [] : pendingEarlierPages) {
-      // Only prepend if the tail still starts at the fetch point (no gap/truncation).
       if (page.beforeMessageId !== nextEarlierCursor) {
         continue;
       }
@@ -437,8 +432,6 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     }
     const earlierMessages = earlierAdapter.getMessages();
     if (entry.replaying) {
-      // A reload started while the earlier page was in flight: keep the page and
-      // prepend it once the replayed tail has been materialized.
       entry.pendingEarlierPages.push({
         messages: earlierMessages,
         hasEarlier,
@@ -520,7 +513,6 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.replayFallback = null;
     entry.replaying = false;
     entry.pendingEarlierPages = [];
-    entry.progressMessage = undefined;
     entry.chatState = pendingRequestChatState(entry);
     preservePendingRequestMessages(entry);
     mergePendingLocalSteerMessages(entry);
@@ -574,8 +566,6 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
         activeRunId !== null &&
         (entry.chatState === ChatState.Idle || entry.chatState === ChatState.LoadingConversation)
       ) {
-        // A run started outside this window (for example an agent_messages
-        // wake-up): show the session as busy until the run ends.
         entry.chatState = ChatState.Streaming;
         entry.progressMessage = undefined;
         chatStateChanged = true;

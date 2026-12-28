@@ -173,6 +173,7 @@ async function loadSession(sessionId: string, options: AcpLoadSessionOptions = {
         new CustomEvent(AppEvents.SESSION_EXTENSIONS_LOADED, { detail: { sessionId } })
       );
       options.onSessionLoaded?.();
+      void syncSessionActiveRun(sessionId);
       return;
     }
   }
@@ -279,9 +280,6 @@ async function loadSessionFromServer(
   }
 }
 
-// session/load does not carry the active run id, so a chat opened while a
-// background (agent message / phone) turn is running would look idle until the
-// next poll. One session-info lookup right after loading picks the run up.
 async function syncSessionActiveRun(sessionId: string): Promise<void> {
   const before = acpChatSessionStore.getSnapshot(sessionId);
   if (
@@ -306,8 +304,6 @@ async function syncSessionActiveRun(sessionId: string): Promise<void> {
     ) {
       return;
     }
-    // A steer, cancel or notification can change the run while the lookup is
-    // in flight; never let the older response overwrite that newer state.
     if (
       snapshot.stateVersion !== before.stateVersion ||
       snapshot.activeRunId !== before.activeRunId ||
@@ -315,11 +311,11 @@ async function syncSessionActiveRun(sessionId: string): Promise<void> {
     ) {
       return;
     }
-    if (snapshot.activeRunId !== item.activeRunId) {
+    if (snapshot.activeRunId !== item.activeRunId && acpChatSessionStore.getSnapshot(sessionId)) {
       acpChatSessionActions.setSessionActiveRunId(sessionId, item.activeRunId);
     }
   } catch {
-    // The mirror poll retries the lookup.
+    // Best effort.
   }
 }
 const RUN_ID_PATTERN = '(?:run|resume)_[A-Za-z0-9_-]+';

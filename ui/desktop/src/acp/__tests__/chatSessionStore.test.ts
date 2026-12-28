@@ -1019,7 +1019,6 @@ describe('acpChatSessionStore', () => {
       true,
       'older-1'
     );
-    // A window focus or poll refreshes the bounded tail again.
     acpChatSessionActions.startSessionLoad(id);
     acpChatSessionActions.applyAcpSessionNotification(
       agentMessageChunkNotification(id, 'tail-1', 'Tail one')
@@ -1465,6 +1464,17 @@ describe('acpChatSessionStore', () => {
     acpChatSessionActions.applyPermissionRequest(permissionRequest(id, 'tool-1'));
     acpChatSessionActions.applyAcpSessionNotification(activeRunNotification(id, null));
     expect(acpChatSessionStore.getSnapshot(id)?.chatState).toBe(ChatState.WaitingForUserInput);
+  });
+  it('returns to Idle when an external run ends and an elicitation is cancelled', () => {
+    const id = sessionId('session-external-elicitation-cancel');
+    startExternalRunSession(id);
+    acpChatSessionActions.applyElicitationRequest(elicitationRequest(id));
+    acpChatSessionActions.applyAcpSessionNotification(activeRunNotification(id, null));
+    expect(acpChatSessionStore.getSnapshot(id)?.chatState).toBe(ChatState.WaitingForUserInput);
+    const actions = acpChatSessionActions;
+    actions.setElicitationStatus(id, 'acp_elicitation_1', 'cancelled');
+    actions.resolveUserInputRequest(id, acpElicitationUserInputRequestId('acp_elicitation_1'));
+    expect(acpChatSessionStore.getSnapshot(id)?.chatState).toBe(ChatState.Idle);
   });
 });
 
