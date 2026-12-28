@@ -700,6 +700,10 @@ impl Provider for OpenRouterProvider {
             model_config
         };
 
+        let pending_attempt = self.routing.as_ref().map(|routing| {
+            routing.pending_attempt_guard(&session_id, &model_config.model_name, routing_attempt)
+        });
+
         let mut payload = create_request(
             model_config,
             system,
@@ -769,6 +773,7 @@ impl Provider for OpenRouterProvider {
                 let model_name = model_config.model_name.clone();
                 let session_id = session_id.clone();
                 return Ok(Box::pin(futures::StreamExt::map(stream, move |item| {
+                    let _pending_attempt = &pending_attempt;
                     match &item {
                         Ok((_, Some(usage))) => routing.record_usage_for_attempt(
                             &session_id,
@@ -789,7 +794,10 @@ impl Provider for OpenRouterProvider {
                 })));
             }
         }
-        Ok(stream)
+        Ok(Box::pin(futures::StreamExt::map(stream, move |item| {
+            let _pending_attempt = &pending_attempt;
+            item
+        })))
     }
 }
 

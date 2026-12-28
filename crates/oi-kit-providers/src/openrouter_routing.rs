@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::api_client::ApiClient;
@@ -817,6 +817,34 @@ impl OpenRouterRouting {
         self.persist();
     }
 
+    pub fn discard_attempt(&self, session_id: &str, model_name: &str, attempt_id: Option<u64>) {
+        let Some(attempt_id) = attempt_id else {
+            return;
+        };
+        if session_id.is_empty() || model_name.is_empty() {
+            return;
+        }
+        let key = route_key(session_id, model_name);
+        let mut state = self.state.lock().expect("routing state mutex poisoned");
+        if let Some(route) = state.sessions.get_mut(&key) {
+            route.pending_missed_savings.remove(&attempt_id);
+        }
+    }
+
+    pub fn pending_attempt_guard(
+        self: &Arc<Self>,
+        session_id: &str,
+        model_name: &str,
+        attempt_id: Option<u64>,
+    ) -> PendingAttemptGuard {
+        PendingAttemptGuard {
+            routing: Arc::clone(self),
+            session_id: session_id.to_string(),
+            model_name: model_name.to_string(),
+            attempt_id,
+        }
+    }
+
     fn degrade_home(&self, route: &mut SessionRoute, now_s: u64) {
         let Some(home_tag) = route.home_tag.take() else {
             return;
@@ -867,6 +895,20 @@ impl OpenRouterRouting {
             return;
         };
         let _ = write_private_atomic(path, &bytes);
+    }
+}
+
+pub struct PendingAttemptGuard {
+    routing: Arc<OpenRouterRouting>,
+    session_id: String,
+    model_name: String,
+    attempt_id: Option<u64>,
+}
+
+impl Drop for PendingAttemptGuard {
+    fn drop(&mut self) {
+        self.routing
+            .discard_attempt(&self.session_id, &self.model_name, self.attempt_id);
     }
 }
 
@@ -1590,6 +1632,65 @@ mod tests {
         }
 
         routing.record_usage_for_attempt("s", "m", Some(routed_attempt), &home_usage);
+        let state = routing.state.lock().unwrap();
+        let route = state.sessions.get(&route_key("s", "m")).unwrap();
+        assert!((route.missed_savings - per_request_savings).abs() < 1e-12);
+        assert!(route.pending_missed_savings.is_empty());
+    }
+
+    #[test]
+    fn pending_attempt_guard_discards_failed_requests_without_evicting_others() {
+        let fixed_time = fixed_time();
+        let routing = Arc::new(OpenRouterRouting::new(
+            OpenRouterRoutingConfig::default(),
+            None,
+        ));
+        let old = endpoint("old", "Old", 50.0e-9, 3.0e-9, 300.0e-9);
+        let first = endpoint("first", "First", 50.0e-9, 1.5e-9, 300.0e-9);
+        let tokens = 150_000;
+        let hit_rate = 0.96;
+        let home_usage = || usage_with_provider(Some("Old"), tokens, hit_rate, 1_500);
+        let per_request_savings =
+            (effective_cost_per_token(&old, tokens, hit_rate, 0.01, 80.0, &fixed_time)
+                - effective_cost_per_token(&first, tokens, hit_rate, 0.01, 80.0, &fixed_time))
+                * tokens as f64;
+        {
+            let mut state = routing.state.lock().unwrap();
+            state.sessions.insert(
+                route_key("s", "m"),
+                SessionRoute {
+                    home_tag: Some("old".to_string()),
+                    home_provider: Some("Old".to_string()),
+                    chosen_at: fixed_time.timestamp() as u64,
+                    last_switch_at: 1,
+                    last_request_at: fixed_time.timestamp() as u64,
+                    last_prompt_tokens: Some(tokens),
+                    observed_hit_rate: Some(hit_rate),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let survivor = routing
+            .decide_provider_block("s", "m", &[old.clone(), first.clone()], None, fixed_time)
+            .and_then(|decision| decision.attempt_id)
+            .unwrap();
+        for _ in 0..70 {
+            let decision = routing
+                .decide_provider_block("s", "m", &[old.clone(), first.clone()], None, fixed_time)
+                .unwrap();
+            let guard = routing.pending_attempt_guard("s", "m", decision.attempt_id);
+            drop(guard);
+        }
+        {
+            let state = routing.state.lock().unwrap();
+            let route = state.sessions.get(&route_key("s", "m")).unwrap();
+            assert_eq!(route.pending_missed_savings.len(), 1);
+            assert!(route.pending_missed_savings.contains_key(&survivor));
+            assert_eq!(route.failures, 0);
+            assert_eq!(route.fallback_count, 0);
+        }
+        routing.record_usage_for_attempt("s", "m", Some(survivor), &home_usage());
         let state = routing.state.lock().unwrap();
         let route = state.sessions.get(&route_key("s", "m")).unwrap();
         assert!((route.missed_savings - per_request_savings).abs() < 1e-12);
