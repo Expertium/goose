@@ -888,7 +888,7 @@ impl OpenRouterRouting {
                         if local.missed_savings_candidate.is_some()
                             && local.missed_savings_candidate == route.missed_savings_candidate
                         {
-                            route.missed_savings += local.missed_savings;
+                            route.missed_savings = route.missed_savings.max(local.missed_savings);
                         }
                         *local = route;
                     }
@@ -896,7 +896,7 @@ impl OpenRouterRouting {
                         if local.missed_savings_candidate.is_some()
                             && local.missed_savings_candidate == route.missed_savings_candidate
                         {
-                            local.missed_savings += route.missed_savings;
+                            local.missed_savings = local.missed_savings.max(route.missed_savings);
                         }
                     }
                     None => {
@@ -1166,7 +1166,6 @@ mod tests {
         assert_eq!(route.home_tag.as_deref(), Some("new"));
         assert_eq!(route.missed_savings, 0.0);
     }
-
     #[test]
     fn missed_savings_resets_on_idle_reset_and_degrade() {
         let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
@@ -1214,7 +1213,6 @@ mod tests {
         assert_eq!(degraded.missed_savings, 0.0);
         assert!(degraded.degraded_until.contains_key("old"));
     }
-
     #[test]
     fn legacy_state_without_missed_savings_deserializes_as_zero() {
         let key = route_key("s", "m");
@@ -1818,6 +1816,7 @@ mod tests {
                 time + chrono::Duration::seconds(1)
             )
             .is_some());
+        first.last_usage_persist_at.store(0, Ordering::Relaxed);
         first.record_usage_for_attempt(
             "s",
             "m",
@@ -1827,6 +1826,7 @@ mod tests {
         let local_credit =
             first.state.lock().unwrap().sessions[&route_key("s", "m")].missed_savings;
         assert!(local_credit > 0.0);
+        first.persist();
         first.persist();
         let persisted: RoutingState =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
