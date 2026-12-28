@@ -716,6 +716,19 @@ describe('acpChatSessionController.submitMessage', () => {
     vi.mocked(acpChatSessionActions.finishPromptAttemptIfCurrent).mockReturnValue(true);
   });
 
+  it('returns false when another prompt attempt is active', async () => {
+    const snapshot = snapshotWithActivePrompt('attempt-1');
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(snapshot);
+
+    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshot,
+      onFinish: vi.fn(),
+    });
+
+    expect(accepted).toBe(false);
+    expect(acpPromptSession).not.toHaveBeenCalled();
+  });
+
   it('clears a pending cancellation barrier when the original prompt settles', async () => {
     vi.mocked(acpChatSessionActions.clearPromptCancellation).mockReturnValueOnce(
       snapshotWithActivePrompt(null)
@@ -755,7 +768,7 @@ describe('acpChatSessionController.submitMessage', () => {
   it.each([
     { code: -32603, message: 'Network error: connection refused' },
     { code: -32000, message: 'Authentication required' },
-  ])('finishes a failed turn without a submit error ($code)', async ({ code, message }) => {
+  ])('reports a failed turn as a submit error ($code)', async ({ code, message }) => {
     vi.mocked(acpPromptSession).mockRejectedValueOnce({
       code,
       message,
@@ -763,12 +776,13 @@ describe('acpChatSessionController.submitMessage', () => {
     });
     const onFinish = vi.fn();
 
-    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
       getCurrentSnapshot: () => snapshotWithActivePrompt(null),
       onFinish,
     });
 
-    expect(onFinish).toHaveBeenCalledWith({ status: 'failed' });
+    expect(accepted).toBe(false);
+    expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message });
   });
 
   it('finishes a credits failure without a submit error', async () => {
@@ -780,11 +794,12 @@ describe('acpChatSessionController.submitMessage', () => {
     });
     const onFinish = vi.fn();
 
-    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
       getCurrentSnapshot: () => snapshotWithActivePrompt(null),
       onFinish,
     });
 
+    expect(accepted).toBe(true);
     expect(acpChatSessionActions.setMessages).toHaveBeenCalled();
     expect(onFinish).toHaveBeenCalledWith({ status: 'failed' });
   });

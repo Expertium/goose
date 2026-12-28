@@ -6,7 +6,11 @@ const mocks = vi.hoisted(() => ({
   submitMessage: vi.fn(),
   loadSession: vi.fn(),
   getSessionListItem: vi.fn(),
+  setMessages: vi.fn(),
+  toastError: vi.fn(),
 }));
+
+vi.mock('../toasts', () => ({ toastError: mocks.toastError }));
 
 vi.mock('../acp/chatSessionController', () => ({
   acpChatSessionController: {
@@ -19,7 +23,7 @@ vi.mock('../acp/chatSessionController', () => ({
 vi.mock('../acp/chatSessionStore', () => ({
   useAcpChatSessionSnapshot: () => mocks.snapshot,
   acpChatSessionStore: { getSnapshot: () => mocks.snapshot },
-  acpChatSessionActions: { setMessages: vi.fn(), setSessionActiveRunId: vi.fn() },
+  acpChatSessionActions: { setMessages: mocks.setMessages, setSessionActiveRunId: vi.fn() },
 }));
 
 vi.mock('../acp/sessions', () => ({
@@ -102,10 +106,43 @@ describe('useChatSession handleSubmit', () => {
   it('does not submit while the transcript is replaying', async () => {
     const question = createUserMessage('Question');
     const { result } = renderChatSession([question], { replaying: true });
+    let accepted: unknown;
 
-    await act(() => result.current.handleSubmit({ msg: 'Next', images: [] }));
+    await act(async () => {
+      accepted = await result.current.handleSubmit({ msg: 'Next', images: [] });
+    });
 
+    expect(accepted).toBe(false);
     expect(mocks.submitMessage).not.toHaveBeenCalled();
+    expect(mocks.toastError).toHaveBeenCalled();
+  });
+
+  it('returns false and keeps the transcript when the session is busy', async () => {
+    const question = createUserMessage('Question');
+    const { result } = renderChatSession([question], { chatState: ChatState.Streaming });
+    let accepted: unknown;
+
+    await act(async () => {
+      accepted = await result.current.handleSubmit({ msg: 'Next', images: [] });
+    });
+
+    expect(accepted).toBe(false);
+    expect(mocks.setMessages).not.toHaveBeenCalled();
+    expect(mocks.submitMessage).not.toHaveBeenCalled();
+  });
+
+  it('rolls back the optimistic message when submission is refused', async () => {
+    const question = createUserMessage('Question');
+    mocks.submitMessage.mockResolvedValueOnce(false);
+    const { result } = renderChatSession([question]);
+    let accepted: unknown;
+
+    await act(async () => {
+      accepted = await result.current.handleSubmit({ msg: 'Next', images: [] });
+    });
+
+    expect(accepted).toBe(false);
+    expect(mocks.setMessages).toHaveBeenLastCalledWith('sess-1', [question]);
   });
 
   it('does not reload a hidden chat when the window regains focus', async () => {

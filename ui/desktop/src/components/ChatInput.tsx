@@ -18,6 +18,7 @@ import { acpGetProviderDetails } from '../acp/providers';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
 import { useFocusOnTyping } from '../hooks/useFocusOnTyping';
 import { toastError } from '../toasts';
+import { errorMessage } from '../utils/conversionUtils';
 import MentionPopover, { DisplayItemWithMatch } from './MentionPopover';
 import { COST_TRACKING_ENABLED } from '../updates';
 import { CostTracker } from './bottom_menu/CostTracker';
@@ -157,7 +158,7 @@ const i18n = defineMessages({
 
 interface ChatInputProps {
   sessionId: string | null;
-  handleSubmit: (input: UserInput) => void;
+  handleSubmit: (input: UserInput) => void | boolean | Promise<boolean | void>;
   chatState: ChatState;
   hasActiveRun: boolean;
   onStop?: () => void;
@@ -395,6 +396,21 @@ export default function ChatInput({
     };
   }, [lastInterruption]); // Include lastInterruption in dependency array
 
+  const submitQueuedMessage = useCallback(
+    (message: QueuedMessage) => {
+      LocalMessageStorage.addMessage(message.content);
+      const requeue = () =>
+        setQueuedMessages((prev) => [message, ...prev.filter((item) => item.id !== message.id)]);
+      void Promise.resolve(handleSubmit({ msg: message.content, images: message.images })).then(
+        (accepted) => {
+          if (accepted === false) requeue();
+        },
+        requeue
+      );
+    },
+    [handleSubmit]
+  );
+
   // Queue processing
   useEffect(() => {
     const becameAvailable = wasSubmissionBusyRef.current && !isSubmissionBusy;
@@ -429,8 +445,7 @@ export default function ChatInput({
       const shouldProcessQueue = !queuePausedRef.current || lastInterruption || shouldSendAfterStop;
 
       if (shouldProcessQueue) {
-        LocalMessageStorage.addMessage(messageToSend.content);
-        handleSubmit({ msg: messageToSend.content, images: messageToSend.images });
+        submitQueuedMessage(messageToSend);
         if (shouldSendAfterStop) {
           clearPendingSendAfterStop(messageToSend.id);
         }
@@ -462,7 +477,7 @@ export default function ChatInput({
     isSubmissionBusy,
     queueProcessingBlocked,
     queuedMessages,
-    handleSubmit,
+    submitQueuedMessage,
     lastInterruption,
     clearPendingSendAfterStop,
     clearQueueState,
@@ -1110,26 +1125,40 @@ export default function ChatInput({
           }
         }
 
-        handleSubmit({ msg: textToSend, images: imageData });
+        const submittedDraft = textAreaRef.current?.value ?? displayValue;
+        const submit = async () => {
+          let accepted: void | boolean;
+          try {
+            accepted = await handleSubmit({ msg: textToSend, images: imageData });
+          } catch (error) {
+            toastError({ title: "Couldn't send message", msg: errorMessage(error) });
+            return;
+          }
+          if (accepted === false) return;
 
-        // Auto-resume queue after sending a NON-interruption message (if it was paused due to interruption)
-        if (
-          queuePausedRef.current &&
-          lastInterruption &&
-          textToSend &&
-          !detectInterruption(textToSend)
-        ) {
-          queuePausedRef.current = false;
-          setLastInterruption(null);
-        }
+          // Auto-resume queue after sending a NON-interruption message (if it was paused due to interruption)
+          if (
+            queuePausedRef.current &&
+            lastInterruption &&
+            textToSend &&
+            !detectInterruption(textToSend)
+          ) {
+            queuePausedRef.current = false;
+            setLastInterruption(null);
+          }
 
-        if (sessionId !== null) {
-          clearInputState();
-        }
-        setHistoryIndex(-1);
-        setSavedInput('');
-        setIsInGlobalHistory(false);
-        setHasUserTyped(false);
+          if (
+            sessionId !== null &&
+            (!textAreaRef.current || textAreaRef.current.value === submittedDraft)
+          ) {
+            clearInputState();
+          }
+          setHistoryIndex(-1);
+          setSavedInput('');
+          setIsInGlobalHistory(false);
+          setHasUserTyped(false);
+        };
+        void submit();
       }
     },
     [
@@ -1141,6 +1170,7 @@ export default function ChatInput({
       lastInterruption,
       clearInputState,
       sessionId,
+      textAreaRef,
     ]
   );
 
@@ -1377,8 +1407,7 @@ export default function ChatInput({
 
     if (!isSubmissionBusy) {
       setQueuedMessages((prev) => removeQueuedMessage(prev, messageId));
-      LocalMessageStorage.addMessage(messageToSend.content);
-      handleSubmit({ msg: messageToSend.content, images: messageToSend.images });
+      submitQueuedMessage(messageToSend);
       return;
     }
 
@@ -1423,8 +1452,7 @@ export default function ChatInput({
           }
           return newQueue;
         });
-        LocalMessageStorage.addMessage(messageToSend.content);
-        handleSubmit({ msg: messageToSend.content, images: messageToSend.images });
+        submitQueuedMessage(messageToSend);
         return;
       }
     }
@@ -1447,8 +1475,7 @@ export default function ChatInput({
     setLastInterruption(null);
     if (!isSubmissionBusy && !queueProcessingBlocked && queuedMessages.length > 0) {
       const nextMessage = queuedMessages[0];
-      LocalMessageStorage.addMessage(nextMessage.content);
-      handleSubmit({ msg: nextMessage.content, images: nextMessage.images });
+      submitQueuedMessage(nextMessage);
       setQueuedMessages((prev) => {
         const newQueue = prev.slice(1);
         // If queue becomes empty after processing, clear the paused state

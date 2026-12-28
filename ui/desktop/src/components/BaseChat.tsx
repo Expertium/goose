@@ -335,7 +335,7 @@ export default function BaseChat({
     if (recipe && input.msg.trim()) {
       setHasStartedUsingRecipe(true);
     }
-    handleSubmit(input);
+    return handleSubmit(input);
   };
 
   const sessionModel = session?.model_config?.model_name ?? null;
@@ -535,9 +535,7 @@ export default function BaseChat({
                 </div>
                 <Button
                   variant="outline"
-                  disabled={
-                    loadingFullHistory || (!earlierCursor && chatState !== ChatState.Idle)
-                  }
+                  disabled={loadingFullHistory || (!earlierCursor && chatState !== ChatState.Idle)}
                   onClick={() => void handleLoadFullHistory()}
                 >
                   {loadingFullHistory

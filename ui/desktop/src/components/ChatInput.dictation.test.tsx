@@ -24,8 +24,8 @@ vi.mock('./bottom_menu/BottomMenuExtensionSelection', () => ({
   BottomMenuExtensionSelection: () => null,
 }));
 
-function renderComposer(draft: string) {
-  const handleSubmit = vi.fn();
+function renderComposer(draft: string, result?: () => boolean | void | Promise<boolean | void>) {
+  const handleSubmit = vi.fn(result);
   render(
     <IntlTestWrapper>
       <TooltipProvider>
@@ -66,12 +66,28 @@ describe('ChatInput dictation', () => {
     vi.unstubAllGlobals();
   });
 
-  it.each(['submit', 'submit.', ' \nSuBmIt.\t '])('sends the current draft for %j', (text) => {
-    const { handleSubmit, transcribe, input } = renderComposer('existing draft');
-    transcribe(text);
+  it.each(['submit', 'submit.', ' \nSuBmIt.\t '])(
+    'sends the current draft for %j',
+    async (text) => {
+      const { handleSubmit, transcribe, input } = renderComposer('existing draft');
+      transcribe(text);
+      await act(async () => {});
 
-    expect(handleSubmit).toHaveBeenCalledExactlyOnceWith({ msg: 'existing draft', images: [] });
-    expect(input).toHaveValue('');
+      expect(handleSubmit).toHaveBeenCalledExactlyOnceWith({ msg: 'existing draft', images: [] });
+      expect(input).toHaveValue('');
+    }
+  );
+
+  it.each([
+    ['sync false', () => false],
+    ['async false', () => Promise.resolve(false)],
+    ['rejection', () => Promise.reject(new Error('no'))],
+  ])('keeps the draft when submit is refused (%s)', async (_label, result) => {
+    const { transcribe, input } = renderComposer('existing draft', result);
+    transcribe('submit');
+    await act(async () => {});
+
+    expect(input).toHaveValue('existing draft');
   });
 
   it.each([

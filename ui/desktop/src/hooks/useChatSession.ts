@@ -151,15 +151,14 @@ export function useChatSession({
   );
 
   const submitToAcpSession = useCallback(
-    async (targetSessionId: string, userMessage: Message) => {
-      await acpChatSessionController.submitMessage(targetSessionId, userMessage, {
+    async (targetSessionId: string, userMessage: Message) =>
+      acpChatSessionController.submitMessage(targetSessionId, userMessage, {
         getCurrentSnapshot: () =>
           targetSessionId === sessionId
             ? getCurrentSnapshot()
             : acpChatSessionStore.getSnapshot(targetSessionId),
         onFinish,
-      });
-    },
+      }),
     [getCurrentSnapshot, onFinish, sessionId]
   );
 
@@ -314,9 +313,13 @@ export function useChatSession({
   }, [getCurrentSnapshot, reloadSession, sessionId]);
 
   const handleSubmit = useCallback(
-    async (input: UserInput) => {
+    async (input: UserInput): Promise<boolean> => {
       if (isAcpRecovering()) {
-        return;
+        toastError({
+          title: "Couldn't send message",
+          msg: 'Your message was not sent and is still in the input.',
+        });
+        return false;
       }
 
       const { msg: userMessage, images } = input;
@@ -331,7 +334,11 @@ export function useChatSession({
         currentSnapshot.chatState === ChatState.Compacting ||
         currentSnapshot.pendingCancelPromptAttemptId !== null
       ) {
-        return;
+        toastError({
+          title: "Couldn't send message",
+          msg: 'The session is busy. Your message was not sent and is still in the input.',
+        });
+        return false;
       }
 
       const currentMessages = currentSnapshot.messages;
@@ -340,7 +347,7 @@ export function useChatSession({
       const clearsConversation = hasNewMessage && isClearCommand(userMessage);
 
       if (!hasNewMessage && !hasExistingMessages) {
-        return;
+        return false;
       }
 
       // Emit session-created event for first message in a new session
@@ -352,7 +359,7 @@ export function useChatSession({
       // An empty submit sends the last message again as the prompt; an assistant
       // reply sent that way reaches the model as if the user had pasted it.
       if (!hasNewMessage && lastMessage.role !== 'user') {
-        return;
+        return false;
       }
 
       const newMessage = hasNewMessage ? createUserMessage(userMessage, images) : lastMessage;
@@ -366,7 +373,22 @@ export function useChatSession({
         acpChatSessionActions.setMessages(sessionId, messagesForStore);
       }
 
-      await submitToAcpSession(sessionId, newMessage);
+      try {
+        const accepted = await submitToAcpSession(sessionId, newMessage);
+        if (accepted === false) {
+          if (clearsConversation || hasNewMessage) {
+            acpChatSessionActions.setMessages(sessionId, currentMessages);
+          }
+          return false;
+        }
+        return true;
+      } catch (error) {
+        if (clearsConversation || hasNewMessage) {
+          acpChatSessionActions.setMessages(sessionId, currentMessages);
+        }
+        toastError({ title: "Couldn't send message", msg: errorMessage(error) });
+        return false;
+      }
     },
     [getCurrentSnapshot, sessionId, submitToAcpSession]
   );
