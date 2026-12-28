@@ -395,6 +395,7 @@ jobs:
             ~/.cargo/git
             target
           key: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
+          restore-keys: rust-ci-lean-v1-
 
       - name: Prepare Rust cache mtimes
         run: node .github/scripts/rust-cache-mtimes.mjs prepare
@@ -490,6 +491,7 @@ jobs:
             ~/.cargo/git
             target
           key: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
+          restore-keys: rust-ci-msrv-v1-
 
       - name: Prepare Rust cache mtimes
         run: node .github/scripts/rust-cache-mtimes.mjs prepare
