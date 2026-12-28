@@ -254,7 +254,7 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
                   </div>
                 </div>
                 <div className="relative h-[22px] flex justify-start text-left">
-                  <div className="absolute w-40 font-mono left-0 text-xs text-text-secondary pt-1">
+                  <div className="absolute w-40 font-mono left-0 text-xs text-text-secondary pt-1 transition-all duration-200 group-hover:-translate-y-4 group-hover:opacity-0">
                     {timestamp}
                   </div>
                   <div className="absolute left-0 pt-1 flex items-center gap-2">

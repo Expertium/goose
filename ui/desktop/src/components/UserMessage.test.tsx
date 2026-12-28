@@ -2,6 +2,7 @@ import { render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { IntlTestWrapper } from '../i18n/test-utils';
 import type { Message } from '../types/message';
+import { formatMessageTimestamp } from '../utils/timeUtils';
 import UserMessage from './UserMessage';
 
 const message: Message = {
@@ -47,5 +48,25 @@ describe('UserMessage', () => {
     expect(screen.getByText("Received a message from 'Alpha chat'")).toBeInTheDocument();
     expect(screen.getByText('Please review this.')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Edit message/ })).not.toBeInTheDocument();
+  });
+
+  it('moves the timestamp out of the way when the copy action appears on hover', () => {
+    const received: Message = {
+      ...message,
+      metadata: {
+        agentMessage: {
+          fromSessionId: 'session-a',
+          fromTitle: 'Alpha chat',
+          body: 'Please review this.',
+        },
+        agentVisible: true,
+        userVisible: true,
+      },
+    };
+    render(<UserMessage message={received} />, { wrapper: IntlTestWrapper });
+
+    const timestamp = screen.getByText(formatMessageTimestamp(received.created));
+    expect(timestamp).toHaveClass('group-hover:opacity-0');
+    expect(timestamp).toHaveClass('group-hover:-translate-y-4');
   });
 });
