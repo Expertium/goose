@@ -1240,14 +1240,15 @@ export default function ChatInput({
 
         const wasUserTyped = hasUserTyped;
         const wasHistory = { index: historyIndex, savedInput, inGlobalHistory: isInGlobalHistory };
-        clearInputState();
         setHistoryIndex(-1);
         setSavedInput('');
         setIsInGlobalHistory(false);
         setHasUserTyped(false);
 
         const restoreDraft = () => {
-          const currentDraft = textAreaRef.current?.value ?? '';
+          const textArea = textAreaRef.current;
+          if (!textArea && draftRef?.current && draftRef.current !== submittedDraft) return;
+          const currentDraft = textArea?.value ?? '';
           const isOwnDraft =
             currentDraft === '' ||
             currentDraft === submittedDraft ||
@@ -1288,7 +1289,9 @@ export default function ChatInput({
         };
         void (async () => {
           try {
-            const accepted = await handleSubmit({ msg: textToSend, images: imageData });
+            const submitted = handleSubmit({ msg: textToSend, images: imageData });
+            clearInputState();
+            const accepted = await submitted;
             if (accepted === false) {
               discardHistory();
               restoreDraft();
@@ -1313,6 +1316,7 @@ export default function ChatInput({
       droppedFiles,
       localDroppedFiles,
       onFilesRestored,
+      draftRef,
       handleSubmit,
       lastInterruption,
       clearInputState,

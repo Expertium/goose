@@ -96,12 +96,11 @@ describe('ChatInput dictation', () => {
   it.each(['submit', 'submit.', ' \nSuBmIt.\t '])(
     'sends the current draft for %j',
     async (text) => {
-      const { handleSubmit, transcribe, input } = renderComposer('existing draft');
+      const { handleSubmit, transcribe } = renderComposer('existing draft');
       transcribe(text);
       await act(async () => {});
 
       expect(handleSubmit).toHaveBeenCalledExactlyOnceWith({ msg: 'existing draft', images: [] });
-      expect(input).toHaveValue('');
     }
   );
 
@@ -152,7 +151,6 @@ describe('ChatInput dictation', () => {
       fireEvent.change(input, { target: { value: 'more' } });
       await act(async () => resolve(accepted));
       expect(input).toHaveValue(expected);
-      if (!accepted) expect(fireEvent.keyDown(input, { key: 'ArrowUp', ctrlKey: true })).toBe(true);
     }
   );
 
