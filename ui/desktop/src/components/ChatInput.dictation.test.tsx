@@ -265,7 +265,7 @@ describe('ChatInput dictation', () => {
     expect(handleSubmit).not.toHaveBeenCalled();
   });
 
-  it('keeps a newer shared draft when an unmounted Hub submit fails', async () => {
+  it.each(['new', ''])('unmounted Hub failure keeps draft %j', async (draft) => {
     let resolve!: (ok: boolean) => void;
     const draftRef = { current: '' };
     const pending = () => new Promise<boolean>((r) => (resolve = r));
@@ -273,9 +273,9 @@ describe('ChatInput dictation', () => {
     fireEvent.change(input, { target: { value: 'old' } });
     fireEvent.submit(input.closest('form')!);
     unmount();
-    draftRef.current = 'new';
+    draftRef.current = draft;
     await act(async () => resolve(false));
-    expect(draftRef.current).toBe('new');
+    expect(draftRef.current).toBe(draft);
   });
 
   it('leaves an empty draft empty when asked to submit', () => {

@@ -1247,8 +1247,8 @@ export default function ChatInput({
 
         const restoreDraft = () => {
           const textArea = textAreaRef.current;
-          if (!textArea && draftRef?.current && draftRef.current !== submittedDraft) return;
-          const currentDraft = textArea?.value ?? '';
+          if (!textArea) return;
+          const currentDraft = textArea.value;
           const isOwnDraft =
             currentDraft === '' ||
             currentDraft === submittedDraft ||
@@ -1316,7 +1316,6 @@ export default function ChatInput({
       droppedFiles,
       localDroppedFiles,
       onFilesRestored,
-      draftRef,
       handleSubmit,
       lastInterruption,
       clearInputState,
