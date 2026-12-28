@@ -890,6 +890,7 @@ impl OpenRouterRouting {
                         {
                             route.missed_savings = route.missed_savings.max(local.missed_savings);
                         }
+                        route.pending_missed_savings = local.pending_missed_savings.clone();
                         *local = route;
                     }
                     Some(local) => {
@@ -1308,7 +1309,6 @@ mod tests {
             assert_eq!(route.missed_savings_candidate, None);
         }
     }
-
     #[test]
     fn missed_savings_reset_when_cheaper_candidate_changes() {
         let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
@@ -1406,7 +1406,6 @@ mod tests {
         assert_eq!(route.missed_savings, 0.0);
         assert_eq!(route.missed_savings_candidate, None);
     }
-
     #[test]
     fn missed_savings_clear_pending_credit_when_candidate_returns() {
         let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
@@ -1816,6 +1815,7 @@ mod tests {
                 time + chrono::Duration::seconds(1)
             )
             .is_some());
+        first.persist();
         first.last_usage_persist_at.store(0, Ordering::Relaxed);
         first.record_usage_for_attempt(
             "s",
