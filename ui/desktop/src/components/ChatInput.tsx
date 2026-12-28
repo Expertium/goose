@@ -38,6 +38,7 @@ import { UserInput, ImageData } from '../types/message';
 import { compressImageDataUrl } from '../utils/conversionUtils';
 import { fetchCanonicalModelInfo } from '../utils/canonical';
 import { getTextDirection } from '../utils/textDirection';
+import { AppEvents } from '../constants/events';
 import { defineMessages, useIntl } from '../i18n';
 import TurndownService from 'turndown';
 import type { NextChatExtensionDraft } from '../utils/nextChatExtensions';
@@ -564,6 +565,32 @@ export default function ChatInput({
     setIsInGlobalHistory(false);
     setHasUserTyped(false);
   }, [initialValue, draftRef]);
+
+  useEffect(() => {
+    const handleRestore = (event: Event) => {
+      const detail = (event as CustomEvent<{ sessionId: string; input: UserInput }>).detail;
+      if (!detail || detail.sessionId !== sessionId) return;
+      const hasExistingDraft = (textAreaRef.current?.value ?? '') !== '';
+      if (!hasExistingDraft) {
+        applyInputValue(detail.input.msg);
+        setHasUserTyped(true);
+        textAreaRef.current?.focus();
+      }
+      if (detail.input.images.length > 0) {
+        setPastedImages((prev) =>
+          prev.length > 0
+            ? prev
+            : detail.input.images.map((image, index) => ({
+                id: `restored-${Date.now()}-${index}`,
+                dataUrl: `data:${image.mimeType};base64,${image.data}`,
+                isLoading: false,
+              }))
+        );
+      }
+    };
+    window.addEventListener(AppEvents.RESTORE_INITIAL_MESSAGE, handleRestore);
+    return () => window.removeEventListener(AppEvents.RESTORE_INITIAL_MESSAGE, handleRestore);
+  }, [applyInputValue, sessionId, textAreaRef]);
 
   useEffect(() => {
     if (initialPrompt && messages.length === 0) {
@@ -1166,6 +1193,7 @@ export default function ChatInput({
           setLastInterruption(pausedOnInterruption);
         };
 
+        const wasUserTyped = hasUserTyped;
         if (sessionId !== null) clearInputState();
         setHistoryIndex(-1);
         setSavedInput('');
@@ -1184,7 +1212,10 @@ export default function ChatInput({
           const currentDraft = textAreaRef.current?.value;
           const hasNewDraft =
             currentDraft !== undefined && currentDraft !== '' && currentDraft !== submittedDraft;
-          if (!hasNewDraft) applyInputValue(submittedDraft);
+          if (!hasNewDraft) {
+            applyInputValue(submittedDraft);
+            setHasUserTyped(wasUserTyped);
+          }
           if (submittedImages.length > 0) {
             setPastedImages((prev) => mergeById(submittedImages, prev));
           }
@@ -1229,6 +1260,7 @@ export default function ChatInput({
       lastInterruption,
       clearInputState,
       applyInputValue,
+      hasUserTyped,
       pastedImages,
       isAnyImageLoading,
       isAnyDroppedFileLoading,

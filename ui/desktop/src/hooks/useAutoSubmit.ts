@@ -38,6 +38,8 @@ export function useAutoSubmit({
   const [searchParams, setSearchParams] = useSearchParams();
   const hasAutoSubmittedRef = useRef(false);
   const inFlightRef = useRef(false);
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
   const lastMessageRole = messages[messages.length - 1]?.role;
 
   // Reset auto-submit flag when session changes
@@ -90,18 +92,32 @@ export function useAutoSubmit({
 
     const submit = (input: UserInput, clear = true) => {
       inFlightRef.current = true;
-      const settle = () => {
+      markAutoSubmitted();
+      const submittedSessionId = sessionId;
+      const settle = (accepted?: boolean | void) => {
+        if (sessionIdRef.current !== submittedSessionId) return;
         inFlightRef.current = false;
-        markAutoSubmitted();
+        if (accepted === false) {
+          if (clear && (input.msg.trim() || input.images.length > 0)) {
+            window.dispatchEvent(
+              new CustomEvent(AppEvents.RESTORE_INITIAL_MESSAGE, {
+                detail: { sessionId: submittedSessionId, input },
+              })
+            );
+          }
+          return;
+        }
         if (clear) clearInitialMessage();
       };
-      const result = handleSubmit(input);
-      if (result instanceof Promise)
-        void result.then(
-          () => settle(),
-          () => settle()
-        );
-      else settle();
+      let result: ReturnType<UseAutoSubmitProps['handleSubmit']>;
+      try {
+        result = handleSubmit(input);
+      } catch {
+        settle(false);
+        return;
+      }
+      if (result instanceof Promise) void result.then(settle, () => settle(false));
+      else settle(result);
     };
 
     // Scenario 1: New session with initial message from Hub

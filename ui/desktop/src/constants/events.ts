@@ -10,6 +10,7 @@ export enum AppEvents {
   SESSION_STATUS_UPDATE = 'session-status-update',
   ADD_ACTIVE_SESSION = 'add-active-session',
   CLEAR_INITIAL_MESSAGE = 'clear-initial-message',
+  RESTORE_INITIAL_MESSAGE = 'restore-initial-message',
   SCROLL_CHAT_TO_BOTTOM = 'scroll-chat-to-bottom',
   RESPONSE_STYLE_CHANGED = 'responseStyleChanged',
   SHOW_THINKING_CHANGED = 'showThinkingChanged',

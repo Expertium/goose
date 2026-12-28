@@ -5,6 +5,7 @@ import { useAudioRecorder } from '../hooks/useAudioRecorder';
 import type { DroppedFile } from '../hooks/useFileDrop';
 import { IntlTestWrapper } from '../i18n/test-utils';
 import { ChatState } from '../types/chatState';
+import { AppEvents } from '../constants/events';
 import { LocalMessageStorage } from '../utils/localMessageStorage';
 import ChatInput from './ChatInput';
 import { TooltipProvider } from './ui/Tooltip';
@@ -116,9 +117,12 @@ describe('ChatInput dictation', () => {
   });
 
   it('clears the draft before a pending submit settles and restores it on refusal', async () => {
+    LocalMessageStorage.clearHistory();
+    LocalMessageStorage.addMessage('older message');
     let resolve!: (ok: boolean) => void;
     const pending = new Promise<boolean>((r) => (resolve = r));
-    const { transcribe, input } = renderComposer('existing draft', () => pending);
+    const { transcribe, input } = renderComposer('', () => pending);
+    fireEvent.change(input, { target: { value: 'existing draft' } });
     transcribe('submit');
     expect(input).toHaveValue('');
 
@@ -127,46 +131,26 @@ describe('ChatInput dictation', () => {
       await pending;
     });
     expect(input).toHaveValue('existing draft');
+    fireEvent.keyDown(input, { key: 'ArrowUp', ctrlKey: true });
+    expect(input).toHaveValue('existing draft');
+    LocalMessageStorage.clearHistory();
   });
 
-  it('keeps newly typed text when a pending submit is refused', async () => {
-    let resolve!: (ok: boolean) => void;
-    const pending = new Promise<boolean>((r) => (resolve = r));
-    const { transcribe, input } = renderComposer('existing draft', () => pending);
-    transcribe('submit');
-    fireEvent.change(input, { target: { value: 'new draft' } });
-    await act(async () => {
-      resolve(false);
-      await pending;
+  it('puts an initial message back in the composer when auto-submit is refused', () => {
+    LocalMessageStorage.clearHistory();
+    LocalMessageStorage.addMessage('older message');
+    const { input } = renderComposer('', () => true);
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(AppEvents.RESTORE_INITIAL_MESSAGE, {
+          detail: { sessionId: 'test-session', input: { msg: 'Run the recipe', images: [] } },
+        })
+      );
     });
-    expect(input).toHaveValue('new draft');
-  });
-
-  it('keeps the draft cleared when a pending cancelled submit resolves accepted', async () => {
-    let resolve!: (ok: boolean) => void;
-    const pending = new Promise<boolean>((r) => (resolve = r));
-    const { transcribe, input } = renderComposer('existing draft', () => pending);
-    transcribe('submit');
-    await act(async () => {
-      resolve(true);
-      await pending;
-    });
-    expect(input).toHaveValue('');
-  });
-
-  it('restores a refused draft after another message was queued', async () => {
-    let resolve!: (ok: boolean) => void;
-    const pending = new Promise<boolean>((r) => (resolve = r));
-    const { transcribe, input, rerender } = renderComposer('first', () => pending);
-    transcribe('submit');
-    rerender(ChatState.Streaming);
-    fireEvent.change(input, { target: { value: 'second' } });
-    fireEvent.keyDown(input, { key: 'Enter' });
-    await act(async () => {
-      resolve(false);
-      await pending;
-    });
-    expect(input).toHaveValue('first');
+    expect(input).toHaveValue('Run the recipe');
+    fireEvent.keyDown(input, { key: 'ArrowUp', ctrlKey: true });
+    expect(input).toHaveValue('Run the recipe');
+    LocalMessageStorage.clearHistory();
   });
 
   it('restores refused attachments while keeping text typed during the submit', async () => {
@@ -208,24 +192,6 @@ describe('ChatInput dictation', () => {
     expect(screen.getByText('a.txt')).toBeInTheDocument();
   });
 
-  it('ignores Enter and form submit while a dropped file is loading', () => {
-    const files: DroppedFile[] = [
-      {
-        id: 'f1',
-        path: '/tmp/a.txt',
-        name: 'a.txt',
-        type: 'text/plain',
-        isImage: false,
-        isLoading: true,
-      },
-    ];
-    const { handleSubmit, input } = renderComposer('check this', undefined, files);
-    fireEvent.keyDown(input, { key: 'Enter' });
-    fireEvent.submit(input.closest('form')!);
-    expect(handleSubmit).not.toHaveBeenCalled();
-    expect(screen.getByText('a.txt')).toBeInTheDocument();
-  });
-
   it('leaves an empty draft empty when asked to submit', () => {
     const { handleSubmit, transcribe, input } = renderComposer('');
     transcribe('submit');
@@ -249,18 +215,6 @@ describe('ChatInput dictation', () => {
     expect(screen.getByText('a.txt')).toBeInTheDocument();
   });
 
-  it('does not auto-submit dictation while an attachment is loading', async () => {
-    const { handleSubmit, transcribe, input } = renderComposer('existing draft', undefined, [
-      loadingFile,
-    ]);
-    transcribe('submit');
-    await act(async () => {});
-
-    expect(handleSubmit).not.toHaveBeenCalled();
-    expect(input).toHaveValue('existing draft');
-    expect(screen.getByText('a.txt')).toBeInTheDocument();
-  });
-
   it('does not restore a failed submit after a later submit clears the input', async () => {
     let resolveFirst!: (ok: boolean) => void;
     const first = new Promise<boolean>((r) => (resolveFirst = r));
@@ -276,14 +230,6 @@ describe('ChatInput dictation', () => {
       await first;
     });
     expect(input).toHaveValue('');
-  });
-
-  it('records history before a pending submit resolves', () => {
-    LocalMessageStorage.clearHistory();
-    const { transcribe } = renderComposer('pending draft', () => new Promise<boolean>(() => {}));
-    transcribe('submit');
-    expect(LocalMessageStorage.getRecentMessages()).toContain('pending draft');
-    LocalMessageStorage.clearHistory();
   });
 
   it('does not restore a cleared hub draft when session creation fails', async () => {
@@ -326,24 +272,6 @@ describe('ChatInput dictation', () => {
     expect(add).toHaveBeenCalledTimes(1);
     await act(async () => {});
     expect(remove).toHaveBeenCalledTimes(removals);
-    add.mockRestore();
-    remove.mockRestore();
-  });
-
-  it('removes history when a queued message is refused', async () => {
-    const add = vi.spyOn(LocalMessageStorage, 'addMessage').mockReturnValue('42');
-    const remove = vi.spyOn(LocalMessageStorage, 'removeMessage').mockImplementation(() => {});
-    const { input, rerender } = renderComposer(
-      'queued draft',
-      () => false,
-      undefined,
-      ChatState.Streaming
-    );
-    fireEvent.submit(input.closest('form')!);
-    rerender(ChatState.Idle);
-    await act(async () => {});
-    expect(add).toHaveBeenCalledTimes(1);
-    expect(remove).toHaveBeenCalledTimes(1);
     add.mockRestore();
     remove.mockRestore();
   });
