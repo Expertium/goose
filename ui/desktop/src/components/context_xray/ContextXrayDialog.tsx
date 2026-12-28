@@ -80,7 +80,7 @@ interface ContextXrayDialogProps {
   /** Live session total; refetched when it changes while idle or a turn finishes. */
   totalTokens: number;
   /** While a turn is running, token updates must not restart the report fetch. */
-  isTurnRunning?: boolean;
+  isTurnRunning: boolean;
   onCompact: () => void;
   compactDisabled: boolean;
 }
@@ -90,7 +90,7 @@ export function ContextXrayDialog({
   onOpenChange,
   sessionId,
   totalTokens,
-  isTurnRunning = false,
+  isTurnRunning,
   onCompact,
   compactDisabled,
 }: ContextXrayDialogProps) {
