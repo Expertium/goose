@@ -664,6 +664,7 @@ impl Provider for OpenRouterProvider {
         };
 
         let mut routed_model;
+        let mut routing_attempt = None;
         let model_config = if let Some(routing) = &self.routing {
             routed_model = model_config.clone();
             let existing_provider = routed_model
@@ -680,6 +681,7 @@ impl Provider for OpenRouterProvider {
                 )
                 .await
             {
+                routing_attempt = decision.attempt_id;
                 routed_model
                     .request_params
                     .get_or_insert_with(HashMap::new)
@@ -752,7 +754,11 @@ impl Provider for OpenRouterProvider {
         let response = response.inspect_err(|error| {
             let _ = log.error(error);
             if let (true, Some(routing)) = (is_routing_provider_failure(error), &self.routing) {
-                routing.record_failure(&session_id, &model_config.model_name);
+                routing.record_failure_for_attempt(
+                    &session_id,
+                    &model_config.model_name,
+                    routing_attempt,
+                );
             }
         })?;
 
@@ -764,11 +770,18 @@ impl Provider for OpenRouterProvider {
                 let session_id = session_id.clone();
                 return Ok(Box::pin(futures::StreamExt::map(stream, move |item| {
                     match &item {
-                        Ok((_, Some(usage))) => {
-                            routing.record_usage(&session_id, &model_name, usage)
-                        }
+                        Ok((_, Some(usage))) => routing.record_usage_for_attempt(
+                            &session_id,
+                            &model_name,
+                            routing_attempt,
+                            usage,
+                        ),
                         Err(error) if is_routing_provider_failure(error) => {
-                            routing.record_failure(&session_id, &model_name);
+                            routing.record_failure_for_attempt(
+                                &session_id,
+                                &model_name,
+                                routing_attempt,
+                            );
                         }
                         _ => {}
                     }
