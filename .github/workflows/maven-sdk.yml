@@ -38,10 +38,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: darwin-aarch64
-            os: macos-15-intel
-            resource-prefix: darwin-aarch64
-            rust-target: aarch64-apple-darwin
           - name: linux-x86-64
             os: ubuntu-latest
             container: quay.io/pypa/manylinux_2_28_x86_64@sha256:441c35fdc6ee809ff9260894f8468ab4fea8c15dc880f8700a3f81b7922c1cda
@@ -123,9 +119,50 @@ jobs:
           path: maven-bindgen/oi-kit-uniffi-bindgen
           if-no-files-found: error
 
+  build-native-macos:
+    name: Build native library (darwin-aarch64)
+    # Temporary break-glass switch for GitHub-hosted macOS runner outages:
+    # when the repository variable GOOSE_SKIP_DARWIN_AARCH64 is 1, skip the
+    # darwin-aarch64 smoke-test build. Releases (publish: true) still require it.
+    if: ${{ inputs.publish || vars.GOOSE_SKIP_DARWIN_AARCH64 != '1' }}
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Rust (macOS)
+        uses: ./.github/actions/setup-macos-rust
+        with:
+          target: aarch64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build native library
+        shell: bash
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo build -p oi-kit-bindings --features uniffi --release --target aarch64-apple-darwin
+
+      - name: Stage native library
+        shell: bash
+        run: |
+          mkdir -p maven-native/darwin-aarch64
+          cp target/aarch64-apple-darwin/release/liboi_kit_bindings.dylib maven-native/darwin-aarch64/
+
+      - name: Upload native library artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: oi-kit-native-darwin-aarch64
+          path: maven-native/**
+          if-no-files-found: error
+
   package:
     name: Package Maven artifact
-    needs: build-native
+    needs: [build-native, build-native-macos]
+    if: ${{ !cancelled() && needs.build-native.result == 'success' && (needs.build-native-macos.result == 'success' || (!inputs.publish && needs.build-native-macos.result == 'skipped')) }}
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.value }}
@@ -148,6 +185,16 @@ jobs:
           pattern: oi-kit-native-*
           path: native-artifacts
           merge-multiple: true
+
+      - name: Verify required native libraries
+        shell: bash
+        run: |
+          test -f native-artifacts/linux-x86-64/liboi_kit_bindings.so
+          test -f native-artifacts/linux-aarch64/liboi_kit_bindings.so
+          test -f native-artifacts/win32-x86-64/oi_kit_bindings.dll
+          if [ "${{ inputs.publish }}" = "true" ]; then
+            test -f native-artifacts/darwin-aarch64/liboi_kit_bindings.dylib
+          fi
 
       - name: Download UniFFI bindgen binary
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -197,7 +244,10 @@ jobs:
   smoke-test-linux-aarch64:
     name: Smoke test Kotlin oi-kit (linux-aarch64)
     needs: package
-    if: inputs.smoke-test
+    # Use the same !cancelled() gating as package/publish. Without it, the
+    # implicit success() check sees the skipped darwin-aarch64 ancestor need
+    # and skips this smoke test even though package succeeded.
+    if: ${{ !cancelled() && needs.package.result == 'success' && inputs.smoke-test }}
     runs-on: ubuntu-22.04-arm
     steps:
       - name: Checkout code
