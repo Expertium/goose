@@ -195,6 +195,10 @@ struct SessionRoute {
     #[serde(default)]
     missed_savings: f64,
     #[serde(default)]
+    missed_savings_candidate: Option<String>,
+    #[serde(skip)]
+    pending_missed_savings: f64,
+    #[serde(default)]
     degraded_until: HashMap<String, u64>,
     #[serde(default)]
     last_decision: Option<String>,
@@ -438,7 +442,7 @@ impl OpenRouterRouting {
             route.home_provider = None;
             route.fallback_count = 0;
             route.failures = 0;
-            route.missed_savings = 0.0;
+            clear_missed_savings(route);
             route.degraded_until.clear();
         }
 
@@ -487,30 +491,52 @@ impl OpenRouterRouting {
                 .map(|(endpoint, cost)| (*endpoint, *cost))
         });
 
-        let decision = match (route.home_tag.clone(), home_snapshot) {
-            (None, _) => Some(("new_session", best_healthy)),
-            (Some(tag), None) if tag != best_healthy.0.tag => Some(("home_missing", best_healthy)),
-            (Some(tag), Some(_)) if is_degraded(&tag) && tag != best_healthy.0.tag => {
-                Some(("home_degraded", best_healthy))
+        route.pending_missed_savings = 0.0;
+        let (decision, pending_missed_savings) = match (route.home_tag.clone(), home_snapshot) {
+            (None, _) => (Some(("new_session", best_healthy)), 0.0),
+            (Some(tag), None) if tag != best_healthy.0.tag => {
+                (Some(("home_missing", best_healthy)), 0.0)
             }
-            (Some(tag), Some((_, home_cost))) if tag != best_healthy.0.tag => self
-                .candidate_delta(home_cost, best_healthy.1)
-                .and_then(|per_token_delta| {
-                    let tokens = (prompt_tokens as f64).max(1.0);
-                    route.missed_savings += per_token_delta * tokens;
-                    self.should_switch(
-                        best_healthy.0,
-                        per_token_delta,
-                        prompt_tokens,
-                        hit_rate,
-                        &now,
-                        route.last_switch_at,
-                        now_s,
-                        route.missed_savings,
-                    )
-                    .then_some(("cheaper", best_healthy))
-                }),
-            _ => None,
+            (Some(tag), Some(_)) if is_degraded(&tag) && tag != best_healthy.0.tag => {
+                (Some(("home_degraded", best_healthy)), 0.0)
+            }
+            (Some(tag), Some((_, home_cost))) if tag != best_healthy.0.tag => {
+                match self.candidate_delta(home_cost, best_healthy.1) {
+                    Some(per_token_delta) => {
+                        if route.missed_savings_candidate.as_deref()
+                            != Some(best_healthy.0.tag.as_str())
+                        {
+                            route.missed_savings = 0.0;
+                            route.missed_savings_candidate = Some(best_healthy.0.tag.clone());
+                        }
+                        let tokens = (prompt_tokens as f64).max(1.0);
+                        let switch = self.should_switch(
+                            best_healthy.0,
+                            per_token_delta,
+                            prompt_tokens,
+                            hit_rate,
+                            &now,
+                            route.last_switch_at,
+                            now_s,
+                            route.missed_savings,
+                        );
+                        let pending = if switch {
+                            0.0
+                        } else {
+                            per_token_delta * tokens
+                        };
+                        (switch.then_some(("cheaper", best_healthy)), pending)
+                    }
+                    None => {
+                        clear_missed_savings(route);
+                        (None, 0.0)
+                    }
+                }
+            }
+            _ => {
+                clear_missed_savings(route);
+                (None, 0.0)
+            }
         };
         let reason = match decision {
             Some((reason, (endpoint, _))) => {
@@ -519,6 +545,7 @@ impl OpenRouterRouting {
             }
             None => "stay",
         };
+        route.pending_missed_savings = pending_missed_savings;
 
         route.last_request_at = now_s;
         let home_tag = route
@@ -681,9 +708,10 @@ impl OpenRouterRouting {
         let mut state = self.state.lock().expect("routing state mutex poisoned");
         let route = state.sessions.entry(key).or_default();
 
+        let mut served_fallback = false;
         if let Some(provider_name) = provider_name {
             let home_provider = route.home_provider.clone();
-            let served_fallback = home_provider
+            served_fallback = home_provider
                 .as_ref()
                 .is_some_and(|home| !home.eq_ignore_ascii_case(&provider_name));
             if served_fallback {
@@ -696,6 +724,12 @@ impl OpenRouterRouting {
                 route.failures = 0;
             }
             route.last_served_provider = Some(provider_name);
+        }
+        if served_fallback {
+            route.pending_missed_savings = 0.0;
+        } else {
+            route.missed_savings += route.pending_missed_savings;
+            route.pending_missed_savings = 0.0;
         }
 
         if let Some(input_tokens) = usage.usage.input_tokens.filter(|value| *value > 0) {
@@ -735,6 +769,7 @@ impl OpenRouterRouting {
         let mut state = self.state.lock().expect("routing state mutex poisoned");
         let route = state.sessions.entry(key).or_default();
         route.failures = route.failures.saturating_add(1);
+        route.pending_missed_savings = 0.0;
         if route.failures >= self.config.fallback_threshold {
             self.degrade_home(route, now_s);
         }
@@ -753,7 +788,7 @@ impl OpenRouterRouting {
         route.fallback_count = 0;
         route.failures = 0;
         route.last_switch_at = now_s;
-        route.missed_savings = 0.0;
+        clear_missed_savings(route);
     }
 
     fn persist_throttled(&self) {
@@ -812,7 +847,13 @@ fn set_home(route: &mut SessionRoute, endpoint: &EndpointOption, now_s: u64) {
     route.last_switch_at = now_s;
     route.fallback_count = 0;
     route.failures = 0;
+    clear_missed_savings(route);
+}
+
+fn clear_missed_savings(route: &mut SessionRoute) {
     route.missed_savings = 0.0;
+    route.missed_savings_candidate = None;
+    route.pending_missed_savings = 0.0;
 }
 
 fn now_secs() -> u64 {
@@ -825,7 +866,28 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conversation::token_usage::Usage;
     use serde_json::json;
+
+    fn usage_with_provider(
+        provider: Option<&str>,
+        prompt_tokens: u64,
+        hit_rate: f64,
+        output_tokens: i64,
+    ) -> ProviderUsage {
+        ProviderUsage {
+            additional_data: provider.map(|provider| {
+                [("provider".to_string(), Value::String(provider.to_string()))]
+                    .into_iter()
+                    .collect()
+            }),
+            ..ProviderUsage::new(
+                "m".to_string(),
+                Usage::new(Some(prompt_tokens as i64), Some(output_tokens), None)
+                    .with_cache_tokens(Some((prompt_tokens as f64 * hit_rate) as i64), None),
+            )
+        }
+    }
 
     fn endpoint(
         tag: &str,
@@ -966,22 +1028,23 @@ mod tests {
                 },
             );
         }
-        for _ in 1..requests_before_switch {
+        let home_usage = usage_with_provider(Some("Old"), tokens, hit_rate, 1_500);
+        for _ in 0..requests_before_switch {
             let block = routing
                 .decide_provider_block("s", "m", &endpoints, None, time)
                 .unwrap()
                 .provider;
             assert_eq!(block["order"][0], json!("old"));
+            routing.record_usage("s", "m", &home_usage);
         }
         {
             let state = routing.state.lock().unwrap();
             let route = state.sessions.get(&route_key("s", "m")).unwrap();
             assert!(
-                (route.missed_savings - per_request_savings * (requests_before_switch - 1) as f64)
-                    .abs()
+                (route.missed_savings - per_request_savings * requests_before_switch as f64).abs()
                     < 1e-12
             );
-            assert!(route.missed_savings < threshold);
+            assert!(route.missed_savings >= threshold);
         }
         let block = routing
             .decide_provider_block("s", "m", &endpoints, None, time)
@@ -1058,20 +1121,26 @@ mod tests {
             .collect(),
         };
         let mut legacy = serde_json::to_value(state).unwrap();
-        legacy
+        let legacy_route = legacy
             .get_mut("sessions")
             .and_then(Value::as_object_mut)
             .unwrap()
             .get_mut(&key)
             .unwrap()
             .as_object_mut()
-            .unwrap()
+            .unwrap();
+        legacy_route
             .remove("missed_savings")
             .expect("serialized route should include missed_savings");
+        legacy_route
+            .remove("missed_savings_candidate")
+            .expect("serialized route should include missed_savings_candidate");
         let restored: RoutingState = serde_json::from_value(legacy).unwrap();
         let route = restored.sessions.get(&key).unwrap();
         assert_eq!(route.home_tag.as_deref(), Some("old"));
         assert_eq!(route.missed_savings, 0.0);
+        assert_eq!(route.missed_savings_candidate, None);
+        assert_eq!(route.pending_missed_savings, 0.0);
     }
 
     #[test]
@@ -1093,6 +1162,8 @@ mod tests {
                         observed_hit_rate: Some(0.96),
                         last_request_at: time.timestamp().max(0) as u64,
                         last_switch_at: 1,
+                        missed_savings: 12.34,
+                        missed_savings_candidate: Some("stale".to_string()),
                         ..Default::default()
                     },
                 );
@@ -1124,14 +1195,214 @@ mod tests {
         }
         let state = routing.state.lock().unwrap();
         for session in ["cheapest", "marginal"] {
-            assert_eq!(
-                state
-                    .sessions
-                    .get(&route_key(session, "m"))
-                    .unwrap()
-                    .missed_savings,
-                0.0
+            let route = state.sessions.get(&route_key(session, "m")).unwrap();
+            assert_eq!(route.missed_savings, 0.0);
+            assert_eq!(route.missed_savings_candidate, None);
+        }
+    }
+
+    #[test]
+    fn missed_savings_reset_when_cheaper_candidate_changes() {
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let time = fixed_time();
+        let tokens = 150_000;
+        let hit_rate = 0.96;
+        let now_s = time.timestamp() as u64;
+        let old = endpoint("old", "Old", 50.0e-9, 3.0e-9, 300.0e-9);
+        let first = endpoint("first", "First", 50.0e-9, 1.5e-9, 300.0e-9);
+        let second = endpoint("second", "Second", 40.0e-9, 2.5e-9, 300.0e-9);
+        let cost = |endpoint: &EndpointOption| {
+            effective_cost_per_token(
+                endpoint,
+                tokens,
+                hit_rate,
+                routing.config.default_output_input_fraction,
+                routing.config.cache_write_every,
+                &time,
+            )
+        };
+        let first_per_request = (cost(&old) - cost(&first)) * tokens as f64;
+        let first_threshold = cold_switch_penalty(&first, tokens as f64, hit_rate, &time)
+            * routing.config.switch_safety_factor;
+        let second_per_request = (cost(&old) - cost(&second)) * tokens as f64;
+        let second_threshold = cold_switch_penalty(&second, tokens as f64, hit_rate, &time)
+            * routing.config.switch_safety_factor;
+        assert!(first_per_request > 0.0 && second_per_request > 0.0);
+        assert!(
+            routing.config.expected_remaining_requests * second_per_request < second_threshold,
+            "the second candidate must not qualify through the legacy payback rule"
+        );
+        let requests_before_first_switch = (first_threshold / first_per_request).ceil() as usize;
+        let stale_credit = first_per_request * (requests_before_first_switch - 1) as f64;
+        assert!(stale_credit < first_threshold);
+        assert!(
+            stale_credit > second_threshold,
+            "the first candidate's credit would trigger an immediate switch to the second"
+        );
+        {
+            let mut state = routing.state.lock().unwrap();
+            state.sessions.insert(
+                route_key("s", "m"),
+                SessionRoute {
+                    home_tag: Some("old".to_string()),
+                    home_provider: Some("Old".to_string()),
+                    last_prompt_tokens: Some(tokens),
+                    observed_hit_rate: Some(hit_rate),
+                    last_request_at: now_s,
+                    last_switch_at: 1,
+                    ..Default::default()
+                },
             );
+        }
+        let home_usage = usage_with_provider(Some("Old"), tokens, hit_rate, 1_500);
+        for _ in 1..requests_before_first_switch {
+            let block = routing
+                .decide_provider_block("s", "m", &[old.clone(), first.clone()], None, time)
+                .unwrap()
+                .provider;
+            assert_eq!(block["order"][0], json!("old"));
+            routing.record_usage("s", "m", &home_usage);
+        }
+        {
+            let state = routing.state.lock().unwrap();
+            let route = state.sessions.get(&route_key("s", "m")).unwrap();
+            assert!((route.missed_savings - stale_credit).abs() < 1e-12);
+            assert_eq!(route.missed_savings_candidate.as_deref(), Some("first"));
+        }
+        let block = routing
+            .decide_provider_block("s", "m", &[old.clone(), second.clone()], None, time)
+            .unwrap()
+            .provider;
+        assert_eq!(
+            block["order"][0],
+            json!("old"),
+            "credit accumulated for a vanished candidate must not switch to a new one"
+        );
+        {
+            let state = routing.state.lock().unwrap();
+            let route = state.sessions.get(&route_key("s", "m")).unwrap();
+            assert_eq!(route.missed_savings, 0.0);
+            assert_eq!(route.missed_savings_candidate.as_deref(), Some("second"));
+        }
+        routing.record_usage("s", "m", &home_usage);
+        {
+            let state = routing.state.lock().unwrap();
+            let route = state.sessions.get(&route_key("s", "m")).unwrap();
+            assert!((route.missed_savings - second_per_request).abs() < 1e-12);
+        }
+        let block = routing
+            .decide_provider_block("s", "m", &[old], None, time)
+            .unwrap()
+            .provider;
+        assert_eq!(block["order"][0], json!("old"));
+        let state = routing.state.lock().unwrap();
+        let route = state.sessions.get(&route_key("s", "m")).unwrap();
+        assert_eq!(route.missed_savings, 0.0);
+        assert_eq!(route.missed_savings_candidate, None);
+    }
+
+    #[test]
+    fn missed_savings_credit_requires_home_served_completion() {
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let time = fixed_time();
+        let tokens = 150_000;
+        let hit_rate = 0.96;
+        let old = endpoint("old", "Old", 50.0e-9, 3.0e-9, 300.0e-9);
+        let cheaper = endpoint("new", "New", 50.0e-9, 1.5e-9, 300.0e-9);
+        let endpoints = [old.clone(), cheaper.clone()];
+        let cost = |endpoint: &EndpointOption| {
+            effective_cost_per_token(
+                endpoint,
+                tokens,
+                hit_rate,
+                routing.config.default_output_input_fraction,
+                routing.config.cache_write_every,
+                &time,
+            )
+        };
+        let per_request_savings = (cost(&old) - cost(&cheaper)) * tokens as f64;
+        assert!(per_request_savings > 0.0);
+        {
+            let mut state = routing.state.lock().unwrap();
+            for session in ["fallback", "failure", "home", "unreported"] {
+                state.sessions.insert(
+                    route_key(session, "m"),
+                    SessionRoute {
+                        home_tag: Some("old".to_string()),
+                        home_provider: Some("Old".to_string()),
+                        last_prompt_tokens: Some(tokens),
+                        observed_hit_rate: Some(hit_rate),
+                        last_request_at: time.timestamp() as u64,
+                        last_switch_at: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        routing
+            .decide_provider_block("fallback", "m", &endpoints, None, time)
+            .unwrap();
+        {
+            let state = routing.state.lock().unwrap();
+            let route = state.sessions.get(&route_key("fallback", "m")).unwrap();
+            assert_eq!(
+                route.missed_savings, 0.0,
+                "deciding must not credit savings before a request is served"
+            );
+            assert!((route.pending_missed_savings - per_request_savings).abs() < 1e-12);
+        }
+        routing.record_usage(
+            "fallback",
+            "m",
+            &usage_with_provider(Some("New"), tokens, hit_rate, 1_500),
+        );
+        {
+            let state = routing.state.lock().unwrap();
+            let route = state.sessions.get(&route_key("fallback", "m")).unwrap();
+            assert_eq!(route.missed_savings, 0.0);
+            assert_eq!(route.pending_missed_savings, 0.0);
+        }
+
+        routing
+            .decide_provider_block("failure", "m", &endpoints, None, time)
+            .unwrap();
+        routing.record_failure("failure", "m");
+        routing.record_usage(
+            "failure",
+            "m",
+            &usage_with_provider(Some("Old"), tokens, hit_rate, 1_500),
+        );
+        {
+            let state = routing.state.lock().unwrap();
+            let route = state.sessions.get(&route_key("failure", "m")).unwrap();
+            assert_eq!(route.missed_savings, 0.0);
+            assert_eq!(route.pending_missed_savings, 0.0);
+        }
+
+        routing
+            .decide_provider_block("home", "m", &endpoints, None, time)
+            .unwrap();
+        routing.record_usage(
+            "home",
+            "m",
+            &usage_with_provider(Some("old"), tokens, hit_rate, 1_500),
+        );
+        routing
+            .decide_provider_block("unreported", "m", &endpoints, None, time)
+            .unwrap();
+        routing.record_usage(
+            "unreported",
+            "m",
+            &usage_with_provider(None, tokens, hit_rate, 1_500),
+        );
+        let state = routing.state.lock().unwrap();
+        for session in ["home", "unreported"] {
+            let route = state.sessions.get(&route_key(session, "m")).unwrap();
+            assert!(
+                (route.missed_savings - per_request_savings).abs() < 1e-12,
+                "home-served completion should credit missed savings for {session}"
+            );
+            assert_eq!(route.pending_missed_savings, 0.0);
         }
     }
 
