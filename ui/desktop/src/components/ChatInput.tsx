@@ -175,6 +175,7 @@ interface ChatInputProps {
   draftRef?: React.RefObject<string>;
   droppedFiles?: DroppedFile[];
   onFilesProcessed?: () => void;
+  onFilesRestored?: (files: DroppedFile[]) => void;
   setView: (view: View) => void;
   totalTokens?: number;
   contextLimit?: number;
@@ -215,6 +216,7 @@ export default function ChatInput({
   draftRef,
   droppedFiles = [],
   onFilesProcessed,
+  onFilesRestored,
   setView,
   totalTokens,
   contextLimit,
@@ -1132,6 +1134,8 @@ export default function ChatInput({
 
         const submittedDraft = textAreaRef.current?.value ?? displayValue;
         const submittedImages = pastedImages;
+        const submittedLocalFiles = localDroppedFiles;
+        const submittedFiles = droppedFiles;
 
         // Auto-resume queue after sending a NON-interruption message (if it was paused due to interruption)
         if (
@@ -1161,6 +1165,8 @@ export default function ChatInput({
           }
           applyInputValue(submittedDraft);
           setPastedImages(submittedImages);
+          if (submittedLocalFiles.length > 0) setLocalDroppedFiles(submittedLocalFiles);
+          if (submittedFiles.length > 0) onFilesRestored?.(submittedFiles);
         };
 
         void (async () => {
@@ -1180,12 +1186,16 @@ export default function ChatInput({
       appendDroppedFilePaths,
       displayValue,
       allDroppedFiles,
+      droppedFiles,
+      localDroppedFiles,
+      onFilesRestored,
       handleSubmit,
       lastInterruption,
       clearInputState,
       applyInputValue,
       pastedImages,
       sessionId,
+      setLocalDroppedFiles,
       textAreaRef,
     ]
   );

@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
+import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
+import type { DroppedFile } from '../hooks/useFileDrop';
 import { IntlTestWrapper } from '../i18n/test-utils';
 import { ChatState } from '../types/chatState';
 import ChatInput from './ChatInput';
@@ -115,6 +117,66 @@ describe('ChatInput dictation', () => {
       await pending;
     });
     expect(input).toHaveValue('new draft');
+  });
+
+  it('keeps the draft cleared when a pending cancelled submit resolves accepted', async () => {
+    let resolve!: (ok: boolean) => void;
+    const pending = new Promise<boolean>((r) => (resolve = r));
+    const { transcribe, input } = renderComposer('existing draft', () => pending);
+    transcribe('submit');
+    await act(async () => {
+      resolve(true);
+      await pending;
+    });
+    expect(input).toHaveValue('');
+  });
+
+  it('restores dropped files and images when a submit is refused', async () => {
+    const files: DroppedFile[] = [
+      { id: 'f1', path: '/tmp/a.txt', name: 'a.txt', type: 'text/plain', isImage: false },
+      {
+        id: 'f2',
+        path: '/tmp/b.png',
+        name: 'b.png',
+        type: 'image/png',
+        isImage: true,
+        dataUrl: 'data:image/png;base64,AA==',
+      },
+    ];
+    const restored = vi.fn();
+    function Harness() {
+      const [dropped, setDropped] = useState(files);
+      return (
+        <IntlTestWrapper>
+          <TooltipProvider>
+            <ChatInput
+              sessionId="test-session"
+              handleSubmit={() => Promise.resolve(false)}
+              chatState={ChatState.Idle}
+              hasActiveRun={false}
+              initialValue="check this"
+              setView={vi.fn()}
+              workingDir="/tmp"
+              onWorkingDirChange={vi.fn()}
+              droppedFiles={dropped}
+              onFilesProcessed={() => setDropped([])}
+              onFilesRestored={(next) => {
+                restored(next);
+                setDropped(next);
+              }}
+            />
+          </TooltipProvider>
+        </IntlTestWrapper>
+      );
+    }
+    render(<Harness />);
+    expect(screen.getByText('a.txt')).toBeInTheDocument();
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(screen.queryByText('a.txt')).not.toBeInTheDocument();
+    await act(async () => {});
+    expect(restored).toHaveBeenCalledWith(files);
+    expect(screen.getByText('a.txt')).toBeInTheDocument();
+    expect(screen.getByRole('textbox')).toHaveValue('check this');
   });
 
   it('pauses the queue instead of retrying a refused queued message', async () => {

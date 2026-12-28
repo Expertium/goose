@@ -735,17 +735,50 @@ describe('acpChatSessionController.submitMessage', () => {
     );
     const onFinish = vi.fn();
 
-    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
       getCurrentSnapshot: () => snapshotWithActivePrompt(null),
       onFinish,
     });
 
+    expect(accepted).toBe(true);
     expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
       SESSION_ID,
       expect.any(String)
     );
     expect(acpChatSessionActions.finishPromptAttemptIfCurrent).not.toHaveBeenCalled();
     expect(onFinish).not.toHaveBeenCalled();
+  });
+  it('returns true when stop() cancels an in-flight prompt', async () => {
+    let attemptId = '';
+    let resolvePrompt!: (value: { stopReason: string }) => void;
+    vi.mocked(acpPromptSession).mockReturnValueOnce(
+      new Promise((r) => (resolvePrompt = r)) as never
+    );
+    vi.mocked(acpChatSessionActions.startPromptAttempt).mockImplementation((_sid, id) => {
+      attemptId = id;
+      return snapshotWithActivePrompt(id);
+    });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(() =>
+      snapshotWithActivePrompt(attemptId || null)
+    );
+    vi.mocked(acpChatSessionActions.startPromptCancellation).mockImplementation(() =>
+      snapshotWithActivePrompt(attemptId)
+    );
+    vi.mocked(acpChatSessionActions.clearPromptCancellation).mockImplementation((_sid, id) =>
+      id === attemptId ? snapshotWithActivePrompt(null) : undefined
+    );
+    const accepted = acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt(null),
+      onFinish: vi.fn(),
+    });
+    await Promise.resolve();
+    acpChatSessionController.stop(SESSION_ID);
+    resolvePrompt({ stopReason: 'cancelled' });
+    await expect(accepted).resolves.toBe(true);
+    expect(acpChatSessionActions.startPromptCancellation).toHaveBeenCalledWith(
+      SESSION_ID,
+      attemptId
+    );
   });
 
   it('rejects while a cancellation barrier is pending', async () => {

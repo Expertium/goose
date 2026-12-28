@@ -427,7 +427,7 @@ async function submitMessage(
   try {
     const outcome = await promptOrSteer(sessionId, userMessage);
     if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
-      return false;
+      return true;
     }
     if (outcome.kind === 'steered') {
       const steeredMessage: Message = {
@@ -443,7 +443,7 @@ async function submitMessage(
         steeredMessage
       );
       if (!accepted) {
-        return false;
+        return true;
       }
       await waitForActiveRunEnd(sessionId, outcome.runId);
       acpChatSessionActions.finishTrackedSteer(sessionId, outcome.runId);
@@ -457,7 +457,7 @@ async function submitMessage(
     return finished;
   } catch (error) {
     if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
-      return false;
+      return true;
     }
 
     const creditsExhaustedError = parseAcpCreditsExhaustedError(error);

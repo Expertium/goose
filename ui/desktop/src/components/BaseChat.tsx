@@ -675,6 +675,7 @@ export default function BaseChat({
               }
               droppedFiles={droppedFiles}
               onFilesProcessed={() => setDroppedFiles([])} // Clear dropped files after processing
+              onFilesRestored={setDroppedFiles}
               messages={messages}
               disableAnimation={disableAnimation}
               recipe={recipe}
