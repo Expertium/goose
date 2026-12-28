@@ -62,8 +62,13 @@ const i18n = defineMessages({
 interface ToolGraphNode {
   tool: string;
   description: string;
-  depends_on: number[];
+  depends_on?: number[];
 }
+
+const formatToolGraphDependencies = (dependsOn: unknown): string => {
+  if (!Array.isArray(dependsOn) || dependsOn.length === 0) return '';
+  return ` (uses ${dependsOn.map((d) => d + 1).join(', ')})`;
+};
 
 type UiMeta = {
   ui?: {
@@ -465,17 +470,14 @@ const formatSubagentToolCall = (data: SubagentToolRequestData): string => {
 
   if (
     ['execute_javascript', 'execute_typescript'].includes(toolName) &&
-    toolGraph &&
+    Array.isArray(toolGraph) &&
     toolGraph.length > 0
   ) {
     const plural = toolGraph.length === 1 ? '' : 's';
     const header = `[subagent:${shortId}] ${toolGraph.length} tool call${plural} | ${toolName}`;
     const lines = toolGraph.map((node, idx) => {
-      const deps =
-        node.depends_on && node.depends_on.length > 0
-          ? ` (uses ${node.depends_on.map((d) => d + 1).join(', ')})`
-          : '';
-      return `  ${idx + 1}. ${node.tool}: ${node.description}${deps}`;
+      const deps = formatToolGraphDependencies(node?.depends_on);
+      return `  ${idx + 1}. ${node?.tool}: ${node?.description}${deps}`;
     });
     return [header, ...lines].join('\n');
   }
@@ -838,15 +840,14 @@ interface CodeModeViewProps {
 function CodeModeView({ toolGraph, code }: CodeModeViewProps) {
   const intl = useIntl();
   const renderGraph = () => {
-    const graph = toolGraph ?? [];
+    const graph = Array.isArray(toolGraph) ? toolGraph : [];
     if (graph.length === 0) return null;
 
     const lines: string[] = [];
 
     graph.forEach((node, index) => {
-      const deps =
-        node.depends_on.length > 0 ? ` (uses ${node.depends_on.map((d) => d + 1).join(', ')})` : '';
-      lines.push(`${index + 1}. ${node.tool}: ${node.description}${deps}`);
+      const deps = formatToolGraphDependencies(node?.depends_on);
+      lines.push(`${index + 1}. ${node?.tool}: ${node?.description}${deps}`);
     });
 
     return lines.join('\n');
@@ -854,7 +855,7 @@ function CodeModeView({ toolGraph, code }: CodeModeViewProps) {
 
   return (
     <div className="px-4 py-2">
-      {toolGraph && (
+      {Array.isArray(toolGraph) && (
         <pre className="font-mono text-xs text-textSubtle whitespace-pre-wrap">{renderGraph()}</pre>
       )}
       {code && (
