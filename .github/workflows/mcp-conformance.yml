@@ -1,15 +1,8 @@
 name: MCP Conformance
 
+# The PR/main gate runs these suites from the Rust Checks job in ci.yml (same
+# warm cache and toolchain); this workflow keeps a manual entry point.
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
-  merge_group:
-    branches:
-      - main
   workflow_dispatch:
 
 concurrency:
@@ -56,6 +49,8 @@ jobs:
       - name: Build
         run: |
           source ./bin/activate-hermit
+          hermit uninstall rustup
+          unset CARGO_HOME
           export CARGO_INCREMENTAL=0
           just mcp-conformance-build
 

@@ -33,7 +33,7 @@ if (mode === "prepare") {
   } catch {
     previous = null;
   }
-  const now = new Date(Date.now() + 2000); // strictly newer than restored files
+  const entries = [];
   const current = {};
   const dirtyDirs = new Set();
   const allDirs = new Set();
@@ -68,7 +68,7 @@ if (mode === "prepare") {
     }
     current[rel] = hash;
     const unchanged = previous && previous[rel] === hash;
-    touch(full, unchanged ? OLD : now);
+    entries.push({ full, unchanged });
     markParents(rel, allDirs);
     if (!unchanged) markParents(rel, dirtyDirs);
   }
@@ -76,6 +76,14 @@ if (mode === "prepare") {
     for (const rel of Object.keys(previous)) {
       if (!(rel in current)) markParents(rel, dirtyDirs);
     }
+  }
+  // Compute both timestamps after hashing. Keep both in the past so outputs
+  // built later in this job are newer than changed sources, while changed
+  // sources stay strictly newer than restored target entries.
+  const stamp = new Date(Date.now() - 1000);
+  const now = new Date(stamp.getTime() + 1000);
+  for (const { full, unchanged } of entries) {
+    touch(full, unchanged ? OLD : now);
   }
   // Cargo build scripts with `rerun-if-changed=<dir>` compare the directory's
   // own mtime, so directories must follow the same old/new rule as their files.
@@ -88,7 +96,6 @@ if (mode === "prepare") {
   // Cache archives do not restore files in build order; Cargo marks a crate stale
   // when a dependency's output is newer, so stamp every target entry once.
   if (previous && fs.existsSync(targetDir)) {
-    const stamp = new Date();
     const stack = [targetDir];
     while (stack.length) {
       const dir = stack.pop();

@@ -25,11 +25,17 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
-      docs-only: ${{ steps.filter.outputs.docs-only }}
-      code: ${{ steps.filter.outputs.code }}
+      docs-only: ${{ steps.filter.outputs['docs-only'] }}
+      rust: ${{ steps.filter.outputs.rust }}
+      oi-kit: ${{ steps.filter.outputs['oi-kit'] }}
+      oi-kit-meta: ${{ steps.filter.outputs['oi-kit-meta'] }}
+      ui: ${{ steps.filter.outputs.ui }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Test Rust cache mtime script
+        run: node .github/scripts/rust-cache-mtimes.test.mjs
 
       - name: Check for file changes
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # pin@v3
@@ -38,14 +44,61 @@ jobs:
           filters: |
             docs-only:
               - 'documentation/**'
-            code:
-              - '!documentation/**'
+            rust:
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'Justfile'
+              - 'bin/**'
+              - 'scripts/**'
+              - '.cargo/**'
+              - '.github/actions/**'
+              - '.github/scripts/**'
+              - '.github/workflows/ci.yml'
+              - 'clippy.toml'
+              - 'documentation/scripts/**'
+              - 'documentation/src/pages/recipes/data/recipes/**'
+              - 'ui/goose-acp-client/**'
+              - 'ui/package.json'
+              - 'ui/pnpm-lock.yaml'
+              - 'ui/pnpm-workspace.yaml'
+              - 'ui/*/package.json'
+              - 'ui/scripts/**'
+            oi-kit:
+              - 'crates/oi-kit-*/**'
+              - 'crates/goose-acp-types/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - '.cargo/**'
+              - '.github/actions/**'
+              - '.github/workflows/maven-sdk.yml'
+              - '.github/workflows/ci.yml'
+            ui:
+              - 'ui/**'
+              - 'bin/**'
+              - 'Cargo.toml'
+              - '.github/actions/**'
+              - '.github/workflows/ci.yml'
+            oi-kit-meta:
+              - 'crates/oi-kit-*/**'
+              - 'crates/goose-acp-types/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - '.cargo/**'
+              - 'release-plz.toml'
+              - 'documentation/automation/oi-kit-api/**'
+              - 'documentation/src/data/oi-kit-api.json'
+              - '.github/workflows/oi-kit-release-pr.yml'
+              - '.github/workflows/ci.yml'
 
   goose-acp-npm-packages:
     name: goose ACP npm packages
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
+    if: needs.changes.outputs.ui == 'true' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -102,7 +155,7 @@ jobs:
     name: Rust Checks
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
     env:
       RUST_MIN_STACK: 8388608
       GOOSE_DISABLE_KEYRING: 1
@@ -228,8 +281,40 @@ jobs:
           source ./bin/activate-hermit
           cd ui/goose-acp-client
           pnpm run lint
+      - name: Build Conformance Binaries
+        id: conformancebuild
+        continue-on-error: true
+        run: |
+          source ./bin/activate-hermit
+          # rustup may already be uninstalled by the schema step above
+          hermit uninstall rustup || true
+          unset CARGO_HOME
+          just mcp-conformance-build
+      - name: Run Conformance Suites
+        id: conformance
+        continue-on-error: true
+        run: |
+          source ./bin/activate-hermit
+          unset CARGO_HOME
+          status=0
+          run_suite() {
+            name="$1"
+            spec="$2"
+            version="$3"
+            baseline="$4"
+            echo "::group::Conformance $name"
+            just mcp-conformance "$spec" all "$version" false "$baseline" || status=1
+            echo "::endgroup::"
+          }
+          run_suite "2025-11-25 / 0.1.16" "2025-11-25" "0.1.16" \
+            "crates/goose-cli/tests/mcp-conformance/expected-failures-2025-11-25-0.1.16.yaml"
+          run_suite "2025-11-25 / 0.2.0-alpha.10" "2025-11-25" "0.2.0-alpha.10" \
+            "crates/goose-cli/tests/mcp-conformance/expected-failures-2025-11-25-0.2.0-alpha.10.yaml"
+          run_suite "2026-07-28 / 0.2.0-alpha.10" "2026-07-28" "0.2.0-alpha.10" \
+            "crates/goose-cli/tests/mcp-conformance/expected-failures-2026-07-28-0.2.0-alpha.10.yaml"
+          exit "$status"
       - name: Fail if any Rust check failed
-        if: steps.fmt.outcome == 'failure' || steps.test.outcome == 'failure' || steps.tls.outcome == 'failure' || steps.roaming.outcome == 'failure' || steps.uniffi.outcome == 'failure' || steps.wasm.outcome == 'failure' || steps.clippy.outcome == 'failure' || steps.node.outcome == 'failure' || steps.schema.outcome == 'failure' || steps.acpclient.outcome == 'failure'
+        if: steps.fmt.outcome == 'failure' || steps.test.outcome == 'failure' || steps.tls.outcome == 'failure' || steps.roaming.outcome == 'failure' || steps.uniffi.outcome == 'failure' || steps.wasm.outcome == 'failure' || steps.clippy.outcome == 'failure' || steps.node.outcome == 'failure' || steps.schema.outcome == 'failure' || steps.acpclient.outcome == 'failure' || steps.conformancebuild.outcome == 'failure' || steps.conformance.outcome == 'failure'
         run: exit 1
       - name: Commit Rust cache manifest
         if: success()
@@ -258,12 +343,22 @@ jobs:
           gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select((.key | startswith(\"$PREFIX\")) and .ref == \"${GITHUB_REF}\" and (.key | endswith(\"${GITHUB_SHA}\") | not)) | .id" | while read -r id; do
             [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
           done
+      # Opt-in one-time cleanup (set repository variable PRUNE_LEGACY_RUST_CACHES=true).
+      # Automatic pruning would delete caches saved by the Swatinem jobs above.
+      - name: Delete legacy Swatinem v0-rust caches
+        if: vars.PRUNE_LEGACY_RUST_CACHES == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq '.actions_caches[] | select(.key | startswith("v0-rust-")) | .id' | while read -r id; do
+            [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
+          done
 
   rust-build-lean:
     name: Build Lean ACP Binary
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -284,12 +379,13 @@ jobs:
           # use the non-hermit rust toolchain because the rust-cache action does not
           # play nicely with hermit-managed rust
           hermit uninstall rustup
+          unset CARGO_HOME
           just check-lean-size
 
   kotlin-oi-kit-smoke-test:
     name: Test Kotlin oi-kit package
     needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
+    if: needs.changes.outputs['oi-kit'] == 'true' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
     uses: ./.github/workflows/maven-sdk.yml
@@ -300,7 +396,8 @@ jobs:
   rust-build-windows:
     name: Build Rust Project on Windows
     runs-on: windows-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: changes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.rust == 'true'
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -326,7 +423,7 @@ jobs:
     name: Check MSRV
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -365,6 +462,8 @@ jobs:
   oi-kit-meta-checks:
     name: Check oi-kit Metadata
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs['oi-kit-meta'] == 'true' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -379,7 +478,7 @@ jobs:
     name: Test and Lint Electron Desktop App
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
+    if: needs.changes.outputs.ui == 'true' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -416,7 +515,7 @@ jobs:
     name: Test Desktop Updater Install (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
+    if: needs.changes.outputs.ui == 'true' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
