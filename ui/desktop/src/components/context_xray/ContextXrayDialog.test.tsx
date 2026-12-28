@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { IntlTestWrapper } from '../../i18n/test-utils';
 import { ContextXrayDialog } from './ContextXrayDialog';
 import type { ContextReport } from '../../acp/contextReport';
+import { ChatState, isTurnRunning } from '../../types/chatState';
 
 const getContextReport = vi.fn();
 
@@ -49,6 +50,7 @@ function renderDialog() {
     onOpenChange: vi.fn(),
     sessionId: 'session-1',
     totalTokens: 1_750,
+    isTurnRunning: false,
     onCompact: vi.fn(),
     compactDisabled: false,
   };
@@ -115,5 +117,23 @@ describe('ContextXrayDialog', () => {
     expect(getContextReport).toHaveBeenLastCalledWith('session-2');
     expect(screen.queryByText('1.8k')).not.toBeInTheDocument();
     expect(screen.getByTestId('context-report-loading')).toBeInTheDocument();
+  });
+
+  it('does not restart the fetch on token updates while a turn is running', async () => {
+    getContextReport.mockResolvedValueOnce(report).mockReturnValueOnce(new Promise(() => {}));
+    const { rerender } = renderDialog();
+    await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+
+    rerender({ totalTokens: 1_760, isTurnRunning: true });
+    rerender({ totalTokens: 1_770, isTurnRunning: true });
+    expect(getContextReport).toHaveBeenCalledTimes(1);
+
+    rerender({ totalTokens: 1_800, isTurnRunning: false });
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+  });
+
+  it('treats waiting for user input as not running a turn', () => {
+    expect(isTurnRunning(ChatState.WaitingForUserInput)).toBe(false);
+    expect(isTurnRunning(ChatState.Thinking)).toBe(true);
   });
 });

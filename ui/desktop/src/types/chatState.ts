@@ -7,3 +7,11 @@ export enum ChatState {
   LoadingConversation = 'loadingConversation',
   RestartingAgent = 'restartingAgent',
 }
+
+export function isTurnRunning(chatState: ChatState): boolean {
+  return (
+    chatState === ChatState.Thinking ||
+    chatState === ChatState.Streaming ||
+    chatState === ChatState.Compacting
+  );
+}
