@@ -32,7 +32,7 @@ ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 ENV CARGO_PROFILE_RELEASE_OPT_LEVEL=z
 ENV CARGO_PROFILE_RELEASE_STRIP=true
 # Build dependencies independently of source changes; this layer is reused from
-# the GitHub Actions build cache on subsequent commits.
+# the CI build cache (GHCR registry cache) on subsequent commits.
 COPY --from=planner /build/recipe.json recipe.json
 RUN cargo chef cook --release --package goose-cli --recipe-path recipe.json
 # Copy source code and build the workspace crates.

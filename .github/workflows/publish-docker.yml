@@ -77,8 +77,10 @@ jobs:
           context: .
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=goose-${{ matrix.suffix }}
-          cache-to: type=gha,mode=max,scope=goose-${{ matrix.suffix }}
+          # Registry cache in ghcr instead of type=gha, whose buildkit-blob-*
+          # entries count against the repository's 10 GB Actions cache quota.
+          cache-from: type=registry,ref=${{ steps.image.outputs.name }}-buildcache:${{ matrix.suffix }}
+          cache-to: type=registry,ref=${{ steps.image.outputs.name }}-buildcache:${{ matrix.suffix }},mode=max
           platforms: ${{ matrix.platform }}
 
       - name: Save image digest
