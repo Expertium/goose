@@ -106,6 +106,8 @@ import type {
   LiveVoiceStopRequest_unstable,
   LoadEarlierMessagesRequest_unstable,
   LoadEarlierMessagesResponse_unstable,
+  LoadMessagesAroundRequest_unstable,
+  LoadMessagesAroundResponse_unstable,
   LocalInferenceBuiltinChatTemplatesListRequest_unstable,
   LocalInferenceBuiltinChatTemplatesListResponse_unstable,
   LocalInferenceHuggingFaceRepoVariantsRequest_unstable,
@@ -175,6 +177,8 @@ import type {
   ScanRecipeRequest_unstable,
   ScanRecipeResponse_unstable,
   ScheduleRecipeRequest_unstable,
+  SearchSessionMessagesRequest_unstable,
+  SearchSessionMessagesResponse_unstable,
   SetConfigExtensionEnabledRequest_unstable,
   SetRecipeSlashCommandRequest_unstable,
   SetSessionSystemPromptRequest_unstable,
@@ -238,6 +242,7 @@ import {
   zLiveVoiceAvailabilityResponse_unstable,
   zLiveVoiceStartResponse_unstable,
   zLoadEarlierMessagesResponse_unstable,
+  zLoadMessagesAroundResponse_unstable,
   zLocalInferenceBuiltinChatTemplatesListResponse_unstable,
   zLocalInferenceHuggingFaceRepoVariantsResponse_unstable,
   zLocalInferenceHuggingFaceSearchResponse_unstable,
@@ -266,6 +271,7 @@ import {
   zRunScheduleNowResponse_unstable,
   zSaveRecipeResponse_unstable,
   zScanRecipeResponse_unstable,
+  zSearchSessionMessagesResponse_unstable,
   zSetToolPermissionsResponse_unstable,
   zSteerSessionResponse_unstable,
   zUpdateScheduleResponse_unstable,
@@ -1110,6 +1116,30 @@ export class GooseExtClient {
     return zLoadEarlierMessagesResponse_unstable.parse(
       raw,
     ) as LoadEarlierMessagesResponse_unstable;
+  }
+
+  async sessionMessagesSearch_unstable(
+    params: SearchSessionMessagesRequest_unstable,
+  ): Promise<SearchSessionMessagesResponse_unstable> {
+    const raw = await this.conn.request(
+      "_goose/unstable/session/messages/search",
+      params,
+    );
+    return zSearchSessionMessagesResponse_unstable.parse(
+      raw,
+    ) as SearchSessionMessagesResponse_unstable;
+  }
+
+  async sessionMessagesLoadAround_unstable(
+    params: LoadMessagesAroundRequest_unstable,
+  ): Promise<LoadMessagesAroundResponse_unstable> {
+    const raw = await this.conn.request(
+      "_goose/unstable/session/messages/load-around",
+      params,
+    );
+    return zLoadMessagesAroundResponse_unstable.parse(
+      raw,
+    ) as LoadMessagesAroundResponse_unstable;
   }
 
   async sessionConversationTruncate_unstable(

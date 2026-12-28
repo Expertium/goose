@@ -2769,6 +2769,7 @@ mod tests {
 
     #[test]
     fn handoff_context_is_sent_only_on_first_provider_prompt() {
+        let _guard = env_lock::lock_env([("GOOSE_CONTEXT_LIMIT", None::<&str>)]);
         let (provider, _) = test_provider();
         let messages = vec![
             Message::assistant().with_text("prior answer"),
@@ -2904,6 +2905,7 @@ mod tests {
     #[tokio::test]
     async fn streamed_error_after_bare_retry_consumes_handoff_context() {
         use futures::StreamExt;
+        let _guard = env_lock::lock_env([("GOOSE_CONTEXT_LIMIT", None::<&str>)]);
 
         let (tx, mut rx) = mpsc::channel(1);
         let (provider, model) = test_provider_with_tx(Some(tx));
@@ -3102,6 +3104,7 @@ mod tests {
     #[tokio::test]
     async fn rejected_handoff_prompt_retries_once_without_the_memo() {
         use futures::StreamExt;
+        let _guard = env_lock::lock_env([("GOOSE_CONTEXT_LIMIT", None::<&str>)]);
 
         let (tx, mut rx) = mpsc::channel(2);
         let (provider, model) = test_provider_with_tx(Some(tx));
@@ -3143,6 +3146,7 @@ mod tests {
     #[tokio::test]
     async fn rejected_retry_surfaces_the_error() {
         use futures::StreamExt;
+        let _guard = env_lock::lock_env([("GOOSE_CONTEXT_LIMIT", None::<&str>)]);
 
         let (tx, mut rx) = mpsc::channel(2);
         let (provider, model) = test_provider_with_tx(Some(tx));
@@ -3181,6 +3185,7 @@ mod tests {
     #[tokio::test]
     async fn auth_failure_surfaces_instead_of_retrying_without_the_memo() {
         use futures::StreamExt;
+        let _guard = env_lock::lock_env([("GOOSE_CONTEXT_LIMIT", None::<&str>)]);
 
         let (tx, mut rx) = mpsc::channel(2);
         let (provider, model) = test_provider_with_tx(Some(tx));

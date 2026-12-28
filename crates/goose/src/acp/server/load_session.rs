@@ -7,6 +7,7 @@ use super::tool_calls::conversion::{
 };
 use super::tool_calls::enrichment::tool_chain_summary;
 use super::*;
+use crate::output_token_limit::OutputTokenLimit;
 use agent_client_protocol::schema::v1::ToolCall;
 
 fn replay_audience_annotations(audience: &[Role]) -> Annotations {
@@ -25,7 +26,7 @@ fn messages_for_acp_replay(conversation: &Conversation) -> Vec<Message> {
     messages_for_acp_replay_messages(conversation.messages())
 }
 
-fn messages_for_acp_replay_messages(messages: &[Message]) -> Vec<Message> {
+pub(super) fn messages_for_acp_replay_messages(messages: &[Message]) -> Vec<Message> {
     let mut output_limit = OutputTokenLimitTracker::default();
     messages
         .iter()
@@ -36,9 +37,50 @@ fn messages_for_acp_replay_messages(messages: &[Message]) -> Vec<Message> {
             }
             let mut message = message.user_visible_content();
             populate_output_token_limit_content(&mut message, limit);
-            (!message.content.is_empty()).then_some(message)
+            add_redacted_limit_fallback(&mut message);
+            message_produces_replay_output(&message).then_some(message)
         })
         .collect()
+}
+
+pub(super) fn message_produces_replay_output(message: &Message) -> bool {
+    (message.metadata.usage.is_some() && !message.content.is_empty())
+        || message.content.iter().any(|content| {
+            matches!(
+                content,
+                MessageContent::Text(_)
+                    | MessageContent::Image(_)
+                    | MessageContent::ToolRequest(_)
+                    | MessageContent::ToolResponse(_)
+                    | MessageContent::Thinking(_)
+                    | MessageContent::Error(_)
+                    | MessageContent::AgentMessage(_)
+            )
+        })
+        || (message.role == Role::Assistant
+            && message.metadata.output_token_limit_reached
+            && (message.content.is_empty()
+                || message.content.iter().any(|content| {
+                    matches!(
+                        content,
+                        MessageContent::RedactedThinking(thinking) if !thinking.data.is_empty()
+                    )
+                })))
+}
+
+fn add_redacted_limit_fallback(message: &mut Message) {
+    let redacted_limit = message.role == Role::Assistant
+        && message.metadata.output_token_limit_reached
+        && !message.content.is_empty()
+        && message
+            .content
+            .iter()
+            .all(|content| matches!(content, MessageContent::RedactedThinking(_)));
+    if redacted_limit {
+        let mut fallback = Message::assistant();
+        populate_output_token_limit_content(&mut fallback, Some(OutputTokenLimit::Partial));
+        message.content.extend(fallback.content);
+    }
 }
 
 fn resumed_turn_footer_notification(
@@ -461,7 +503,7 @@ fn replay_messages(
     Ok(())
 }
 
-fn collect_replay_notifications(
+pub(super) fn collect_replay_notifications(
     session_id: &SessionId,
     messages: &[Message],
     client_requests_tool_call_label_enrichment: bool,
@@ -1446,6 +1488,33 @@ mod tests {
         ];
         let filtered = messages_for_acp_replay_messages(&raw);
         assert!(!tail_window_is_complete(&filtered, 1, false));
+    }
+
+    #[test]
+    fn usage_with_filtered_content_is_not_replayable() {
+        let hidden = crate::conversation::message::MessageContentBlock::Text(
+            RmcpTextContent::new("hidden")
+                .with_annotations(RmcpAnnotations::default().with_audience(vec![Role::Assistant])),
+        );
+        let mut message = Message::assistant().with_content(hidden);
+        message.metadata.usage = Some(Box::default());
+        assert!(messages_for_acp_replay_messages(&[message]).is_empty());
+    }
+
+    #[test]
+    fn usage_bearing_redacted_messages_produce_replay_usage() {
+        let mut message = Message::assistant()
+            .with_redacted_thinking("x")
+            .with_id("m");
+        message.metadata.usage = Some(Box::default());
+        let filtered = messages_for_acp_replay_messages(&[message]);
+        assert_eq!(filtered.len(), 1);
+        let notifications =
+            collect_replay_notifications(&SessionId::new("s"), &filtered, false).unwrap();
+        assert!(notifications
+            .iter()
+            .any(|n| n["update"]["sessionUpdate"] == "message_usage"
+                && n["update"]["messageId"] == "m"));
     }
 
     #[test]

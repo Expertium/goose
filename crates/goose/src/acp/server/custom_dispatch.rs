@@ -679,6 +679,22 @@ impl AcpConnection {
         self.on_load_earlier_messages(cx, req).await
     }
 
+    #[custom_method(SearchSessionMessagesRequest)]
+    async fn dispatch_search_session_messages(
+        &self,
+        req: SearchSessionMessagesRequest,
+    ) -> Result<SearchSessionMessagesResponse, agent_client_protocol::Error> {
+        self.on_search_session_messages(req).await
+    }
+
+    #[custom_method(LoadMessagesAroundRequest)]
+    async fn dispatch_load_messages_around(
+        &self,
+        req: LoadMessagesAroundRequest,
+    ) -> Result<LoadMessagesAroundResponse, agent_client_protocol::Error> {
+        self.on_load_messages_around(req).await
+    }
+
     #[custom_method(TruncateSessionConversationRequest)]
     async fn dispatch_truncate_session_conversation(
         &self,

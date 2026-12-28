@@ -117,6 +117,8 @@ mod live_session;
 mod live_voice;
 mod load_session;
 mod local_inference;
+mod session_load_around;
+mod session_search;
 pub use crate::live_voice::LiveVoiceService;
 mod manage_sessions;
 mod message_meta;

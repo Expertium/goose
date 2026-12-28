@@ -12,6 +12,15 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+permissions:
+  contents: read
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -41,6 +50,18 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
+      - name: Restore pnpm dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ui/node_modules
+            ui/desktop/node_modules
+            ui/goose-acp/node_modules
+            ui/goose-acp-client/node_modules
+            .hermit
+          key: ci-pnpm-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
+          restore-keys: |
+            ci-pnpm-${{ runner.os }}-
       - name: Install dependencies
         run: source bin/activate-hermit && pnpm --dir ui install --frozen-lockfile
 
@@ -66,11 +87,25 @@ jobs:
           node ui/scripts/npm-versions.mjs check-packed-wrapper \
             "$wrapper_pack_dir/package/package.json"
 
-  rust-format:
-    name: Check Rust Code Format
+      - name: Save pnpm dependencies
+        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ui/node_modules
+            ui/desktop/node_modules
+            ui/goose-acp/node_modules
+            ui/goose-acp-client/node_modules
+            .hermit
+          key: ci-pnpm-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
+  rust-checks:
+    name: Rust Checks
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
+    env:
+      RUST_MIN_STACK: 8388608
+      GOOSE_DISABLE_KEYRING: 1
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -79,33 +114,150 @@ jobs:
         with:
           cache: false
 
-      - name: Run cargo fmt
-        run: cargo fmt --check
-
-  rust-build-and-test:
-    name: Build and Test Rust Project
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-
       - name: Install Dependencies
         run: |
           sudo apt update -y
           sudo apt install -y libdbus-1-dev libxcb1-dev
+          rustup target add wasm32-unknown-unknown
+      - name: Restore shared Rust cache
+        id: shared-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
+          restore-keys: |
+            rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-
+      - name: Prepare Rust cache mtimes
+        run: node .github/scripts/rust-cache-mtimes.mjs prepare
+      - name: Restore pnpm dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ui/node_modules
+            ui/desktop/node_modules
+            ui/goose-acp/node_modules
+            ui/goose-acp-client/node_modules
+            .hermit
+          key: ci-pnpm-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
+          restore-keys: |
+            ci-pnpm-${{ runner.os }}-
+      - name: Check Rust Code Format
+        id: fmt
+        continue-on-error: true
+        run: cargo fmt --check
 
       - name: Build and Test
+        id: test
+        continue-on-error: true
         run: |
-          export CARGO_INCREMENTAL=0
-          cargo test --locked
-        working-directory: crates
+          cargo test --locked || status=1
+          exit ${status:-0}
+      - name: Build and Test TLS Backends
+        id: tls
+        continue-on-error: true
+        run: |
+          for feature in rustls-tls native-tls; do
+            echo "::group::TLS backend: $feature"
+            cargo test -p goose --no-default-features --features "$feature,code-mode,tree-sitter,live-voice,scheduler,platform-apps,chat-recall,acp-http" || status=1
+            cargo test -p oi-kit-providers --no-default-features --features "$feature,live-websocket" || status=1
+            cargo test -p goose-cli --no-default-features --features "$feature,code-mode,tree-sitter,live-voice,scheduler,platform-apps,chat-recall,acp-http" || status=1
+            echo "::endgroup::"
+          done
+          exit ${status:-0}
+      - name: Build and Test with roaming
+        id: roaming
+        continue-on-error: true
+        run: |
+          cargo test -p goose-roaming || status=1
+          cargo build -p goose-cli --features roaming || status=1
+          cargo test -p goose-cli --features roaming --test roam_acp_client || status=1
+          exit ${status:-0}
+      - name: Check UniFFI feature
+        id: uniffi
+        continue-on-error: true
+        run: |
+          cargo check -p oi-kit-bindings --features uniffi --locked || status=1
+          cargo test -p oi-kit-bindings --features uniffi --locked || status=1
+          exit ${status:-0}
+      - name: Check oi-kit Agent on wasm32
+        id: wasm
+        continue-on-error: true
+        run: |
+          wasm_bindgen_version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p}' Cargo.lock)
+          # Pinned release digests; add the new version here when Cargo.lock bumps wasm-bindgen
+          case $wasm_bindgen_version in
+            0.2.128) wasm_bindgen_sha256=b51f0208fdff83515a787bd8ab9ac5865ed84dabb66d0c709957bb59793c645f ;;
+            *) echo "Pin the wasm-bindgen $wasm_bindgen_version tarball sha256 first" >&2; exit 1 ;;
+          esac
+          mkdir -p "$HOME/.cargo/bin" "$RUNNER_TEMP/wasm-bindgen"
+          curl -fsSL -o "$RUNNER_TEMP/wasm-bindgen.tgz" "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${wasm_bindgen_version}/wasm-bindgen-${wasm_bindgen_version}-x86_64-unknown-linux-musl.tar.gz"
+          echo "${wasm_bindgen_sha256}  $RUNNER_TEMP/wasm-bindgen.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/wasm-bindgen.tgz" --strip-components=1 -C "$RUNNER_TEMP/wasm-bindgen"
+          install -m 755 "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen"* "$HOME/.cargo/bin/"
+          cargo check --locked --target wasm32-unknown-unknown -p oi-kit-agent -p oi-kit-provider-types || status=1
+          cargo test --locked --target wasm32-unknown-unknown -p oi-kit-agent --test wasm || status=1
+          exit ${status:-0}
         env:
-          RUST_MIN_STACK: 8388608
-          GOOSE_DISABLE_KEYRING: 1
+          RUSTFLAGS: "-D warnings"
+      - name: Lint Rust Code
+        id: clippy
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Install Node.js Dependencies
+        id: node
+        continue-on-error: true
+        run: |
+          source ./bin/activate-hermit
+          cd ui/desktop && pnpm install --frozen-lockfile
+      - name: Check Generated Schemas are Up-to-Date
+        id: schema
+        continue-on-error: true
+        run: |
+          source ./bin/activate-hermit
+          # setup-rust-toolchain cargo + CARGO_HOME so fingerprints match the shared cache
+          hermit uninstall rustup
+          unset CARGO_HOME
+          just check-acp-artifacts
+      - name: Check ACP Client SDK
+        id: acpclient
+        continue-on-error: true
+        run: |
+          source ./bin/activate-hermit
+          cd ui/goose-acp-client
+          pnpm run lint
+      - name: Fail if any Rust check failed
+        if: steps.fmt.outcome == 'failure' || steps.test.outcome == 'failure' || steps.tls.outcome == 'failure' || steps.roaming.outcome == 'failure' || steps.uniffi.outcome == 'failure' || steps.wasm.outcome == 'failure' || steps.clippy.outcome == 'failure' || steps.node.outcome == 'failure' || steps.schema.outcome == 'failure' || steps.acpclient.outcome == 'failure'
+        run: exit 1
+      - name: Commit Rust cache manifest
+        if: success()
+        run: node .github/scripts/rust-cache-mtimes.mjs finalize
+      - name: Save shared Rust cache
+        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.shared-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
+  prune-rust-cache:
+    needs: rust-checks
+    if: needs.rust-checks.result == 'success' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete superseded shared Rust caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: rust-ci-linux-v1-
+        run: |
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select((.key | startswith(\"$PREFIX\")) and .ref == \"${GITHUB_REF}\" and (.key | endswith(\"${GITHUB_SHA}\") | not)) | .id" | while read -r id; do
+            [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
+          done
 
   rust-build-lean:
     name: Build Lean ACP Binary
@@ -117,11 +269,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           key: lean-acp
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build lean configuration and check its size budget
         run: |
@@ -130,61 +285,6 @@ jobs:
           # play nicely with hermit-managed rust
           hermit uninstall rustup
           just check-lean-size
-
-  rust-check-wasm:
-    name: Check and Test oi-kit Agent Crates on wasm32
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          target: wasm32-unknown-unknown
-
-      - name: Install wasm-bindgen test runner
-        run: |
-          version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p}' Cargo.lock)
-          cargo install wasm-bindgen-cli --version "$version" --locked
-
-      - name: Check wasm32 build
-        run: cargo check --locked --target wasm32-unknown-unknown -p oi-kit-agent -p oi-kit-provider-types
-        env:
-          CARGO_INCREMENTAL: "0"
-          RUSTFLAGS: "-D warnings"
-
-      - name: Run agent loop on wasm32
-        run: cargo test --locked --target wasm32-unknown-unknown -p oi-kit-agent --test wasm
-        env:
-          CARGO_INCREMENTAL: "0"
-          RUSTFLAGS: "-D warnings"
-
-  oi-kit-bindings-uniffi:
-    name: Check oi-kit-bindings UniFFI
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-
-      - name: Install Dependencies
-        run: |
-          sudo apt update -y
-          sudo apt install -y libdbus-1-dev libxcb1-dev
-
-      - name: Check UniFFI feature
-        run: |
-          export CARGO_INCREMENTAL=0
-          cargo check -p oi-kit-bindings --features uniffi --locked
-          cargo test -p oi-kit-bindings --features uniffi --locked
-        env:
-          RUST_MIN_STACK: 8388608
-          GOOSE_DISABLE_KEYRING: 1
 
   kotlin-oi-kit-smoke-test:
     name: Test Kotlin oi-kit package
@@ -196,75 +296,6 @@ jobs:
     with:
       publish: false
       smoke-test: true
-
-  rust-build-and-test-tls:
-    name: Build and Test TLS Backend (${{ matrix.tls-feature }})
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
-    strategy:
-      fail-fast: false
-      matrix:
-        tls-feature:
-          - rustls-tls
-          - native-tls
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-
-      - name: Install Dependencies
-        run: |
-          sudo apt update -y
-          sudo apt install -y libdbus-1-dev libxcb1-dev
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          key: ${{ matrix.tls-feature }}
-
-      - name: Build and Test with ${{ matrix.tls-feature }}
-        run: |
-          export CARGO_INCREMENTAL=0
-          cargo test -p goose --no-default-features --features ${{ matrix.tls-feature }},code-mode,tree-sitter,live-voice,scheduler,platform-apps,chat-recall,acp-http
-          cargo test -p oi-kit-providers --no-default-features --features ${{ matrix.tls-feature }},live-websocket
-          cargo test -p goose-cli --no-default-features --features ${{ matrix.tls-feature }},code-mode,tree-sitter,live-voice,scheduler,platform-apps,chat-recall,acp-http
-        env:
-          RUST_MIN_STACK: 8388608
-          GOOSE_DISABLE_KEYRING: 1
-
-
-  rust-build-and-test-roaming:
-    name: Build and Test Roaming Feature
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-
-      - name: Install Dependencies
-        run: |
-          sudo apt update -y
-          sudo apt install -y libdbus-1-dev libxcb1-dev
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          key: roaming
-
-      - name: Build and Test with roaming
-        run: |
-          export CARGO_INCREMENTAL=0
-          cargo test -p goose-roaming
-          cargo build -p goose-cli --features roaming
-          cargo test -p goose-cli --features roaming --test roam_acp_client
-        env:
-          RUST_MIN_STACK: 8388608
-          GOOSE_DISABLE_KEYRING: 1
 
   rust-build-windows:
     name: Build Rust Project on Windows
@@ -278,6 +309,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           key: windows-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup Rust
         shell: bash
@@ -312,6 +344,12 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30  # v2.0.1
         with:
           toolchain: ${{ steps.msrv.outputs.msrv }}
+          cache: false
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: msrv
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Dependencies
         run: |
@@ -324,59 +362,8 @@ jobs:
           CARGO_INCREMENTAL: "0"
           RUSTFLAGS: "-D warnings"
 
-  rust-lint:
-    name: Lint Rust Code
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-
-      - name: Lint
-        run: |
-          source ./bin/activate-hermit
-          # use the non-hermit rust toolchain because the rust-cache action does not
-          # play nicely with hermit-managed rust
-          hermit uninstall rustup
-          export CARGO_INCREMENTAL=0
-          cargo clippy --workspace --all-targets -- -D warnings
-
-  schema-check:
-    name: Check Generated Schemas are Up-to-Date
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-
-      - name: Install Dependencies
-        run: |
-          sudo apt update -y
-          sudo apt install -y libdbus-1-dev libxcb1-dev
-
-      - name: Install Node.js Dependencies
-        run: |
-          source ./bin/activate-hermit
-          cd ui/desktop && pnpm install --frozen-lockfile
-
-      - name: Check ACP Artifacts are Up-to-Date
-        run: |
-          source ./bin/activate-hermit
-          just check-acp-artifacts
-
-      - name: Check ACP Client SDK
-        run: |
-          source ./bin/activate-hermit
-          cd ui/goose-acp-client
-          pnpm run lint
-
-  oi-kit-release-config-check:
-    name: Check oi-kit Release Configuration
+  oi-kit-meta-checks:
+    name: Check oi-kit Metadata
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -385,25 +372,30 @@ jobs:
       - name: Check oi-kit crate membership and publication order
         run: python3 crates/oi-kit-bindings/scripts/oi-kit-release.py check-config
 
-  oi-kit-api-docs-check:
-    name: Check oi-kit API Reference is Up-to-Date
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
       - name: Check generated oi-kit API reference data
         run: python3 documentation/automation/oi-kit-api/generate.py --check
 
   desktop-lint:
     name: Test and Lint Electron Desktop App
-    runs-on: macos-15-intel
+    runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
+      - name: Restore pnpm dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ui/node_modules
+            ui/desktop/node_modules
+            ui/goose-acp/node_modules
+            ui/goose-acp-client/node_modules
+            .hermit
+          key: ci-pnpm-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
+          restore-keys: |
+            ci-pnpm-${{ runner.os }}-
       - name: Install Dependencies
         run: source ../../bin/activate-hermit && pnpm install --frozen-lockfile
         working-directory: ui/desktop

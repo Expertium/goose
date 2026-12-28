@@ -117,10 +117,36 @@ jobs:
             git \
             tar
 
+      - name: Set up Rust toolchain (manylinux container)
+        if: matrix.container != ''
+        run: |
+          # Hermit's tool cache is host-runner-scoped; inside the container we
+          # bootstrap rustup directly and let rust-toolchain.toml pin the channel.
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          TARGET="${{ matrix.architecture }}-${{ matrix.target-suffix }}"
+          RUST_CHANNEL=$(grep '^channel' rust-toolchain.toml | cut -d'"' -f2)
+          if [ -z "$RUST_CHANNEL" ]; then
+            echo "Could not parse channel from rust-toolchain.toml" >&2
+            exit 1
+          fi
+          "$HOME/.cargo/bin/rustup" toolchain install "$RUST_CHANNEL" --profile minimal \
+            --component rustc,cargo --target "$TARGET"
+          "$HOME/.cargo/bin/rustup" show
+
+      - name: Expose Hermit toolchain on PATH (host runner)
+        if: matrix.container == ''
+        shell: bash
+        run: |
+          source ./bin/activate-hermit
+          echo "$PATH" >> "$GITHUB_PATH"
+
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           key: ${{ matrix.architecture }}-${{ matrix.target-suffix }}-${{ matrix.build-on }}-${{ matrix.container || 'native' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build CLI (host runner)
         if: matrix.container == ''
@@ -153,20 +179,8 @@ jobs:
         env:
           RUST_BACKTRACE: 1
         run: |
-          # Hermit's tool cache is host-runner-scoped; inside the container we
-          # bootstrap rustup directly and let rust-toolchain.toml pin the channel.
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
           export PATH="$HOME/.cargo/bin:$PATH"
           TARGET="${{ matrix.architecture }}-${{ matrix.target-suffix }}"
-          RUST_CHANNEL=$(grep '^channel' rust-toolchain.toml | cut -d'"' -f2)
-          if [ -z "$RUST_CHANNEL" ]; then
-            echo "Could not parse channel from rust-toolchain.toml" >&2
-            exit 1
-          fi
-          rustup toolchain install "$RUST_CHANNEL" --profile minimal \
-            --component rustc,cargo --target "$TARGET"
-          rustup show
           cargo build --release --target "$TARGET" -p goose-cli --bin goose
 
       - name: Package CLI
@@ -354,9 +368,9 @@ jobs:
           path: |
             ui/desktop/node_modules
             .hermit/node/cache
-          key: linux-pnpm-cache-v1-${{ matrix.electron_arch }}-${{ matrix.variant }}-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
+          key: linux-pnpm-cache-v1-${{ matrix.electron_arch }}-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
           restore-keys: |
-            linux-pnpm-cache-v1-${{ matrix.electron_arch }}-${{ matrix.variant }}-${{ runner.os }}-
+            linux-pnpm-cache-v1-${{ matrix.electron_arch }}-${{ runner.os }}-
 
       - name: Install pnpm dependencies
         run: |

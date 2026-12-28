@@ -7,6 +7,28 @@ const { test } = require('node:test');
 const { AppUpdater } = require('electron-updater/out/AppUpdater');
 const { parseUpdateInfo } = require('electron-updater/out/providers/Provider');
 
+function createPlutilFixture() {
+  if (process.platform === 'darwin') return undefined;
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'goose-plutil-'));
+  const script = path.join(directory, 'plutil-fixture.cjs');
+  fs.writeFileSync(
+    script,
+    `const fs = require('node:fs');
+const [flag, key, mode, file] = process.argv.slice(2);
+if (flag !== '-extract' || mode !== 'raw') process.exit(1);
+const match = fs
+  .readFileSync(file, 'utf8')
+  .match(new RegExp('<key>' + key + '</key>\\\\s*<string>([^<]*)</string>'));
+if (!match) process.exit(1);
+process.stdout.write(match[1]);
+`
+  );
+  process.on('exit', () => fs.rmSync(directory, { recursive: true, force: true }));
+  return script;
+}
+
+const plutilFixture = createPlutilFixture();
+
 function workspace(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'goose-manifest-test-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -28,7 +50,14 @@ function recordBundle(directory, name, appMinimum, deploymentTarget) {
       appPath,
       path.join(directory, `${name}.macos.json`),
     ],
-    { env: { ...process.env, MACOSX_DEPLOYMENT_TARGET: deploymentTarget }, stdio: 'pipe' }
+    {
+      env: {
+        ...process.env,
+        MACOSX_DEPLOYMENT_TARGET: deploymentTarget,
+        ...(plutilFixture ? { GOOSE_PLUTIL_FIXTURE: plutilFixture } : {}),
+      },
+      stdio: 'pipe',
+    }
   );
 }
 
@@ -101,7 +130,7 @@ for (const {
     allowedDarwin: '25.0.0',
   },
 ]) {
-  test(name, { skip: process.platform !== 'darwin' }, async (t) => {
+  test(name, async (t) => {
     const directory = workspace(t);
     recordBundle(directory, 'Goose.zip', appMinimum, backendMinimum);
     recordBundle(directory, 'Goose_intel_mac.zip', intelMinimum, backendMinimum);
@@ -141,14 +170,10 @@ test('does not publish a manifest if one architecture has no compatibility metad
   assert.equal(fs.existsSync(path.join(directory, 'mac-update-requirements.json')), false);
 });
 
-test(
-  'stops packaging rather than silently rounding down unsupported OS minima',
-  { skip: process.platform !== 'darwin' },
-  (t) => {
-    for (const minimum of ['13.1', '13.0.1', '16.0']) {
-      const directory = workspace(t);
-      assert.throws(() => recordBundle(directory, 'Goose.zip', minimum, '12.0'));
-      assert.equal(fs.existsSync(path.join(directory, 'Goose.zip.macos.json')), false);
-    }
+test('stops packaging rather than silently rounding down unsupported OS minima', (t) => {
+  for (const minimum of ['13.1', '13.0.1', '16.0']) {
+    const directory = workspace(t);
+    assert.throws(() => recordBundle(directory, 'Goose.zip', minimum, '12.0'));
+    assert.equal(fs.existsSync(path.join(directory, 'Goose.zip.macos.json')), false);
   }
-);
+});

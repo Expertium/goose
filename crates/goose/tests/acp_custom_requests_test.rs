@@ -1716,3 +1716,56 @@ fn test_app_tool_call_applies_extension_mutation() {
         assert_eq!(response["tools"], serde_json::json!([]));
     });
 }
+
+#[test]
+#[serial]
+fn test_session_message_search_rpc() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        let openai = OpenAiFixture::new(vec![], Arc::new(IgnoreSessionId)).await;
+        let mut conn = AcpServerConnection::new(TestConnectionConfig::default(), openai).await;
+        let SessionData { session, .. } = conn.new_session().await.unwrap();
+        let session_id = session.session_id().0.to_string();
+
+        let response = send_custom(
+            conn.cx(),
+            "_goose/unstable/session/messages/search",
+            serde_json::json!({
+                "sessionId": session_id,
+                "query": "missing",
+                "caseSensitive": false,
+                "limit": 50
+            }),
+        )
+        .await
+        .expect("search should succeed");
+        assert_eq!(response["matches"], serde_json::json!([]));
+        assert_eq!(response["totalMatches"], 0);
+        assert_eq!(response["hasMore"], false);
+        assert!(response.get("nextCursor").is_none());
+
+        let error = send_custom(
+            conn.cx(),
+            "_goose/unstable/session/messages/search",
+            serde_json::json!({"sessionId": session_id, "query": "  "}),
+        )
+        .await
+        .expect_err("empty query must fail");
+        assert_eq!(
+            error.data.as_ref().and_then(serde_json::Value::as_str),
+            Some("query must not be empty")
+        );
+
+        let error = send_custom(
+            conn.cx(),
+            "_goose/unstable/session/messages/load-around",
+            serde_json::json!({"sessionId": session_id, "anchorMessageId": "missing"}),
+        )
+        .await
+        .expect_err("missing anchor must fail");
+        assert_eq!(
+            error.data.as_ref().and_then(serde_json::Value::as_str),
+            Some("anchorMessageId was not found in this session")
+        );
+    });
+}
