@@ -885,13 +885,24 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     }
 
     const changes = entry.adapter.cancelPermissionRequest(toolCallId, generation);
-    const hasCard = entry.messages.some((message) =>
-      message.content.some((part) => part.type === 'actionRequired' && part.data.id === toolCallId)
+    const cardMessage = entry.messages.find(
+      (message) => message.id === `acp_permission_${toolCallId}`
     );
-    if (changes.length === 0 && hasCard) {
-      return snapshotFromEntry(entry);
+    if (changes.length === 0) {
+      const card = cardMessage?.content.find((part) => part.type === 'actionRequired');
+      if (
+        card?.type === 'actionRequired' &&
+        card.data.actionType === 'toolConfirmation' &&
+        card.data.generation !== generation
+      ) {
+        return snapshotFromEntry(entry);
+      }
+      if (cardMessage) {
+        entry.messages = entry.messages.filter((message) => message.id !== cardMessage.id);
+      }
+    } else {
+      applyChatStateChanges(entry, changes);
     }
-    applyChatStateChanges(entry, changes);
     entry.pendingUserInputRequestIds.delete(acpPermissionUserInputRequestId(toolCallId));
     settleWaitingForUserInput(entry);
     return notify(sessionId, entry);

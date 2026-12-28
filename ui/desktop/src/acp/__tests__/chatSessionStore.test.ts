@@ -1056,6 +1056,19 @@ describe('acpChatSessionStore', () => {
       expect(failed.chatState).toBe(ChatState.WaitingForUserInput);
     }
   });
+  it('cancels a pending permission request during a session replay', () => {
+    const id = sessionId('session-cancel-during-replay');
+    const actions = acpChatSessionActions;
+    startExternalRunSession(id);
+    const request = permissionRequest(id, 'tool-1');
+    actions.applyPermissionRequest(request);
+    actions.startSessionLoad(id);
+    actions.cancelPermissionRequest(id, 'tool-1', request.generation);
+    actions.applyAcpSessionNotification(agentMessageChunkNotification(id, 'tail-1', 'Tail'));
+    const finished = actions.finishSessionLoad(id, session(id), true, false, 'tail-1');
+    expect(finished.messages.map((item) => item.id)).toEqual(['tail-1']);
+    expect(finished.chatState).not.toBe(ChatState.WaitingForUserInput);
+  });
   it('advances stateVersion only when run or chat state changes', () => {
     const id = sessionId('session-state-version');
     const first = acpChatSessionActions.setMessages(id, []);
@@ -1222,110 +1235,70 @@ describe('acpChatSessionStore', () => {
   });
   it('drops queued earlier pages when a reload fails', () => {
     const id = sessionId('session-failed-drop-earlier');
-    const s = session(id);
-    acpChatSessionActions.setSessionMetadata(id, s);
-    acpChatSessionActions.startSessionLoad(id);
-    acpChatSessionActions.applyAcpSessionNotification(
-      agentMessageChunkNotification(id, 'tail-1', 'Tail')
-    );
-    acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-1');
-    acpChatSessionActions.startSessionLoad(id);
-    acpChatSessionActions.prependEarlierMessages(
-      id,
-      [agentMessageChunkNotification(id, 'earlier-1', 'Earlier')],
-      false,
-      'earlier-1'
-    );
-    acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
-    acpChatSessionActions.startSessionLoad(id);
-    acpChatSessionActions.applyAcpSessionNotification(
-      agentMessageChunkNotification(id, 'tail-1', 'Tail')
-    );
-    const snapshot = acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-1');
-    expect(snapshot.messages.map((item) => item.id)).toEqual(['tail-1']);
+    const s = session(id),
+      a = acpChatSessionActions;
+    a.setSessionMetadata(id, s);
+    a.startSessionLoad(id);
+    a.applyAcpSessionNotification(agentMessageChunkNotification(id, 't1', 'T'));
+    a.finishSessionLoad(id, s, true, false, 't1');
+    a.startSessionLoad(id);
+    a.prependEarlierMessages(id, [agentMessageChunkNotification(id, 'e1', 'E')], false, 'e1');
+    a.failSessionRefresh(id, 'failed');
+    a.startSessionLoad(id);
+    a.applyAcpSessionNotification(agentMessageChunkNotification(id, 't1', 'T'));
+    const snapshot = a.finishSessionLoad(id, s, true, false, 't1');
+    expect(snapshot.messages.map((item) => item.id)).toEqual(['t1']);
   });
   it('ignores queued earlier pages when a full history load finishes', () => {
     const id = sessionId('session-full-ignores-earlier');
-    const s = session(id);
-    acpChatSessionActions.setSessionMetadata(id, s);
-    acpChatSessionActions.startSessionLoad(id);
-    acpChatSessionActions.applyAcpSessionNotification(
-      agentMessageChunkNotification(id, 'tail-1', 'Tail')
-    );
-    acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-1');
-    acpChatSessionActions.startSessionLoad(id);
-    acpChatSessionActions.prependEarlierMessages(
-      id,
-      [agentMessageChunkNotification(id, 'earlier-1', 'Earlier')],
-      false,
-      'earlier-1'
-    );
-    acpChatSessionActions.applyAcpSessionNotification(
-      agentMessageChunkNotification(id, 'all-1', 'Full history')
-    );
-    const snapshot = acpChatSessionActions.finishSessionLoad(id, s, false, true);
+    const s = session(id),
+      a = acpChatSessionActions;
+    a.setSessionMetadata(id, s);
+    a.startSessionLoad(id);
+    a.applyAcpSessionNotification(agentMessageChunkNotification(id, 't1', 'T'));
+    a.finishSessionLoad(id, s, true, false, 't1');
+    a.startSessionLoad(id);
+    a.prependEarlierMessages(id, [agentMessageChunkNotification(id, 'e1', 'E')], false, 'e1');
+    a.applyAcpSessionNotification(agentMessageChunkNotification(id, 'all-1', 'H'));
+    const snapshot = a.finishSessionLoad(id, s, false, true);
     expect(snapshot.messages.map((item) => item.id)).toEqual(['all-1']);
     expect(snapshot.hasEarlier).toBe(false);
     expect(snapshot.earlierCursor).toBeUndefined();
   });
   it('drops a pending earlier page when the reloaded tail cursor shifted', () => {
     const id = sessionId('session-shifted-pending-page');
-    const s = session(id);
-    acpChatSessionActions.setSessionMetadata(id, s);
-    acpChatSessionActions.startSessionLoad(id);
-    acpChatSessionActions.applyAcpSessionNotification(
-      agentMessageChunkNotification(id, 'tail-101', 'One')
-    );
-    acpChatSessionActions.applyAcpSessionNotification(
-      agentMessageChunkNotification(id, 'tail-102', 'Two')
-    );
-    acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-101');
-    acpChatSessionActions.startSessionLoad(id);
-    acpChatSessionActions.prependEarlierMessages(
-      id,
-      [agentMessageChunkNotification(id, 'earlier-1', 'Earlier')],
-      false,
-      'earlier-1',
-      'tail-101'
-    );
-    acpChatSessionActions.applyAcpSessionNotification(
-      agentMessageChunkNotification(id, 'tail-102', 'Two')
-    );
-    acpChatSessionActions.applyAcpSessionNotification(
-      agentMessageChunkNotification(id, 'tail-103', 'Three')
-    );
-    const snapshot = acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-102');
-    expect(snapshot.messages.map((item) => item.id)).toEqual(['tail-102', 'tail-103']);
+    const s = session(id),
+      a = acpChatSessionActions;
+    a.setSessionMetadata(id, s);
+    a.startSessionLoad(id);
+    a.applyAcpSessionNotification(agentMessageChunkNotification(id, 't1', 'O'));
+    a.applyAcpSessionNotification(agentMessageChunkNotification(id, 't2', 'T'));
+    a.finishSessionLoad(id, s, true, false, 't1');
+    a.startSessionLoad(id);
+    a.prependEarlierMessages(id, [agentMessageChunkNotification(id, 'e1', 'E')], false, 'e1', 't1');
+    a.applyAcpSessionNotification(agentMessageChunkNotification(id, 't2', 'T'));
+    a.applyAcpSessionNotification(agentMessageChunkNotification(id, 't3', 'R'));
+    const snapshot = a.finishSessionLoad(id, s, true, false, 't2');
+    expect(snapshot.messages.map((item) => item.id)).toEqual(['t2', 't3']);
     expect(snapshot.hasEarlier).toBe(true);
-    expect(snapshot.earlierCursor).toBe('tail-102');
+    expect(snapshot.earlierCursor).toBe('t2');
   });
   it('drops a pending earlier page when the reloaded transcript was truncated', () => {
     const id = sessionId('session-truncated-pending-page');
-    const s = session(id);
-    acpChatSessionActions.setSessionMetadata(id, s);
-    acpChatSessionActions.startSessionLoad(id);
-    acpChatSessionActions.applyAcpSessionNotification(
-      agentMessageChunkNotification(id, 'tail-101', 'One')
-    );
-    acpChatSessionActions.applyAcpSessionNotification(
-      agentMessageChunkNotification(id, 'tail-102', 'Two')
-    );
-    acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-101');
-    acpChatSessionActions.startSessionLoad(id);
-    acpChatSessionActions.prependEarlierMessages(
-      id,
-      [agentMessageChunkNotification(id, 'earlier-1', 'Earlier')],
-      false,
-      'earlier-1',
-      'tail-101'
-    );
-    acpChatSessionActions.applyAcpSessionNotification(
-      agentMessageChunkNotification(id, 'truncated-201', 'New start')
-    );
-    const snapshot = acpChatSessionActions.finishSessionLoad(id, s, true, false, 'truncated-201');
-    expect(snapshot.messages.map((item) => item.id)).toEqual(['truncated-201']);
+    const s = session(id),
+      a = acpChatSessionActions;
+    a.setSessionMetadata(id, s);
+    a.startSessionLoad(id);
+    a.applyAcpSessionNotification(agentMessageChunkNotification(id, 't1', 'O'));
+    a.applyAcpSessionNotification(agentMessageChunkNotification(id, 't2', 'T'));
+    a.finishSessionLoad(id, s, true, false, 't1');
+    a.startSessionLoad(id);
+    a.prependEarlierMessages(id, [agentMessageChunkNotification(id, 'e1', 'E')], false, 'e1', 't1');
+    a.applyAcpSessionNotification(agentMessageChunkNotification(id, 'r1', 'N'));
+    const snapshot = a.finishSessionLoad(id, s, true, false, 'r1');
+    expect(snapshot.messages.map((item) => item.id)).toEqual(['r1']);
     expect(snapshot.hasEarlier).toBe(true);
-    expect(snapshot.earlierCursor).toBe('truncated-201');
+    expect(snapshot.earlierCursor).toBe('r1');
   });
   it('applies a pending earlier page when the reloaded tail cursor is unchanged', () => {
     const id = sessionId('session-unchanged-pending-page');
