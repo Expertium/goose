@@ -60,22 +60,17 @@ interface StoreEntry extends AcpChatSessionSnapshot {
   // in flight so per-notification reads don't deep-clone the growing message
   // array (see applyAcpSessionNotification / getSnapshot).
   lastSnapshot?: AcpChatSessionSnapshot;
-  // True once the user has loaded older pages (or full history): a background
-  // tail reload must keep the older messages instead of dropping them.
+  // True once older pages/full history are loaded: background reloads keep them.
   historyExtended: boolean;
-  // Earlier pages that finished loading while a session-load replay was in
-  // flight; applied on top of the replayed messages in finishSessionLoad.
+  // Earlier pages loaded during a replay; prepended in finishSessionLoad.
   pendingEarlierPages: PendingEarlierPage[];
   tailStartMessageId?: string | null;
 }
-
 interface PendingEarlierPage {
   messages: Message[];
   hasEarlier: boolean;
   earlierCursor?: string;
-  // Cursor the page was fetched from: the first message id of the tail at
-  // fetch time. The page is only safe to prepend if the reloaded tail still
-  // starts at that same message.
+  // First message id of the tail when fetched; only prepend if the tail still starts there.
   beforeMessageId: string;
 }
 
@@ -188,7 +183,6 @@ function prependUniqueMessages(existing: Message[], earlier: Message[]): Message
   const uniqueEarlier = earlier.filter((message) => !message.id || !existingIds.has(message.id));
   return uniqueEarlier.length === 0 ? existing : [...uniqueEarlier, ...existing];
 }
-
 function settleWaitingForUserInput(entry: StoreEntry): boolean {
   if (
     entry.chatState !== ChatState.WaitingForUserInput ||
@@ -204,7 +198,6 @@ function settleWaitingForUserInput(entry: StoreEntry): boolean {
   }
   return true;
 }
-
 // Merge only when the replay starts at the previous tail; truncation could resurrect messages.
 function mergeEarlierHistory(
   previous: Message[],
@@ -217,7 +210,6 @@ function mergeEarlierHistory(
   const overlapIndex = previous.findIndex((message) => message.id === tailStartMessageId);
   return overlapIndex < 0 ? null : [...previous.slice(0, overlapIndex), ...replayed];
 }
-
 function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   const sessionsById = new Map<string, StoreEntry>();
   const listenersBySessionId = new Map<string, Set<SnapshotListener>>();
@@ -300,7 +292,17 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   };
 
   const notify = (sessionId: string, entry: StoreEntry): AcpChatSessionSnapshot => {
-    entry.stateVersion = (entry.stateVersion ?? 0) + 1;
+    const previous = entry.lastSnapshot;
+    if (
+      !previous ||
+      previous.activeRunId !== entry.activeRunId ||
+      previous.chatState !== entry.chatState ||
+      previous.activePromptAttemptId !== entry.activePromptAttemptId ||
+      previous.pendingCancelPromptAttemptId !== entry.pendingCancelPromptAttemptId ||
+      previous.replaying !== entry.replaying
+    ) {
+      entry.stateVersion = (entry.stateVersion ?? 0) + 1;
+    }
     const snapshot = snapshotFromEntry(entry);
     entry.lastSnapshot = snapshot;
     const listeners = listenersBySessionId.get(sessionId);
@@ -396,9 +398,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       }
     }
     for (const page of fullHistory ? [] : pendingEarlierPages) {
-      // Only prepend when the reloaded tail still starts at the message the page
-      // was fetched from; otherwise the page would leave a gap (tail shifted) or
-      // resurrect messages from before a truncation.
+      // Only prepend if the tail still starts at the fetch point (no gap/truncation).
       if (page.beforeMessageId !== nextEarlierCursor) {
         continue;
       }
@@ -468,12 +468,16 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   const preservePendingRequestMessages = (entry: StoreEntry) => {
     if (!entry.pendingUserInputRequestIds.size) return;
     const knownIds = new Set(entry.messages.map((message) => message.id));
-    for (const message of entry.adapter.getMessages()) {
-      const isAction = message.content.some((part) => part.type === 'actionRequired');
-      if (isAction && !knownIds.has(message.id)) entry.messages.push(cloneMessage(message));
-    }
+    const additions = entry.adapter
+      .getMessages()
+      .filter(
+        (message) =>
+          !knownIds.has(message.id) &&
+          message.content.some((part) => part.type === 'actionRequired')
+      )
+      .map(cloneMessage);
+    if (additions.length) entry.messages = [...entry.messages, ...additions];
   };
-
   const failSessionLoad: AcpChatSessionActions['failSessionLoad'] = (
     sessionId,
     sessionLoadError
@@ -1184,7 +1188,6 @@ function pendingRequestChatState(entry: StoreEntry): ChatState {
   if (entry.pendingUserInputRequestIds.size > 0) return ChatState.WaitingForUserInput;
   return entry.activePromptAttemptId || entry.activeRunId ? ChatState.Streaming : ChatState.Idle;
 }
-
 function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
   return {
     session: entry.session,

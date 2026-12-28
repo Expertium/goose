@@ -322,7 +322,6 @@ async function syncSessionActiveRun(sessionId: string): Promise<void> {
     // The mirror poll retries the lookup.
   }
 }
-
 const RUN_ID_PATTERN = '(?:run|resume)_[A-Za-z0-9_-]+';
 const ACTIVE_RUN_IN_ERROR = new RegExp(`active run \`(${RUN_ID_PATTERN})\``);
 const ACTIVE_RUN_ID_FIELD = new RegExp(`"actualRunId"\\s*:\\s*"(${RUN_ID_PATTERN})"`);

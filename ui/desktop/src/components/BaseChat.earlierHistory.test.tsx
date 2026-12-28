@@ -111,7 +111,6 @@ vi.mock('../acp/liveVoice', () => ({
 }));
 vi.mock('../acp/sessions', () => ({ acpUpdateWorkingDir: vi.fn() }));
 import BaseChat from './BaseChat';
-
 const liveVoice: LiveVoiceController = {
   activeSessionId: null,
   liveVoiceSessionId: null,
@@ -142,7 +141,6 @@ describe('BaseChat earlier history loading', () => {
   it('allows loading earlier messages while the agent is streaming', async () => {
     chatState = ChatState.Streaming;
     renderBaseChat();
-
     const button = screen.getByRole('button', { name: 'Load earlier messages' });
     expect(button).toBeEnabled();
     fireEvent.click(button);
@@ -153,7 +151,6 @@ describe('BaseChat earlier history loading', () => {
     chatState = ChatState.Streaming;
     earlierCursor = undefined;
     renderBaseChat();
-
     expect(screen.getByRole('button', { name: 'Load full history' })).toBeDisabled();
   });
 });

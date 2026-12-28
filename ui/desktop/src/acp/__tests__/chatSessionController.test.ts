@@ -216,7 +216,6 @@ describe('acpChatSessionController.loadSession', () => {
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
-
     expect(acpChatSessionActions.setSessionActiveRunId).not.toHaveBeenCalled();
   });
   it('ignores a stale session-info response when run state changed and reverted', async () => {
@@ -1077,7 +1076,6 @@ describe('acpChatSessionController.updateMessage', () => {
       'msg-2'
     );
   });
-
   it('does not load earlier messages while replaying or without a cursor', async () => {
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(earlierSnapshot('msg-2', true));
     await acpChatSessionController.loadEarlierMessages(SESSION_ID);

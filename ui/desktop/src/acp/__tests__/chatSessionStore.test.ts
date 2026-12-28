@@ -1075,13 +1075,23 @@ describe('acpChatSessionStore', () => {
       actions.startSessionLoad(id);
       actions.applyAcpSessionNotification(agentMessageChunkNotification(id, 'tail-1', 'T'));
       actions.applyPermissionRequest(permissionRequest(id, 'tool-1'));
+      const beforeFail = acpChatSessionStore.getSnapshot(id)!;
       const failed =
         mode === 'load'
           ? actions.failSessionLoad(id, 'failed')
           : actions.failSessionRefresh(id, 'failed');
       expect(failed.messages.map((item) => item.id)).toEqual(['tail-1', 'acp_permission_tool-1']);
+      expect(failed.messages).not.toBe(beforeFail.messages);
       expect(failed.chatState).toBe(ChatState.WaitingForUserInput);
     }
+  });
+  it('advances stateVersion only when run or chat state changes', () => {
+    const id = sessionId('session-state-version');
+    const first = acpChatSessionActions.setMessages(id, []);
+    const second = acpChatSessionActions.setMessages(id, []);
+    expect(second.stateVersion).toBe(first.stateVersion);
+    const busy = acpChatSessionActions.setSessionActiveRunId(id, 'run_x');
+    expect(busy.stateVersion).toBeGreaterThan(second.stateVersion!);
   });
   it('drops earlier pages when a truncated reload no longer starts at the previous tail', () => {
     const id = sessionId('session-truncated-drop-earlier');
@@ -1118,7 +1128,6 @@ describe('acpChatSessionStore', () => {
     expect(refreshed.hasEarlier).toBe(true);
     expect(refreshed.earlierCursor).toBe('tail-3');
   });
-
   it('keeps an earlier page that finishes while a reload is replaying', () => {
     const id = sessionId('session-earlier-during-reload');
     acpChatSessionActions.startSessionLoad(id);
@@ -1164,7 +1173,6 @@ describe('acpChatSessionStore', () => {
   });
   it('clears external busy state on cancellation or error via activeRunId sync', () => {
     const id = sessionId('session-external-busy-clear');
-
     acpChatSessionActions.setSessionMetadata(id, session(id));
     acpChatSessionActions.applyAcpSessionNotification(activeRunNotification(id, 'run_bg'));
     expect(acpChatSessionStore.getSnapshot(id)?.chatState).toBe(ChatState.Streaming);
@@ -1191,7 +1199,6 @@ describe('acpChatSessionStore', () => {
     acpChatSessionActions.setSessionActiveRunId(id, null);
     expect(acpChatSessionStore.getSnapshot(id)?.chatState).toBe(ChatState.Idle);
   });
-
   it('renders an incoming agent message from an external run immediately', () => {
     const id = sessionId('session-agent-message');
     acpChatSessionActions.startSessionLoad(id);
@@ -1266,7 +1273,6 @@ describe('acpChatSessionStore', () => {
     acpChatSessionActions.finishSessionLoad(id, s);
     acpChatSessionActions.applyAcpSessionNotification(activeRunNotification(id, 'run_bg'));
     acpChatSessionActions.startSessionLoad(id);
-
     const snapshot = acpChatSessionActions.failSessionLoad(id, 'load failed');
     expect(snapshot.activeRunId).toBe('run_bg');
     expect(snapshot.chatState).toBe(ChatState.Streaming);
@@ -1345,7 +1351,6 @@ describe('acpChatSessionStore', () => {
     acpChatSessionActions.applyAcpSessionNotification(
       agentMessageChunkNotification(id, 'tail-103', 'Three')
     );
-
     const snapshot = acpChatSessionActions.finishSessionLoad(id, s, true, false, 'tail-102');
     expect(snapshot.messages.map((item) => item.id)).toEqual(['tail-102', 'tail-103']);
     expect(snapshot.hasEarlier).toBe(true);
@@ -1421,7 +1426,6 @@ describe('acpChatSessionStore', () => {
     acpChatSessionActions.applyAcpSessionNotification(activeRunNotification(id, 'run_bg'));
     return s;
   }
-
   it('returns to Idle when an external run ends with a request then resolves or cancels it', () => {
     for (const action of ['resolve', 'cancel'] as const) {
       const id = sessionId(`session-external-waiting-${action}`);
@@ -1460,7 +1464,6 @@ describe('acpChatSessionStore', () => {
     startExternalRunSession(id);
     acpChatSessionActions.applyPermissionRequest(permissionRequest(id, 'tool-1'));
     acpChatSessionActions.applyAcpSessionNotification(activeRunNotification(id, null));
-
     expect(acpChatSessionStore.getSnapshot(id)?.chatState).toBe(ChatState.WaitingForUserInput);
   });
 });
