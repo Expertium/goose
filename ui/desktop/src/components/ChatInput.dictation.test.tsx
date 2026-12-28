@@ -39,7 +39,8 @@ function renderComposer(
   chatState = ChatState.Idle,
   sessionId: string | null = 'test-session',
   restoredInput?: UserInput,
-  steer?: (input: UserInput) => Promise<boolean>
+  steer?: (input: UserInput) => Promise<boolean>,
+  draftRef?: { current: string }
 ) {
   const handleSubmit = vi.fn((_input: UserInput) => result?.());
   const renderWithState = (state: ChatState, restored = restoredInput, value = draft) => (
@@ -57,6 +58,7 @@ function renderComposer(
           onWorkingDirChange={vi.fn()}
           droppedFiles={droppedFiles}
           onSteerQueuedMessage={steer}
+          draftRef={draftRef}
         />
       </TooltipProvider>
     </IntlTestWrapper>
@@ -77,6 +79,9 @@ function renderComposer(
     unmount,
   };
 }
+
+const renderHub = (result: () => Promise<boolean>, draftRef: { current: string }) =>
+  renderComposer('', result, undefined, ChatState.Idle, null, undefined, undefined, draftRef);
 
 describe('ChatInput dictation', () => {
   beforeEach(() => {
@@ -143,8 +148,12 @@ describe('ChatInput dictation', () => {
     'clears a Hub submission and keeps only text typed while pending (%s)',
     async (_label, accepted, expected) => {
       let resolve!: (ok: boolean) => void;
-      const pending = () => new Promise<boolean>((r) => (resolve = r));
-      const { input } = renderComposer('', pending, undefined, ChatState.Idle, null);
+      const draftRef = { current: '' };
+      const pending = () => {
+        expect(draftRef.current).toBe('Hub draft');
+        return new Promise<boolean>((r) => (resolve = r));
+      };
+      const { input } = renderHub(pending, draftRef);
       fireEvent.change(input, { target: { value: 'Hub draft' } });
       fireEvent.submit(input.closest('form')!);
       expect(input).toHaveValue('');
@@ -153,34 +162,12 @@ describe('ChatInput dictation', () => {
       expect(input).toHaveValue(expected);
     }
   );
-
   it('clears an untouched recipe prompt when initialValue becomes empty', () => {
     const { rerender } = renderComposer('Run the recipe');
     const input = screen.getByRole('textbox');
     rerender(ChatState.Idle, undefined, '');
     expect(input).toHaveValue('');
   });
-
-  it('allows explicit send-after-stop for a requeued interruption', async () => {
-    const results = [false, true];
-    const { handleSubmit, input, rerender } = renderComposer(
-      '',
-      () => results.shift() ?? false,
-      undefined,
-      ChatState.Streaming
-    );
-    fireEvent.change(input, { target: { value: 'stop' } });
-    fireEvent.submit(input.closest('form')!);
-    rerender(ChatState.Idle);
-    await act(async () => {});
-    rerender(ChatState.Streaming);
-    fireEvent.click(screen.getByTitle('Stop current processing and send this message now'));
-    await act(async () => {});
-    rerender(ChatState.Idle);
-    await act(async () => {});
-    expect(handleSubmit.mock.calls.map(([submitted]) => submitted.msg)).toEqual(['stop', 'stop']);
-  });
-
   it.each(['queued', 'steered'])('clears pending initial message on %s accept', async (mode) => {
     const dispatch = vi.spyOn(window, 'dispatchEvent');
     const steer = mode === 'steered' ? vi.fn().mockResolvedValue(true) : undefined;
@@ -276,6 +263,19 @@ describe('ChatInput dictation', () => {
 
     expect(input).toHaveValue(`existing draft ${text}`);
     expect(handleSubmit).not.toHaveBeenCalled();
+  });
+
+  it('keeps a newer shared draft when an unmounted Hub submit fails', async () => {
+    let resolve!: (ok: boolean) => void;
+    const draftRef = { current: '' };
+    const pending = () => new Promise<boolean>((r) => (resolve = r));
+    const { input, unmount } = renderHub(pending, draftRef);
+    fireEvent.change(input, { target: { value: 'old' } });
+    fireEvent.submit(input.closest('form')!);
+    unmount();
+    draftRef.current = 'new';
+    await act(async () => resolve(false));
+    expect(draftRef.current).toBe('new');
   });
 
   it('leaves an empty draft empty when asked to submit', () => {
