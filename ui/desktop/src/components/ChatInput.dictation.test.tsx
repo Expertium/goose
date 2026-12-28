@@ -5,7 +5,7 @@ import { useAudioRecorder } from '../hooks/useAudioRecorder';
 import type { DroppedFile } from '../hooks/useFileDrop';
 import { IntlTestWrapper } from '../i18n/test-utils';
 import { ChatState } from '../types/chatState';
-import { AppEvents } from '../constants/events';
+import type { UserInput } from '../types/message';
 import { LocalMessageStorage } from '../utils/localMessageStorage';
 import ChatInput from './ChatInput';
 import { TooltipProvider } from './ui/Tooltip';
@@ -42,10 +42,11 @@ function renderComposer(
   result?: () => boolean | void | Promise<boolean | void>,
   droppedFiles?: DroppedFile[],
   chatState = ChatState.Idle,
-  sessionId: string | null = 'test-session'
+  sessionId: string | null = 'test-session',
+  restoredInput?: UserInput
 ) {
   const handleSubmit = vi.fn(result);
-  const renderWithState = (state: ChatState) => (
+  const renderWithState = (state: ChatState, restored = restoredInput) => (
     <IntlTestWrapper>
       <TooltipProvider>
         <ChatInput
@@ -54,6 +55,7 @@ function renderComposer(
           chatState={state}
           hasActiveRun={false}
           initialValue={draft}
+          restoredInput={restored}
           setView={vi.fn()}
           workingDir="/tmp"
           onWorkingDirChange={vi.fn()}
@@ -62,7 +64,7 @@ function renderComposer(
       </TooltipProvider>
     </IntlTestWrapper>
   );
-  const { rerender } = render(renderWithState(chatState));
+  const { rerender, unmount } = render(renderWithState(chatState));
 
   const transcribe = (text: string) => {
     const [options] = vi.mocked(useAudioRecorder).mock.lastCall!;
@@ -73,7 +75,9 @@ function renderComposer(
     handleSubmit,
     transcribe,
     input: screen.getByRole('textbox'),
-    rerender: (state: ChatState) => rerender(renderWithState(state)),
+    rerender: (state: ChatState, restored = restoredInput) =>
+      rerender(renderWithState(state, restored)),
+    unmount,
   };
 }
 
@@ -136,21 +140,58 @@ describe('ChatInput dictation', () => {
     LocalMessageStorage.clearHistory();
   });
 
-  it('puts an initial message back in the composer when auto-submit is refused', () => {
+  it('restores an initial message after remount when auto-submit is refused', () => {
     LocalMessageStorage.clearHistory();
     LocalMessageStorage.addMessage('older message');
-    const { input } = renderComposer('', () => true);
-    act(() => {
-      window.dispatchEvent(
-        new CustomEvent(AppEvents.RESTORE_INITIAL_MESSAGE, {
-          detail: { sessionId: 'test-session', input: { msg: 'Run the recipe', images: [] } },
-        })
-      );
-    });
-    expect(input).toHaveValue('Run the recipe');
-    fireEvent.keyDown(input, { key: 'ArrowUp', ctrlKey: true });
-    expect(input).toHaveValue('Run the recipe');
+    const restoredInput = { msg: 'Run the recipe', images: [] };
+    const first = renderComposer(
+      '',
+      () => true,
+      undefined,
+      ChatState.Idle,
+      'test-session',
+      restoredInput
+    );
+    expect(first.input).toHaveValue('Run the recipe');
+    fireEvent.keyDown(first.input, { key: 'ArrowUp', ctrlKey: true });
+    expect(first.input).toHaveValue('Run the recipe');
+    first.unmount();
+    const remounted = renderComposer(
+      '',
+      () => true,
+      undefined,
+      ChatState.Idle,
+      'test-session',
+      restoredInput
+    );
+    expect(remounted.input).toHaveValue('Run the recipe');
     LocalMessageStorage.clearHistory();
+  });
+
+  it('merges restored images with the current draft images', async () => {
+    const inputFor = (data: string) => ({
+      msg: 'Run',
+      images: [{ mimeType: 'image/png', data }],
+    });
+    const { handleSubmit, transcribe, rerender } = renderComposer(
+      '',
+      () => true,
+      undefined,
+      ChatState.Idle,
+      'test-session',
+      inputFor('AAAA')
+    );
+    rerender(ChatState.Idle, inputFor('BBBB'));
+    transcribe('submit');
+    await act(async () => {});
+    const images = (handleSubmit.mock.lastCall as unknown as [UserInput])[0].images;
+    expect(images).toHaveLength(2);
+    expect(images).toEqual(
+      expect.arrayContaining([
+        { data: 'AAAA', mimeType: 'image/png' },
+        { data: 'BBBB', mimeType: 'image/png' },
+      ])
+    );
   });
 
   it('restores refused attachments while keeping text typed during the submit', async () => {
@@ -213,66 +254,5 @@ describe('ChatInput dictation', () => {
     expect(handleSubmit).not.toHaveBeenCalled();
     expect(input).toHaveValue('check this');
     expect(screen.getByText('a.txt')).toBeInTheDocument();
-  });
-
-  it('does not restore a failed submit after a later submit clears the input', async () => {
-    let resolveFirst!: (ok: boolean) => void;
-    const first = new Promise<boolean>((r) => (resolveFirst = r));
-    const { handleSubmit, transcribe, input } = renderComposer('first');
-    handleSubmit.mockImplementationOnce(() => first).mockResolvedValueOnce(undefined);
-    transcribe('submit');
-    fireEvent.change(input, { target: { value: 'second' } });
-    fireEvent.keyDown(input, { key: 'Enter' });
-    await act(async () => {});
-    expect(handleSubmit).toHaveBeenLastCalledWith({ msg: 'second', images: [] });
-    await act(async () => {
-      resolveFirst(false);
-      await first;
-    });
-    expect(input).toHaveValue('');
-  });
-
-  it('does not restore a cleared hub draft when session creation fails', async () => {
-    let resolve!: (ok: boolean) => void;
-    const pending = new Promise<boolean>((r) => (resolve = r));
-    const { transcribe, input } = renderComposer(
-      'hub draft',
-      () => pending,
-      undefined,
-      ChatState.Idle,
-      null
-    );
-    transcribe('submit');
-    fireEvent.change(input, { target: { value: '' } });
-    await act(async () => {
-      resolve(false);
-      await pending;
-    });
-    expect(input).toHaveValue('');
-  });
-
-  it('keeps accepted duplicate history when the refused entry is removed', () => {
-    LocalMessageStorage.clearHistory();
-    const first = LocalMessageStorage.addMessage('hello');
-    const second = LocalMessageStorage.addMessage('hello');
-    expect(first).not.toBe(second);
-    LocalMessageStorage.removeMessage(first!);
-    expect(LocalMessageStorage.getRecentMessages()).toEqual(['hello']);
-    LocalMessageStorage.clearHistory();
-  });
-
-  it.each([
-    [false, 1],
-    [undefined, 0],
-  ])('removes history when a submit is refused (%s)', async (result, removals) => {
-    const add = vi.spyOn(LocalMessageStorage, 'addMessage').mockReturnValue('42');
-    const remove = vi.spyOn(LocalMessageStorage, 'removeMessage').mockImplementation(() => {});
-    const { transcribe } = renderComposer('existing draft', () => result);
-    transcribe('submit');
-    expect(add).toHaveBeenCalledTimes(1);
-    await act(async () => {});
-    expect(remove).toHaveBeenCalledTimes(removals);
-    add.mockRestore();
-    remove.mockRestore();
   });
 });

@@ -401,10 +401,20 @@ export function AppInner() {
       setActiveSessions((prev) => {
         return prev.map((session) => {
           if (session.sessionId === sessionId) {
-            return { ...session, initialMessage: undefined };
+            return { ...session, initialMessage: undefined, noAutoSubmit: false };
           }
           return session;
         });
+      });
+    };
+
+    const handleRestoreInitialMessage = (event: Event) => {
+      const { sessionId } = (event as CustomEvent<{ sessionId: string }>).detail;
+
+      setActiveSessions((prev) => {
+        return prev.map((session) =>
+          session.sessionId === sessionId ? { ...session, noAutoSubmit: true } : session
+        );
       });
     };
 
@@ -418,12 +428,12 @@ export function AppInner() {
 
     window.addEventListener(AppEvents.ADD_ACTIVE_SESSION, handleAddActiveSession);
     window.addEventListener(AppEvents.CLEAR_INITIAL_MESSAGE, handleClearInitialMessage);
-    window.addEventListener(AppEvents.RESTORE_INITIAL_MESSAGE, handleClearInitialMessage);
+    window.addEventListener(AppEvents.RESTORE_INITIAL_MESSAGE, handleRestoreInitialMessage);
     window.addEventListener(AppEvents.SESSION_DELETED, handleSessionDeleted);
     return () => {
       window.removeEventListener(AppEvents.ADD_ACTIVE_SESSION, handleAddActiveSession);
       window.removeEventListener(AppEvents.CLEAR_INITIAL_MESSAGE, handleClearInitialMessage);
-      window.removeEventListener(AppEvents.RESTORE_INITIAL_MESSAGE, handleClearInitialMessage);
+      window.removeEventListener(AppEvents.RESTORE_INITIAL_MESSAGE, handleRestoreInitialMessage);
       window.removeEventListener(AppEvents.SESSION_DELETED, handleSessionDeleted);
     };
   }, []);

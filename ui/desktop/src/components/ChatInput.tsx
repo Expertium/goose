@@ -157,6 +157,11 @@ const i18n = defineMessages({
   },
 });
 
+const mergeById = <T extends { id: string }>(submitted: T[], current: T[]) =>
+  current.length === 0
+    ? submitted
+    : [...submitted, ...current.filter((item) => !submitted.some((other) => other.id === item.id))];
+
 interface ChatInputProps {
   sessionId: string | null;
   handleSubmit: (input: UserInput) => void | boolean | Promise<boolean | void>;
@@ -168,6 +173,7 @@ interface ChatInputProps {
   queueProcessingBlocked?: boolean;
   commandHistory?: string[];
   initialValue?: string;
+  restoredInput?: UserInput;
   /**
    * Unsent input, held above the route outlet so it outlives the unmount.
    * Only New Chat passes it: every other chat stays mounted in
@@ -214,6 +220,7 @@ export default function ChatInput({
   queueProcessingBlocked = false,
   commandHistory = [],
   initialValue = '',
+  restoredInput,
   draftRef,
   droppedFiles = [],
   onFilesProcessed,
@@ -567,30 +574,22 @@ export default function ChatInput({
   }, [initialValue, draftRef]);
 
   useEffect(() => {
-    const handleRestore = (event: Event) => {
-      const detail = (event as CustomEvent<{ sessionId: string; input: UserInput }>).detail;
-      if (!detail || detail.sessionId !== sessionId) return;
-      const hasExistingDraft = (textAreaRef.current?.value ?? '') !== '';
-      if (!hasExistingDraft) {
-        applyInputValue(detail.input.msg);
-        setHasUserTyped(true);
-        textAreaRef.current?.focus();
-      }
-      if (detail.input.images.length > 0) {
-        setPastedImages((prev) =>
-          prev.length > 0
-            ? prev
-            : detail.input.images.map((image, index) => ({
-                id: `restored-${Date.now()}-${index}`,
-                dataUrl: `data:${image.mimeType};base64,${image.data}`,
-                isLoading: false,
-              }))
-        );
-      }
-    };
-    window.addEventListener(AppEvents.RESTORE_INITIAL_MESSAGE, handleRestore);
-    return () => window.removeEventListener(AppEvents.RESTORE_INITIAL_MESSAGE, handleRestore);
-  }, [applyInputValue, sessionId, textAreaRef]);
+    if (!restoredInput) return;
+    const currentValue = textAreaRef.current?.value ?? '';
+    if (currentValue === '' || currentValue === restoredInput.msg) {
+      if (currentValue !== restoredInput.msg) applyInputValue(restoredInput.msg);
+      setHasUserTyped(true);
+      textAreaRef.current?.focus();
+    }
+    if (restoredInput.images.length > 0) {
+      const restoredImages = restoredInput.images.map((image, index) => ({
+        id: `restored-${image.mimeType}-${image.data.slice(0, 32)}-${index}`,
+        dataUrl: `data:${image.mimeType};base64,${image.data}`,
+        isLoading: false,
+      }));
+      setPastedImages((prev) => mergeById(restoredImages, prev));
+    }
+  }, [applyInputValue, restoredInput, textAreaRef]);
 
   useEffect(() => {
     if (initialPrompt && messages.length === 0) {
@@ -1200,13 +1199,6 @@ export default function ChatInput({
         setIsInGlobalHistory(false);
         setHasUserTyped(false);
 
-        const mergeById = <T extends { id: string }>(submitted: T[], current: T[]) =>
-          current.length === 0
-            ? submitted
-            : [
-                ...submitted,
-                ...current.filter((item) => !submitted.some((other) => other.id === item.id)),
-              ];
         const restoreDraft = () => {
           if (sessionId === null || draftVersionRef.current !== submissionVersion) return;
           const currentDraft = textAreaRef.current?.value;
@@ -1238,6 +1230,10 @@ export default function ChatInput({
               discardHistory();
               restoreDraft();
               restoreQueue();
+            } else if (sessionId !== null) {
+              window.dispatchEvent(
+                new CustomEvent(AppEvents.CLEAR_INITIAL_MESSAGE, { detail: { sessionId } })
+              );
             }
           } catch (error) {
             discardHistory();

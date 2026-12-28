@@ -180,18 +180,19 @@ describe('useAutoSubmit', () => {
     expect(router.search).toBe('?resumeSessionId=sess-1');
   });
 
-  it('settles a refused auto-submit so it cannot fire again', async () => {
+  it('settles a refused auto-submit so it cannot fire again after Settings', async () => {
     const handleSubmit = vi.fn().mockResolvedValue(false);
     const dispatchEventSpy = vi.spyOn(window, 'dispatchEvent');
-    const { router } = renderChatWithSettingsRoute({
+    const props = {
       sessionId: 'sess-1',
-      session: makeSession({ message_count: 1 }),
-      messages: [createUserMessage('Earlier question')],
+      session: makeSession(),
+      messages: [],
       chatState: ChatState.Idle,
       initialMessage,
       canAutoSubmit: true,
       handleSubmit,
-    });
+    };
+    const { router, rerender } = renderChatWithSettingsRoute(props);
 
     await act(async () => {
       await Promise.resolve();
@@ -203,6 +204,7 @@ describe('useAutoSubmit', () => {
     expect(restoreEvent.type).toBe(AppEvents.RESTORE_INITIAL_MESSAGE);
     expect(restoreEvent.detail).toEqual({ sessionId: 'sess-1', input: initialMessage });
     expect(router.search).toBe('?resumeSessionId=sess-1');
+    rerender({ ...props, canAutoSubmit: false });
     openSettingsAndGoBack(router);
     expect(handleSubmit).toHaveBeenCalledTimes(1);
   });

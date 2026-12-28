@@ -680,6 +680,7 @@ export default function BaseChat({
               disableAnimation={disableAnimation}
               recipe={recipe}
               initialPrompt={initialPrompt}
+              restoredInput={noAutoSubmit ? initialMessage : undefined}
               sessionModel={sessionModel}
               sessionProvider={sessionProvider}
               sessionLoaded={sessionLoaded}
