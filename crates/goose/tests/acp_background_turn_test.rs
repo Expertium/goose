@@ -39,16 +39,6 @@ fn write_acp_global_config() {
     .unwrap();
 }
 
-async fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
-    for _ in 0..600 {
-        if condition() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("timed out waiting for {what}");
-}
-
 fn updates_for(connection: &AcpServerConnection, session_id: &str) -> Vec<SessionNotification> {
     connection
         .raw_updates()
@@ -169,7 +159,35 @@ fn background_agent_message_streams_to_open_chats_exactly_once() {
                 .iter()
                 .any(|notification| matches!(active_run_id(&notification.update), Some(None)))
         };
-        wait_until(finished, "inbox chat to become idle again").await;
+        let mut idle = false;
+        for _ in 0..600 {
+            if finished() {
+                idle = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !idle {
+            eprintln!(
+                "DEBUG watcher inbox updates: {:?}",
+                updates_for(&watcher, &inbox_id)
+                    .iter()
+                    .map(|n| &n.update)
+                    .collect::<Vec<_>>()
+            );
+            eprintln!(
+                "DEBUG starter inbox updates: {:?}",
+                updates_for(&starter, &inbox_id)
+                    .iter()
+                    .map(|n| &n.update)
+                    .collect::<Vec<_>>()
+            );
+            eprintln!(
+                "DEBUG watcher inbox active run: {:?}",
+                session_active_run_id(&watcher, &inbox_id).await
+            );
+            panic!("timed out waiting for inbox chat to become idle again");
+        }
 
         for (connection, before, label) in [
             (&watcher, watcher_updates_before, "watcher"),
