@@ -335,31 +335,18 @@ jobs:
             target
           key: rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
   prune-rust-cache:
-    needs: [rust-checks, rust-msrv, rust-build-lean]
-    if: needs.rust-checks.result == 'success' && needs.rust-msrv.result == 'success' && needs.rust-build-lean.result == 'success' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+    needs: rust-checks
+    if: needs.rust-checks.result == 'success' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       actions: write
-      contents: read
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
       - name: Delete superseded shared Rust caches
         env:
           GH_TOKEN: ${{ github.token }}
           PREFIX: rust-ci-linux-v1-
         run: |
           gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select((.key | startswith(\"$PREFIX\")) and .ref == \"${GITHUB_REF}\" and (.key | endswith(\"${GITHUB_SHA}\") | not)) | .id" | while read -r id; do
-            [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
-          done
-      - name: Delete superseded MSRV and lean Rust caches
-        env:
-          GH_TOKEN: ${{ github.token }}
-          MSRV_KEY: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
-          LEAN_KEY: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
-        run: |
-          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select((.key | startswith(\"rust-ci-msrv-v1-\") or startswith(\"rust-ci-lean-v1-\")) and .ref == \"${GITHUB_REF}\" and .key != \"${MSRV_KEY}\" and .key != \"${LEAN_KEY}\") | .id" | while read -r id; do
             [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
           done
       # Opt-in one-time cleanup (set repository variable PRUNE_LEGACY_RUST_CACHES=true).
@@ -370,6 +357,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq '.actions_caches[] | select(.key | startswith("v0-rust-")) | .id' | while read -r id; do
+            [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
+          done
+
+  prune-rust-lean-msrv:
+    needs: [rust-msrv, rust-build-lean]
+    if: needs.rust-msrv.result == 'success' && needs.rust-build-lean.result == 'success' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Delete superseded MSRV and lean Rust caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MSRV_KEY: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
+          LEAN_KEY: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
+        run: |
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select((.key | startswith(\"rust-ci-msrv-v1-\") or startswith(\"rust-ci-lean-v1-\")) and .ref == \"${GITHUB_REF}\" and .key != \"${MSRV_KEY}\" and .key != \"${LEAN_KEY}\") | .id" | while read -r id; do
             [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
           done
 
