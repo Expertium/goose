@@ -830,7 +830,6 @@ impl OpenRouterRouting {
             route.pending_missed_savings.remove(&attempt_id);
         }
     }
-
     pub fn pending_attempt_guard(
         self: &Arc<Self>,
         session_id: &str,
@@ -904,7 +903,6 @@ pub struct PendingAttemptGuard {
     model_name: String,
     attempt_id: Option<u64>,
 }
-
 impl Drop for PendingAttemptGuard {
     fn drop(&mut self) {
         self.routing
@@ -1518,7 +1516,6 @@ mod tests {
             assert_eq!(route.missed_savings, 0.0);
             assert!(route.pending_missed_savings.is_empty());
         }
-
         let failure_attempt = routing
             .decide_provider_block("failure", "m", &endpoints, None, time)
             .unwrap()
@@ -1537,7 +1534,6 @@ mod tests {
             assert_eq!(route.missed_savings, 0.0);
             assert!(route.pending_missed_savings.is_empty());
         }
-
         let home_attempt = routing
             .decide_provider_block("home", "m", &endpoints, None, time)
             .unwrap()
@@ -1610,7 +1606,6 @@ mod tests {
             .attempt_id
             .expect("staying on home should create a pending attempt");
         let home_usage = usage_with_provider(Some("Old"), tokens, hit_rate, 1_500);
-
         let constrained = routing.decide_provider_block(
             "s",
             "m",
@@ -1630,7 +1625,6 @@ mod tests {
             assert!(!route.pending_missed_savings.is_empty());
             assert!(route.pending_missed_savings.contains_key(&routed_attempt));
         }
-
         routing.record_usage_for_attempt("s", "m", Some(routed_attempt), &home_usage);
         let state = routing.state.lock().unwrap();
         let route = state.sessions.get(&route_key("s", "m")).unwrap();
@@ -1670,7 +1664,6 @@ mod tests {
                 },
             );
         }
-
         let survivor = routing
             .decide_provider_block("s", "m", &[old.clone(), first.clone()], None, fixed_time)
             .and_then(|decision| decision.attempt_id)
@@ -1695,6 +1688,35 @@ mod tests {
         let route = state.sessions.get(&route_key("s", "m")).unwrap();
         assert!((route.missed_savings - per_request_savings).abs() < 1e-12);
         assert!(route.pending_missed_savings.is_empty());
+    }
+
+    #[test]
+    fn pending_attempt_cap_evicts_oldest_entries_and_keeps_newest() {
+        let time = fixed_time();
+        let routing = Arc::new(OpenRouterRouting::new(Default::default(), None));
+        let old = endpoint("old", "Old", 50.0e-9, 3.0e-9, 300.0e-9);
+        let first = endpoint("first", "First", 50.0e-9, 1.5e-9, 300.0e-9);
+        routing.decide_provider_block("s", "m", std::slice::from_ref(&old), None, time);
+        let (mut guards, mut attempts) = (Vec::new(), Vec::new());
+        for _ in 0..70 {
+            let decision = routing
+                .decide_provider_block("s", "m", &[old.clone(), first.clone()], None, time)
+                .unwrap();
+            let attempt_id = decision.attempt_id.unwrap();
+            attempts.push(attempt_id);
+            guards.push(routing.pending_attempt_guard("s", "m", Some(attempt_id)));
+        }
+        let pending = |routing: &Arc<OpenRouterRouting>| {
+            let state = routing.state.lock().unwrap();
+            state.sessions[&route_key("s", "m")]
+                .pending_missed_savings
+                .keys()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pending(&routing), attempts[6..]);
+        drop(guards.remove(0));
+        assert_eq!(pending(&routing), attempts[6..]);
     }
 
     #[test]
@@ -1764,7 +1786,6 @@ mod tests {
             assert!((route.missed_savings - per_request_savings).abs() < 1e-12);
             assert!(route.pending_missed_savings.is_empty());
         }
-
         let third = routing
             .decide_provider_block("s", "m", &endpoints, None, time)
             .unwrap()
