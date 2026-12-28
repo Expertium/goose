@@ -49,6 +49,7 @@ pub use prompt_manager::PromptManager;
 pub use schedule_tool::ScheduleTool;
 pub(crate) use services::model_selection_changed;
 pub use services::{GoosePlatform, StateMachineServices, StateMachineServicesConfig, TurnSettings};
+pub(crate) use session_runtime::SessionLiveEvent;
 pub use session_runtime::{Attachment, SessionRuntime};
 pub use subagent_handler::SUBAGENT_TOOL_REQUEST_TYPE;
 pub use subagent_task_config::TaskConfig;

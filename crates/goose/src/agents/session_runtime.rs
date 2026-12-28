@@ -8,14 +8,28 @@ use tokio::sync::mpsc;
 use super::active_run::ActiveRunRegistry;
 use super::extension_manager::ClientContext;
 use super::tool_confirmation_coordinator::ToolConfirmationCoordinator;
-use crate::conversation::message::Message;
+use crate::conversation::message::{Message, MessageUsage};
 use crate::session::SessionNameUpdate;
+
+#[derive(Clone)]
+pub enum SessionLiveEvent {
+    ActiveRun(Option<String>),
+    Message(Arc<Message>),
+    MessageUsage {
+        message_id: Option<String>,
+        usage: MessageUsage,
+    },
+    McpNotification((String, rmcp::model::ServerNotification)),
+    Usage,
+    HistoryReplaced,
+}
 
 /// A client connection that has a session open.
 #[derive(Clone)]
 pub struct Attachment {
     pub client: ClientContext,
     pub session_names: Option<mpsc::UnboundedSender<SessionNameUpdate>>,
+    pub live_events: Option<mpsc::UnboundedSender<SessionLiveEvent>>,
 }
 
 /// Everything goose keeps for a live session besides its record: which connections have it
@@ -95,9 +109,15 @@ impl SessionRuntime {
         }
     }
 
-    pub(super) fn attach(&self, session_id: &str, connection: u64, attachment: Attachment) {
+    pub(super) fn attach(&self, session_id: &str, connection: u64, mut attachment: Attachment) {
         let mut attachments = self.attachments.lock().expect("session runtime poisoned");
         let connections = attachments.entry(session_id.to_string()).or_default();
+        if let Some(existing) = connections
+            .get(&connection)
+            .and_then(|old| old.live_events.clone())
+        {
+            attachment.live_events = Some(existing);
+        }
         connections.shift_remove(&connection);
         connections.insert(connection, attachment);
     }
@@ -152,6 +172,18 @@ impl SessionRuntime {
             .and_then(|(_, attachment)| attachment.session_names.clone())
     }
 
+    pub(super) fn publish(&self, session_id: &str, event: SessionLiveEvent) {
+        let attachments = self.attachments.lock().expect("session runtime poisoned");
+        let Some(connections) = attachments.get(session_id) else {
+            return;
+        };
+        for attachment in connections.values() {
+            if let Some(sender) = &attachment.live_events {
+                let _ = sender.send(event.clone());
+            }
+        }
+    }
+
     pub(super) fn steer_queue(&self, session_id: &str) -> SteerQueue {
         self.steer_queues
             .lock()
@@ -163,6 +195,32 @@ impl SessionRuntime {
 
     pub(super) async fn steer(&self, session_id: &str, message: Message) {
         self.steer_queue(session_id).lock().await.push_back(message);
+    }
+
+    pub(super) async fn steer_if_active(&self, session_id: &str, message: Message) -> bool {
+        let queue = {
+            let _transition = self.runs.lock_transition();
+            if !self.is_busy(session_id) {
+                return false;
+            }
+            self.steer_queue(session_id)
+        };
+        let mut pending = queue.lock().await;
+        let _transition = self.runs.lock_transition();
+        if !self.is_busy(session_id) || !Arc::ptr_eq(&queue, &self.steer_queue(session_id)) {
+            return false;
+        }
+        pending.push_back(message);
+        true
+    }
+
+    pub(crate) fn finish_run(&self, session_id: &str, run_id: &str, publish_idle: bool) -> bool {
+        self.runs.finish_agent_run(session_id, run_id, || {
+            self.discard_pending_steers(session_id);
+            if publish_idle {
+                self.publish(session_id, SessionLiveEvent::ActiveRun(None));
+            }
+        })
     }
 
     pub(super) fn discard_pending_steers(&self, session_id: &str) {

@@ -113,6 +113,7 @@ mod elicitation;
 mod extensions;
 mod fork_session;
 mod list_sessions;
+mod live_session;
 mod live_voice;
 mod load_session;
 mod local_inference;
@@ -260,10 +261,9 @@ struct ActiveRunDropGuard {
 impl Drop for ActiveRunDropGuard {
     fn drop(&mut self) {
         self.cancel_token.cancel();
-        let runs = &self.services.runtime.runs;
-        if runs.remove_agent_run(&self.session_id, &self.run_id) {
-            self.services.discard_pending_steers(&self.session_id);
-        }
+        self.services
+            .runtime
+            .finish_run(&self.session_id, &self.run_id, false);
     }
 }
 
@@ -938,6 +938,7 @@ impl AcpConnection {
                 Attachment {
                     client: client_context(&self.services.goose_platform, None),
                     session_names: None,
+                    live_events: None,
                 },
                 run_id,
                 CancellationToken::new(),
@@ -1141,12 +1142,19 @@ impl AcpConnection {
         });
     }
 
-    fn session_attachment(&self, cx: &ConnectionTo<Client>) -> Attachment {
+    fn session_attachment(&self, cx: &ConnectionTo<Client>, session_id: &str) -> Attachment {
         let session_names = (!self.services.disable_session_naming).then(|| {
             self.session_name_update_tx
                 .get_or_init(|| spawn_session_name_update_notifier(cx.clone()))
                 .clone()
         });
+        let live_events = Some(live_session::spawn_live_session_forwarder(
+            cx.clone(),
+            Arc::clone(&self.services),
+            SessionId::new(session_id),
+            session_id.to_string(),
+            self.supports_goose_custom_notifications(),
+        ));
         let client = client_context(
             &self.services.goose_platform,
             self.client_mcp_host_info.get().cloned(),
@@ -1154,13 +1162,18 @@ impl AcpConnection {
         Attachment {
             client,
             session_names,
+            live_events,
         }
     }
 
     /// Points the session's name updates and extension starts at this connection.
     async fn attach_session(&self, cx: &ConnectionTo<Client>, session_id: &str) {
         self.services
-            .attach_session(session_id, self.connection_id, self.session_attachment(cx))
+            .attach_session(
+                session_id,
+                self.connection_id,
+                self.session_attachment(cx, session_id),
+            )
             .await;
     }
 
@@ -1954,7 +1967,7 @@ impl AcpConnection {
             .start_prompt_run(
                 session_id,
                 self.connection_id,
-                self.session_attachment(cx),
+                self.session_attachment(cx, session_id),
                 run_id,
                 cancel_token,
             )
@@ -1974,9 +1987,7 @@ impl AcpConnection {
     }
 
     async fn clear_active_run(&self, session_id: &str, run_id: &str) {
-        if self.runs().remove_agent_run(session_id, run_id) {
-            self.services.discard_pending_steers(session_id);
-        }
+        self.services.runtime.finish_run(session_id, run_id, false);
 
         if self.closed_session_ids.lock().await.contains(session_id) {
             self.services.release_session_if_closed(session_id).await;
@@ -4100,6 +4111,7 @@ print(\"hello, world\")
                 Attachment {
                     client: client_context(&GoosePlatform::GooseCli, None),
                     session_names: None,
+                    live_events: None,
                 },
             )
             .await;
