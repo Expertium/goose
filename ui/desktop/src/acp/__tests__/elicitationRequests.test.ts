@@ -163,6 +163,10 @@ describe('ACP elicitation requests', () => {
       sessionOneRequest.id,
       'cancelled'
     );
+    expect(acpChatSessionActions.resolveUserInputRequest).toHaveBeenCalledWith(
+      'session-1',
+      `elicitation:${sessionOneRequest.id}`
+    );
     await expect(sessionOneResponse).resolves.toEqual({ action: 'cancel' });
     await expectStillPending(sessionTwoResponse);
 

@@ -27,6 +27,7 @@ import { cancelAcpPermissionRequestsForSession } from './permissionRequests';
 import { acpCancelPrompt, acpPromptSession, acpSteerSession } from './prompt';
 import {
   acpForkSession,
+  acpGetSessionListItem,
   acpLoadEarlierMessages,
   acpLoadSession,
   acpNewSession,
@@ -172,6 +173,7 @@ async function loadSession(sessionId: string, options: AcpLoadSessionOptions = {
         new CustomEvent(AppEvents.SESSION_EXTENSIONS_LOADED, { detail: { sessionId } })
       );
       options.onSessionLoaded?.();
+      void syncSessionActiveRun(sessionId);
       return;
     }
   }
@@ -211,14 +213,15 @@ async function loadEarlierMessagesFromServer(sessionId: string): Promise<void> {
   try {
     const result = await acpLoadEarlierMessages(sessionId, cursor);
     const latest = acpChatSessionStore.getSnapshot(sessionId);
-    if (!latest || latest.replaying || latest.earlierCursor !== cursor) {
+    if (!latest || latest.earlierCursor !== cursor) {
       return;
     }
     acpChatSessionActions.prependEarlierMessages(
       sessionId,
       result.notifications,
       result.hasEarlier,
-      result.earlierCursor
+      result.earlierCursor,
+      cursor
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -264,6 +267,7 @@ async function loadSessionFromServer(
       );
     }
     options.onSessionLoaded?.();
+    void syncSessionActiveRun(sessionId);
   } catch (error) {
     console.error('Failed to load ACP session:', error);
     const message = formatAcpError(error);
@@ -276,6 +280,44 @@ async function loadSessionFromServer(
   }
 }
 
+async function syncSessionActiveRun(sessionId: string): Promise<void> {
+  const before = acpChatSessionStore.getSnapshot(sessionId);
+  if (
+    !before ||
+    before.replaying ||
+    before.activePromptAttemptId ||
+    before.pendingCancelPromptAttemptId
+  ) {
+    return;
+  }
+  try {
+    const item = await acpGetSessionListItem(sessionId);
+    if (typeof item.activeRunId === 'undefined') {
+      return;
+    }
+    const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+    if (
+      !snapshot ||
+      snapshot.replaying ||
+      snapshot.activePromptAttemptId ||
+      snapshot.pendingCancelPromptAttemptId
+    ) {
+      return;
+    }
+    if (
+      snapshot.stateVersion !== before.stateVersion ||
+      snapshot.activeRunId !== before.activeRunId ||
+      snapshot.chatState !== before.chatState
+    ) {
+      return;
+    }
+    if (snapshot.activeRunId !== item.activeRunId && acpChatSessionStore.getSnapshot(sessionId)) {
+      acpChatSessionActions.setSessionActiveRunId(sessionId, item.activeRunId);
+    }
+  } catch {
+    // Best effort.
+  }
+}
 const RUN_ID_PATTERN = '(?:run|resume)_[A-Za-z0-9_-]+';
 const ACTIVE_RUN_IN_ERROR = new RegExp(`active run \`(${RUN_ID_PATTERN})\``);
 const ACTIVE_RUN_ID_FIELD = new RegExp(`"actualRunId"\\s*:\\s*"(${RUN_ID_PATTERN})"`);

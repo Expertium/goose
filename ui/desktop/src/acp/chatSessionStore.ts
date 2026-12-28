@@ -3,7 +3,7 @@ import type { GooseSessionNotification_unstable } from '@aaif/goose-acp-client';
 import type { SessionNotification } from '@agentclientprotocol/sdk/unstable';
 import type { TokenState } from '../types/chat';
 import { ChatState } from '../types/chatState';
-import type { Message, NotificationEvent } from '../types/message';
+import { getToolConfirmationContent, type Message, type NotificationEvent } from '../types/message';
 import type { Session } from '../types/session';
 import {
   createAcpSessionNotificationAdapter,
@@ -33,6 +33,7 @@ export interface AcpChatSessionSnapshot {
   activePromptAttemptId: string | null;
   activeRunId: string | null;
   pendingCancelPromptAttemptId: string | null;
+  stateVersion?: number;
 }
 
 type SnapshotListener = (snapshot: AcpChatSessionSnapshot) => void;
@@ -59,6 +60,15 @@ interface StoreEntry extends AcpChatSessionSnapshot {
   // in flight so per-notification reads don't deep-clone the growing message
   // array (see applyAcpSessionNotification / getSnapshot).
   lastSnapshot?: AcpChatSessionSnapshot;
+  historyExtended: boolean;
+  pendingEarlierPages: PendingEarlierPage[];
+  tailStartMessageId?: string | null;
+}
+interface PendingEarlierPage {
+  messages: Message[];
+  hasEarlier: boolean;
+  earlierCursor?: string;
+  beforeMessageId: string;
 }
 
 const initialTokenState: TokenState = {
@@ -108,7 +118,8 @@ export interface AcpChatSessionActions {
     sessionId: string,
     notifications: AcpReplayNotification[],
     hasEarlier: boolean,
-    earlierCursor?: string
+    earlierCursor?: string,
+    beforeMessageId?: string
   ): AcpChatSessionSnapshot;
   setEarlierHistoryError(
     sessionId: string,
@@ -161,6 +172,40 @@ interface AcpChatSessionStoreInternal extends AcpChatSessionStore, AcpChatSessio
   subscribe(sessionId: string, listener: (snapshot: AcpChatSessionSnapshot) => void): () => void;
 }
 
+function prependUniqueMessages(existing: Message[], earlier: Message[]): Message[] {
+  if (earlier.length === 0) {
+    return existing;
+  }
+  const existingIds = new Set(existing.map((message) => message.id).filter(Boolean));
+  const uniqueEarlier = earlier.filter((message) => !message.id || !existingIds.has(message.id));
+  return uniqueEarlier.length === 0 ? existing : [...uniqueEarlier, ...existing];
+}
+function settleWaitingForUserInput(entry: StoreEntry): boolean {
+  if (
+    entry.chatState !== ChatState.WaitingForUserInput ||
+    entry.pendingUserInputRequestIds.size > 0
+  ) {
+    return false;
+  }
+  if (entry.activePromptAttemptId || entry.activeRunId) {
+    entry.chatState = ChatState.Streaming;
+  } else {
+    entry.chatState = ChatState.Idle;
+    entry.progressMessage = undefined;
+  }
+  return true;
+}
+function mergeEarlierHistory(
+  previous: Message[],
+  replayed: Message[],
+  tailStartMessageId: string
+): Message[] | null {
+  if (replayed[0]?.id !== tailStartMessageId) {
+    return null;
+  }
+  const overlapIndex = previous.findIndex((message) => message.id === tailStartMessageId);
+  return overlapIndex < 0 ? null : [...previous.slice(0, overlapIndex), ...replayed];
+}
 function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   const sessionsById = new Map<string, StoreEntry>();
   const listenersBySessionId = new Map<string, Set<SnapshotListener>>();
@@ -234,6 +279,8 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       hasEarlier: false,
       earlierCursor: undefined,
       fullHistory: false,
+      historyExtended: false,
+      pendingEarlierPages: [],
       adapter: createAcpSessionNotificationAdapter(),
     };
     sessionsById.set(sessionId, entry);
@@ -241,6 +288,17 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   };
 
   const notify = (sessionId: string, entry: StoreEntry): AcpChatSessionSnapshot => {
+    const previous = entry.lastSnapshot;
+    if (
+      !previous ||
+      previous.activeRunId !== entry.activeRunId ||
+      previous.chatState !== entry.chatState ||
+      previous.activePromptAttemptId !== entry.activePromptAttemptId ||
+      previous.pendingCancelPromptAttemptId !== entry.pendingCancelPromptAttemptId ||
+      previous.replaying !== entry.replaying
+    ) {
+      entry.stateVersion = (entry.stateVersion ?? 0) + 1;
+    }
     const snapshot = snapshotFromEntry(entry);
     entry.lastSnapshot = snapshot;
     const listeners = listenersBySessionId.get(sessionId);
@@ -302,10 +360,14 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     earlierCursor
   ) => {
     const entry = getOrCreateEntry(sessionId);
+    const previousMessages = entry.messages;
+    const previousHasEarlier = entry.hasEarlier;
+    const previousEarlierCursor = entry.earlierCursor;
+    const previousHistoryExtended = entry.historyExtended;
+    const previousTailStartMessageId = entry.tailStartMessageId;
+    const pendingEarlierPages = entry.pendingEarlierPages;
+    entry.pendingEarlierPages = [];
     entry.replaying = false;
-    entry.hasEarlier = hasEarlier;
-    entry.earlierCursor = earlierCursor;
-    entry.fullHistory = fullHistory;
     entry.replayFallback = null;
     entry.session = session;
     entry.sessionLoadError = undefined;
@@ -314,10 +376,58 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.progressMessage = undefined;
     // Materialize the replayed conversation in one pass (the per-notification
     // fast path above skips message copies while loading).
-    entry.messages = entry.adapter.getMessages();
+    const replayedMessages = entry.adapter.getMessages();
+    let nextMessages = replayedMessages;
+    let nextHasEarlier = hasEarlier;
+    let nextEarlierCursor = earlierCursor;
+    let nextHistoryExtended = fullHistory;
+    if (!fullHistory && previousHistoryExtended) {
+      const merged =
+        hasEarlier && previousTailStartMessageId
+          ? mergeEarlierHistory(previousMessages, replayedMessages, previousTailStartMessageId)
+          : null;
+      if (merged) {
+        nextMessages = merged;
+        nextHasEarlier = previousHasEarlier ?? false;
+        nextEarlierCursor = previousEarlierCursor;
+        nextHistoryExtended = true;
+      }
+    }
+    for (const page of fullHistory ? [] : pendingEarlierPages) {
+      if (page.beforeMessageId !== nextEarlierCursor) {
+        continue;
+      }
+      nextMessages = prependUniqueMessages(nextMessages, page.messages);
+      nextHasEarlier = page.hasEarlier;
+      nextEarlierCursor = page.earlierCursor;
+      nextHistoryExtended = true;
+    }
+    if (entry.pendingUserInputRequestIds.size > 0) {
+      const knownIds = new Set(nextMessages.map((message) => message.id));
+      const pendingIds = entry.pendingUserInputRequestIds;
+      nextMessages = [
+        ...nextMessages,
+        ...previousMessages.filter(
+          (message) =>
+            !knownIds.has(message.id) &&
+            message.content.some(
+              (part) =>
+                part.type === 'actionRequired' &&
+                (pendingIds.has(acpPermissionUserInputRequestId(part.data.id)) ||
+                  pendingIds.has(acpElicitationUserInputRequestId(part.data.id)))
+            )
+        ),
+      ];
+    }
+    entry.messages = nextMessages;
+    entry.hasEarlier = nextHasEarlier;
+    entry.earlierCursor = nextEarlierCursor;
+    entry.historyExtended = nextHistoryExtended;
+    entry.fullHistory = fullHistory;
+    entry.tailStartMessageId = fullHistory ? undefined : replayedMessages[0]?.id;
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
-    entry.chatState = entry.activePromptAttemptId ? ChatState.Streaming : ChatState.Idle;
+    entry.chatState = pendingRequestChatState(entry);
     return notify(sessionId, entry);
   };
 
@@ -325,12 +435,10 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     sessionId,
     notifications,
     hasEarlier,
-    earlierCursor
+    earlierCursor,
+    beforeMessageId
   ) => {
     const entry = getOrCreateEntry(sessionId);
-    if (entry.replaying) {
-      return notify(sessionId, entry);
-    }
     const earlierAdapter = createAcpSessionNotificationAdapter();
     for (const notification of notifications) {
       if (isGooseReplayNotification(notification)) {
@@ -339,11 +447,22 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
         earlierAdapter.apply(notification);
       }
     }
-    entry.adapter.prependMessages(earlierAdapter.getMessages());
+    const earlierMessages = earlierAdapter.getMessages();
+    if (entry.replaying) {
+      entry.pendingEarlierPages.push({
+        messages: earlierMessages,
+        hasEarlier,
+        earlierCursor,
+        beforeMessageId: beforeMessageId ?? entry.earlierCursor ?? '',
+      });
+      return notify(sessionId, entry);
+    }
+    entry.adapter.prependMessages(earlierMessages);
     entry.messages = entry.adapter.getMessages();
     entry.hasEarlier = hasEarlier;
     entry.earlierCursor = earlierCursor;
     entry.earlierHistoryError = undefined;
+    entry.historyExtended = true;
     return notify(sessionId, entry);
   };
 
@@ -356,6 +475,19 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     return notify(sessionId, entry);
   };
 
+  const preservePendingRequestMessages = (entry: StoreEntry) => {
+    if (!entry.pendingUserInputRequestIds.size) return;
+    const knownIds = new Set(entry.messages.map((message) => message.id));
+    const additions = entry.adapter
+      .getMessages()
+      .filter(
+        (message) =>
+          !knownIds.has(message.id) &&
+          message.content.some((part) => part.type === 'actionRequired')
+      )
+      .map(cloneMessage);
+    if (additions.length) entry.messages = [...entry.messages, ...additions];
+  };
   const failSessionLoad: AcpChatSessionActions['failSessionLoad'] = (
     sessionId,
     sessionLoadError
@@ -371,11 +503,13 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     }
     entry.replayFallback = null;
     entry.replaying = false;
+    entry.pendingEarlierPages = [];
     entry.sessionLoadError = sessionLoadError;
     entry.sessionRefreshError = undefined;
     entry.earlierHistoryError = undefined;
     entry.progressMessage = undefined;
-    entry.chatState = ChatState.Idle;
+    entry.chatState = pendingRequestChatState(entry);
+    preservePendingRequestMessages(entry);
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     return notify(sessionId, entry);
@@ -395,10 +529,12 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     }
     entry.replayFallback = null;
     entry.replaying = false;
+    entry.pendingEarlierPages = [];
+    entry.chatState = pendingRequestChatState(entry);
+    preservePendingRequestMessages(entry);
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     entry.sessionRefreshError = sessionRefreshError;
-    entry.chatState = entry.activePromptAttemptId ? ChatState.Streaming : ChatState.Idle;
     return notify(sessionId, entry);
   };
 
@@ -439,17 +575,30 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     activeRunId
   ) => {
     const entry = getOrCreateEntry(sessionId);
-    if (entry.activeRunId === activeRunId) {
-      return snapshotFromEntry(entry);
-    }
+    const activeRunChanged = entry.activeRunId !== activeRunId;
     entry.activeRunId = activeRunId;
-    if (
-      activeRunId === null &&
-      !entry.activePromptAttemptId &&
-      entry.chatState === ChatState.Streaming
-    ) {
-      entry.chatState = ChatState.Idle;
-      entry.progressMessage = undefined;
+    let chatStateChanged = false;
+    if (!entry.activePromptAttemptId) {
+      if (
+        activeRunId !== null &&
+        (entry.chatState === ChatState.Idle || entry.chatState === ChatState.LoadingConversation)
+      ) {
+        entry.chatState = ChatState.Streaming;
+        entry.progressMessage = undefined;
+        chatStateChanged = true;
+      } else if (
+        activeRunId === null &&
+        (entry.chatState === ChatState.Streaming ||
+          (entry.chatState === ChatState.WaitingForUserInput &&
+            entry.pendingUserInputRequestIds.size === 0))
+      ) {
+        entry.chatState = ChatState.Idle;
+        entry.progressMessage = undefined;
+        chatStateChanged = true;
+      }
+    }
+    if (!activeRunChanged && !chatStateChanged) {
+      return snapshotFromEntry(entry);
     }
     return notify(sessionId, entry);
   };
@@ -465,12 +614,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
     entry.pendingUserInputRequestIds.delete(userInputRequestId);
 
-    if (
-      entry.activePromptAttemptId &&
-      entry.chatState === ChatState.WaitingForUserInput &&
-      entry.pendingUserInputRequestIds.size === 0
-    ) {
-      entry.chatState = ChatState.Streaming;
+    if (settleWaitingForUserInput(entry)) {
       return notify(sessionId, entry);
     }
 
@@ -740,9 +884,24 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       return undefined;
     }
 
+    const cardMessage = entry.messages.find(
+      (message) => message.id === `acp_permission_${toolCallId}`
+    );
+    const adapterCard = entry.adapter
+      .getMessages()
+      .map(getToolConfirmationContent)
+      .find((card) => card?.data.id === toolCallId);
+    const card = adapterCard ?? (cardMessage ? getToolConfirmationContent(cardMessage) : undefined);
+    if (card?.data.actionType === 'toolConfirmation' && card.data.generation !== generation) {
+      return snapshotFromEntry(entry);
+    }
     const changes = entry.adapter.cancelPermissionRequest(toolCallId, generation);
     applyChatStateChanges(entry, changes);
+    if (cardMessage) {
+      entry.messages = entry.messages.filter((message) => message.id !== cardMessage.id);
+    }
     entry.pendingUserInputRequestIds.delete(acpPermissionUserInputRequestId(toolCallId));
+    settleWaitingForUserInput(entry);
     return notify(sessionId, entry);
   };
 
@@ -895,8 +1054,10 @@ function applyChatStateChanges(entry: StoreEntry, changes: AcpChatStateChange[])
   for (const change of changes) {
     switch (change.type) {
       case 'messages':
-        entry.messages = cloneMessages(change.messages);
-        mergePendingLocalSteerMessages(entry);
+        if (!entry.replaying) {
+          entry.messages = cloneMessages(change.messages);
+          mergePendingLocalSteerMessages(entry);
+        }
         break;
       case 'tokenState':
         entry.tokenState = { ...entry.tokenState, ...change.tokenState };
@@ -910,6 +1071,24 @@ function applyChatStateChanges(entry: StoreEntry, changes: AcpChatStateChange[])
         }
         if (change.activeRunId !== undefined) {
           entry.activeRunId = change.activeRunId;
+          if (!entry.replaying && !entry.activePromptAttemptId) {
+            if (
+              change.activeRunId !== null &&
+              (entry.chatState === ChatState.Idle ||
+                entry.chatState === ChatState.LoadingConversation)
+            ) {
+              entry.chatState = ChatState.Streaming;
+              entry.progressMessage = undefined;
+            } else if (
+              change.activeRunId === null &&
+              (entry.chatState === ChatState.Streaming ||
+                (entry.chatState === ChatState.WaitingForUserInput &&
+                  entry.pendingUserInputRequestIds.size === 0))
+            ) {
+              entry.chatState = ChatState.Idle;
+              entry.progressMessage = undefined;
+            }
+          }
         }
         break;
       case 'localSteerConfirmed':
@@ -939,9 +1118,9 @@ function resetReplayState(entry: StoreEntry): void {
   entry.notifications = [];
   entry.progressMessage = undefined;
   entry.activeRunId = null;
+  entry.pendingEarlierPages = [];
   entry.pendingCancelPromptAttemptId = null;
   entry.promptCancellationRestoreState = null;
-  entry.pendingUserInputRequestIds.clear();
   entry.adapter = createAcpSessionNotificationAdapter();
 }
 
@@ -1025,6 +1204,10 @@ const isGooseReplayNotification = (
   (notification as { update?: { sessionUpdate?: string } }).update?.sessionUpdate ===
   'message_usage';
 
+function pendingRequestChatState(entry: StoreEntry): ChatState {
+  if (entry.pendingUserInputRequestIds.size > 0) return ChatState.WaitingForUserInput;
+  return entry.activePromptAttemptId || entry.activeRunId ? ChatState.Streaming : ChatState.Idle;
+}
 function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
   return {
     session: entry.session,
@@ -1044,6 +1227,7 @@ function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
     activePromptAttemptId: entry.activePromptAttemptId,
     activeRunId: entry.activeRunId,
     pendingCancelPromptAttemptId: entry.pendingCancelPromptAttemptId,
+    stateVersion: entry.stateVersion ?? 0,
   };
 }
 

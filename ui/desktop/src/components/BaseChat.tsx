@@ -535,7 +535,9 @@ export default function BaseChat({
                 </div>
                 <Button
                   variant="outline"
-                  disabled={loadingFullHistory || chatState !== ChatState.Idle}
+                  disabled={
+                    loadingFullHistory || (!earlierCursor && chatState !== ChatState.Idle)
+                  }
                   onClick={() => void handleLoadFullHistory()}
                 >
                   {loadingFullHistory
