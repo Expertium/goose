@@ -71,6 +71,10 @@ vi.mock('../prompt', () => ({
   acpSteerSession: vi.fn(),
 }));
 
+vi.mock('../acpConnection', () => ({
+  getAcpClient: vi.fn().mockRejectedValue(new Error('ACP URL is not available')),
+}));
+
 const SESSION_ID = 'session-1';
 
 function userMessage(): Message & { id: string } {
@@ -853,6 +857,23 @@ describe('acpChatSessionController.submitMessage', () => {
 
     expect(accepted).toBe(false);
     expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message: 'Session not found' });
+  });
+
+  it('refuses the prompt when the ACP client cannot be acquired', async () => {
+    const actualPrompt = await vi.importActual<typeof import('../prompt')>('../prompt');
+    vi.mocked(acpPromptSession).mockImplementationOnce(actualPrompt.acpPromptSession);
+    const onFinish = vi.fn();
+
+    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt(null),
+      onFinish,
+    });
+
+    expect(accepted).toBe(false);
+    expect(onFinish).toHaveBeenCalledWith({
+      status: 'failed',
+      message: 'ACP URL is not available',
+    });
   });
 
   it('keeps the message when a prompt fails with a transport error', async () => {

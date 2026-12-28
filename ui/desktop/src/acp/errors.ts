@@ -62,6 +62,17 @@ export function isAcpTurnError(error: unknown): boolean {
   return asAcpJsonRpcError(error)?.data?.reason === TURN_FAILED_REASON;
 }
 
+export class AcpClientAcquireError extends Error {
+  constructor(cause: unknown) {
+    super(errorMessage(cause));
+    this.name = 'AcpClientAcquireError';
+  }
+}
+
+export function isAcpClientAcquireError(error: unknown): boolean {
+  return error instanceof AcpClientAcquireError;
+}
+
 export function isAcpJsonRpcError(error: unknown): boolean {
   if (error instanceof RequestError) return true;
   if (!isRecord(error)) return false;
