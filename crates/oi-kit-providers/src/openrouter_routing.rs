@@ -514,6 +514,7 @@ impl OpenRouterRouting {
                             != Some(best_healthy.0.tag.as_str())
                         {
                             route.missed_savings = 0.0;
+                            route.pending_missed_savings.clear();
                             route.missed_savings_candidate = Some(best_healthy.0.tag.clone());
                         }
                         let tokens = (prompt_tokens as f64).max(1.0);
@@ -1336,6 +1337,78 @@ mod tests {
         let route = state.sessions.get(&route_key("s", "m")).unwrap();
         assert_eq!(route.missed_savings, 0.0);
         assert_eq!(route.missed_savings_candidate, None);
+    }
+
+    #[test]
+    fn missed_savings_clear_pending_credit_when_candidate_returns() {
+        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
+        let time = fixed_time();
+        let tokens = 150_000;
+        let hit_rate = 0.96;
+        let old = endpoint("old", "Old", 50.0e-9, 3.0e-9, 300.0e-9);
+        let first = endpoint("first", "First", 50.0e-9, 1.5e-9, 300.0e-9);
+        let second = endpoint("second", "Second", 40.0e-9, 2.5e-9, 300.0e-9);
+        let cost = |endpoint: &EndpointOption| {
+            effective_cost_per_token(
+                endpoint,
+                tokens,
+                hit_rate,
+                routing.config.default_output_input_fraction,
+                routing.config.cache_write_every,
+                &time,
+            )
+        };
+        let first_per_request = (cost(&old) - cost(&first)) * tokens as f64;
+        {
+            let mut state = routing.state.lock().unwrap();
+            state.sessions.insert(
+                route_key("s", "m"),
+                SessionRoute {
+                    home_tag: Some("old".to_string()),
+                    home_provider: Some("Old".to_string()),
+                    last_prompt_tokens: Some(tokens),
+                    observed_hit_rate: Some(hit_rate),
+                    last_request_at: time.timestamp() as u64,
+                    last_switch_at: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        let first_decision = routing
+            .decide_provider_block("s", "m", &[old.clone(), first.clone()], None, time)
+            .unwrap();
+        assert_eq!(first_decision.provider["order"][0], json!("old"));
+        let stale_attempt = first_decision.attempt_id.unwrap();
+        let second_decision = routing
+            .decide_provider_block("s", "m", &[old.clone(), second.clone()], None, time)
+            .unwrap();
+        assert_eq!(second_decision.provider["order"][0], json!("old"));
+        {
+            let state = routing.state.lock().unwrap();
+            let route = state.sessions.get(&route_key("s", "m")).unwrap();
+            assert_eq!(route.missed_savings_candidate.as_deref(), Some("second"));
+            assert_eq!(route.pending_missed_savings.len(), 1);
+            assert!(!route.pending_missed_savings.contains_key(&stale_attempt));
+        }
+        let back_decision = routing
+            .decide_provider_block("s", "m", &[old, first], None, time)
+            .unwrap();
+        assert_eq!(back_decision.provider["order"][0], json!("old"));
+        assert_ne!(back_decision.attempt_id, Some(stale_attempt));
+        let home_usage = usage_with_provider(Some("Old"), tokens, hit_rate, 1_500);
+        routing.record_usage_for_attempt("s", "m", Some(stale_attempt), &home_usage);
+        {
+            let state = routing.state.lock().unwrap();
+            let route = state.sessions.get(&route_key("s", "m")).unwrap();
+            assert_eq!(route.missed_savings, 0.0);
+            assert_eq!(route.missed_savings_candidate.as_deref(), Some("first"));
+            assert_eq!(route.pending_missed_savings.len(), 1);
+        }
+        routing.record_usage_for_attempt("s", "m", back_decision.attempt_id, &home_usage);
+        let state = routing.state.lock().unwrap();
+        let route = state.sessions.get(&route_key("s", "m")).unwrap();
+        assert!((route.missed_savings - first_per_request).abs() < 1e-12);
+        assert!(route.pending_missed_savings.is_empty());
     }
 
     #[test]
