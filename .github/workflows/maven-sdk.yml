@@ -39,7 +39,7 @@ jobs:
       matrix:
         include:
           - name: darwin-aarch64
-            os: macos-15
+            os: macos-15-intel
             resource-prefix: darwin-aarch64
             rust-target: aarch64-apple-darwin
           - name: linux-x86-64
