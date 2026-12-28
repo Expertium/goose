@@ -566,16 +566,21 @@ export default function ChatInput({
   const appliedInitialValueRef = useRef(initialValue);
 
   useEffect(() => {
-    const restored = draftRef?.current || initialValue;
-    if (!restored || restored === appliedInitialValueRef.current) return;
-    appliedInitialValueRef.current = restored;
-    setValue(restored);
-    setDisplayValue(restored);
-    setPastedImages([]);
+    const nextValue = draftRef?.current || initialValue;
+    const applied = appliedInitialValueRef.current;
+    if (nextValue === applied) return;
+    const currentValue = textAreaRef.current?.value ?? '';
+    const canApply = nextValue
+      ? currentValue === '' || currentValue === applied
+      : currentValue === applied;
+    if (!canApply) return;
+    appliedInitialValueRef.current = nextValue;
+    applyInputValue(nextValue);
+    if (!nextValue) setPastedImages([]);
     setHistoryIndex(-1);
     setIsInGlobalHistory(false);
     setHasUserTyped(false);
-  }, [initialValue, draftRef]);
+  }, [applyInputValue, initialValue, draftRef, textAreaRef]);
 
   useEffect(() => {
     if (!restoredInput) return;

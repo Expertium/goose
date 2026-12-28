@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
@@ -13,13 +13,17 @@ vi.mock('../hooks/useAudioRecorder', () => ({
   useAudioRecorder: vi.fn(() => ({
     isEnabled: true,
     dictationProvider: 'local',
-    isRecording: true,
+    isRecording: false,
     isTranscribing: false,
     startRecording: vi.fn(),
     stopRecording: vi.fn(),
   })),
 }));
 vi.mock('./ModelAndProviderContext', () => ({ useModelAndProvider: () => ({}) }));
+vi.mock('../utils/conversionUtils', () => ({
+  errorMessage: (error: unknown) => String(error),
+  compressImageDataUrl: (dataUrl: string) => Promise.resolve(dataUrl),
+}));
 vi.mock('./settings/models/bottom_bar/ModelsBottomBar', () => ({ default: () => null }));
 vi.mock('./bottom_menu/DirSwitcher', () => ({ DirSwitcher: () => null }));
 vi.mock('./GitBranchIndicator', () => ({ GitBranchIndicator: () => null }));
@@ -36,7 +40,7 @@ function renderComposer(
   restoredInput?: UserInput
 ) {
   const handleSubmit = vi.fn((_input: UserInput) => result?.());
-  const renderWithState = (state: ChatState, restored = restoredInput) => (
+  const renderWithState = (state: ChatState, restored = restoredInput, value = draft) => (
     <IntlTestWrapper>
       <TooltipProvider>
         <ChatInput
@@ -44,7 +48,7 @@ function renderComposer(
           handleSubmit={handleSubmit}
           chatState={state}
           hasActiveRun={false}
-          initialValue={draft}
+          initialValue={value}
           restoredInput={restored}
           setView={vi.fn()}
           workingDir="/tmp"
@@ -65,8 +69,8 @@ function renderComposer(
     handleSubmit,
     transcribe,
     input: screen.getByRole('textbox'),
-    rerender: (state: ChatState, restored = restoredInput) =>
-      rerender(renderWithState(state, restored)),
+    rerender: (state: ChatState, restored = restoredInput, value = draft) =>
+      rerender(renderWithState(state, restored, value)),
     unmount,
   };
 }
@@ -136,53 +140,29 @@ describe('ChatInput dictation', () => {
     );
   });
 
-  it('keeps a pending draft through BaseChat prompt toggles on refusal', async () => {
-    let resolve!: (ok: boolean) => void;
-    const pending = new Promise<boolean>((r) => (resolve = r));
+  it('keeps a typed draft and pasted image when a refusal restores input', async () => {
     const restoredInput = {
       msg: 'Run the recipe',
       images: [{ mimeType: 'image/png', data: 'AAAA' }],
     };
-    function Harness() {
-      const [count, setCount] = useState(0);
-      const prompt = count === 0 ? restoredInput.msg : '';
-      return (
-        <IntlTestWrapper>
-          <TooltipProvider>
-            <ChatInput
-              sessionId="test-session"
-              handleSubmit={() => {
-                setCount(1);
-                return pending.then((accepted) => {
-                  if (accepted === false) setCount(0);
-                  return accepted;
-                });
-              }}
-              chatState={ChatState.Idle}
-              hasActiveRun={false}
-              initialValue={prompt}
-              initialPrompt={prompt}
-              restoredInput={restoredInput}
-              setView={vi.fn()}
-              workingDir="/tmp"
-              onWorkingDirChange={vi.fn()}
-            />
-          </TooltipProvider>
-        </IntlTestWrapper>
-      );
-    }
-    render(<Harness />);
+    const { rerender } = renderComposer('');
     const input = screen.getByRole('textbox');
-    fireEvent.change(input, { target: { value: 'newer draft' } });
-    fireEvent.submit(input.closest('form')!);
-    expect(input).toHaveValue('');
     fireEvent.change(input, { target: { value: 'typed while pending' } });
-    await act(async () => {
-      resolve(false);
-      await pending;
+    fireEvent.paste(input, {
+      clipboardData: { files: [new File(['img'], 'draft.png', { type: 'image/png' })] },
     });
+    await waitFor(() => expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument());
+    rerender(ChatState.Idle, restoredInput, restoredInput.msg);
     expect(input).toHaveValue('typed while pending');
-    expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getAllByAltText(/Pasted image/)).toHaveLength(2));
+  });
+
+  it('clears an untouched recipe prompt when initialValue becomes empty', () => {
+    const { rerender } = renderComposer('Run the recipe');
+    const input = screen.getByRole('textbox');
+    expect(input).toHaveValue('Run the recipe');
+    rerender(ChatState.Idle, undefined, '');
+    expect(input).toHaveValue('');
   });
 
   it('restores the interruption marker after a queued interruption is refused', async () => {
