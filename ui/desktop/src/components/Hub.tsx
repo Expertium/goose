@@ -174,11 +174,11 @@ export default function Hub({
 
   const handleSubmit = async (input: UserInput) => {
     const { msg: userMessage, images } = input;
-    if (!(images.length > 0 || userMessage.trim())) return;
+    if (!(images.length > 0 || userMessage.trim())) return false;
 
     const draftAtSubmit = draftRef.current;
     const session = await createHubSession();
-    if (!session) return;
+    if (!session) return false;
 
     window.dispatchEvent(new CustomEvent(AppEvents.SESSION_CREATED));
     window.dispatchEvent(
@@ -197,6 +197,7 @@ export default function Hub({
       resumeSessionId: session.id,
       initialMessage: { msg: userMessage, images },
     });
+    return true;
   };
 
   const handleStartLiveVoice = async () => {

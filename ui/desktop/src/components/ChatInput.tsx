@@ -400,7 +400,10 @@ export default function ChatInput({
 
   const submitQueuedMessage = useCallback(
     (message: QueuedMessage) => {
+      const historyTimestamp = LocalMessageStorage.addMessage(message.content);
       const requeue = () => {
+        if (historyTimestamp !== null)
+          LocalMessageStorage.removeMessage(message.content, historyTimestamp);
         clearPendingSendAfterStop(message.id);
         setLastInterruption(null);
         setQueuedMessages((prev) => {
@@ -412,7 +415,6 @@ export default function ChatInput({
         .then(() => handleSubmit({ msg: message.content, images: message.images }))
         .then((accepted) => {
           if (accepted === false) requeue();
-          else LocalMessageStorage.addMessage(message.content);
         }, requeue);
     },
     [handleSubmit, clearPendingSendAfterStop, pauseRemainingQueue]
@@ -1190,15 +1192,20 @@ export default function ChatInput({
           }
         };
 
+        const historyTimestamp = historyText ? LocalMessageStorage.addMessage(historyText) : null;
+        const discardHistory = () => {
+          if (historyTimestamp !== null)
+            LocalMessageStorage.removeMessage(historyText, historyTimestamp);
+        };
         void (async () => {
           try {
             const accepted = await handleSubmit({ msg: textToSend, images: imageData });
             if (accepted === false) {
+              discardHistory();
               restoreDraft();
-            } else if (historyText) {
-              LocalMessageStorage.addMessage(historyText);
             }
           } catch (error) {
+            discardHistory();
             toastError({ title: "Couldn't send message", msg: errorMessage(error) });
             restoreDraft();
           }

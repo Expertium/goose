@@ -8,6 +8,14 @@ describe('formatAcpError', () => {
       'Sign in to your provider, then try again.'
     );
   });
+
+  it('formats wrapped turn_failed JSON-RPC errors', () => {
+    expect(
+      formatAcpError({
+        error: { code: -32603, message: 'Provider timed out', data: { reason: 'turn_failed' } },
+      })
+    ).toBe('Provider timed out');
+  });
 });
 
 describe('parseAcpCreditsExhaustedError', () => {

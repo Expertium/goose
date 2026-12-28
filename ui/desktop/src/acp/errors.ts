@@ -73,7 +73,7 @@ export function formatAcpError(error: unknown): string {
   if (error instanceof RequestError && error.code === AUTH_REQUIRED_CODE) {
     return 'Sign in to your provider, then try again.';
   }
-  return errorMessage(error);
+  return acpErrorMessage(error) ?? errorMessage(error);
 }
 
 interface AcpJsonRpcError {

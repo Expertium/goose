@@ -42,15 +42,15 @@ export class LocalMessageStorage {
     }
   }
 
-  static addMessage(content: string) {
-    if (!content.trim()) return;
+  static addMessage(content: string): number | null {
+    if (!content.trim()) return null;
 
     const messages = this.getStoredMessages();
     const now = Date.now();
 
     // Don't add duplicate of last message
     if (messages.length > 0 && messages[messages.length - 1].content === content) {
-      return;
+      return null;
     }
 
     messages.push({
@@ -62,6 +62,17 @@ export class LocalMessageStorage {
     const validMessages = messages.slice(-MAX_MESSAGES);
 
     this.setStoredMessages(validMessages);
+    return now;
+  }
+
+  static removeMessage(content: string, timestamp: number) {
+    const messages = this.getStoredMessages();
+    const index = messages.findIndex(
+      (message) => message.content === content && message.timestamp === timestamp
+    );
+    if (index === -1) return;
+    messages.splice(index, 1);
+    this.setStoredMessages(messages);
   }
 
   static getRecentMessages(): string[] {

@@ -14,7 +14,7 @@ import type { LiveVoiceController } from '../liveVoice/useLiveVoice';
 
 type ChatInputCapture = {
   draftRef?: { current: string };
-  handleSubmit: (input: UserInput) => void;
+  handleSubmit: (input: UserInput) => boolean | void | Promise<boolean | void>;
   workingDir: string;
   onWorkingDirChange: (dir: string) => void;
   liveVoice?: {
@@ -207,6 +207,26 @@ describe('Hub', () => {
     await act(async () => session.started?.());
 
     expect(draftRef.current).toBe('');
+  });
+
+  it('returns true when the chat starts', async () => {
+    vi.mocked(createSession).mockResolvedValue({ id: 'session-1' } as Session);
+    renderHub({ current: DRAFT });
+    let result: boolean | void = false;
+    await act(async () => {
+      result = await captured.chatInput?.handleSubmit({ msg: DRAFT, images: [] });
+    });
+    expect(result).toBe(true);
+  });
+
+  it('returns false when the chat fails to start', async () => {
+    vi.mocked(createSession).mockRejectedValue(new Error('no agent'));
+    renderHub({ current: DRAFT });
+    let result: boolean | void = true;
+    await act(async () => {
+      result = await captured.chatInput?.handleSubmit({ msg: DRAFT, images: [] });
+    });
+    expect(result).toBe(false);
   });
 
   it('keeps the draft when the chat fails to start', async () => {

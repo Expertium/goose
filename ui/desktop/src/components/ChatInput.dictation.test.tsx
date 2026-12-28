@@ -410,20 +410,32 @@ describe('ChatInput dictation', () => {
     expect(input).toHaveValue('');
   });
 
-  it.each([
-    [false, 0],
-    [undefined, 1],
-  ])('records history only for accepted submits (%s)', async (result, calls) => {
-    const add = vi.spyOn(LocalMessageStorage, 'addMessage').mockImplementation(() => {});
-    const { transcribe } = renderComposer('existing draft', () => result);
+  it('records history before a pending submit resolves', () => {
+    LocalMessageStorage.clearHistory();
+    const { transcribe } = renderComposer('pending draft', () => new Promise<boolean>(() => {}));
     transcribe('submit');
-    await act(async () => {});
-    expect(add).toHaveBeenCalledTimes(calls);
-    add.mockRestore();
+    expect(LocalMessageStorage.getRecentMessages()).toContain('pending draft');
+    LocalMessageStorage.clearHistory();
   });
 
-  it('does not record a refused queued message in history', async () => {
-    const add = vi.spyOn(LocalMessageStorage, 'addMessage').mockImplementation(() => {});
+  it.each([
+    [false, 1],
+    [undefined, 0],
+  ])('removes history when a submit is refused (%s)', async (result, removals) => {
+    const add = vi.spyOn(LocalMessageStorage, 'addMessage').mockReturnValue(42);
+    const remove = vi.spyOn(LocalMessageStorage, 'removeMessage').mockImplementation(() => {});
+    const { transcribe } = renderComposer('existing draft', () => result);
+    transcribe('submit');
+    expect(add).toHaveBeenCalledTimes(1);
+    await act(async () => {});
+    expect(remove).toHaveBeenCalledTimes(removals);
+    add.mockRestore();
+    remove.mockRestore();
+  });
+
+  it('removes history when a queued message is refused', async () => {
+    const add = vi.spyOn(LocalMessageStorage, 'addMessage').mockReturnValue(42);
+    const remove = vi.spyOn(LocalMessageStorage, 'removeMessage').mockImplementation(() => {});
     const { input, rerender } = renderComposer(
       'queued draft',
       () => false,
@@ -433,7 +445,9 @@ describe('ChatInput dictation', () => {
     fireEvent.submit(input.closest('form')!);
     rerender(ChatState.Idle);
     await act(async () => {});
-    expect(add).not.toHaveBeenCalled();
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledTimes(1);
     add.mockRestore();
+    remove.mockRestore();
   });
 });
