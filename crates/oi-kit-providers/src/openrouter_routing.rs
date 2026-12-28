@@ -879,16 +879,31 @@ impl OpenRouterRouting {
             let state = self.state.lock().expect("routing state mutex poisoned");
             state.clone()
         };
-        if let Some(mut disk) = read_private_file(path)
+        if let Some(disk) = read_private_file(path)
             .and_then(|text| serde_json::from_str::<RoutingState>(&text).ok())
         {
-            disk.sessions.retain(|key, route| {
-                snapshot
-                    .sessions
-                    .get(key)
-                    .is_none_or(|local| route.last_request_at > local.last_request_at)
-            });
-            snapshot.sessions.extend(disk.sessions);
+            for (key, mut route) in disk.sessions {
+                match snapshot.sessions.get_mut(&key) {
+                    Some(local) if route.last_request_at > local.last_request_at => {
+                        if local.missed_savings_candidate.is_some()
+                            && local.missed_savings_candidate == route.missed_savings_candidate
+                        {
+                            route.missed_savings += local.missed_savings;
+                        }
+                        *local = route;
+                    }
+                    Some(local) => {
+                        if local.missed_savings_candidate.is_some()
+                            && local.missed_savings_candidate == route.missed_savings_candidate
+                        {
+                            local.missed_savings += route.missed_savings;
+                        }
+                    }
+                    None => {
+                        snapshot.sessions.insert(key, route);
+                    }
+                }
+            }
         }
         let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) else {
             return;
@@ -1065,15 +1080,19 @@ mod tests {
         assert_eq!(block["order"][0], json!("new"));
     }
 
-    #[test]
-    fn accumulated_missed_savings_breaks_suboptimal_home_lock_in() {
+    type LockInSetup = (
+        OpenRouterRouting,
+        chrono::DateTime<Utc>,
+        [EndpointOption; 2],
+        f64,
+    );
+    fn locked_in_setup(sessions: &[&str]) -> LockInSetup {
         let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
         let time = fixed_time();
         let tokens = 150_000;
         let hit_rate = 0.96;
         let old = endpoint("old", "Old", 50.0e-9, 3.0e-9, 300.0e-9);
-        let slightly_better = endpoint("new", "New", 50.0e-9, 1.5e-9, 300.0e-9);
-        let endpoints = [old.clone(), slightly_better.clone()];
+        let cheaper = endpoint("new", "New", 50.0e-9, 1.5e-9, 300.0e-9);
         let cost = |endpoint: &EndpointOption| {
             effective_cost_per_token(
                 endpoint,
@@ -1084,7 +1103,32 @@ mod tests {
                 &time,
             )
         };
-        let per_request_savings = (cost(&old) - cost(&slightly_better)) * tokens as f64;
+        let per_request_savings = (cost(&old) - cost(&cheaper)) * tokens as f64;
+        {
+            let mut state = routing.state.lock().unwrap();
+            for session in sessions {
+                state.sessions.insert(
+                    route_key(session, "m"),
+                    SessionRoute {
+                        home_tag: Some("old".to_string()),
+                        home_provider: Some("Old".to_string()),
+                        last_prompt_tokens: Some(tokens),
+                        observed_hit_rate: Some(hit_rate),
+                        last_request_at: time.timestamp() as u64,
+                        last_switch_at: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        (routing, time, [old, cheaper], per_request_savings)
+    }
+    #[test]
+    fn accumulated_missed_savings_breaks_suboptimal_home_lock_in() {
+        let (routing, time, endpoints, per_request_savings) = locked_in_setup(&["s"]);
+        let tokens = 150_000;
+        let hit_rate = 0.96;
+        let slightly_better = endpoints[1].clone();
         let threshold = cold_switch_penalty(&slightly_better, tokens as f64, hit_rate, &time)
             * routing.config.switch_safety_factor;
         assert!(per_request_savings > 0.0);
@@ -1094,20 +1138,6 @@ mod tests {
         );
         let requests_before_switch = (threshold / per_request_savings).ceil() as usize;
         assert!(requests_before_switch > 1);
-        {
-            let mut state = routing.state.lock().unwrap();
-            state.sessions.insert(
-                route_key("s", "m"),
-                SessionRoute {
-                    home_tag: Some("old".to_string()),
-                    home_provider: Some("Old".to_string()),
-                    last_prompt_tokens: Some(tokens),
-                    observed_hit_rate: Some(hit_rate),
-                    last_switch_at: 1,
-                    ..Default::default()
-                },
-            );
-        }
         let home_usage = usage_with_provider(Some("Old"), tokens, hit_rate, 1_500);
         for _ in 0..requests_before_switch {
             let decision = routing
@@ -1450,45 +1480,13 @@ mod tests {
         assert!((route.missed_savings - first_per_request).abs() < 1e-12);
         assert!(route.pending_missed_savings.is_empty());
     }
-
     #[test]
     fn missed_savings_credit_requires_home_served_completion() {
-        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
-        let time = fixed_time();
+        let (routing, time, endpoints, per_request_savings) =
+            locked_in_setup(&["fallback", "failure", "home", "unreported"]);
         let tokens = 150_000;
         let hit_rate = 0.96;
-        let old = endpoint("old", "Old", 50.0e-9, 3.0e-9, 300.0e-9);
-        let cheaper = endpoint("new", "New", 50.0e-9, 1.5e-9, 300.0e-9);
-        let endpoints = [old.clone(), cheaper.clone()];
-        let cost = |endpoint: &EndpointOption| {
-            effective_cost_per_token(
-                endpoint,
-                tokens,
-                hit_rate,
-                routing.config.default_output_input_fraction,
-                routing.config.cache_write_every,
-                &time,
-            )
-        };
-        let per_request_savings = (cost(&old) - cost(&cheaper)) * tokens as f64;
         assert!(per_request_savings > 0.0);
-        {
-            let mut state = routing.state.lock().unwrap();
-            for session in ["fallback", "failure", "home", "unreported"] {
-                state.sessions.insert(
-                    route_key(session, "m"),
-                    SessionRoute {
-                        home_tag: Some("old".to_string()),
-                        home_provider: Some("Old".to_string()),
-                        last_prompt_tokens: Some(tokens),
-                        observed_hit_rate: Some(hit_rate),
-                        last_request_at: time.timestamp() as u64,
-                        last_switch_at: 1,
-                        ..Default::default()
-                    },
-                );
-            }
-        }
         let fallback_attempt = routing
             .decide_provider_block("fallback", "m", &endpoints, None, time)
             .unwrap()
@@ -1564,42 +1562,11 @@ mod tests {
             assert!(route.pending_missed_savings.is_empty());
         }
     }
-
     #[test]
     fn pending_missed_savings_not_credited_to_other_or_early_return_requests() {
-        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
-        let time = fixed_time();
+        let (routing, time, endpoints, per_request_savings) = locked_in_setup(&["s"]);
         let tokens = 150_000;
         let hit_rate = 0.96;
-        let old = endpoint("old", "Old", 50.0e-9, 3.0e-9, 300.0e-9);
-        let cheaper = endpoint("new", "New", 50.0e-9, 1.5e-9, 300.0e-9);
-        let endpoints = [old.clone(), cheaper.clone()];
-        let cost = |endpoint: &EndpointOption| {
-            effective_cost_per_token(
-                endpoint,
-                tokens,
-                hit_rate,
-                routing.config.default_output_input_fraction,
-                routing.config.cache_write_every,
-                &time,
-            )
-        };
-        let per_request_savings = (cost(&old) - cost(&cheaper)) * tokens as f64;
-        {
-            let mut state = routing.state.lock().unwrap();
-            state.sessions.insert(
-                route_key("s", "m"),
-                SessionRoute {
-                    home_tag: Some("old".to_string()),
-                    home_provider: Some("Old".to_string()),
-                    last_prompt_tokens: Some(tokens),
-                    observed_hit_rate: Some(hit_rate),
-                    last_request_at: time.timestamp() as u64,
-                    last_switch_at: 1,
-                    ..Default::default()
-                },
-            );
-        }
         let routed_attempt = routing
             .decide_provider_block("s", "m", &endpoints, None, time)
             .unwrap()
@@ -1631,7 +1598,6 @@ mod tests {
         assert!((route.missed_savings - per_request_savings).abs() < 1e-12);
         assert!(route.pending_missed_savings.is_empty());
     }
-
     #[test]
     fn pending_attempt_guard_discards_failed_requests_without_evicting_others() {
         let fixed_time = fixed_time();
@@ -1644,10 +1610,17 @@ mod tests {
         let tokens = 150_000;
         let hit_rate = 0.96;
         let home_usage = || usage_with_provider(Some("Old"), tokens, hit_rate, 1_500);
-        let per_request_savings =
-            (effective_cost_per_token(&old, tokens, hit_rate, 0.01, 80.0, &fixed_time)
-                - effective_cost_per_token(&first, tokens, hit_rate, 0.01, 80.0, &fixed_time))
-                * tokens as f64;
+        let cost = |endpoint: &EndpointOption| {
+            effective_cost_per_token(
+                endpoint,
+                tokens,
+                hit_rate,
+                routing.config.default_output_input_fraction,
+                routing.config.cache_write_every,
+                &fixed_time,
+            )
+        };
+        let per_request_savings = (cost(&old) - cost(&first)) * tokens as f64;
         {
             let mut state = routing.state.lock().unwrap();
             state.sessions.insert(
@@ -1689,7 +1662,6 @@ mod tests {
         assert!((route.missed_savings - per_request_savings).abs() < 1e-12);
         assert!(route.pending_missed_savings.is_empty());
     }
-
     #[test]
     fn pending_attempt_cap_evicts_oldest_entries_and_keeps_newest() {
         let time = fixed_time();
@@ -1718,42 +1690,11 @@ mod tests {
         drop(guards.remove(0));
         assert_eq!(pending(&routing), attempts[6..]);
     }
-
     #[test]
     fn concurrent_requests_keep_independent_pending_missed_savings() {
-        let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
-        let time = fixed_time();
+        let (routing, time, endpoints, per_request_savings) = locked_in_setup(&["s"]);
         let tokens = 150_000;
         let hit_rate = 0.96;
-        let old = endpoint("old", "Old", 50.0e-9, 3.0e-9, 300.0e-9);
-        let cheaper = endpoint("new", "New", 50.0e-9, 1.5e-9, 300.0e-9);
-        let endpoints = [old.clone(), cheaper.clone()];
-        let cost = |endpoint: &EndpointOption| {
-            effective_cost_per_token(
-                endpoint,
-                tokens,
-                hit_rate,
-                routing.config.default_output_input_fraction,
-                routing.config.cache_write_every,
-                &time,
-            )
-        };
-        let per_request_savings = (cost(&old) - cost(&cheaper)) * tokens as f64;
-        {
-            let mut state = routing.state.lock().unwrap();
-            state.sessions.insert(
-                route_key("s", "m"),
-                SessionRoute {
-                    home_tag: Some("old".to_string()),
-                    home_provider: Some("Old".to_string()),
-                    last_prompt_tokens: Some(tokens),
-                    observed_hit_rate: Some(hit_rate),
-                    last_request_at: time.timestamp() as u64,
-                    last_switch_at: 1,
-                    ..Default::default()
-                },
-            );
-        }
         let first = routing
             .decide_provider_block("s", "m", &endpoints, None, time)
             .unwrap()
@@ -1848,6 +1789,49 @@ mod tests {
         let persisted: Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(persisted["sessions"].as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn persist_merges_local_missed_savings_into_newer_disk_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let time = fixed_time();
+        let old = endpoint("old", "Old", 50.0e-9, 3.0e-9, 300.0e-9);
+        let cheaper = endpoint("new", "New", 50.0e-9, 1.5e-9, 300.0e-9);
+        let endpoints = [old.clone(), cheaper.clone()];
+        let first = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), Some(path.clone()));
+        assert!(first
+            .decide_provider_block("s", "m", std::slice::from_ref(&old), None, time)
+            .is_some());
+        first.persist();
+        let second = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), Some(path.clone()));
+        let first_decision = first
+            .decide_provider_block("s", "m", &endpoints, None, time)
+            .unwrap();
+        let attempt = first_decision.attempt_id.unwrap();
+        assert!(second
+            .decide_provider_block(
+                "s",
+                "m",
+                &endpoints,
+                None,
+                time + chrono::Duration::seconds(1)
+            )
+            .is_some());
+        first.record_usage_for_attempt(
+            "s",
+            "m",
+            Some(attempt),
+            &usage_with_provider(Some("Old"), 150_000, 0.96, 1_500),
+        );
+        let local_credit =
+            first.state.lock().unwrap().sessions[&route_key("s", "m")].missed_savings;
+        assert!(local_credit > 0.0);
+        first.persist();
+        let persisted: RoutingState =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let route = &persisted.sessions[&route_key("s", "m")];
+        assert_eq!(route.missed_savings, local_credit);
     }
 
     #[test]
