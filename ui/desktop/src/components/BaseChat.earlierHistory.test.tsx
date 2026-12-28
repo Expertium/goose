@@ -95,9 +95,7 @@ vi.mock('./icons', () => ({ Goose: () => null }));
 vi.mock('../utils', () => ({ cn: (...classes: string[]) => classes.filter(Boolean).join(' ') }));
 vi.mock('./ui/scroll-area', () => {
   const ScrollArea = React.forwardRef(
-    ({ children }: { children: React.ReactNode }, _ref: React.Ref<unknown>) => (
-      <div>{children}</div>
-    )
+    ({ children }: { children: React.ReactNode }, _ref: React.Ref<unknown>) => <div>{children}</div>
   );
   ScrollArea.displayName = 'ScrollArea';
   return { ScrollArea };

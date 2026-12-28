@@ -402,6 +402,23 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       nextEarlierCursor = page.earlierCursor;
       nextHistoryExtended = true;
     }
+    if (entry.pendingUserInputRequestIds.size > 0) {
+      const knownIds = new Set(nextMessages.map((message) => message.id));
+      const pendingIds = entry.pendingUserInputRequestIds;
+      nextMessages = [
+        ...nextMessages,
+        ...previousMessages.filter(
+          (message) =>
+            !knownIds.has(message.id) &&
+            message.content.some(
+              (part) =>
+                part.type === 'actionRequired' &&
+                (pendingIds.has(acpPermissionUserInputRequestId(part.data.id)) ||
+                  pendingIds.has(acpElicitationUserInputRequestId(part.data.id)))
+            )
+        ),
+      ];
+    }
     entry.messages = nextMessages;
     entry.hasEarlier = nextHasEarlier;
     entry.earlierCursor = nextEarlierCursor;
@@ -868,7 +885,10 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     }
 
     const changes = entry.adapter.cancelPermissionRequest(toolCallId, generation);
-    if (changes.length === 0) {
+    const hasCard = entry.messages.some((message) =>
+      message.content.some((part) => part.type === 'actionRequired' && part.data.id === toolCallId)
+    );
+    if (changes.length === 0 && hasCard) {
       return snapshotFromEntry(entry);
     }
     applyChatStateChanges(entry, changes);
