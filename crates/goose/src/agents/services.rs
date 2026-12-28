@@ -2231,6 +2231,48 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn steer_if_active_publishes_the_queued_message_live() {
+            use crate::conversation::message::Message;
+
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 100);
+            let session = services
+                .session_manager
+                .create_session(
+                    temp_dir.path().to_path_buf(),
+                    "steer".into(),
+                    SessionType::User,
+                    GooseMode::default(),
+                )
+                .await
+                .unwrap();
+            let (attachment, mut rx) = live_attachment("client");
+            services.attach_session(&session.id, 1, attachment).await;
+            let _turn = services.hold_turn_for_test(&session.id);
+            let message = Message::user().with_text("steer");
+            assert!(message.id.is_none());
+            assert!(services
+                .steer_if_active(&session.id, message)
+                .await
+                .unwrap());
+            let queued = services
+                .runtime
+                .steer_queue(&session.id)
+                .lock()
+                .await
+                .pop_back()
+                .unwrap();
+            let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            assert_eq!(events.len(), 1);
+            let SessionLiveEvent::Message(live) = &events[0] else {
+                panic!("expected a live message event");
+            };
+            assert!(live.id.is_some());
+            assert_eq!(live.id, queued.id);
+            assert_eq!(live.content, queued.content);
+        }
+
+        #[tokio::test]
         async fn reattaching_a_connection_keeps_its_live_forwarder() {
             let temp_dir = TempDir::new().unwrap();
             let services = test_services(&temp_dir, 100);

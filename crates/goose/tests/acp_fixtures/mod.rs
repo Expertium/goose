@@ -233,6 +233,31 @@ impl OpenAiFixture {
         expected_session_id: Arc<dyn ExpectedSessionId>,
         delay: Duration,
     ) -> Self {
+        Self::with_response_order(exchanges, expected_session_id, delay, false).await
+    }
+
+    /// Like `new`, but a request may match any queued exchange whose pattern it contains,
+    /// not only the one at the front. Tests with several chats streaming at once (for
+    /// example a background reply racing the prompting chat) need this: their requests
+    /// reach the provider in an order the test cannot control.
+    pub async fn new_unordered(
+        exchanges: Vec<(String, &'static str)>,
+        expected_session_id: Arc<dyn ExpectedSessionId>,
+    ) -> Self {
+        Self::with_response_order(exchanges, expected_session_id, Duration::ZERO, true).await
+    }
+
+    /// Number of exchanges that have not been answered yet.
+    pub fn remaining(&self) -> usize {
+        self.queue.lock().unwrap().len()
+    }
+
+    async fn with_response_order(
+        exchanges: Vec<(String, &'static str)>,
+        expected_session_id: Arc<dyn ExpectedSessionId>,
+        delay: Duration,
+        unordered: bool,
+    ) -> Self {
         let mock_server = MockServer::start().await;
         let queue = Arc::new(Mutex::new(VecDeque::from(exchanges.clone())));
 
@@ -268,9 +293,25 @@ impl OpenAiFixture {
 
                     // See if the actual request matches the expected pattern
                     let mut q = queue.lock().unwrap();
-                    let (expected_body, response) = q.front().cloned().unwrap_or_default();
-                    if !expected_body.is_empty() && body.contains(&expected_body) {
-                        q.pop_front();
+                    let (expected_body, response) = if unordered {
+                        let index = q.iter().position(|(expected, _)| {
+                            !expected.is_empty() && body.contains(expected.as_str())
+                        });
+                        match index {
+                            Some(index) => q.remove(index).unwrap_or_default(),
+                            None => q.front().cloned().unwrap_or_default(),
+                        }
+                    } else {
+                        let front = q.front().cloned().unwrap_or_default();
+                        if !front.0.is_empty() && body.contains(&front.0) {
+                            q.pop_front();
+                            front
+                        } else {
+                            front
+                        }
+                    };
+                    let matched = !expected_body.is_empty() && body.contains(&expected_body);
+                    if matched {
                         if let Some((status, error)) = http_error_response(response) {
                             return ResponseTemplate::new(status)
                                 .insert_header("content-type", "application/json")

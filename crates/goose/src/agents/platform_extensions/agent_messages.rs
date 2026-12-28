@@ -721,4 +721,136 @@ mod tests {
         assert!(std::iter::from_fn(|| rx.try_recv().ok())
             .any(|event| matches!(event, SessionLiveEvent::Message(_))));
     }
+
+    #[tokio::test]
+    async fn background_guard_clears_the_run_once_on_drop_or_finish() {
+        let (services, _dir, mut rx) = services_with_live_attachment(true).await;
+        services
+            .start_background_run("s", "run_1".into(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(services.session_is_busy("s"));
+        drop(BackgroundRunGuard {
+            services: Arc::clone(&services),
+            session_id: "s".into(),
+            run_id: "run_1".into(),
+        });
+        assert!(!services.session_is_busy("s"));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            SessionLiveEvent::ActiveRun(None)
+        ));
+        assert!(rx.try_recv().is_err(), "idle is announced only once");
+        services
+            .start_background_run("s", "run_2".into(), CancellationToken::new())
+            .await
+            .unwrap();
+        BackgroundRunGuard {
+            services: Arc::clone(&services),
+            session_id: "s".into(),
+            run_id: "run_2".into(),
+        }
+        .finish()
+        .await;
+        services
+            .start_background_run("s", "run_3".into(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(services.session_is_busy("s"));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            SessionLiveEvent::ActiveRun(None)
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(services.clear_background_run("s", "run_3"));
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_cannot_start_announces_idle_and_reports_the_error() {
+        let (services, _dir, mut rx) = services_with_live_attachment(true).await;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        run_background_reply(
+            Arc::clone(&services),
+            "s".into(),
+            build_agent_message("other", "Other Chat", "hello"),
+            Some(started_tx),
+        )
+        .await;
+        assert!(!services.session_is_busy("s"));
+        assert!(started_rx.await.unwrap().is_err());
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let active: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                SessionLiveEvent::ActiveRun(run_id) => Some(run_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(active.len(), 2);
+        assert!(active[0].is_some());
+        assert!(active[1].is_none());
+    }
+
+    #[tokio::test]
+    async fn background_action_required_cancels_pending_elicitation() {
+        let (services, _dir, _rx) = services_with_live_attachment(true).await;
+        services
+            .session_manager
+            .create_session_with_id(
+                "s",
+                std::path::PathBuf::from("."),
+                "Chat".into(),
+                crate::session::session_manager::SessionType::User,
+                crate::config::GooseMode::default(),
+            )
+            .await
+            .unwrap();
+        let action_required = services.session_manager.action_required();
+        let mut requests = action_required
+            .register_action_required_stream("s".into(), "call-1".into())
+            .await;
+        let waiter = {
+            let action_required = Arc::clone(&action_required);
+            tokio::spawn(async move {
+                action_required
+                    .request_and_wait(
+                        "s".into(),
+                        "call-1".into(),
+                        "Need input".into(),
+                        serde_json::json!({"type": "object"}),
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await
+            })
+        };
+        let message = tokio::time::timeout(std::time::Duration::from_secs(1), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let id = match &message.content[0] {
+            MessageContent::ActionRequired(action) => match &action.data {
+                ActionRequiredData::Elicitation { id, .. } => id.clone(),
+                _ => panic!("expected elicitation request"),
+            },
+            _ => panic!("expected action required message"),
+        };
+        assert!(action_required
+            .pending_elicitation("s", &id)
+            .await
+            .is_some());
+        answer_background_action_required(&services, "s", &message).await;
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outcome,
+            crate::action_required_manager::ElicitationOutcome::Cancel
+        );
+        assert!(action_required
+            .pending_elicitation("s", &id)
+            .await
+            .is_none());
+    }
 }
