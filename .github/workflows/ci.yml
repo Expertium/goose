@@ -319,6 +319,12 @@ jobs:
       - name: Commit Rust cache manifest
         if: success()
         run: node .github/scripts/rust-cache-mtimes.mjs finalize
+      # Keep the shared cache under the 10 GB Actions cache quota. Examples and
+      # wasm check artifacts are rebuilt quickly compared to the main workspace
+      # artifacts, and the saved space funds the lean and MSRV caches.
+      - name: Trim non-essential cache directories
+        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.shared-cache.outputs.cache-hit != 'true'
+        run: rm -rf target/debug/examples target/wasm32-unknown-unknown
       - name: Save shared Rust cache
         if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.shared-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -396,12 +402,6 @@ jobs:
       - name: Finalize Rust cache mtimes
         if: success()
         run: node .github/scripts/rust-cache-mtimes.mjs finalize
-
-      - name: Measure target cache size
-        run: |
-          du -sh target
-          tar --zstd -cf /tmp/lean-cache-size.tar.zst target
-          du -h /tmp/lean-cache-size.tar.zst
 
       - name: Save lean Rust cache
         if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.lean-cache.outputs.cache-hit != 'true'
@@ -493,12 +493,6 @@ jobs:
       - name: Finalize Rust cache mtimes
         if: success()
         run: node .github/scripts/rust-cache-mtimes.mjs finalize
-
-      - name: Measure target cache size
-        run: |
-          du -sh target
-          tar --zstd -cf /tmp/msrv-cache-size.tar.zst target
-          du -h /tmp/msrv-cache-size.tar.zst
 
       - name: Save MSRV Rust cache
         if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.msrv-cache.outputs.cache-hit != 'true'
