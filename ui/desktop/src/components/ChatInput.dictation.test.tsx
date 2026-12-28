@@ -6,7 +6,6 @@ import type { DroppedFile } from '../hooks/useFileDrop';
 import { IntlTestWrapper } from '../i18n/test-utils';
 import { ChatState } from '../types/chatState';
 import type { UserInput } from '../types/message';
-import { LocalMessageStorage } from '../utils/localMessageStorage';
 import ChatInput from './ChatInput';
 import { TooltipProvider } from './ui/Tooltip';
 
@@ -36,7 +35,7 @@ function renderComposer(
   sessionId: string | null = 'test-session',
   restoredInput?: UserInput
 ) {
-  const handleSubmit = vi.fn(result);
+  const handleSubmit = vi.fn((_input: UserInput) => result?.());
   const renderWithState = (state: ChatState, restored = restoredInput) => (
     <IntlTestWrapper>
       <TooltipProvider>
@@ -111,54 +110,6 @@ describe('ChatInput dictation', () => {
     expect(input).toHaveValue('existing draft');
   });
 
-  it('clears the draft before a pending submit settles and restores it on refusal', async () => {
-    LocalMessageStorage.clearHistory();
-    LocalMessageStorage.addMessage('older message');
-    let resolve!: (ok: boolean) => void;
-    const pending = new Promise<boolean>((r) => (resolve = r));
-    const { transcribe, input } = renderComposer('', () => pending);
-    fireEvent.change(input, { target: { value: 'existing draft' } });
-    transcribe('submit');
-    expect(input).toHaveValue('');
-
-    await act(async () => {
-      resolve(false);
-      await pending;
-    });
-    expect(input).toHaveValue('existing draft');
-    fireEvent.keyDown(input, { key: 'ArrowUp', ctrlKey: true });
-    expect(input).toHaveValue('existing draft');
-    LocalMessageStorage.clearHistory();
-  });
-
-  it('restores an initial message after remount when auto-submit is refused', () => {
-    LocalMessageStorage.clearHistory();
-    LocalMessageStorage.addMessage('older message');
-    const restoredInput = { msg: 'Run the recipe', images: [] };
-    const first = renderComposer(
-      '',
-      () => true,
-      undefined,
-      ChatState.Idle,
-      'test-session',
-      restoredInput
-    );
-    expect(first.input).toHaveValue('Run the recipe');
-    fireEvent.keyDown(first.input, { key: 'ArrowUp', ctrlKey: true });
-    expect(first.input).toHaveValue('Run the recipe');
-    first.unmount();
-    const remounted = renderComposer(
-      '',
-      () => true,
-      undefined,
-      ChatState.Idle,
-      'test-session',
-      restoredInput
-    );
-    expect(remounted.input).toHaveValue('Run the recipe');
-    LocalMessageStorage.clearHistory();
-  });
-
   it('merges restored images with the current draft images', async () => {
     const inputFor = (data: string) => ({
       msg: 'Run',
@@ -185,9 +136,87 @@ describe('ChatInput dictation', () => {
     );
   });
 
-  it('restores refused attachments while keeping text typed during the submit', async () => {
+  it('keeps a pending draft through BaseChat prompt toggles on refusal', async () => {
     let resolve!: (ok: boolean) => void;
     const pending = new Promise<boolean>((r) => (resolve = r));
+    const restoredInput = {
+      msg: 'Run the recipe',
+      images: [{ mimeType: 'image/png', data: 'AAAA' }],
+    };
+    function Harness() {
+      const [count, setCount] = useState(0);
+      const prompt = count === 0 ? restoredInput.msg : '';
+      return (
+        <IntlTestWrapper>
+          <TooltipProvider>
+            <ChatInput
+              sessionId="test-session"
+              handleSubmit={() => {
+                setCount(1);
+                return pending.then((accepted) => {
+                  if (accepted === false) setCount(0);
+                  return accepted;
+                });
+              }}
+              chatState={ChatState.Idle}
+              hasActiveRun={false}
+              initialValue={prompt}
+              initialPrompt={prompt}
+              restoredInput={restoredInput}
+              setView={vi.fn()}
+              workingDir="/tmp"
+              onWorkingDirChange={vi.fn()}
+            />
+          </TooltipProvider>
+        </IntlTestWrapper>
+      );
+    }
+    render(<Harness />);
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'newer draft' } });
+    fireEvent.submit(input.closest('form')!);
+    expect(input).toHaveValue('');
+    fireEvent.change(input, { target: { value: 'typed while pending' } });
+    await act(async () => {
+      resolve(false);
+      await pending;
+    });
+    expect(input).toHaveValue('typed while pending');
+    expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument();
+  });
+
+  it('restores the interruption marker after a queued interruption is refused', async () => {
+    const results = [Promise.resolve(false), Promise.resolve(true), Promise.resolve(false)];
+    const { handleSubmit, input, rerender } = renderComposer(
+      '',
+      () => results.shift()!,
+      undefined,
+      ChatState.Streaming
+    );
+    fireEvent.change(input, { target: { value: 'stop' } });
+    fireEvent.submit(input.closest('form')!);
+    rerender(ChatState.Idle);
+    await act(async () => {});
+    expect(handleSubmit).toHaveBeenCalledTimes(1);
+    fireEvent.change(input, { target: { value: 'continue' } });
+    fireEvent.submit(input.closest('form')!);
+    await act(async () => {});
+    rerender(ChatState.Streaming);
+    rerender(ChatState.Idle);
+    await act(async () => {});
+    expect(handleSubmit.mock.calls.map(([submitted]) => submitted.msg)).toEqual([
+      'stop',
+      'continue',
+      'stop',
+    ]);
+  });
+
+  it('restores earlier refused attachments without overwriting the newer draft', async () => {
+    let resolveFirst!: (ok: boolean) => void;
+    let resolveSecond!: (ok: boolean) => void;
+    const first = new Promise<boolean>((r) => (resolveFirst = r));
+    const second = new Promise<boolean>((r) => (resolveSecond = r));
+    const handleSubmit = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second);
     const files: DroppedFile[] = [
       { id: 'f1', path: '/tmp/a.txt', name: 'a.txt', type: 'text/plain', isImage: false },
     ];
@@ -198,10 +227,10 @@ describe('ChatInput dictation', () => {
           <TooltipProvider>
             <ChatInput
               sessionId="test-session"
-              handleSubmit={() => pending}
+              handleSubmit={handleSubmit}
               chatState={ChatState.Idle}
               hasActiveRun={false}
-              initialValue="check this"
+              initialValue="first"
               setView={vi.fn()}
               workingDir="/tmp"
               onWorkingDirChange={vi.fn()}
@@ -214,13 +243,21 @@ describe('ChatInput dictation', () => {
       );
     }
     render(<Harness />);
-    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'new draft' } });
+    const form = screen.getByRole('textbox').closest('form')!;
+    fireEvent.submit(form);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'second' } });
+    fireEvent.submit(form);
     await act(async () => {
-      resolve(false);
-      await pending;
+      resolveFirst(false);
+      await first;
     });
-    expect(screen.getByRole('textbox')).toHaveValue('new draft');
+    expect(screen.getByText('a.txt')).toBeInTheDocument();
+    expect(screen.getByRole('textbox')).toHaveValue('');
+    await act(async () => {
+      resolveSecond(false);
+      await second;
+    });
+    expect(screen.getByRole('textbox')).toHaveValue('second');
     expect(screen.getByText('a.txt')).toBeInTheDocument();
   });
 

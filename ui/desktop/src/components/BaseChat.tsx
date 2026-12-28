@@ -453,10 +453,7 @@ export default function BaseChat({
 
   const recipePrompt = messages.length === 0 ? (recipe?.prompt ?? '') : '';
 
-  const initialPrompt =
-    noAutoSubmit && messages.length === 0 && initialMessage?.msg
-      ? initialMessage.msg
-      : recipePrompt;
+  const initialPrompt = noAutoSubmit && initialMessage?.msg ? initialMessage.msg : recipePrompt;
 
   if (sessionLoadError) {
     return (

@@ -291,6 +291,7 @@ export default function ChatInput({
     new Set()
   );
   const [lastInterruption, setLastInterruption] = useState<string | null>(null);
+  const requeuedMessageIdRef = useRef<string | null>(null);
 
   const setSendNowInFlightMessage = useCallback((messageId: string, isInFlight: boolean) => {
     const nextMessageIds = new Set(sendNowInFlightMessageIdsRef.current);
@@ -316,6 +317,7 @@ export default function ChatInput({
   const clearQueueState = useCallback(() => {
     queuePausedRef.current = false;
     sendAfterStopMessageIdRef.current = null;
+    requeuedMessageIdRef.current = null;
     setLastInterruption(null);
   }, []);
 
@@ -409,10 +411,12 @@ export default function ChatInput({
   const submitQueuedMessage = useCallback(
     (message: QueuedMessage) => {
       const historyId = LocalMessageStorage.addMessage(message.content);
+      const previousInterruption = lastInterruption;
       const requeue = () => {
         if (historyId !== null) LocalMessageStorage.removeMessage(historyId);
         clearPendingSendAfterStop(message.id);
-        setLastInterruption(null);
+        requeuedMessageIdRef.current = message.id;
+        setLastInterruption(previousInterruption);
         setQueuedMessages((prev) => {
           pauseRemainingQueue();
           return [message, ...prev.filter((item) => item.id !== message.id)];
@@ -424,7 +428,7 @@ export default function ChatInput({
           if (accepted === false) requeue();
         }, requeue);
     },
-    [handleSubmit, clearPendingSendAfterStop, pauseRemainingQueue]
+    [handleSubmit, clearPendingSendAfterStop, pauseRemainingQueue, lastInterruption]
   );
 
   // Queue processing
@@ -460,7 +464,8 @@ export default function ChatInput({
       const shouldSendAfterStop = pendingSendAfterStopId === messageToSend.id;
       const shouldProcessQueue = !queuePausedRef.current || lastInterruption || shouldSendAfterStop;
 
-      if (shouldProcessQueue) {
+      if (requeuedMessageIdRef.current !== messageToSend.id && shouldProcessQueue) {
+        requeuedMessageIdRef.current = null;
         submitQueuedMessage(messageToSend);
         if (shouldSendAfterStop) {
           clearPendingSendAfterStop(messageToSend.id);
@@ -558,13 +563,12 @@ export default function ChatInput({
   const internalTextAreaRef = useRef<HTMLTextAreaElement>(null);
   const textAreaRef = inputRef || internalTextAreaRef;
   const timeoutRefsRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const appliedInitialValueRef = useRef(initialValue);
 
   useEffect(() => {
-    // The draft is restored here rather than through `initialValue`, because this
-    // effect also runs on mount and would overwrite a value seeded into `useState`.
-    // It stays a ref for the same reason: a prop that changed on every keystroke
-    // would re-run this effect and reset the state it clears below.
     const restored = draftRef?.current || initialValue;
+    if (!restored || restored === appliedInitialValueRef.current) return;
+    appliedInitialValueRef.current = restored;
     setValue(restored);
     setDisplayValue(restored);
     setPastedImages([]);
@@ -592,7 +596,12 @@ export default function ChatInput({
   }, [applyInputValue, restoredInput, textAreaRef]);
 
   useEffect(() => {
-    if (initialPrompt && messages.length === 0) {
+    const currentValue = textAreaRef.current?.value ?? '';
+    if (
+      initialPrompt &&
+      messages.length === 0 &&
+      (currentValue === '' || currentValue === initialPrompt)
+    ) {
       setDisplayValue(initialPrompt);
       setValue(initialPrompt);
       setTimeout(() => {
@@ -1184,6 +1193,7 @@ export default function ChatInput({
           !detectInterruption(textToSend);
         if (resumeQueue) {
           queuePausedRef.current = false;
+          requeuedMessageIdRef.current = null;
           setLastInterruption(null);
         }
         const restoreQueue = () => {
@@ -1200,11 +1210,11 @@ export default function ChatInput({
         setHasUserTyped(false);
 
         const restoreDraft = () => {
-          if (sessionId === null || draftVersionRef.current !== submissionVersion) return;
+          if (sessionId === null) return;
           const currentDraft = textAreaRef.current?.value;
           const hasNewDraft =
             currentDraft !== undefined && currentDraft !== '' && currentDraft !== submittedDraft;
-          if (!hasNewDraft) {
+          if (draftVersionRef.current === submissionVersion && !hasNewDraft) {
             applyInputValue(submittedDraft);
             setHasUserTyped(wasUserTyped);
           }

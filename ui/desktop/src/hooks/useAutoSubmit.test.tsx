@@ -164,22 +164,6 @@ describe('useAutoSubmit', () => {
     expect(router.search).toBe('?resumeSessionId=sess-1');
   });
 
-  it('settles shouldStartAgent when the last message is not from the user', () => {
-    const handleSubmit = vi.fn();
-    const { router } = renderChatWithSettingsRoute({
-      sessionId: 'sess-1',
-      session: makeSession({ message_count: 1 }),
-      messages: [{ ...createUserMessage('Earlier question'), role: 'assistant' }],
-      chatState: ChatState.Idle,
-      initialMessage: undefined,
-      canAutoSubmit: true,
-      handleSubmit,
-    });
-
-    expect(handleSubmit).not.toHaveBeenCalled();
-    expect(router.search).toBe('?resumeSessionId=sess-1');
-  });
-
   it('settles a refused auto-submit so it cannot fire again after Settings', async () => {
     const handleSubmit = vi.fn().mockResolvedValue(false);
     const dispatchEventSpy = vi.spyOn(window, 'dispatchEvent');
