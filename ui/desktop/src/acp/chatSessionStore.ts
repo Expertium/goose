@@ -868,6 +868,9 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     }
 
     const changes = entry.adapter.cancelPermissionRequest(toolCallId, generation);
+    if (changes.length === 0) {
+      return snapshotFromEntry(entry);
+    }
     applyChatStateChanges(entry, changes);
     entry.pendingUserInputRequestIds.delete(acpPermissionUserInputRequestId(toolCallId));
     settleWaitingForUserInput(entry);
@@ -1090,7 +1093,6 @@ function resetReplayState(entry: StoreEntry): void {
   entry.pendingEarlierPages = [];
   entry.pendingCancelPromptAttemptId = null;
   entry.promptCancellationRestoreState = null;
-  entry.pendingUserInputRequestIds.clear();
   entry.adapter = createAcpSessionNotificationAdapter();
 }
 
