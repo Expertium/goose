@@ -335,8 +335,8 @@ jobs:
             target
           key: rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
   prune-rust-cache:
-    needs: rust-checks
-    if: needs.rust-checks.result == 'success' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+    needs: [rust-checks, rust-msrv, rust-build-lean]
+    if: needs.rust-checks.result == 'success' && needs.rust-msrv.result == 'success' && needs.rust-build-lean.result == 'success' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -404,7 +404,7 @@ jobs:
         run: |
           source ./bin/activate-hermit
           # use the non-hermit rust toolchain so the cached target uses the system cargo
-          hermit uninstall rustup || true
+          hermit uninstall rustup
           unset CARGO_HOME
           just check-lean-size
 
