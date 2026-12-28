@@ -19,7 +19,7 @@ interface UseAutoSubmitProps {
   chatState: ChatState;
   initialMessage: UserInput | undefined;
   canAutoSubmit: boolean;
-  handleSubmit: (input: UserInput) => void;
+  handleSubmit: (input: UserInput) => void | boolean | Promise<boolean | void>;
 }
 
 interface UseAutoSubmitReturn {
@@ -85,21 +85,28 @@ export function useAutoSubmit({
       }
     };
 
+    const submit = (input: UserInput, clear = true) => {
+      const settle = (accepted?: boolean | void) => {
+        if (accepted === false) return;
+        markAutoSubmitted();
+        if (clear) clearInitialMessage();
+      };
+      const result = handleSubmit(input);
+      if (result instanceof Promise) void result.then(settle, () => undefined);
+      else settle(result);
+    };
+
     // Scenario 1: New session with initial message from Hub
     // Hub always creates new sessions, so message_count will be 0
     if (initialMessage && session.message_count === 0 && messages.length === 0) {
-      markAutoSubmitted();
-      handleSubmit(initialMessage);
-      clearInitialMessage();
+      submit(initialMessage);
       return;
     }
 
     // Scenario 2: Forked session with edited message
     if (shouldStartAgent && initialMessage) {
       if (messages.length > 0) {
-        markAutoSubmitted();
-        handleSubmit(initialMessage);
-        clearInitialMessage();
+        submit(initialMessage);
         return;
       }
       return;
@@ -107,8 +114,7 @@ export function useAutoSubmit({
 
     // Scenario 3: Resume with shouldStartAgent (continue existing conversation)
     if (shouldStartAgent) {
-      markAutoSubmitted();
-      handleSubmit({ msg: '', images: [] });
+      submit({ msg: '', images: [] }, false);
       return;
     }
   }, [

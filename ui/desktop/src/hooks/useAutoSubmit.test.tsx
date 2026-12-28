@@ -163,6 +163,28 @@ describe('useAutoSubmit', () => {
     expect(router.search).toBe('?resumeSessionId=sess-1');
   });
 
+  it('keeps a refused auto-submit pending', async () => {
+    const handleSubmit = vi.fn().mockResolvedValue(false);
+    const dispatchEventSpy = vi.spyOn(window, 'dispatchEvent');
+    const { router } = renderChatWithSettingsRoute({
+      sessionId: 'sess-1',
+      session: makeSession({ message_count: 1 }),
+      messages: [createUserMessage('Earlier question')],
+      chatState: ChatState.Idle,
+      initialMessage,
+      canAutoSubmit: true,
+      handleSubmit,
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(handleSubmit).toHaveBeenCalledTimes(1);
+    expect(dispatchEventSpy).not.toHaveBeenCalled();
+    expect(router.search).toBe('?resumeSessionId=sess-1&shouldStartAgent=true');
+  });
+
   it('sends the edited message of a fork once, also after Settings and Back', () => {
     const handleSubmit = vi.fn();
     const props: AutoSubmitProps = {
