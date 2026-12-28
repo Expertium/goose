@@ -365,7 +365,7 @@ jobs:
 
   prune-rust-lean-msrv:
     needs: [rust-msrv, rust-build-lean]
-    if: needs.rust-msrv.result == 'success' && needs.rust-build-lean.result == 'success' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+    if: needs.rust-msrv.result == 'success' && needs.rust-build-lean.result == 'success' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -393,7 +393,8 @@ jobs:
             fi
             gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select(.ref == \"${GITHUB_REF}\" and (.key | startswith(\"${prefix}\")) and .key != \"${current}\") | .id" | while read -r id; do
               if [ -n "$id" ]; then
-                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
+                # A cache may already be gone (concurrent eviction or deletion); do not fail the job for that.
+                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id" || echo "Could not delete cache ${id} (already gone?)"
               fi
             done
           }
@@ -406,9 +407,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select(((.key | startswith(\"v0-rust-lean-acp-\")) or (.key | startswith(\"v0-rust-msrv-\"))) and .ref == \"${GITHUB_REF}\") | .id" | while read -r id; do
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select((.key | startswith(\"v0-rust-lean-acp-\")) or (.key | startswith(\"v0-rust-msrv-\"))) | .id" | while read -r id; do
             if [ -n "$id" ]; then
-              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id" || echo "Could not delete cache ${id} (already gone?)"
             fi
           done
 
@@ -452,7 +453,7 @@ jobs:
         run: node .github/scripts/rust-cache-mtimes.mjs finalize
 
       - name: Save lean Rust cache
-        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.lean-cache.outputs.cache-hit != 'true'
+        if: success() && github.ref == 'refs/heads/main' && steps.lean-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: |
@@ -552,7 +553,7 @@ jobs:
         run: node .github/scripts/rust-cache-mtimes.mjs finalize
 
       - name: Save MSRV Rust cache
-        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.msrv-cache.outputs.cache-hit != 'true'
+        if: success() && github.ref == 'refs/heads/main' && steps.msrv-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: |
