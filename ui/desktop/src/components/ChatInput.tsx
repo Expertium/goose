@@ -1245,7 +1245,11 @@ export default function ChatInput({
         const restoreDraft = () => {
           if (sessionId === null) return;
           const currentDraft = textAreaRef.current?.value ?? '';
-          if (currentDraft === '' || currentDraft === lastRestoredDraftRef.current) {
+          if (
+            currentDraft === '' ||
+            currentDraft === submittedDraft ||
+            currentDraft === lastRestoredDraftRef.current
+          ) {
             const drafts = [
               ...(currentDraft === lastRestoredDraftRef.current ? refusedDraftsRef.current : []),
               { version: submissionVersion, text: submittedDraft, userTyped: wasUserTyped },
@@ -1537,6 +1541,7 @@ export default function ChatInput({
     const messageToSend = queuedMessages.find((msg) => msg.id === messageId);
     if (!messageToSend) return;
     if (queueProcessingBlocked) return;
+    requeuedMessageIdRef.current = null;
 
     if (!isSubmissionBusy) {
       setQueuedMessages((prev) => removeQueuedMessage(prev, messageId));
@@ -1606,6 +1611,7 @@ export default function ChatInput({
 
   const handleResumeQueue = () => {
     queuePausedRef.current = false;
+    requeuedMessageIdRef.current = null;
     setLastInterruption(null);
     if (!isSubmissionBusy && !queueProcessingBlocked && queuedMessages.length > 0) {
       const nextMessage = queuedMessages[0];

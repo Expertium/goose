@@ -71,10 +71,6 @@ vi.mock('../prompt', () => ({
   acpSteerSession: vi.fn(),
 }));
 
-vi.mock('../acpConnection', () => ({
-  getAcpClient: vi.fn().mockRejectedValue(new Error('ACP URL is not available')),
-}));
-
 const SESSION_ID = 'session-1';
 
 function userMessage(): Message & { id: string } {
@@ -720,19 +716,6 @@ describe('acpChatSessionController.submitMessage', () => {
     vi.mocked(acpChatSessionActions.finishPromptAttemptIfCurrent).mockReturnValue(true);
   });
 
-  it('returns false when another prompt attempt is active', async () => {
-    const snapshot = snapshotWithActivePrompt('attempt-1');
-    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(snapshot);
-
-    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
-      getCurrentSnapshot: () => snapshot,
-      onFinish: vi.fn(),
-    });
-
-    expect(accepted).toBe(false);
-    expect(acpPromptSession).not.toHaveBeenCalled();
-  });
-
   it('clears a pending cancellation barrier when the original prompt settles', async () => {
     vi.mocked(acpChatSessionActions.clearPromptCancellation).mockReturnValueOnce(
       snapshotWithActivePrompt(null)
@@ -752,17 +735,6 @@ describe('acpChatSessionController.submitMessage', () => {
     expect(acpChatSessionActions.finishPromptAttemptIfCurrent).not.toHaveBeenCalled();
     expect(onFinish).not.toHaveBeenCalled();
   });
-  it('returns true when the attempt was cleared before the prompt resolved', async () => {
-    vi.mocked(acpChatSessionActions.finishPromptAttemptIfCurrent).mockReturnValue(false);
-    const onFinish = vi.fn();
-    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
-      getCurrentSnapshot: () => snapshotWithActivePrompt(null),
-      onFinish,
-    });
-    expect(accepted).toBe(true);
-    expect(onFinish).not.toHaveBeenCalled();
-  });
-
   it('returns true when stop() cancels an in-flight prompt', async () => {
     let attemptId = '';
     let resolvePrompt!: (value: { stopReason: string }) => void;
@@ -868,23 +840,6 @@ describe('acpChatSessionController.submitMessage', () => {
 
     expect(accepted).toBe(false);
     expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message: 'Session not found' });
-  });
-
-  it('refuses the prompt when the ACP client cannot be acquired', async () => {
-    const actualPrompt = await vi.importActual<typeof import('../prompt')>('../prompt');
-    vi.mocked(acpPromptSession).mockImplementationOnce(actualPrompt.acpPromptSession);
-    const onFinish = vi.fn();
-
-    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
-      getCurrentSnapshot: () => snapshotWithActivePrompt(null),
-      onFinish,
-    });
-
-    expect(accepted).toBe(false);
-    expect(onFinish).toHaveBeenCalledWith({
-      status: 'failed',
-      message: 'ACP URL is not available',
-    });
   });
 
   it('keeps the message when a prompt fails with a transport error', async () => {

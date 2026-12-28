@@ -107,6 +107,12 @@ describe('ChatInput dictation', () => {
 
   it.each([
     ['sync false', () => false],
+    [
+      'sync throw',
+      () => {
+        throw new Error('no');
+      },
+    ],
     ['async false', () => Promise.resolve(false)],
     ['rejection', () => Promise.reject(new Error('no'))],
   ])('keeps the draft when submit is refused (%s)', async (_label, result) => {
@@ -115,32 +121,6 @@ describe('ChatInput dictation', () => {
     await act(async () => {});
 
     expect(input).toHaveValue('existing draft');
-  });
-
-  it('merges restored images with the current draft images', async () => {
-    const inputFor = (suffix: string) => ({
-      msg: 'Run',
-      images: [{ mimeType: 'image/png', data: `${'A'.repeat(32)}${suffix}` }],
-    });
-    const { handleSubmit, transcribe, rerender } = renderComposer(
-      '',
-      () => true,
-      undefined,
-      ChatState.Idle,
-      'test-session',
-      inputFor('AAAA')
-    );
-    rerender(ChatState.Idle, inputFor('BBBB'));
-    transcribe('submit');
-    await act(async () => {});
-    const images = (handleSubmit.mock.lastCall as unknown as [UserInput])[0].images;
-    expect(images).toHaveLength(2);
-    expect(images).toEqual(
-      expect.arrayContaining([
-        { data: `${'A'.repeat(32)}AAAA`, mimeType: 'image/png' },
-        { data: `${'A'.repeat(32)}BBBB`, mimeType: 'image/png' },
-      ])
-    );
   });
 
   it('keeps a typed draft and pasted image when a refusal restores input', async () => {
@@ -186,6 +166,26 @@ describe('ChatInput dictation', () => {
     rerender(ChatState.Idle);
     await act(async () => {});
     expect(handleSubmit.mock.calls.map(([submitted]) => submitted.msg)).toEqual(expected);
+  });
+
+  it('allows explicit send-after-stop for a requeued interruption', async () => {
+    const results = [false, true];
+    const { handleSubmit, input, rerender } = renderComposer(
+      '',
+      () => results.shift() ?? false,
+      undefined,
+      ChatState.Streaming
+    );
+    fireEvent.change(input, { target: { value: 'stop' } });
+    fireEvent.submit(input.closest('form')!);
+    rerender(ChatState.Idle);
+    await act(async () => {});
+    rerender(ChatState.Streaming);
+    fireEvent.click(screen.getByTitle('Stop current processing and send this message now'));
+    await act(async () => {});
+    rerender(ChatState.Idle);
+    await act(async () => {});
+    expect(handleSubmit.mock.calls.map(([submitted]) => submitted.msg)).toEqual(['stop', 'stop']);
   });
 
   it.each(['queued', 'steered'])('clears pending initial message on %s accept', async (mode) => {

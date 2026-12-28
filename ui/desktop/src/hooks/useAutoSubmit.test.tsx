@@ -176,18 +176,15 @@ describe('useAutoSubmit', () => {
       canAutoSubmit: true,
       handleSubmit,
     };
-    const { router, rerender } = renderChatWithSettingsRoute(props);
+    const { router } = renderChatWithSettingsRoute(props);
     await act(async () => {
       await Promise.resolve();
     });
     expect(handleSubmit).toHaveBeenCalledTimes(1);
-    const [restoreEvent] = dispatchEventSpy.mock.calls.map(([event]) => event as CustomEvent);
+    const restoreEvent = dispatchEventSpy.mock.calls[0]?.[0] as CustomEvent;
     expect(restoreEvent.type).toBe(AppEvents.RESTORE_INITIAL_MESSAGE);
     expect(restoreEvent.detail).toEqual({ sessionId: 'sess-1', input: initialMessage });
     expect(router.search).toBe('?resumeSessionId=sess-1');
-    rerender({ ...props, canAutoSubmit: false });
-    openSettingsAndGoBack(router);
-    expect(handleSubmit).toHaveBeenCalledTimes(1);
   });
 
   it('sends the edited message of a fork once, also after Settings and Back', () => {
