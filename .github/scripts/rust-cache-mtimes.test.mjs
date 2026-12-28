@@ -43,6 +43,7 @@ globalThis.Date = MockDate;
 `,
   );
 
+  const beforePrepare = Date.now();
   execFileSync(process.execPath, [mtimesScript, "prepare"], {
     cwd: repo,
     env: { ...process.env, NODE_OPTIONS: `--require ${mockClock}` },
@@ -56,8 +57,8 @@ globalThis.Date = MockDate;
     `changed source (${changed}) must be newer than restored target (${restored})`,
   );
   assert.ok(
-    changed <= Date.now() + 1000,
-    `changed source (${changed}) must not be in the future (now ${Date.now()})`,
+    changed <= beforePrepare + 2000,
+    `changed source (${changed}) must not be stamped in the future (before prepare ${beforePrepare})`,
   );
   assert.ok(
     unchanged < restored,
