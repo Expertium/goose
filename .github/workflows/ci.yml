@@ -376,10 +376,8 @@ jobs:
       - name: Delete superseded MSRV and lean Rust caches
         env:
           GH_TOKEN: ${{ github.token }}
-          MSRV_KEY: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
-          LEAN_KEY: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
         run: |
-          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select(((.key | startswith(\"rust-ci-msrv-v1-\")) or (.key | startswith(\"rust-ci-lean-v1-\")) or (.key | startswith(\"v0-rust-lean-acp-\")) or (.key | startswith(\"v0-rust-msrv-\"))) and .ref == \"${GITHUB_REF}\" and .key != \"${MSRV_KEY}\" and .key != \"${LEAN_KEY}\") | .id" | while read -r id; do
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select(((((.key | startswith(\"rust-ci-msrv-v1-\")) or (.key | startswith(\"rust-ci-lean-v1-\"))) and (.key | endswith(\"${GITHUB_SHA}\") | not)) or (.key | startswith(\"v0-rust-lean-acp-\")) or (.key | startswith(\"v0-rust-msrv-\"))) and .ref == \"${GITHUB_REF}\") | .id" | while read -r id; do
             [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
           done
 
@@ -404,7 +402,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
+          key: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
           restore-keys: rust-ci-lean-v1-
 
       - name: Prepare Rust cache mtimes
@@ -430,7 +428,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
+          key: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
 
   kotlin-oi-kit-smoke-test:
     name: Test Kotlin oi-kit package
@@ -501,7 +499,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
+          key: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
           restore-keys: rust-ci-msrv-v1-
 
       - name: Prepare Rust cache mtimes
@@ -530,7 +528,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}
+          key: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
 
   oi-kit-meta-checks:
     name: Check oi-kit Metadata
