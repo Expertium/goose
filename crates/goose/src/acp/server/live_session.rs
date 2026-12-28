@@ -473,11 +473,22 @@ mod tests {
                     }
                     let mut session_count_rx = session_count_rx;
                     let mut custom_count_rx = custom_count_rx;
-                    while *session_count_rx.borrow() < expected.0 {
-                        session_count_rx.changed().await.unwrap();
-                    }
-                    while *custom_count_rx.borrow() < expected.1 {
-                        custom_count_rx.changed().await.unwrap();
+                    let wait = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        while *session_count_rx.borrow() < expected.0 {
+                            session_count_rx.changed().await.unwrap();
+                        }
+                        while *custom_count_rx.borrow() < expected.1 {
+                            custom_count_rx.changed().await.unwrap();
+                        }
+                    })
+                    .await;
+                    if wait.is_err() {
+                        panic!(
+                            "timed out waiting for notifications: expected {:?}, got ({}, {})",
+                            expected,
+                            *session_count_rx.borrow(),
+                            *custom_count_rx.borrow()
+                        );
                     }
                     Ok(())
                 },

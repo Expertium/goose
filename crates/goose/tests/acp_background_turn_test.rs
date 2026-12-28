@@ -96,6 +96,35 @@ async fn session_active_run_id(
         .map(ToString::to_string)
 }
 
+async fn wait_for_inbox_idle(
+    connection: &AcpServerConnection,
+    session_id: &str,
+    since: usize,
+) -> Vec<SessionNotification> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let updates = updates_for(connection, session_id);
+        if updates.get(since..).is_some_and(|received| {
+            received
+                .iter()
+                .any(|notification| matches!(active_run_id(&notification.update), Some(None)))
+        }) {
+            return updates;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {session_id} to become idle; updates since {since}: {:?}",
+            updates
+                .get(since..)
+                .unwrap_or_default()
+                .iter()
+                .map(|notification| &notification.update)
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[test]
 #[serial]
 fn background_agent_message_streams_to_open_chats_exactly_once() {
@@ -137,9 +166,9 @@ fn background_agent_message_streams_to_open_chats_exactly_once() {
         rename_session(&watcher, &inbox_id, INBOX_TITLE).await;
         starter.load_session(&inbox_id, Vec::new()).await.unwrap();
 
-        let sender_updates_before = updates_for(&starter, &sender_id).len();
+        // The prompt fixture clears the prompting connection's update buffer, so only the
+        // watcher's pre-prompt baseline stays valid.
         let watcher_updates_before = updates_for(&watcher, &inbox_id).len();
-        let starter_inbox_updates_before = updates_for(&starter, &inbox_id).len();
 
         // The fixture's `prompt` output collects notifications from every session on the
         // connection, so it also shows the inbox chunks received on this connection.
@@ -153,47 +182,15 @@ fn background_agent_message_streams_to_open_chats_exactly_once() {
             output.text
         );
 
-        let finished = || {
-            let all = updates_for(&watcher, &inbox_id);
-            all[watcher_updates_before..]
-                .iter()
-                .any(|notification| matches!(active_run_id(&notification.update), Some(None)))
-        };
-        let mut idle = false;
-        for _ in 0..600 {
-            if finished() {
-                idle = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        if !idle {
-            eprintln!(
-                "DEBUG watcher inbox updates: {:?}",
-                updates_for(&watcher, &inbox_id)
-                    .iter()
-                    .map(|n| &n.update)
-                    .collect::<Vec<_>>()
-            );
-            eprintln!(
-                "DEBUG starter inbox updates: {:?}",
-                updates_for(&starter, &inbox_id)
-                    .iter()
-                    .map(|n| &n.update)
-                    .collect::<Vec<_>>()
-            );
-            eprintln!(
-                "DEBUG watcher inbox active run: {:?}",
-                session_active_run_id(&watcher, &inbox_id).await
-            );
-            panic!("timed out waiting for inbox chat to become idle again");
-        }
+        let (watcher_inbox, starter_inbox) = tokio::join!(
+            wait_for_inbox_idle(&watcher, &inbox_id, watcher_updates_before),
+            wait_for_inbox_idle(&starter, &inbox_id, 0),
+        );
 
-        for (connection, before, label) in [
-            (&watcher, watcher_updates_before, "watcher"),
-            (&starter, starter_inbox_updates_before, "starter"),
+        for (all, before, label) in [
+            (&watcher_inbox, watcher_updates_before, "watcher"),
+            (&starter_inbox, 0, "starter"),
         ] {
-            let all = updates_for(connection, &inbox_id);
             let updates = &all[before..];
 
             // Busy is announced before any chunk, and idle after the last chunk. Usage
@@ -270,24 +267,23 @@ fn background_agent_message_streams_to_open_chats_exactly_once() {
 
         // The foreground turn in the sender chat still streams once through the
         // prompting connection only: its chunks are never duplicated on the watcher.
-        let sender_notifications = updates_for(&starter, &sender_id);
-        let sender_chunks_after: Vec<_> = sender_notifications[sender_updates_before..]
+        let sender_chunks: Vec<_> = updates_for(&starter, &sender_id)
             .iter()
             .filter_map(|notification| chunk_text(&notification.update))
             .collect();
         assert_eq!(
-            sender_chunks_after
+            sender_chunks
                 .iter()
                 .filter(|chunk| chunk.as_str() == "Message delivered.")
                 .count(),
             1,
-            "foreground prompt must produce exactly one reply stream, got {sender_chunks_after:?}"
+            "foreground prompt must produce exactly one reply stream, got {sender_chunks:?}"
         );
         assert!(
-            sender_chunks_after
+            sender_chunks
                 .iter()
                 .all(|chunk| !chunk.contains("Hello back from the inbox.")),
-            "background reply must not leak into the sender chat: {sender_chunks_after:?}"
+            "background reply must not leak into the sender chat: {sender_chunks:?}"
         );
         assert!(
             updates_for(&watcher, &sender_id)
