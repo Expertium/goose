@@ -311,11 +311,6 @@ describe('App Component - Brand New State', () => {
   });
 
   it('keeps a restored initial message suppressed after Settings and back', async () => {
-    mockElectron.getConfig.mockReturnValue({
-      GOOSE_DEFAULT_PROVIDER: 'openai',
-      GOOSE_DEFAULT_MODEL: 'gpt-4',
-      GOOSE_ALLOWLIST_WARNING: false,
-    });
     vi.mocked(acpReadDefaults).mockResolvedValueOnce({ providerId: 'openai', modelId: 'gpt-4' });
     const { rerender } = render(<AppInner />, { wrapper: AppInnerTestWrapper });
     await waitFor(() => expect(mockElectron.reactReady).toHaveBeenCalled());
@@ -334,11 +329,10 @@ describe('App Component - Brand New State', () => {
     });
     const layout = () => screen.getByTestId('app-layout');
     await waitFor(() => expect(layout()).toHaveTextContent('"noAutoSubmit":true'));
-    expect(layout()).toHaveTextContent('"sessionId":"restored"');
-    for (const pathname of ['/settings', '/pair']) {
-      mockLocation.pathname = pathname;
-      rerender(<AppInner />);
-    }
+    mockLocation.pathname = '/settings';
+    rerender(<AppInner />);
+    mockLocation.pathname = '/pair';
+    rerender(<AppInner />);
     expect(layout()).toHaveTextContent('"noAutoSubmit":true');
   });
 

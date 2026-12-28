@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { act, render, renderHook } from '@testing-library/react';
 import { MemoryRouter, useLocation, useNavigate, type NavigateFunction } from 'react-router';
-import type { PropsWithChildren } from 'react';
+import { useEffect, useState, type PropsWithChildren } from 'react';
 import { useAutoSubmit } from './useAutoSubmit';
 import { AppEvents } from '../constants/events';
 import { ChatState } from '../types/chatState';
@@ -46,10 +46,18 @@ function renderChatWithSettingsRoute(props: AutoSubmitProps) {
   const router = {} as RouterHandle;
 
   function ChatRoute({ chatProps }: { chatProps: AutoSubmitProps }) {
+    const [restored, setRestored] = useState(false);
+    useEffect(() => {
+      const restore = () => setRestored(true);
+      window.addEventListener(AppEvents.RESTORE_INITIAL_MESSAGE, restore);
+      return () => window.removeEventListener(AppEvents.RESTORE_INITIAL_MESSAGE, restore);
+    }, []);
     const location = useLocation();
     router.navigate = useNavigate();
     router.search = location.search;
-    return location.pathname === '/pair' ? <AutoSubmitChat {...chatProps} /> : null;
+    return location.pathname === '/pair' ? (
+      <AutoSubmitChat {...chatProps} canAutoSubmit={chatProps.canAutoSubmit && !restored} />
+    ) : null;
   }
 
   const view = render(
@@ -184,7 +192,8 @@ describe('useAutoSubmit', () => {
     const restoreEvent = dispatchEventSpy.mock.calls[0]?.[0] as CustomEvent;
     expect(restoreEvent.type).toBe(AppEvents.RESTORE_INITIAL_MESSAGE);
     expect(restoreEvent.detail).toEqual({ sessionId: 'sess-1', input: initialMessage });
-    expect(router.search).toBe('?resumeSessionId=sess-1');
+    openSettingsAndGoBack(router);
+    expect(handleSubmit).toHaveBeenCalledTimes(1);
   });
 
   it('sends the edited message of a fork once, also after Settings and Back', () => {

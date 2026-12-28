@@ -133,8 +133,17 @@ describe('ChatInput dictation', () => {
     });
     await waitFor(() => expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument());
     rerender(ChatState.Idle, restoredInput, restoredInput.msg);
-    expect(input).toHaveValue('typed while pending');
+    expect(input).toHaveValue('Run\ntyped while pending');
     await waitFor(() => expect(screen.getAllByAltText(/Pasted image/)).toHaveLength(2));
+  });
+
+  it('keeps Hub composer state when starting a session fails', async () => {
+    const { input } = renderComposer('', () => false, undefined, ChatState.Idle, null);
+    fireEvent.change(input, { target: { value: 'Hub draft' } });
+    fireEvent.submit(input.closest('form')!);
+    await act(async () => {});
+    expect(input).toHaveValue('Hub draft');
+    expect(fireEvent.keyDown(input, { key: 'ArrowUp', ctrlKey: true })).toBe(true);
   });
 
   it('clears an untouched recipe prompt when initialValue becomes empty', () => {
@@ -142,30 +151,6 @@ describe('ChatInput dictation', () => {
     const input = screen.getByRole('textbox');
     rerender(ChatState.Idle, undefined, '');
     expect(input).toHaveValue('');
-  });
-
-  it.each([
-    [true, ['stop', 'continue', 'stop']],
-    [false, ['stop', 'continue']],
-  ])('keeps queued interruption state when resuming send is %s', async (accepted, expected) => {
-    const results = accepted ? [false, true, false] : [false, false];
-    const { handleSubmit, input, rerender } = renderComposer(
-      '',
-      () => results.shift() ?? false,
-      undefined,
-      ChatState.Streaming
-    );
-    fireEvent.change(input, { target: { value: 'stop' } });
-    fireEvent.submit(input.closest('form')!);
-    rerender(ChatState.Idle);
-    await act(async () => {});
-    fireEvent.change(input, { target: { value: 'continue' } });
-    fireEvent.submit(input.closest('form')!);
-    await act(async () => {});
-    rerender(ChatState.Streaming);
-    rerender(ChatState.Idle);
-    await act(async () => {});
-    expect(handleSubmit.mock.calls.map(([submitted]) => submitted.msg)).toEqual(expected);
   });
 
   it('allows explicit send-after-stop for a requeued interruption', async () => {

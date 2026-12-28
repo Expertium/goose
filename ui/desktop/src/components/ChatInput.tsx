@@ -611,6 +611,9 @@ export default function ChatInput({
       if (currentValue !== restoredInput.msg) applyInputValue(restoredInput.msg);
       setHasUserTyped(true);
       textAreaRef.current?.focus();
+    } else if (restoredInput.msg && !currentValue.includes(restoredInput.msg)) {
+      applyInputValue(`${restoredInput.msg}\n${currentValue}`);
+      setHasUserTyped(true);
     }
     if (restoredInput.images.length > 0) {
       const restoredImages = restoredInput.images.map((image, index) => ({
@@ -1236,6 +1239,7 @@ export default function ChatInput({
         };
 
         const wasUserTyped = hasUserTyped;
+        const wasHistory = { index: historyIndex, savedInput, inGlobalHistory: isInGlobalHistory };
         if (sessionId !== null) clearInputState();
         setHistoryIndex(-1);
         setSavedInput('');
@@ -1243,34 +1247,39 @@ export default function ChatInput({
         setHasUserTyped(false);
 
         const restoreDraft = () => {
-          if (sessionId === null) return;
           const currentDraft = textAreaRef.current?.value ?? '';
-          if (
+          const isOwnDraft =
             currentDraft === '' ||
             currentDraft === submittedDraft ||
-            currentDraft === lastRestoredDraftRef.current
-          ) {
-            const drafts = [
-              ...(currentDraft === lastRestoredDraftRef.current ? refusedDraftsRef.current : []),
-              { version: submissionVersion, text: submittedDraft, userTyped: wasUserTyped },
-            ]
-              .filter((draft) => draft.text)
-              .sort((a, b) => a.version - b.version);
-            const restoredText = drafts.map((draft) => draft.text).join('\n');
-            refusedDraftsRef.current = drafts;
-            lastRestoredDraftRef.current = restoredText;
-            applyInputValue(restoredText);
-            setHasUserTyped(drafts.some((draft) => draft.userTyped));
+            currentDraft === lastRestoredDraftRef.current;
+          const drafts = [
+            ...(currentDraft === lastRestoredDraftRef.current ? refusedDraftsRef.current : []),
+            {
+              version: submissionVersion,
+              text: isOwnDraft
+                ? submittedDraft
+                : [submittedDraft, currentDraft].filter(Boolean).join('\n'),
+              userTyped: wasUserTyped || !isOwnDraft,
+            },
+          ]
+            .filter((draft) => draft.text)
+            .sort((a, b) => a.version - b.version);
+          const restoredText = drafts.map((draft) => draft.text).join('\n');
+          refusedDraftsRef.current = drafts;
+          lastRestoredDraftRef.current = restoredText;
+          applyInputValue(restoredText);
+          setHasUserTyped(drafts.some((draft) => draft.userTyped));
+          if (sessionId === null) {
+            setHistoryIndex(wasHistory.index);
+            setSavedInput(wasHistory.savedInput);
+            setIsInGlobalHistory(wasHistory.inGlobalHistory);
           }
-          if (submittedImages.length > 0) {
+          if (submittedImages.length > 0)
             setPastedImages((prev) => mergeById(submittedImages, prev));
-          }
-          if (submittedLocalFiles.length > 0) {
+          if (submittedLocalFiles.length > 0)
             setLocalDroppedFiles((prev) => mergeById(submittedLocalFiles, prev));
-          }
-          if (submittedFiles.length > 0) {
+          if (submittedFiles.length > 0)
             onFilesRestored?.(mergeById(submittedFiles, droppedFilesRef.current));
-          }
         };
 
         const historyId = historyText ? LocalMessageStorage.addMessage(historyText) : null;
@@ -1313,6 +1322,9 @@ export default function ChatInput({
       isAnyImageLoading,
       isAnyDroppedFileLoading,
       sessionId,
+      historyIndex,
+      savedInput,
+      isInGlobalHistory,
       setLocalDroppedFiles,
       textAreaRef,
       clearInitialMessage,
