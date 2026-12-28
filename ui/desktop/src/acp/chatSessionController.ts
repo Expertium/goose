@@ -19,6 +19,7 @@ import { cancelAcpElicitationRequestsForSession } from './elicitationRequests';
 import {
   acpErrorMessage,
   formatAcpError,
+  isAcpJsonRpcError,
   isAcpTurnError,
   parseAcpCreditsExhaustedError,
   type AcpCreditsExhaustedError,
@@ -481,7 +482,7 @@ async function submitMessage(
     if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
       void options.onFinish({ status: 'failed', message });
     }
-    return isAcpTurnError(error);
+    return isAcpTurnError(error) || !isAcpJsonRpcError(error);
   }
 }
 

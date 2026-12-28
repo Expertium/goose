@@ -400,7 +400,6 @@ export default function ChatInput({
 
   const submitQueuedMessage = useCallback(
     (message: QueuedMessage) => {
-      LocalMessageStorage.addMessage(message.content);
       const requeue = () => {
         clearPendingSendAfterStop(message.id);
         setLastInterruption(null);
@@ -413,6 +412,7 @@ export default function ChatInput({
         .then(() => handleSubmit({ msg: message.content, images: message.images }))
         .then((accepted) => {
           if (accepted === false) requeue();
+          else LocalMessageStorage.addMessage(message.content);
         }, requeue);
     },
     [handleSubmit, clearPendingSendAfterStop, pauseRemainingQueue]
@@ -1057,10 +1057,20 @@ export default function ChatInput({
     }
   };
 
+  const draftVersionRef = useRef(0);
+  const isAnyImageLoading = pastedImages.some((img) => img.isLoading);
+  const isAnyDroppedFileLoading = allDroppedFiles.some((file) => file.isLoading);
+
   const handleInterruptionAndQueue = () => {
-    if (!isSubmissionBusy || !hasSubmittableContent) {
+    if (
+      isAnyImageLoading ||
+      isAnyDroppedFileLoading ||
+      !isSubmissionBusy ||
+      !hasSubmittableContent
+    ) {
       return false;
     }
+    draftVersionRef.current += 1;
 
     const imageData = convertImagesToImageData();
     const contentToQueue = appendDroppedFilePaths(displayValue.trim());
@@ -1109,8 +1119,6 @@ export default function ChatInput({
 
   const droppedFilesRef = useRef(droppedFiles);
   droppedFilesRef.current = droppedFiles;
-  const isAnyImageLoading = pastedImages.some((img) => img.isLoading);
-  const isAnyDroppedFileLoading = allDroppedFiles.some((file) => file.isLoading);
 
   const canSubmit =
     !isSubmissionBusy &&
@@ -1123,21 +1131,18 @@ export default function ChatInput({
 
   const performSubmit = useCallback(
     (text?: string) => {
+      if (isAnyImageLoading || isAnyDroppedFileLoading) return;
       const imageData = convertImagesToImageData();
       const textToSend = appendDroppedFilePaths(text ?? displayValue.trim());
 
       if (textToSend || imageData.length > 0) {
-        // Store original message in history
-        if (displayValue.trim()) {
-          LocalMessageStorage.addMessage(displayValue);
-        } else {
-          const droppedFilePaths = allDroppedFiles
-            .filter((file) => !file.isImage && !file.error && !file.isLoading)
-            .map((file) => file.path);
-          if (droppedFilePaths.length > 0) {
-            LocalMessageStorage.addMessage(droppedFilePaths.join(' '));
-          }
-        }
+        const historyText = displayValue.trim()
+          ? displayValue
+          : allDroppedFiles
+              .filter((file) => !file.isImage && !file.error && !file.isLoading)
+              .map((file) => file.path)
+              .join(' ');
+        const submissionVersion = ++draftVersionRef.current;
 
         const submittedDraft = textAreaRef.current?.value ?? displayValue;
         const submittedImages = pastedImages;
@@ -1169,6 +1174,7 @@ export default function ChatInput({
                 ...current.filter((item) => !submitted.some((other) => other.id === item.id)),
               ];
         const restoreDraft = () => {
+          if (draftVersionRef.current !== submissionVersion) return;
           const currentDraft = textAreaRef.current?.value;
           const hasNewDraft =
             currentDraft !== undefined && currentDraft !== '' && currentDraft !== submittedDraft;
@@ -1186,8 +1192,11 @@ export default function ChatInput({
 
         void (async () => {
           try {
-            if ((await handleSubmit({ msg: textToSend, images: imageData })) === false) {
+            const accepted = await handleSubmit({ msg: textToSend, images: imageData });
+            if (accepted === false) {
               restoreDraft();
+            } else if (historyText) {
+              LocalMessageStorage.addMessage(historyText);
             }
           } catch (error) {
             toastError({ title: "Couldn't send message", msg: errorMessage(error) });
@@ -1209,6 +1218,8 @@ export default function ChatInput({
       clearInputState,
       applyInputValue,
       pastedImages,
+      isAnyImageLoading,
+      isAnyDroppedFileLoading,
       sessionId,
       setLocalDroppedFiles,
       textAreaRef,

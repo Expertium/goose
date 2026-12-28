@@ -5,6 +5,7 @@ import { useAudioRecorder } from '../hooks/useAudioRecorder';
 import type { DroppedFile } from '../hooks/useFileDrop';
 import { IntlTestWrapper } from '../i18n/test-utils';
 import { ChatState } from '../types/chatState';
+import { LocalMessageStorage } from '../utils/localMessageStorage';
 import ChatInput from './ChatInput';
 import { TooltipProvider } from './ui/Tooltip';
 
@@ -26,19 +27,29 @@ vi.mock('./bottom_menu/BottomMenuExtensionSelection', () => ({
   BottomMenuExtensionSelection: () => null,
 }));
 
+const loadingFile: DroppedFile = {
+  id: 'f1',
+  path: '/tmp/a.txt',
+  name: 'a.txt',
+  type: 'text/plain',
+  isImage: false,
+  isLoading: true,
+};
+
 function renderComposer(
   draft: string,
   result?: () => boolean | void | Promise<boolean | void>,
-  droppedFiles?: DroppedFile[]
+  droppedFiles?: DroppedFile[],
+  chatState = ChatState.Idle
 ) {
   const handleSubmit = vi.fn(result);
-  render(
+  const renderWithState = (state: ChatState) => (
     <IntlTestWrapper>
       <TooltipProvider>
         <ChatInput
           sessionId="test-session"
           handleSubmit={handleSubmit}
-          chatState={ChatState.Idle}
+          chatState={state}
           hasActiveRun={false}
           initialValue={draft}
           setView={vi.fn()}
@@ -49,13 +60,19 @@ function renderComposer(
       </TooltipProvider>
     </IntlTestWrapper>
   );
+  const { rerender } = render(renderWithState(chatState));
 
   const transcribe = (text: string) => {
     const [options] = vi.mocked(useAudioRecorder).mock.lastCall!;
     act(() => options.onTranscription(text));
   };
 
-  return { handleSubmit, transcribe, input: screen.getByRole('textbox') };
+  return {
+    handleSubmit,
+    transcribe,
+    input: screen.getByRole('textbox'),
+    rerender: (state: ChatState) => rerender(renderWithState(state)),
+  };
 }
 
 describe('ChatInput dictation', () => {
@@ -347,5 +364,76 @@ describe('ChatInput dictation', () => {
 
     expect(input).toHaveValue('');
     expect(handleSubmit).not.toHaveBeenCalled();
+  });
+
+  it('does not queue while a dropped file is loading', () => {
+    const { handleSubmit, input } = renderComposer(
+      'check this',
+      undefined,
+      [loadingFile],
+      ChatState.Streaming
+    );
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.submit(input.closest('form')!);
+
+    expect(handleSubmit).not.toHaveBeenCalled();
+    expect(input).toHaveValue('check this');
+    expect(screen.getByText('a.txt')).toBeInTheDocument();
+  });
+
+  it('does not auto-submit dictation while an attachment is loading', async () => {
+    const { handleSubmit, transcribe, input } = renderComposer('existing draft', undefined, [
+      loadingFile,
+    ]);
+    transcribe('submit');
+    await act(async () => {});
+
+    expect(handleSubmit).not.toHaveBeenCalled();
+    expect(input).toHaveValue('existing draft');
+    expect(screen.getByText('a.txt')).toBeInTheDocument();
+  });
+
+  it('does not restore a failed submit after a later submit clears the input', async () => {
+    let resolveFirst!: (ok: boolean) => void;
+    const first = new Promise<boolean>((r) => (resolveFirst = r));
+    const { handleSubmit, transcribe, input } = renderComposer('first');
+    handleSubmit.mockImplementationOnce(() => first).mockResolvedValueOnce(undefined);
+    transcribe('submit');
+    fireEvent.change(input, { target: { value: 'second' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await act(async () => {});
+    expect(handleSubmit).toHaveBeenLastCalledWith({ msg: 'second', images: [] });
+    await act(async () => {
+      resolveFirst(false);
+      await first;
+    });
+    expect(input).toHaveValue('');
+  });
+
+  it.each([
+    [false, 0],
+    [undefined, 1],
+  ])('records history only for accepted submits (%s)', async (result, calls) => {
+    const add = vi.spyOn(LocalMessageStorage, 'addMessage').mockImplementation(() => {});
+    const { transcribe } = renderComposer('existing draft', () => result);
+    transcribe('submit');
+    await act(async () => {});
+    expect(add).toHaveBeenCalledTimes(calls);
+    add.mockRestore();
+  });
+
+  it('does not record a refused queued message in history', async () => {
+    const add = vi.spyOn(LocalMessageStorage, 'addMessage').mockImplementation(() => {});
+    const { input, rerender } = renderComposer(
+      'queued draft',
+      () => false,
+      undefined,
+      ChatState.Streaming
+    );
+    fireEvent.submit(input.closest('form')!);
+    rerender(ChatState.Idle);
+    await act(async () => {});
+    expect(add).not.toHaveBeenCalled();
+    add.mockRestore();
   });
 });

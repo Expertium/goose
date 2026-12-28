@@ -62,6 +62,13 @@ export function isAcpTurnError(error: unknown): boolean {
   return asAcpJsonRpcError(error)?.data?.reason === TURN_FAILED_REASON;
 }
 
+export function isAcpJsonRpcError(error: unknown): boolean {
+  if (error instanceof RequestError) return true;
+  if (!isRecord(error)) return false;
+  const candidate = isRecord(error.error) ? error.error : error;
+  return typeof candidate.code === 'number' && typeof candidate.message === 'string';
+}
+
 export function formatAcpError(error: unknown): string {
   if (error instanceof RequestError && error.code === AUTH_REQUIRED_CODE) {
     return 'Sign in to your provider, then try again.';
