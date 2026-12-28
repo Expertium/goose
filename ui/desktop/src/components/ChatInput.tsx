@@ -328,6 +328,14 @@ export default function ChatInput({
     setLastInterruption(null);
   }, []);
 
+  const clearInitialMessage = useCallback(() => {
+    if (sessionId !== null) {
+      window.dispatchEvent(
+        new CustomEvent(AppEvents.CLEAR_INITIAL_MESSAGE, { detail: { sessionId } })
+      );
+    }
+  }, [sessionId]);
+
   const dropdownRef: React.RefObject<HTMLDivElement> = useRef<HTMLDivElement>(
     null
   ) as React.RefObject<HTMLDivElement>;
@@ -433,9 +441,16 @@ export default function ChatInput({
         .then(() => handleSubmit({ msg: message.content, images: message.images }))
         .then((accepted) => {
           if (accepted === false) requeue();
+          else clearInitialMessage();
         }, requeue);
     },
-    [handleSubmit, clearPendingSendAfterStop, pauseRemainingQueue, lastInterruption]
+    [
+      handleSubmit,
+      clearPendingSendAfterStop,
+      pauseRemainingQueue,
+      lastInterruption,
+      clearInitialMessage,
+    ]
   );
 
   // Queue processing
@@ -1106,6 +1121,8 @@ export default function ChatInput({
   };
 
   const draftVersionRef = useRef(0);
+  const refusedDraftsRef = useRef<{ version: number; text: string; userTyped: boolean }[]>([]);
+  const lastRestoredDraftRef = useRef<string | null>(null);
   const isAnyImageLoading = pastedImages.some((img) => img.isLoading);
   const isAnyDroppedFileLoading = allDroppedFiles.some((file) => file.isLoading);
 
@@ -1195,9 +1212,12 @@ export default function ChatInput({
         const submittedImages = pastedImages;
         const submittedLocalFiles = localDroppedFiles;
         const submittedFiles = droppedFiles;
+        refusedDraftsRef.current = [];
+        lastRestoredDraftRef.current = null;
 
         // Auto-resume queue after sending a NON-interruption message (if it was paused due to interruption)
         const pausedOnInterruption = lastInterruption;
+        const previousRequeuedMessageId = requeuedMessageIdRef.current;
         const resumeQueue =
           queuePausedRef.current &&
           lastInterruption &&
@@ -1211,6 +1231,7 @@ export default function ChatInput({
         const restoreQueue = () => {
           if (!resumeQueue) return;
           queuePausedRef.current = true;
+          requeuedMessageIdRef.current = previousRequeuedMessageId;
           setLastInterruption(pausedOnInterruption);
         };
 
@@ -1223,12 +1244,19 @@ export default function ChatInput({
 
         const restoreDraft = () => {
           if (sessionId === null) return;
-          const currentDraft = textAreaRef.current?.value;
-          const hasNewDraft =
-            currentDraft !== undefined && currentDraft !== '' && currentDraft !== submittedDraft;
-          if (draftVersionRef.current === submissionVersion && !hasNewDraft) {
-            applyInputValue(submittedDraft);
-            setHasUserTyped(wasUserTyped);
+          const currentDraft = textAreaRef.current?.value ?? '';
+          if (currentDraft === '' || currentDraft === lastRestoredDraftRef.current) {
+            const drafts = [
+              ...(currentDraft === lastRestoredDraftRef.current ? refusedDraftsRef.current : []),
+              { version: submissionVersion, text: submittedDraft, userTyped: wasUserTyped },
+            ]
+              .filter((draft) => draft.text)
+              .sort((a, b) => a.version - b.version);
+            const restoredText = drafts.map((draft) => draft.text).join('\n');
+            refusedDraftsRef.current = drafts;
+            lastRestoredDraftRef.current = restoredText;
+            applyInputValue(restoredText);
+            setHasUserTyped(drafts.some((draft) => draft.userTyped));
           }
           if (submittedImages.length > 0) {
             setPastedImages((prev) => mergeById(submittedImages, prev));
@@ -1252,10 +1280,8 @@ export default function ChatInput({
               discardHistory();
               restoreDraft();
               restoreQueue();
-            } else if (sessionId !== null) {
-              window.dispatchEvent(
-                new CustomEvent(AppEvents.CLEAR_INITIAL_MESSAGE, { detail: { sessionId } })
-              );
+            } else {
+              clearInitialMessage();
             }
           } catch (error) {
             discardHistory();
@@ -1285,6 +1311,7 @@ export default function ChatInput({
       sessionId,
       setLocalDroppedFiles,
       textAreaRef,
+      clearInitialMessage,
     ]
   );
 
@@ -1533,6 +1560,7 @@ export default function ChatInput({
 
         if (steerAccepted) {
           LocalMessageStorage.addMessage(messageToSend.content);
+          clearInitialMessage();
           clearPendingSendAfterStop(messageId);
           setQueuedMessages((prev) => {
             const newQueue = removeQueuedMessage(prev, messageId);

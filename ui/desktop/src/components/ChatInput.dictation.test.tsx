@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AppEvents } from '../constants/events';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
 import type { DroppedFile } from '../hooks/useFileDrop';
 import { IntlTestWrapper } from '../i18n/test-utils';
@@ -37,7 +38,8 @@ function renderComposer(
   droppedFiles?: DroppedFile[],
   chatState = ChatState.Idle,
   sessionId: string | null = 'test-session',
-  restoredInput?: UserInput
+  restoredInput?: UserInput,
+  steer?: (input: UserInput) => Promise<boolean>
 ) {
   const handleSubmit = vi.fn((_input: UserInput) => result?.());
   const renderWithState = (state: ChatState, restored = restoredInput, value = draft) => (
@@ -54,6 +56,7 @@ function renderComposer(
           workingDir="/tmp"
           onWorkingDirChange={vi.fn()}
           droppedFiles={droppedFiles}
+          onSteerQueuedMessage={steer}
         />
       </TooltipProvider>
     </IntlTestWrapper>
@@ -161,11 +164,14 @@ describe('ChatInput dictation', () => {
     expect(input).toHaveValue('');
   });
 
-  it('restores the interruption marker after a queued interruption is refused', async () => {
-    const results = [Promise.resolve(false), Promise.resolve(true), Promise.resolve(false)];
+  it.each([
+    [true, ['stop', 'continue', 'stop']],
+    [false, ['stop', 'continue']],
+  ])('keeps queued interruption state when resuming send is %s', async (accepted, expected) => {
+    const results = accepted ? [false, true, false] : [false, false];
     const { handleSubmit, input, rerender } = renderComposer(
       '',
-      () => results.shift()!,
+      () => results.shift() ?? false,
       undefined,
       ChatState.Streaming
     );
@@ -173,69 +179,93 @@ describe('ChatInput dictation', () => {
     fireEvent.submit(input.closest('form')!);
     rerender(ChatState.Idle);
     await act(async () => {});
-    expect(handleSubmit).toHaveBeenCalledTimes(1);
     fireEvent.change(input, { target: { value: 'continue' } });
     fireEvent.submit(input.closest('form')!);
     await act(async () => {});
     rerender(ChatState.Streaming);
     rerender(ChatState.Idle);
     await act(async () => {});
-    expect(handleSubmit.mock.calls.map(([submitted]) => submitted.msg)).toEqual([
-      'stop',
-      'continue',
-      'stop',
-    ]);
+    expect(handleSubmit.mock.calls.map(([submitted]) => submitted.msg)).toEqual(expected);
   });
 
-  it('restores earlier refused attachments without overwriting the newer draft', async () => {
-    let resolveFirst!: (ok: boolean) => void;
-    let resolveSecond!: (ok: boolean) => void;
-    const first = new Promise<boolean>((r) => (resolveFirst = r));
-    const second = new Promise<boolean>((r) => (resolveSecond = r));
-    const handleSubmit = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second);
-    const files: DroppedFile[] = [
-      { id: 'f1', path: '/tmp/a.txt', name: 'a.txt', type: 'text/plain', isImage: false },
-    ];
-    function Harness() {
-      const [dropped, setDropped] = useState(files);
-      return (
-        <IntlTestWrapper>
-          <TooltipProvider>
-            <ChatInput
-              sessionId="test-session"
-              handleSubmit={handleSubmit}
-              chatState={ChatState.Idle}
-              hasActiveRun={false}
-              initialValue="first"
-              setView={vi.fn()}
-              workingDir="/tmp"
-              onWorkingDirChange={vi.fn()}
-              droppedFiles={dropped}
-              onFilesProcessed={() => setDropped([])}
-              onFilesRestored={setDropped}
-            />
-          </TooltipProvider>
-        </IntlTestWrapper>
-      );
+  it.each(['queued', 'steered'])('clears pending initial message on %s accept', async (mode) => {
+    const dispatch = vi.spyOn(window, 'dispatchEvent');
+    const steer = mode === 'steered' ? vi.fn().mockResolvedValue(true) : undefined;
+    const { input, rerender } = renderComposer(
+      '',
+      () => true,
+      undefined,
+      ChatState.Streaming,
+      'test-session',
+      undefined,
+      steer
+    );
+    fireEvent.change(input, { target: { value: 'queued' } });
+    fireEvent.submit(input.closest('form')!);
+    if (steer) {
+      fireEvent.click(screen.getByTitle('Stop current processing and send this message now'));
+    } else {
+      rerender(ChatState.Idle);
     }
-    render(<Harness />);
-    const form = screen.getByRole('textbox').closest('form')!;
-    fireEvent.submit(form);
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'second' } });
-    fireEvent.submit(form);
-    await act(async () => {
-      resolveFirst(false);
-      await first;
-    });
-    expect(screen.getByText('a.txt')).toBeInTheDocument();
-    expect(screen.getByRole('textbox')).toHaveValue('');
-    await act(async () => {
-      resolveSecond(false);
-      await second;
-    });
-    expect(screen.getByRole('textbox')).toHaveValue('second');
-    expect(screen.getByText('a.txt')).toBeInTheDocument();
+    await act(async () => {});
+    expect(dispatch).toHaveBeenCalledWith(
+      expect.objectContaining({ type: AppEvents.CLEAR_INITIAL_MESSAGE })
+    );
+    dispatch.mockRestore();
   });
+
+  it.each([
+    ['accepted', true, 'first'],
+    ['refused', false, 'first\nsecond'],
+  ])(
+    'preserves earlier refused drafts and attachments when the second submission is %s',
+    async (_label, secondAccepted, expected) => {
+      let resolveFirst!: (ok: boolean) => void;
+      let resolveSecond!: (ok: boolean) => void;
+      const first = new Promise<boolean>((r) => (resolveFirst = r));
+      const second = new Promise<boolean>((r) => (resolveSecond = r));
+      const handleSubmit = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second);
+      function Harness() {
+        const [dropped, setDropped] = useState<DroppedFile[]>([
+          { id: 'f1', path: '/tmp/a.txt', name: 'a.txt', type: 'text/plain', isImage: false },
+        ]);
+        return (
+          <IntlTestWrapper>
+            <TooltipProvider>
+              <ChatInput
+                sessionId="test-session"
+                handleSubmit={handleSubmit}
+                chatState={ChatState.Idle}
+                hasActiveRun={false}
+                initialValue="first"
+                setView={vi.fn()}
+                workingDir="/tmp"
+                onWorkingDirChange={vi.fn()}
+                droppedFiles={dropped}
+                onFilesProcessed={() => setDropped([])}
+                onFilesRestored={setDropped}
+              />
+            </TooltipProvider>
+          </IntlTestWrapper>
+        );
+      }
+      render(<Harness />);
+      const form = screen.getByRole('textbox').closest('form')!;
+      fireEvent.submit(form);
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'second' } });
+      fireEvent.submit(form);
+      await act(async () => {
+        resolveSecond(secondAccepted);
+        await second;
+      });
+      await act(async () => {
+        resolveFirst(false);
+        await first;
+      });
+      expect(screen.getByRole('textbox')).toHaveValue(expected);
+      expect(screen.getByText('a.txt')).toBeInTheDocument();
+    }
+  );
 
   it.each([
     'do not submit',

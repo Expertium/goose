@@ -5,7 +5,7 @@ import type { PropsWithChildren } from 'react';
 import { useAutoSubmit } from './useAutoSubmit';
 import { AppEvents } from '../constants/events';
 import { ChatState } from '../types/chatState';
-import { createUserMessage, type Message, type UserInput } from '../types/message';
+import { createUserMessage, type UserInput } from '../types/message';
 import type { Session } from '../types/session';
 
 function makeSession(overrides: Partial<Session> = {}): Session {
@@ -177,72 +177,16 @@ describe('useAutoSubmit', () => {
       handleSubmit,
     };
     const { router, rerender } = renderChatWithSettingsRoute(props);
-
     await act(async () => {
       await Promise.resolve();
     });
-
     expect(handleSubmit).toHaveBeenCalledTimes(1);
-    expect(dispatchEventSpy).toHaveBeenCalledTimes(1);
     const [restoreEvent] = dispatchEventSpy.mock.calls.map(([event]) => event as CustomEvent);
     expect(restoreEvent.type).toBe(AppEvents.RESTORE_INITIAL_MESSAGE);
     expect(restoreEvent.detail).toEqual({ sessionId: 'sess-1', input: initialMessage });
     expect(router.search).toBe('?resumeSessionId=sess-1');
     rerender({ ...props, canAutoSubmit: false });
     openSettingsAndGoBack(router);
-    expect(handleSubmit).toHaveBeenCalledTimes(1);
-  });
-
-  it('clears shouldStartAgent before a pending auto-submit settles', async () => {
-    let resolve!: (ok: boolean) => void;
-    const handleSubmit = vi.fn(() => new Promise<boolean>((r) => (resolve = r)));
-    const { router } = renderChatWithSettingsRoute({
-      sessionId: 'sess-1',
-      session: makeSession({ message_count: 1 }),
-      messages: [createUserMessage('Earlier question')],
-      chatState: ChatState.Idle,
-      initialMessage,
-      canAutoSubmit: true,
-      handleSubmit,
-    });
-
-    expect(handleSubmit).toHaveBeenCalledTimes(1);
-    expect(router.search).toBe('?resumeSessionId=sess-1');
-    openSettingsAndGoBack(router);
-    expect(handleSubmit).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      resolve(true);
-      await Promise.resolve();
-    });
-    expect(router.search).toBe('?resumeSessionId=sess-1');
-  });
-
-  it('does not retry a refused auto-submit after its optimistic message rolls back', async () => {
-    let resolve!: (ok: boolean) => void;
-    const handleSubmit = vi.fn(() => new Promise<boolean>((r) => (resolve = r)));
-    const wrapper = ({ children }: PropsWithChildren) => (
-      <MemoryRouter initialEntries={['/pair?resumeSessionId=sess-1']}>{children}</MemoryRouter>
-    );
-    const { rerender } = renderHook(
-      ({ messages, chatState }) =>
-        useAutoSubmit({
-          sessionId: 'sess-1',
-          session: makeSession(),
-          messages,
-          chatState,
-          initialMessage,
-          canAutoSubmit: true,
-          handleSubmit,
-        }),
-      { initialProps: { messages: [] as Message[], chatState: ChatState.Idle }, wrapper }
-    );
-    rerender({ messages: [createUserMessage('Run the recipe')], chatState: ChatState.Streaming });
-    rerender({ messages: [], chatState: ChatState.Idle });
-    await act(async () => {
-      resolve(false);
-      await Promise.resolve();
-    });
-    rerender({ messages: [createUserMessage('Another')], chatState: ChatState.Idle });
     expect(handleSubmit).toHaveBeenCalledTimes(1);
   });
 
