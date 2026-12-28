@@ -1881,6 +1881,7 @@ export default function ChatInput({
             onOpenChange={setContextXrayOpen}
             sessionId={sessionId}
             totalTokens={totalTokens || 0}
+            isLoading={isLoading}
             onCompact={() => handleSubmit({ msg: MANUAL_COMPACT_TRIGGER, images: [] })}
             compactDisabled={!totalTokens || isLoading}
           />

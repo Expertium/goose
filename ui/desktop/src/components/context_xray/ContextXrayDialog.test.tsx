@@ -49,6 +49,7 @@ function renderDialog() {
     onOpenChange: vi.fn(),
     sessionId: 'session-1',
     totalTokens: 1_750,
+    isLoading: false,
     onCompact: vi.fn(),
     compactDisabled: false,
   };
@@ -115,5 +116,18 @@ describe('ContextXrayDialog', () => {
     expect(getContextReport).toHaveBeenLastCalledWith('session-2');
     expect(screen.queryByText('1.8k')).not.toBeInTheDocument();
     expect(screen.getByTestId('context-report-loading')).toBeInTheDocument();
+  });
+
+  it('does not restart the fetch on token updates while a turn is running', async () => {
+    getContextReport.mockResolvedValueOnce(report).mockReturnValueOnce(new Promise(() => {}));
+    const { rerender } = renderDialog();
+    await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+
+    rerender({ totalTokens: 1_760, isLoading: true });
+    rerender({ totalTokens: 1_770, isLoading: true });
+    expect(getContextReport).toHaveBeenCalledTimes(1);
+
+    rerender({ totalTokens: 1_800, isLoading: false });
+    expect(getContextReport).toHaveBeenCalledTimes(2);
   });
 });
