@@ -888,7 +888,9 @@ describe('acpChatSessionController.submitMessage', () => {
   });
 
   it('keeps the message when a prompt fails with a transport error', async () => {
-    vi.mocked(acpPromptSession).mockRejectedValueOnce(new Error('connection reset'));
+    vi.mocked(acpPromptSession).mockRejectedValueOnce(
+      Object.assign(new Error('connection reset'), { name: 'NetworkError', code: 19 })
+    );
     const onFinish = vi.fn();
 
     const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {

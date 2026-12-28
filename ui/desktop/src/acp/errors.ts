@@ -76,8 +76,12 @@ export function isAcpClientAcquireError(error: unknown): boolean {
 export function isAcpJsonRpcError(error: unknown): boolean {
   if (error instanceof RequestError) return true;
   if (!isRecord(error)) return false;
-  const candidate = isRecord(error.error) ? error.error : error;
-  return typeof candidate.code === 'number' && typeof candidate.message === 'string';
+  if (isRecord(error.error)) {
+    return typeof error.error.code === 'number' && typeof error.error.message === 'string';
+  }
+  return (
+    error.jsonrpc === '2.0' && typeof error.code === 'number' && typeof error.message === 'string'
+  );
 }
 
 export function formatAcpError(error: unknown): string {

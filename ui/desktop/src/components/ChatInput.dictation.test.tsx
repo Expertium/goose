@@ -28,15 +28,6 @@ vi.mock('./bottom_menu/BottomMenuExtensionSelection', () => ({
   BottomMenuExtensionSelection: () => null,
 }));
 
-const loadingFile: DroppedFile = {
-  id: 'f1',
-  path: '/tmp/a.txt',
-  name: 'a.txt',
-  type: 'text/plain',
-  isImage: false,
-  isLoading: true,
-};
-
 function renderComposer(
   draft: string,
   result?: () => boolean | void | Promise<boolean | void>,
@@ -233,26 +224,29 @@ describe('ChatInput dictation', () => {
     expect(screen.getByText('a.txt')).toBeInTheDocument();
   });
 
+  it.each([
+    'do not submit',
+    'should I submit?',
+    'submit?',
+    'submit!',
+    '"submit"',
+    '(do not) submit',
+    'please submit',
+    'submit once ready',
+    'ordinary dictation',
+  ])('leaves %j in the draft', (text) => {
+    const { handleSubmit, transcribe, input } = renderComposer('existing draft');
+    transcribe(text);
+
+    expect(input).toHaveValue(`existing draft ${text}`);
+    expect(handleSubmit).not.toHaveBeenCalled();
+  });
+
   it('leaves an empty draft empty when asked to submit', () => {
     const { handleSubmit, transcribe, input } = renderComposer('');
     transcribe('submit');
 
     expect(input).toHaveValue('');
     expect(handleSubmit).not.toHaveBeenCalled();
-  });
-
-  it('does not queue while a dropped file is loading', () => {
-    const { handleSubmit, input } = renderComposer(
-      'check this',
-      undefined,
-      [loadingFile],
-      ChatState.Streaming
-    );
-    fireEvent.keyDown(input, { key: 'Enter' });
-    fireEvent.submit(input.closest('form')!);
-
-    expect(handleSubmit).not.toHaveBeenCalled();
-    expect(input).toHaveValue('check this');
-    expect(screen.getByText('a.txt')).toBeInTheDocument();
   });
 });

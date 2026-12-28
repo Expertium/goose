@@ -7,7 +7,6 @@ interface StoredMessage {
 const STORAGE_KEY = 'goose-chat-history';
 const MAX_MESSAGES = 500;
 const EXPIRY_DAYS = 30;
-let nextMessageId = 0;
 
 export class LocalMessageStorage {
   private static getStoredMessages(): StoredMessage[] {
@@ -49,7 +48,7 @@ export class LocalMessageStorage {
 
     const messages = this.getStoredMessages();
     const now = Date.now();
-    const id = `${now}-${nextMessageId++}`;
+    const id = globalThis.crypto.randomUUID();
     messages.push({ id, content, timestamp: now });
 
     // Keep only the most recent MAX_MESSAGES
