@@ -322,6 +322,9 @@ jobs:
       # Keep the shared cache under the 10 GB Actions cache quota. Examples and
       # wasm check artifacts are rebuilt quickly compared to the main workspace
       # artifacts, and the saved space funds the lean and MSRV caches.
+      # This only runs when a new shared cache will be saved (same condition as
+      # the Save step below): cache-hit runs skip both steps and never modify
+      # the restored cache, while every newly saved cache is trimmed the same way.
       - name: Trim non-essential cache directories
         if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.shared-cache.outputs.cache-hit != 'true'
         run: rm -rf target/debug/examples target/wasm32-unknown-unknown
@@ -366,18 +369,34 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: write
-      contents: read
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      # Also removes the legacy Swatinem caches for these two jobs (v0-rust-lean-acp-*,
-      # v0-rust-msrv-*); the new caches supersede them automatically.
       - name: Delete superseded MSRV and lean Rust caches
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select(((((.key | startswith(\"rust-ci-msrv-v1-\")) or (.key | startswith(\"rust-ci-lean-v1-\"))) and (.key | endswith(\"${GITHUB_SHA}\") | not)) or (.key | startswith(\"v0-rust-lean-acp-\")) or (.key | startswith(\"v0-rust-msrv-\"))) and .ref == \"${GITHUB_REF}\") | .id" | while read -r id; do
+          # Only prune entries for a family after confirming the current-SHA cache
+          # for that family exists, so a skipped/failed save never removes the only fallback.
+          delete_superseded() {
+            local prefix="$1" current="$2"
+            if [ -z "$current" ]; then
+              echo "No current-SHA cache for ${prefix}; skipping prune"
+              return
+            fi
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select((.key | startswith(\"${prefix}\")) and .ref == \"${GITHUB_REF}\" and (.key | endswith(\"${GITHUB_SHA}\") | not)) | .id" | while read -r id; do
+              [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
+            done
+          }
+          lean_current=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select(.ref == \"${GITHUB_REF}\" and (.key | startswith(\"rust-ci-lean-v1-\")) and (.key | endswith(\"${GITHUB_SHA}\"))) | .id" | sed -n '1p')
+          msrv_current=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select(.ref == \"${GITHUB_REF}\" and (.key | startswith(\"rust-ci-msrv-v1-\")) and (.key | endswith(\"${GITHUB_SHA}\"))) | .id" | sed -n '1p')
+          delete_superseded "rust-ci-lean-v1-" "$lean_current"
+          delete_superseded "rust-ci-msrv-v1-" "$msrv_current"
+      # Opt-in one-time cleanup (same repository variable as prune-rust-cache).
+      - name: Delete legacy Swatinem v0-rust caches for lean and MSRV
+        if: vars.PRUNE_LEGACY_RUST_CACHES == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --jq ".actions_caches[] | select(((.key | startswith(\"v0-rust-lean-acp-\")) or (.key | startswith(\"v0-rust-msrv-\"))) and .ref == \"${GITHUB_REF}\") | .id" | while read -r id; do
             [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
           done
 
