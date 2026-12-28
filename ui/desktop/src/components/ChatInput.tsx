@@ -1109,10 +1109,14 @@ export default function ChatInput({
 
   const droppedFilesRef = useRef(droppedFiles);
   droppedFilesRef.current = droppedFiles;
+  const isAnyImageLoading = pastedImages.some((img) => img.isLoading);
+  const isAnyDroppedFileLoading = allDroppedFiles.some((file) => file.isLoading);
 
   const canSubmit =
     !isSubmissionBusy &&
     !queueProcessingBlocked &&
+    !isAnyImageLoading &&
+    !isAnyDroppedFileLoading &&
     (displayValue.trim() ||
       pastedImages.some((img) => img.dataUrl && !img.error && !img.isLoading) ||
       allDroppedFiles.some((file) => !file.error && !file.isLoading));
@@ -1279,12 +1283,6 @@ export default function ChatInput({
       handleInterruptionAndQueue();
       return;
     }
-    const canSubmit =
-      !isSubmissionBusy &&
-      !queueProcessingBlocked &&
-      (displayValue.trim() ||
-        pastedImages.some((img) => img.dataUrl && !img.error && !img.isLoading) ||
-        allDroppedFiles.some((file) => !file.error && !file.isLoading));
     if (canSubmit) {
       performSubmit();
     }
@@ -1388,8 +1386,6 @@ export default function ChatInput({
     displayValue.trim() ||
     pastedImages.some((img) => img.dataUrl && !img.error && !img.isLoading) ||
     allDroppedFiles.some((file) => !file.error && !file.isLoading);
-  const isAnyImageLoading = pastedImages.some((img) => img.isLoading);
-  const isAnyDroppedFileLoading = allDroppedFiles.some((file) => file.isLoading);
   const isSubmitButtonDisabled =
     !hasSubmittableContent ||
     isAnyImageLoading ||

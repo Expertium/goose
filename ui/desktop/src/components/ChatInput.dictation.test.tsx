@@ -26,7 +26,11 @@ vi.mock('./bottom_menu/BottomMenuExtensionSelection', () => ({
   BottomMenuExtensionSelection: () => null,
 }));
 
-function renderComposer(draft: string, result?: () => boolean | void | Promise<boolean | void>) {
+function renderComposer(
+  draft: string,
+  result?: () => boolean | void | Promise<boolean | void>,
+  droppedFiles?: DroppedFile[]
+) {
   const handleSubmit = vi.fn(result);
   render(
     <IntlTestWrapper>
@@ -40,6 +44,7 @@ function renderComposer(draft: string, result?: () => boolean | void | Promise<b
           setView={vi.fn()}
           workingDir="/tmp"
           onWorkingDirChange={vi.fn()}
+          droppedFiles={droppedFiles}
         />
       </TooltipProvider>
     </IntlTestWrapper>
@@ -264,6 +269,24 @@ describe('ChatInput dictation', () => {
       await pending;
     });
     expect(screen.getByRole('textbox')).toHaveValue('new draft');
+    expect(screen.getByText('a.txt')).toBeInTheDocument();
+  });
+
+  it('ignores Enter and form submit while a dropped file is loading', () => {
+    const files: DroppedFile[] = [
+      {
+        id: 'f1',
+        path: '/tmp/a.txt',
+        name: 'a.txt',
+        type: 'text/plain',
+        isImage: false,
+        isLoading: true,
+      },
+    ];
+    const { handleSubmit, input } = renderComposer('check this', undefined, files);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.submit(input.closest('form')!);
+    expect(handleSubmit).not.toHaveBeenCalled();
     expect(screen.getByText('a.txt')).toBeInTheDocument();
   });
 
