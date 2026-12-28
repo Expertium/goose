@@ -131,18 +131,26 @@ describe('useChatSession handleSubmit', () => {
     expect(mocks.submitMessage).not.toHaveBeenCalled();
   });
 
-  it('rolls back the optimistic message when submission is refused', async () => {
+  it('rolls back only the optimistic message when submission is refused', async () => {
     const question = createUserMessage('Question');
-    mocks.submitMessage.mockResolvedValueOnce(false);
+    let resolve!: (accepted: boolean) => void;
+    mocks.submitMessage.mockReturnValueOnce(new Promise<boolean>((r) => (resolve = r)));
     const { result } = renderChatSession([question]);
-    let accepted: unknown;
+    let pending!: Promise<boolean>;
 
     await act(async () => {
-      accepted = await result.current.handleSubmit({ msg: 'Next', images: [] });
+      pending = result.current.handleSubmit({ msg: 'Next', images: [] });
     });
 
-    expect(accepted).toBe(false);
-    expect(mocks.setMessages).toHaveBeenLastCalledWith('sess-1', [question]);
+    const optimistic = mocks.setMessages.mock.calls[0][1] as Message[];
+    const streamed = createUserMessage('From phone');
+    mocks.snapshot = { ...(mocks.snapshot as object), messages: [...optimistic, streamed] };
+    await act(async () => {
+      resolve(false);
+      expect(await pending).toBe(false);
+    });
+
+    expect(mocks.setMessages).toHaveBeenLastCalledWith('sess-1', [question, streamed]);
   });
 
   it('does not reload a hidden chat when the window regains focus', async () => {

@@ -399,16 +399,21 @@ export default function ChatInput({
   const submitQueuedMessage = useCallback(
     (message: QueuedMessage) => {
       LocalMessageStorage.addMessage(message.content);
-      const requeue = () =>
-        setQueuedMessages((prev) => [message, ...prev.filter((item) => item.id !== message.id)]);
-      void Promise.resolve(handleSubmit({ msg: message.content, images: message.images })).then(
-        (accepted) => {
+      const requeue = () => {
+        clearPendingSendAfterStop(message.id);
+        setLastInterruption(null);
+        setQueuedMessages((prev) => {
+          pauseRemainingQueue();
+          return [message, ...prev.filter((item) => item.id !== message.id)];
+        });
+      };
+      void Promise.resolve()
+        .then(() => handleSubmit({ msg: message.content, images: message.images }))
+        .then((accepted) => {
           if (accepted === false) requeue();
-        },
-        requeue
-      );
+        }, requeue);
     },
-    [handleSubmit]
+    [handleSubmit, clearPendingSendAfterStop, pauseRemainingQueue]
   );
 
   // Queue processing
@@ -1126,39 +1131,48 @@ export default function ChatInput({
         }
 
         const submittedDraft = textAreaRef.current?.value ?? displayValue;
-        const submit = async () => {
-          let accepted: void | boolean;
-          try {
-            accepted = await handleSubmit({ msg: textToSend, images: imageData });
-          } catch (error) {
-            toastError({ title: "Couldn't send message", msg: errorMessage(error) });
+        const submittedImages = pastedImages;
+
+        // Auto-resume queue after sending a NON-interruption message (if it was paused due to interruption)
+        if (
+          queuePausedRef.current &&
+          lastInterruption &&
+          textToSend &&
+          !detectInterruption(textToSend)
+        ) {
+          queuePausedRef.current = false;
+          setLastInterruption(null);
+        }
+
+        if (sessionId !== null) clearInputState();
+        setHistoryIndex(-1);
+        setSavedInput('');
+        setIsInGlobalHistory(false);
+        setHasUserTyped(false);
+
+        const restoreDraft = () => {
+          const currentDraft = textAreaRef.current?.value;
+          if (
+            currentDraft !== undefined &&
+            currentDraft !== '' &&
+            currentDraft !== submittedDraft
+          ) {
             return;
           }
-          if (accepted === false) return;
-
-          // Auto-resume queue after sending a NON-interruption message (if it was paused due to interruption)
-          if (
-            queuePausedRef.current &&
-            lastInterruption &&
-            textToSend &&
-            !detectInterruption(textToSend)
-          ) {
-            queuePausedRef.current = false;
-            setLastInterruption(null);
-          }
-
-          if (
-            sessionId !== null &&
-            (!textAreaRef.current || textAreaRef.current.value === submittedDraft)
-          ) {
-            clearInputState();
-          }
-          setHistoryIndex(-1);
-          setSavedInput('');
-          setIsInGlobalHistory(false);
-          setHasUserTyped(false);
+          applyInputValue(submittedDraft);
+          setPastedImages(submittedImages);
         };
-        void submit();
+
+        void (async () => {
+          try {
+            if ((await handleSubmit({ msg: textToSend, images: imageData })) === false) {
+              restoreDraft();
+            }
+          } catch (error) {
+            toastError({ title: "Couldn't send message", msg: errorMessage(error) });
+            restoreDraft();
+          }
+        })();
       }
     },
     [
@@ -1169,6 +1183,8 @@ export default function ChatInput({
       handleSubmit,
       lastInterruption,
       clearInputState,
+      applyInputValue,
+      pastedImages,
       sessionId,
       textAreaRef,
     ]

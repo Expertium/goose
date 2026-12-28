@@ -373,19 +373,27 @@ export function useChatSession({
         acpChatSessionActions.setMessages(sessionId, messagesForStore);
       }
 
+      const rollbackOptimistic = () => {
+        if (clearsConversation) {
+          acpChatSessionActions.setMessages(sessionId, currentMessages);
+        } else if (hasNewMessage) {
+          const latest = acpChatSessionStore.getSnapshot(sessionId)?.messages ?? currentMessages;
+          acpChatSessionActions.setMessages(
+            sessionId,
+            latest.filter((message) => message.id !== newMessage.id)
+          );
+        }
+      };
+
       try {
         const accepted = await submitToAcpSession(sessionId, newMessage);
         if (accepted === false) {
-          if (clearsConversation || hasNewMessage) {
-            acpChatSessionActions.setMessages(sessionId, currentMessages);
-          }
+          rollbackOptimistic();
           return false;
         }
         return true;
       } catch (error) {
-        if (clearsConversation || hasNewMessage) {
-          acpChatSessionActions.setMessages(sessionId, currentMessages);
-        }
+        rollbackOptimistic();
         toastError({ title: "Couldn't send message", msg: errorMessage(error) });
         return false;
       }

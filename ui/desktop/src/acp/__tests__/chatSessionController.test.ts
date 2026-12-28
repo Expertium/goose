@@ -768,22 +768,25 @@ describe('acpChatSessionController.submitMessage', () => {
   it.each([
     { code: -32603, message: 'Network error: connection refused' },
     { code: -32000, message: 'Authentication required' },
-  ])('reports a failed turn as a submit error ($code)', async ({ code, message }) => {
-    vi.mocked(acpPromptSession).mockRejectedValueOnce({
-      code,
-      message,
-      data: { reason: 'turn_failed' },
-    });
-    const onFinish = vi.fn();
+  ])(
+    'reports a failed accepted turn without refusing the message ($code)',
+    async ({ code, message }) => {
+      vi.mocked(acpPromptSession).mockRejectedValueOnce({
+        code,
+        message,
+        data: { reason: 'turn_failed' },
+      });
+      const onFinish = vi.fn();
 
-    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
-      getCurrentSnapshot: () => snapshotWithActivePrompt(null),
-      onFinish,
-    });
+      const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+        getCurrentSnapshot: () => snapshotWithActivePrompt(null),
+        onFinish,
+      });
 
-    expect(accepted).toBe(false);
-    expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message });
-  });
+      expect(accepted).toBe(true);
+      expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message });
+    }
+  );
 
   it('finishes a credits failure without a submit error', async () => {
     vi.mocked(acpChatSessionActions.isCurrentPromptAttempt).mockReturnValue(true);
@@ -804,15 +807,16 @@ describe('acpChatSessionController.submitMessage', () => {
     expect(onFinish).toHaveBeenCalledWith({ status: 'failed' });
   });
 
-  it('reports other prompt errors as a submit error', async () => {
+  it('reports other prompt errors as refused', async () => {
     vi.mocked(acpPromptSession).mockRejectedValueOnce(new Error('Session not found'));
     const onFinish = vi.fn();
 
-    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
       getCurrentSnapshot: () => snapshotWithActivePrompt(null),
       onFinish,
     });
 
+    expect(accepted).toBe(false);
     expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message: 'Session not found' });
   });
 });

@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
 import { IntlTestWrapper } from '../i18n/test-utils';
@@ -88,6 +88,66 @@ describe('ChatInput dictation', () => {
     await act(async () => {});
 
     expect(input).toHaveValue('existing draft');
+  });
+
+  it('clears the draft before a pending submit settles and restores it on refusal', async () => {
+    let resolve!: (ok: boolean) => void;
+    const pending = new Promise<boolean>((r) => (resolve = r));
+    const { transcribe, input } = renderComposer('existing draft', () => pending);
+    transcribe('submit');
+    expect(input).toHaveValue('');
+
+    await act(async () => {
+      resolve(false);
+      await pending;
+    });
+    expect(input).toHaveValue('existing draft');
+  });
+
+  it('keeps newly typed text when a pending submit is refused', async () => {
+    let resolve!: (ok: boolean) => void;
+    const pending = new Promise<boolean>((r) => (resolve = r));
+    const { transcribe, input } = renderComposer('existing draft', () => pending);
+    transcribe('submit');
+    fireEvent.change(input, { target: { value: 'new draft' } });
+    await act(async () => {
+      resolve(false);
+      await pending;
+    });
+    expect(input).toHaveValue('new draft');
+  });
+
+  it('pauses the queue instead of retrying a refused queued message', async () => {
+    const handleSubmit = vi.fn(() => false);
+    const ui = (chatState: ChatState) => (
+      <IntlTestWrapper>
+        <TooltipProvider>
+          <ChatInput
+            sessionId="test-session"
+            handleSubmit={handleSubmit}
+            chatState={chatState}
+            hasActiveRun={false}
+            initialValue="queued draft"
+            setView={vi.fn()}
+            workingDir="/tmp"
+            onWorkingDirChange={vi.fn()}
+          />
+        </TooltipProvider>
+      </IntlTestWrapper>
+    );
+    const { rerender } = render(ui(ChatState.Streaming));
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(screen.getByText('queued draft')).toBeInTheDocument();
+
+    rerender(ui(ChatState.Idle));
+    await act(async () => {});
+    expect(handleSubmit).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Queue Paused')).toBeInTheDocument();
+
+    rerender(ui(ChatState.Streaming));
+    rerender(ui(ChatState.Idle));
+    await act(async () => {});
+    expect(handleSubmit).toHaveBeenCalledTimes(1);
   });
 
   it.each([
