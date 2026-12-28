@@ -324,16 +324,32 @@ mod tests {
                 })
             });
             entered_rx.recv().unwrap();
+            let (entering_tx, entering_rx) = std::sync::mpsc::channel();
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let starting = scope.spawn(move || {
+                entering_tx.send(()).unwrap();
+                let result = registry.start_background_run(
+                    "session",
+                    "new".into(),
+                    CancellationToken::new(),
+                );
                 started_tx.send(()).unwrap();
-                registry.start_background_run("session", "new".into(), CancellationToken::new())
+                result
             });
-            started_rx.recv().unwrap();
-            assert!(!starting.is_finished());
+            entering_rx.recv().unwrap();
+            let started_early = started_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_ok();
             release_tx.send(()).unwrap();
             assert!(finishing.join().unwrap());
-            starting.join().unwrap().unwrap();
+            if !started_early {
+                assert!(started_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok());
+            }
+            let started = starting.join().unwrap();
+            assert!(!started_early, "new run started before cleanup finished");
+            assert!(started.is_ok());
         });
         assert_eq!(registry.agent_run_id("session"), Some("new".into()));
     }

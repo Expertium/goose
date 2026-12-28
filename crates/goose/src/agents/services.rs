@@ -647,9 +647,15 @@ impl StateMachineServices {
     pub async fn steer_if_active(&self, session_id: &str, message: Message) -> Result<bool> {
         let session = self.session_manager.get_session(session_id, false).await?;
         let prompt = agent_visible_message_text(&message);
-        if !self.runtime.steer_if_active(session_id, message).await {
+        let message = message.with_generated_id_if_missing();
+        if !self
+            .runtime
+            .steer_if_active(session_id, message.clone())
+            .await
+        {
             return Ok(false);
         }
+        self.publish_live_event(session_id, SessionLiveEvent::Message(Arc::new(message)));
         self.emit_user_prompt_submit(&session, prompt).await;
         Ok(true)
     }
