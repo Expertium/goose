@@ -1247,19 +1247,26 @@ export default function ChatInput({
 
         const restoreDraft = () => {
           const textArea = textAreaRef.current;
-          if (!textArea) return;
+          if (!textArea) {
+            if (draftRef && (!draftRef.current || draftRef.current === submittedDraft))
+              draftRef.current = submittedDraft;
+            return;
+          }
           const currentDraft = textArea.value;
           const isOwnDraft =
             currentDraft === '' ||
             currentDraft === submittedDraft ||
             currentDraft === lastRestoredDraftRef.current;
+          const draftText = isOwnDraft
+            ? submittedDraft
+            : currentDraft.includes(submittedDraft)
+              ? currentDraft
+              : [submittedDraft, currentDraft].filter(Boolean).join('\n');
           const drafts = [
             ...(currentDraft === lastRestoredDraftRef.current ? refusedDraftsRef.current : []),
             {
               version: submissionVersion,
-              text: isOwnDraft
-                ? submittedDraft
-                : [submittedDraft, currentDraft].filter(Boolean).join('\n'),
+              text: draftText,
               userTyped: wasUserTyped || !isOwnDraft,
             },
           ]
@@ -1316,6 +1323,7 @@ export default function ChatInput({
       droppedFiles,
       localDroppedFiles,
       onFilesRestored,
+      draftRef,
       handleSubmit,
       lastInterruption,
       clearInputState,

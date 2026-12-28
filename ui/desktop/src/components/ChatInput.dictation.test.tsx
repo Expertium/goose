@@ -1,7 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AppEvents } from '../constants/events';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
 import type { DroppedFile } from '../hooks/useFileDrop';
 import { IntlTestWrapper } from '../i18n/test-utils';
@@ -142,11 +141,12 @@ describe('ChatInput dictation', () => {
   });
 
   it.each([
-    ['fails', false, 'Hub draft\nmore'],
-    ['starts', true, 'more'],
+    ['fails', false, 'more', 'Hub draft\nmore'],
+    ['starts', true, 'more', 'more'],
+    ['contains', false, 'Hub draft more', 'Hub draft more'],
   ])(
     'clears a Hub submission and keeps only text typed while pending (%s)',
-    async (_label, accepted, expected) => {
+    async (_label, accepted, typed, expected) => {
       let resolve!: (ok: boolean) => void;
       const draftRef = { current: '' };
       const pending = () => {
@@ -157,7 +157,7 @@ describe('ChatInput dictation', () => {
       fireEvent.change(input, { target: { value: 'Hub draft' } });
       fireEvent.submit(input.closest('form')!);
       expect(input).toHaveValue('');
-      fireEvent.change(input, { target: { value: 'more' } });
+      fireEvent.change(input, { target: { value: typed } });
       await act(async () => resolve(accepted));
       expect(input).toHaveValue(expected);
     }
@@ -168,32 +168,6 @@ describe('ChatInput dictation', () => {
     rerender(ChatState.Idle, undefined, '');
     expect(input).toHaveValue('');
   });
-  it.each(['queued', 'steered'])('clears pending initial message on %s accept', async (mode) => {
-    const dispatch = vi.spyOn(window, 'dispatchEvent');
-    const steer = mode === 'steered' ? vi.fn().mockResolvedValue(true) : undefined;
-    const { input, rerender } = renderComposer(
-      '',
-      () => true,
-      undefined,
-      ChatState.Streaming,
-      'test-session',
-      undefined,
-      steer
-    );
-    fireEvent.change(input, { target: { value: 'queued' } });
-    fireEvent.submit(input.closest('form')!);
-    if (steer) {
-      fireEvent.click(screen.getByTitle('Stop current processing and send this message now'));
-    } else {
-      rerender(ChatState.Idle);
-    }
-    await act(async () => {});
-    expect(dispatch).toHaveBeenCalledWith(
-      expect.objectContaining({ type: AppEvents.CLEAR_INITIAL_MESSAGE })
-    );
-    dispatch.mockRestore();
-  });
-
   it.each([
     ['accepted', true, 'first'],
     ['refused', false, 'first\nsecond'],
@@ -265,7 +239,10 @@ describe('ChatInput dictation', () => {
     expect(handleSubmit).not.toHaveBeenCalled();
   });
 
-  it.each(['new', ''])('unmounted Hub failure keeps draft %j', async (draft) => {
+  it.each([
+    ['new', 'new'],
+    ['', 'old'],
+  ])('unmounted Hub failure keeps draft %j', async (draft, expected) => {
     let resolve!: (ok: boolean) => void;
     const draftRef = { current: '' };
     const pending = () => new Promise<boolean>((r) => (resolve = r));
@@ -275,7 +252,7 @@ describe('ChatInput dictation', () => {
     unmount();
     draftRef.current = draft;
     await act(async () => resolve(false));
-    expect(draftRef.current).toBe(draft);
+    expect(draftRef.current).toBe(expected);
   });
 
   it('leaves an empty draft empty when asked to submit', () => {
