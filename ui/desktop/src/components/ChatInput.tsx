@@ -1240,7 +1240,7 @@ export default function ChatInput({
 
         const wasUserTyped = hasUserTyped;
         const wasHistory = { index: historyIndex, savedInput, inGlobalHistory: isInGlobalHistory };
-        if (sessionId !== null) clearInputState();
+        clearInputState();
         setHistoryIndex(-1);
         setSavedInput('');
         setIsInGlobalHistory(false);

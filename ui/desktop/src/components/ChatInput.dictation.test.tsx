@@ -137,14 +137,24 @@ describe('ChatInput dictation', () => {
     await waitFor(() => expect(screen.getAllByAltText(/Pasted image/)).toHaveLength(2));
   });
 
-  it('keeps Hub composer state when starting a session fails', async () => {
-    const { input } = renderComposer('', () => false, undefined, ChatState.Idle, null);
-    fireEvent.change(input, { target: { value: 'Hub draft' } });
-    fireEvent.submit(input.closest('form')!);
-    await act(async () => {});
-    expect(input).toHaveValue('Hub draft');
-    expect(fireEvent.keyDown(input, { key: 'ArrowUp', ctrlKey: true })).toBe(true);
-  });
+  it.each([
+    ['fails', false, 'Hub draft\nmore'],
+    ['starts', true, 'more'],
+  ])(
+    'clears a Hub submission and keeps only text typed while pending (%s)',
+    async (_label, accepted, expected) => {
+      let resolve!: (ok: boolean) => void;
+      const pending = () => new Promise<boolean>((r) => (resolve = r));
+      const { input } = renderComposer('', pending, undefined, ChatState.Idle, null);
+      fireEvent.change(input, { target: { value: 'Hub draft' } });
+      fireEvent.submit(input.closest('form')!);
+      expect(input).toHaveValue('');
+      fireEvent.change(input, { target: { value: 'more' } });
+      await act(async () => resolve(accepted));
+      expect(input).toHaveValue(expected);
+      if (!accepted) expect(fireEvent.keyDown(input, { key: 'ArrowUp', ctrlKey: true })).toBe(true);
+    }
+  );
 
   it('clears an untouched recipe prompt when initialValue becomes empty', () => {
     const { rerender } = renderComposer('Run the recipe');
