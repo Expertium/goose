@@ -153,6 +153,21 @@ describe('ChatInput dictation', () => {
     expect(input).toHaveValue('');
   });
 
+  it('restores a refused draft after another message was queued', async () => {
+    let resolve!: (ok: boolean) => void;
+    const pending = new Promise<boolean>((r) => (resolve = r));
+    const { transcribe, input, rerender } = renderComposer('first', () => pending);
+    transcribe('submit');
+    rerender(ChatState.Streaming);
+    fireEvent.change(input, { target: { value: 'second' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await act(async () => {
+      resolve(false);
+      await pending;
+    });
+    expect(input).toHaveValue('first');
+  });
+
   it('restores dropped files and images when a submit is refused', async () => {
     const files: DroppedFile[] = [
       { id: 'f1', path: '/tmp/a.txt', name: 'a.txt', type: 'text/plain', isImage: false },

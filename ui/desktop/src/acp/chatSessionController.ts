@@ -456,7 +456,7 @@ async function submitMessage(
     if (finished) {
       void options.onFinish({ status: 'completed' });
     }
-    return finished;
+    return true;
   } catch (error) {
     if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
       return true;

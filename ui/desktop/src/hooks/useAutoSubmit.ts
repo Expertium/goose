@@ -37,6 +37,7 @@ export function useAutoSubmit({
 }: UseAutoSubmitProps): UseAutoSubmitReturn {
   const [searchParams, setSearchParams] = useSearchParams();
   const hasAutoSubmittedRef = useRef(false);
+  const lastMessageRole = messages[messages.length - 1]?.role;
 
   // Reset auto-submit flag when session changes
   useEffect(() => {
@@ -114,6 +115,10 @@ export function useAutoSubmit({
 
     // Scenario 3: Resume with shouldStartAgent (continue existing conversation)
     if (shouldStartAgent) {
+      if (lastMessageRole !== 'user') {
+        markAutoSubmitted();
+        return;
+      }
       submit({ msg: '', images: [] }, false);
       return;
     }
@@ -125,6 +130,7 @@ export function useAutoSubmit({
     handleSubmit,
     sessionId,
     messages.length,
+    lastMessageRole,
     chatState,
     canAutoSubmit,
     clearInitialMessage,

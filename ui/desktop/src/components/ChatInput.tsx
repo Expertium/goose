@@ -1072,7 +1072,6 @@ export default function ChatInput({
     ) {
       return false;
     }
-    draftVersionRef.current += 1;
 
     const imageData = convertImagesToImageData();
     const contentToQueue = appendDroppedFilePaths(displayValue.trim());

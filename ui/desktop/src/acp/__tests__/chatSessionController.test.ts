@@ -752,6 +752,17 @@ describe('acpChatSessionController.submitMessage', () => {
     expect(acpChatSessionActions.finishPromptAttemptIfCurrent).not.toHaveBeenCalled();
     expect(onFinish).not.toHaveBeenCalled();
   });
+  it('returns true when the attempt was cleared before the prompt resolved', async () => {
+    vi.mocked(acpChatSessionActions.finishPromptAttemptIfCurrent).mockReturnValue(false);
+    const onFinish = vi.fn();
+    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt(null),
+      onFinish,
+    });
+    expect(accepted).toBe(true);
+    expect(onFinish).not.toHaveBeenCalled();
+  });
+
   it('returns true when stop() cancels an in-flight prompt', async () => {
     let attemptId = '';
     let resolvePrompt!: (value: { stopReason: string }) => void;

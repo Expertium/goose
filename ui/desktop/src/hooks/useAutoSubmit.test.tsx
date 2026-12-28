@@ -147,7 +147,7 @@ describe('useAutoSubmit', () => {
     const { router } = renderChatWithSettingsRoute({
       sessionId: 'sess-1',
       session: makeSession({ message_count: 2 }),
-      messages: [],
+      messages: [createUserMessage('Earlier question')],
       chatState: ChatState.Idle,
       initialMessage: undefined,
       canAutoSubmit: true,
@@ -160,6 +160,22 @@ describe('useAutoSubmit', () => {
     openSettingsAndGoBack(router);
 
     expect(handleSubmit).toHaveBeenCalledTimes(1);
+    expect(router.search).toBe('?resumeSessionId=sess-1');
+  });
+
+  it('settles shouldStartAgent when the last message is not from the user', () => {
+    const handleSubmit = vi.fn();
+    const { router } = renderChatWithSettingsRoute({
+      sessionId: 'sess-1',
+      session: makeSession({ message_count: 1 }),
+      messages: [{ ...createUserMessage('Earlier question'), role: 'assistant' }],
+      chatState: ChatState.Idle,
+      initialMessage: undefined,
+      canAutoSubmit: true,
+      handleSubmit,
+    });
+
+    expect(handleSubmit).not.toHaveBeenCalled();
     expect(router.search).toBe('?resumeSessionId=sess-1');
   });
 
