@@ -400,10 +400,9 @@ export default function ChatInput({
 
   const submitQueuedMessage = useCallback(
     (message: QueuedMessage) => {
-      const historyTimestamp = LocalMessageStorage.addMessage(message.content);
+      const historyId = LocalMessageStorage.addMessage(message.content);
       const requeue = () => {
-        if (historyTimestamp !== null)
-          LocalMessageStorage.removeMessage(message.content, historyTimestamp);
+        if (historyId !== null) LocalMessageStorage.removeMessage(historyId);
         clearPendingSendAfterStop(message.id);
         setLastInterruption(null);
         setQueuedMessages((prev) => {
@@ -1151,15 +1150,21 @@ export default function ChatInput({
         const submittedFiles = droppedFiles;
 
         // Auto-resume queue after sending a NON-interruption message (if it was paused due to interruption)
-        if (
+        const pausedOnInterruption = lastInterruption;
+        const resumeQueue =
           queuePausedRef.current &&
           lastInterruption &&
           textToSend &&
-          !detectInterruption(textToSend)
-        ) {
+          !detectInterruption(textToSend);
+        if (resumeQueue) {
           queuePausedRef.current = false;
           setLastInterruption(null);
         }
+        const restoreQueue = () => {
+          if (!resumeQueue) return;
+          queuePausedRef.current = true;
+          setLastInterruption(pausedOnInterruption);
+        };
 
         if (sessionId !== null) clearInputState();
         setHistoryIndex(-1);
@@ -1175,7 +1180,7 @@ export default function ChatInput({
                 ...current.filter((item) => !submitted.some((other) => other.id === item.id)),
               ];
         const restoreDraft = () => {
-          if (draftVersionRef.current !== submissionVersion) return;
+          if (sessionId === null || draftVersionRef.current !== submissionVersion) return;
           const currentDraft = textAreaRef.current?.value;
           const hasNewDraft =
             currentDraft !== undefined && currentDraft !== '' && currentDraft !== submittedDraft;
@@ -1191,10 +1196,9 @@ export default function ChatInput({
           }
         };
 
-        const historyTimestamp = historyText ? LocalMessageStorage.addMessage(historyText) : null;
+        const historyId = historyText ? LocalMessageStorage.addMessage(historyText) : null;
         const discardHistory = () => {
-          if (historyTimestamp !== null)
-            LocalMessageStorage.removeMessage(historyText, historyTimestamp);
+          if (historyId !== null) LocalMessageStorage.removeMessage(historyId);
         };
         void (async () => {
           try {
@@ -1202,11 +1206,13 @@ export default function ChatInput({
             if (accepted === false) {
               discardHistory();
               restoreDraft();
+              restoreQueue();
             }
           } catch (error) {
             discardHistory();
             toastError({ title: "Couldn't send message", msg: errorMessage(error) });
             restoreDraft();
+            restoreQueue();
           }
         })();
       }

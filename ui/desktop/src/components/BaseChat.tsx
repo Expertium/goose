@@ -279,7 +279,7 @@ export default function BaseChat({
   // (goose://new-session?prompt=...). Once the conversation has messages, later flows
   // such as forks or resumes should auto-submit normally.
   const suppressInitialAutoSubmit = noAutoSubmit && messages.length === 0;
-  const canAutoSubmit = !acpRecovering && !suppressInitialAutoSubmit;
+  const canAutoSubmit = !acpRecovering && !suppressInitialAutoSubmit && !queueProcessingBlocked;
 
   useAutoSubmit({
     sessionId,

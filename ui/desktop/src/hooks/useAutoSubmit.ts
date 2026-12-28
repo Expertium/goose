@@ -37,11 +37,15 @@ export function useAutoSubmit({
 }: UseAutoSubmitProps): UseAutoSubmitReturn {
   const [searchParams, setSearchParams] = useSearchParams();
   const hasAutoSubmittedRef = useRef(false);
+  const inFlightRef = useRef(false);
+  const attemptedKeyRef = useRef<string | null>(null);
   const lastMessageRole = messages[messages.length - 1]?.role;
 
   // Reset auto-submit flag when session changes
   useEffect(() => {
     hasAutoSubmittedRef.current = false;
+    inFlightRef.current = false;
+    attemptedKeyRef.current = null;
   }, [sessionId]);
 
   const clearInitialMessage = useCallback(() => {
@@ -58,7 +62,7 @@ export function useAutoSubmit({
     const isCurrentSession = currentSessionId === sessionId;
     const shouldStartAgent = isCurrentSession && searchParams.get('shouldStartAgent') === 'true';
 
-    if (!session || hasAutoSubmittedRef.current) {
+    if (!session || hasAutoSubmittedRef.current || inFlightRef.current) {
       return;
     }
 
@@ -67,6 +71,20 @@ export function useAutoSubmit({
     }
 
     if (chatState !== ChatState.Idle) {
+      return;
+    }
+
+    const attemptKey = [
+      sessionId,
+      messages.length,
+      lastMessageRole,
+      chatState,
+      canAutoSubmit,
+      shouldStartAgent,
+      initialMessage?.msg ?? '',
+      initialMessage?.images.length ?? 0,
+    ].join('|');
+    if (attemptedKeyRef.current === attemptKey) {
       return;
     }
 
@@ -87,13 +105,16 @@ export function useAutoSubmit({
     };
 
     const submit = (input: UserInput, clear = true) => {
+      attemptedKeyRef.current = attemptKey;
+      inFlightRef.current = true;
       const settle = (accepted?: boolean | void) => {
+        inFlightRef.current = false;
         if (accepted === false) return;
         markAutoSubmitted();
         if (clear) clearInitialMessage();
       };
       const result = handleSubmit(input);
-      if (result instanceof Promise) void result.then(settle, () => undefined);
+      if (result instanceof Promise) void result.then(settle, () => settle(false));
       else settle(result);
     };
 

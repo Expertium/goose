@@ -4,7 +4,7 @@ import { MemoryRouter, useLocation, useNavigate, type NavigateFunction } from 'r
 import type { PropsWithChildren } from 'react';
 import { useAutoSubmit } from './useAutoSubmit';
 import { ChatState } from '../types/chatState';
-import { createUserMessage, type UserInput } from '../types/message';
+import { createUserMessage, type Message, type UserInput } from '../types/message';
 import type { Session } from '../types/session';
 
 function makeSession(overrides: Partial<Session> = {}): Session {
@@ -199,6 +199,34 @@ describe('useAutoSubmit', () => {
     expect(handleSubmit).toHaveBeenCalledTimes(1);
     expect(dispatchEventSpy).not.toHaveBeenCalled();
     expect(router.search).toBe('?resumeSessionId=sess-1&shouldStartAgent=true');
+  });
+
+  it('does not retry a refused auto-submit after its optimistic message rolls back', async () => {
+    let resolve!: (ok: boolean) => void;
+    const handleSubmit = vi.fn(() => new Promise<boolean>((r) => (resolve = r)));
+    const wrapper = ({ children }: PropsWithChildren) => (
+      <MemoryRouter initialEntries={['/pair?resumeSessionId=sess-1']}>{children}</MemoryRouter>
+    );
+    const { rerender } = renderHook(
+      ({ messages, chatState }) =>
+        useAutoSubmit({
+          sessionId: 'sess-1',
+          session: makeSession(),
+          messages,
+          chatState,
+          initialMessage,
+          canAutoSubmit: true,
+          handleSubmit,
+        }),
+      { initialProps: { messages: [] as Message[], chatState: ChatState.Idle }, wrapper }
+    );
+    rerender({ messages: [createUserMessage('Run the recipe')], chatState: ChatState.Streaming });
+    rerender({ messages: [], chatState: ChatState.Idle });
+    await act(async () => {
+      resolve(false);
+      await Promise.resolve();
+    });
+    expect(handleSubmit).toHaveBeenCalledTimes(1);
   });
 
   it('sends the edited message of a fork once, also after Settings and Back', () => {

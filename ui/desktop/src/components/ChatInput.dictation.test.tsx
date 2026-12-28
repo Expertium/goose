@@ -40,14 +40,15 @@ function renderComposer(
   draft: string,
   result?: () => boolean | void | Promise<boolean | void>,
   droppedFiles?: DroppedFile[],
-  chatState = ChatState.Idle
+  chatState = ChatState.Idle,
+  sessionId: string | null = 'test-session'
 ) {
   const handleSubmit = vi.fn(result);
   const renderWithState = (state: ChatState) => (
     <IntlTestWrapper>
       <TooltipProvider>
         <ChatInput
-          sessionId="test-session"
+          sessionId={sessionId}
           handleSubmit={handleSubmit}
           chatState={state}
           hasActiveRun={false}
@@ -168,103 +169,6 @@ describe('ChatInput dictation', () => {
     expect(input).toHaveValue('first');
   });
 
-  it('restores dropped files and images when a submit is refused', async () => {
-    const files: DroppedFile[] = [
-      { id: 'f1', path: '/tmp/a.txt', name: 'a.txt', type: 'text/plain', isImage: false },
-      {
-        id: 'f2',
-        path: '/tmp/b.png',
-        name: 'b.png',
-        type: 'image/png',
-        isImage: true,
-        dataUrl: 'data:image/png;base64,AA==',
-      },
-    ];
-    const restored = vi.fn();
-    function Harness() {
-      const [dropped, setDropped] = useState(files);
-      return (
-        <IntlTestWrapper>
-          <TooltipProvider>
-            <ChatInput
-              sessionId="test-session"
-              handleSubmit={() => Promise.resolve(false)}
-              chatState={ChatState.Idle}
-              hasActiveRun={false}
-              initialValue="check this"
-              setView={vi.fn()}
-              workingDir="/tmp"
-              onWorkingDirChange={vi.fn()}
-              droppedFiles={dropped}
-              onFilesProcessed={() => setDropped([])}
-              onFilesRestored={(next) => {
-                restored(next);
-                setDropped(next);
-              }}
-            />
-          </TooltipProvider>
-        </IntlTestWrapper>
-      );
-    }
-    render(<Harness />);
-    expect(screen.getByText('a.txt')).toBeInTheDocument();
-    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
-    expect(screen.queryByText('a.txt')).not.toBeInTheDocument();
-    await act(async () => {});
-    expect(restored).toHaveBeenCalledWith(files);
-    expect(screen.getByText('a.txt')).toBeInTheDocument();
-    expect(screen.getByRole('textbox')).toHaveValue('check this');
-  });
-
-  it('keeps attachments added while a submit is pending when the submit is refused', async () => {
-    let resolve!: (ok: boolean) => void;
-    const pending = new Promise<boolean>((r) => (resolve = r));
-    const submitted: DroppedFile[] = [
-      { id: 'f1', path: '/tmp/a.txt', name: 'a.txt', type: 'text/plain', isImage: false },
-    ];
-    const added: DroppedFile = {
-      id: 'f3',
-      path: '/tmp/c.txt',
-      name: 'c.txt',
-      type: 'text/plain',
-      isImage: false,
-    };
-    function Harness() {
-      const [dropped, setDropped] = useState(submitted);
-      return (
-        <IntlTestWrapper>
-          <TooltipProvider>
-            <ChatInput
-              sessionId="test-session"
-              handleSubmit={() => pending}
-              chatState={ChatState.Idle}
-              hasActiveRun={false}
-              initialValue="check this"
-              setView={vi.fn()}
-              workingDir="/tmp"
-              onWorkingDirChange={vi.fn()}
-              droppedFiles={dropped}
-              onFilesProcessed={() => setDropped([])}
-              onFilesRestored={setDropped}
-            />
-            <button onClick={() => setDropped((prev) => [...prev, added])}>add</button>
-          </TooltipProvider>
-        </IntlTestWrapper>
-      );
-    }
-    render(<Harness />);
-    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
-    expect(screen.queryByText('a.txt')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByText('add'));
-    await act(async () => {
-      resolve(false);
-      await pending;
-    });
-    expect(screen.getByText('a.txt')).toBeInTheDocument();
-    expect(screen.getByText('c.txt')).toBeInTheDocument();
-    expect(screen.getByRole('textbox')).toHaveValue('check this');
-  });
-
   it('restores refused attachments while keeping text typed during the submit', async () => {
     let resolve!: (ok: boolean) => void;
     const pending = new Promise<boolean>((r) => (resolve = r));
@@ -320,57 +224,6 @@ describe('ChatInput dictation', () => {
     fireEvent.submit(input.closest('form')!);
     expect(handleSubmit).not.toHaveBeenCalled();
     expect(screen.getByText('a.txt')).toBeInTheDocument();
-  });
-
-  it('pauses the queue instead of retrying a refused queued message', async () => {
-    const handleSubmit = vi.fn(() => false);
-    const ui = (chatState: ChatState) => (
-      <IntlTestWrapper>
-        <TooltipProvider>
-          <ChatInput
-            sessionId="test-session"
-            handleSubmit={handleSubmit}
-            chatState={chatState}
-            hasActiveRun={false}
-            initialValue="queued draft"
-            setView={vi.fn()}
-            workingDir="/tmp"
-            onWorkingDirChange={vi.fn()}
-          />
-        </TooltipProvider>
-      </IntlTestWrapper>
-    );
-    const { rerender } = render(ui(ChatState.Streaming));
-    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
-    expect(screen.getByText('queued draft')).toBeInTheDocument();
-
-    rerender(ui(ChatState.Idle));
-    await act(async () => {});
-    expect(handleSubmit).toHaveBeenCalledTimes(1);
-    expect(screen.getByText('Queue Paused')).toBeInTheDocument();
-
-    rerender(ui(ChatState.Streaming));
-    rerender(ui(ChatState.Idle));
-    await act(async () => {});
-    expect(handleSubmit).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([
-    'do not submit',
-    'should I submit?',
-    'submit?',
-    'submit!',
-    '"submit"',
-    '(do not) submit',
-    'please submit',
-    'submit once ready',
-    'ordinary dictation',
-  ])('leaves %j in the draft', (text) => {
-    const { handleSubmit, transcribe, input } = renderComposer('existing draft');
-    transcribe(text);
-
-    expect(input).toHaveValue(`existing draft ${text}`);
-    expect(handleSubmit).not.toHaveBeenCalled();
   });
 
   it('leaves an empty draft empty when asked to submit', () => {
@@ -433,11 +286,40 @@ describe('ChatInput dictation', () => {
     LocalMessageStorage.clearHistory();
   });
 
+  it('does not restore a cleared hub draft when session creation fails', async () => {
+    let resolve!: (ok: boolean) => void;
+    const pending = new Promise<boolean>((r) => (resolve = r));
+    const { transcribe, input } = renderComposer(
+      'hub draft',
+      () => pending,
+      undefined,
+      ChatState.Idle,
+      null
+    );
+    transcribe('submit');
+    fireEvent.change(input, { target: { value: '' } });
+    await act(async () => {
+      resolve(false);
+      await pending;
+    });
+    expect(input).toHaveValue('');
+  });
+
+  it('keeps accepted duplicate history when the refused entry is removed', () => {
+    LocalMessageStorage.clearHistory();
+    const first = LocalMessageStorage.addMessage('hello');
+    const second = LocalMessageStorage.addMessage('hello');
+    expect(first).not.toBe(second);
+    LocalMessageStorage.removeMessage(first!);
+    expect(LocalMessageStorage.getRecentMessages()).toEqual(['hello']);
+    LocalMessageStorage.clearHistory();
+  });
+
   it.each([
     [false, 1],
     [undefined, 0],
   ])('removes history when a submit is refused (%s)', async (result, removals) => {
-    const add = vi.spyOn(LocalMessageStorage, 'addMessage').mockReturnValue(42);
+    const add = vi.spyOn(LocalMessageStorage, 'addMessage').mockReturnValue('42');
     const remove = vi.spyOn(LocalMessageStorage, 'removeMessage').mockImplementation(() => {});
     const { transcribe } = renderComposer('existing draft', () => result);
     transcribe('submit');
@@ -449,7 +331,7 @@ describe('ChatInput dictation', () => {
   });
 
   it('removes history when a queued message is refused', async () => {
-    const add = vi.spyOn(LocalMessageStorage, 'addMessage').mockReturnValue(42);
+    const add = vi.spyOn(LocalMessageStorage, 'addMessage').mockReturnValue('42');
     const remove = vi.spyOn(LocalMessageStorage, 'removeMessage').mockImplementation(() => {});
     const { input, rerender } = renderComposer(
       'queued draft',

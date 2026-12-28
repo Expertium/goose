@@ -1,4 +1,5 @@
 interface StoredMessage {
+  id: string;
   content: string;
   timestamp: number;
 }
@@ -6,6 +7,7 @@ interface StoredMessage {
 const STORAGE_KEY = 'goose-chat-history';
 const MAX_MESSAGES = 500;
 const EXPIRY_DAYS = 30;
+let nextMessageId = 0;
 
 export class LocalMessageStorage {
   private static getStoredMessages(): StoredMessage[] {
@@ -42,43 +44,35 @@ export class LocalMessageStorage {
     }
   }
 
-  static addMessage(content: string): number | null {
+  static addMessage(content: string): string | null {
     if (!content.trim()) return null;
 
     const messages = this.getStoredMessages();
     const now = Date.now();
-
-    // Don't add duplicate of last message
-    if (messages.length > 0 && messages[messages.length - 1].content === content) {
-      return null;
-    }
-
-    messages.push({
-      content,
-      timestamp: now,
-    });
+    const id = `${now}-${nextMessageId++}`;
+    messages.push({ id, content, timestamp: now });
 
     // Keep only the most recent MAX_MESSAGES
     const validMessages = messages.slice(-MAX_MESSAGES);
 
     this.setStoredMessages(validMessages);
-    return now;
+    return id;
   }
 
-  static removeMessage(content: string, timestamp: number) {
+  static removeMessage(id: string) {
     const messages = this.getStoredMessages();
-    const index = messages.findIndex(
-      (message) => message.content === content && message.timestamp === timestamp
-    );
+    const index = messages.findIndex((message) => message.id === id);
     if (index === -1) return;
     messages.splice(index, 1);
     this.setStoredMessages(messages);
   }
 
   static getRecentMessages(): string[] {
-    return this.getStoredMessages()
-      .map((msg) => msg.content)
-      .reverse(); // Most recent first
+    const contents: string[] = [];
+    for (const message of this.getStoredMessages().reverse()) {
+      if (contents[contents.length - 1] !== message.content) contents.push(message.content);
+    }
+    return contents;
   }
 
   static clearHistory() {
