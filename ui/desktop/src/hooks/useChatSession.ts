@@ -375,7 +375,12 @@ export function useChatSession({
 
       const rollbackOptimistic = () => {
         if (clearsConversation) {
-          acpChatSessionActions.setMessages(sessionId, currentMessages);
+          const latest = acpChatSessionStore.getSnapshot(sessionId)?.messages ?? [];
+          const knownIds = new Set(currentMessages.map((message) => message.id));
+          acpChatSessionActions.setMessages(sessionId, [
+            ...currentMessages,
+            ...latest.filter((message) => !knownIds.has(message.id)),
+          ]);
         } else if (hasNewMessage) {
           const latest = acpChatSessionStore.getSnapshot(sessionId)?.messages ?? currentMessages;
           acpChatSessionActions.setMessages(

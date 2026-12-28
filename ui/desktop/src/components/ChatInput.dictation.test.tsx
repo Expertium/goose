@@ -179,6 +179,94 @@ describe('ChatInput dictation', () => {
     expect(screen.getByRole('textbox')).toHaveValue('check this');
   });
 
+  it('keeps attachments added while a submit is pending when the submit is refused', async () => {
+    let resolve!: (ok: boolean) => void;
+    const pending = new Promise<boolean>((r) => (resolve = r));
+    const submitted: DroppedFile[] = [
+      { id: 'f1', path: '/tmp/a.txt', name: 'a.txt', type: 'text/plain', isImage: false },
+    ];
+    const added: DroppedFile = {
+      id: 'f3',
+      path: '/tmp/c.txt',
+      name: 'c.txt',
+      type: 'text/plain',
+      isImage: false,
+    };
+    function Harness() {
+      const [dropped, setDropped] = useState(submitted);
+      return (
+        <IntlTestWrapper>
+          <TooltipProvider>
+            <ChatInput
+              sessionId="test-session"
+              handleSubmit={() => pending}
+              chatState={ChatState.Idle}
+              hasActiveRun={false}
+              initialValue="check this"
+              setView={vi.fn()}
+              workingDir="/tmp"
+              onWorkingDirChange={vi.fn()}
+              droppedFiles={dropped}
+              onFilesProcessed={() => setDropped([])}
+              onFilesRestored={setDropped}
+            />
+            <button onClick={() => setDropped((prev) => [...prev, added])}>add</button>
+          </TooltipProvider>
+        </IntlTestWrapper>
+      );
+    }
+    render(<Harness />);
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(screen.queryByText('a.txt')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText('add'));
+    await act(async () => {
+      resolve(false);
+      await pending;
+    });
+    expect(screen.getByText('a.txt')).toBeInTheDocument();
+    expect(screen.getByText('c.txt')).toBeInTheDocument();
+    expect(screen.getByRole('textbox')).toHaveValue('check this');
+  });
+
+  it('restores refused attachments while keeping text typed during the submit', async () => {
+    let resolve!: (ok: boolean) => void;
+    const pending = new Promise<boolean>((r) => (resolve = r));
+    const files: DroppedFile[] = [
+      { id: 'f1', path: '/tmp/a.txt', name: 'a.txt', type: 'text/plain', isImage: false },
+    ];
+    function Harness() {
+      const [dropped, setDropped] = useState(files);
+      return (
+        <IntlTestWrapper>
+          <TooltipProvider>
+            <ChatInput
+              sessionId="test-session"
+              handleSubmit={() => pending}
+              chatState={ChatState.Idle}
+              hasActiveRun={false}
+              initialValue="check this"
+              setView={vi.fn()}
+              workingDir="/tmp"
+              onWorkingDirChange={vi.fn()}
+              droppedFiles={dropped}
+              onFilesProcessed={() => setDropped([])}
+              onFilesRestored={setDropped}
+            />
+          </TooltipProvider>
+        </IntlTestWrapper>
+      );
+    }
+    render(<Harness />);
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'new draft' } });
+    await act(async () => {
+      resolve(false);
+      await pending;
+    });
+    expect(screen.getByRole('textbox')).toHaveValue('new draft');
+    expect(screen.getByText('a.txt')).toBeInTheDocument();
+  });
+
   it('pauses the queue instead of retrying a refused queued message', async () => {
     const handleSubmit = vi.fn(() => false);
     const ui = (chatState: ChatState) => (

@@ -1107,6 +1107,9 @@ export default function ChatInput({
     return true;
   };
 
+  const droppedFilesRef = useRef(droppedFiles);
+  droppedFilesRef.current = droppedFiles;
+
   const canSubmit =
     !isSubmissionBusy &&
     !queueProcessingBlocked &&
@@ -1154,19 +1157,27 @@ export default function ChatInput({
         setIsInGlobalHistory(false);
         setHasUserTyped(false);
 
+        const mergeById = <T extends { id: string }>(submitted: T[], current: T[]) =>
+          current.length === 0
+            ? submitted
+            : [
+                ...submitted,
+                ...current.filter((item) => !submitted.some((other) => other.id === item.id)),
+              ];
         const restoreDraft = () => {
           const currentDraft = textAreaRef.current?.value;
-          if (
-            currentDraft !== undefined &&
-            currentDraft !== '' &&
-            currentDraft !== submittedDraft
-          ) {
-            return;
+          const hasNewDraft =
+            currentDraft !== undefined && currentDraft !== '' && currentDraft !== submittedDraft;
+          if (!hasNewDraft) applyInputValue(submittedDraft);
+          if (submittedImages.length > 0) {
+            setPastedImages((prev) => mergeById(submittedImages, prev));
           }
-          applyInputValue(submittedDraft);
-          setPastedImages(submittedImages);
-          if (submittedLocalFiles.length > 0) setLocalDroppedFiles(submittedLocalFiles);
-          if (submittedFiles.length > 0) onFilesRestored?.(submittedFiles);
+          if (submittedLocalFiles.length > 0) {
+            setLocalDroppedFiles((prev) => mergeById(submittedLocalFiles, prev));
+          }
+          if (submittedFiles.length > 0) {
+            onFilesRestored?.(mergeById(submittedFiles, droppedFilesRef.current));
+          }
         };
 
         void (async () => {

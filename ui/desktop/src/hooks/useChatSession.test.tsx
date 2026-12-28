@@ -153,6 +153,28 @@ describe('useChatSession handleSubmit', () => {
     expect(mocks.setMessages).toHaveBeenLastCalledWith('sess-1', [question, streamed]);
   });
 
+  it('keeps concurrent messages when a refused /clear rolls back', async () => {
+    const question = createUserMessage('Question');
+    let resolve!: (accepted: boolean) => void;
+    mocks.submitMessage.mockReturnValueOnce(new Promise<boolean>((r) => (resolve = r)));
+    const { result } = renderChatSession([question]);
+    let pending!: Promise<boolean>;
+
+    await act(async () => {
+      pending = result.current.handleSubmit({ msg: '/clear', images: [] });
+    });
+
+    expect(mocks.setMessages).toHaveBeenCalledWith('sess-1', []);
+    const concurrent = createUserMessage('From phone');
+    mocks.snapshot = { ...(mocks.snapshot as object), messages: [concurrent] };
+    await act(async () => {
+      resolve(false);
+      expect(await pending).toBe(false);
+    });
+
+    expect(mocks.setMessages).toHaveBeenLastCalledWith('sess-1', [question, concurrent]);
+  });
+
   it('does not reload a hidden chat when the window regains focus', async () => {
     renderChatSession([createUserMessage('Question')], {}, { isActive: false });
     mocks.loadSession.mockClear();
