@@ -5,7 +5,7 @@ import { Button } from './ui/button';
 import type { View } from '../utils/navigationUtils';
 import Stop from './ui/Stop';
 import { Attach, Close, Microphone } from './icons';
-import { ChatState } from '../types/chatState';
+import { ChatState, isTurnRunning } from '../types/chatState';
 import debounce from 'lodash/debounce';
 import { LocalMessageStorage } from '../utils/localMessageStorage';
 import { DirSwitcher } from './bottom_menu/DirSwitcher';
@@ -1881,7 +1881,7 @@ export default function ChatInput({
             onOpenChange={setContextXrayOpen}
             sessionId={sessionId}
             totalTokens={totalTokens || 0}
-            isLoading={isLoading}
+            isTurnRunning={isTurnRunning(chatState)}
             onCompact={() => handleSubmit({ msg: MANUAL_COMPACT_TRIGGER, images: [] })}
             compactDisabled={!totalTokens || isLoading}
           />

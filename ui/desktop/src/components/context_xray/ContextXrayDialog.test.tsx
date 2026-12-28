@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { IntlTestWrapper } from '../../i18n/test-utils';
 import { ContextXrayDialog } from './ContextXrayDialog';
 import type { ContextReport } from '../../acp/contextReport';
+import { ChatState, isTurnRunning } from '../../types/chatState';
 
 const getContextReport = vi.fn();
 
@@ -49,7 +50,7 @@ function renderDialog() {
     onOpenChange: vi.fn(),
     sessionId: 'session-1',
     totalTokens: 1_750,
-    isLoading: false,
+    isTurnRunning: false,
     onCompact: vi.fn(),
     compactDisabled: false,
   };
@@ -123,11 +124,16 @@ describe('ContextXrayDialog', () => {
     const { rerender } = renderDialog();
     await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
 
-    rerender({ totalTokens: 1_760, isLoading: true });
-    rerender({ totalTokens: 1_770, isLoading: true });
+    rerender({ totalTokens: 1_760, isTurnRunning: true });
+    rerender({ totalTokens: 1_770, isTurnRunning: true });
     expect(getContextReport).toHaveBeenCalledTimes(1);
 
-    rerender({ totalTokens: 1_800, isLoading: false });
+    rerender({ totalTokens: 1_800, isTurnRunning: false });
     expect(getContextReport).toHaveBeenCalledTimes(2);
+  });
+
+  it('treats waiting for user input as not running a turn', () => {
+    expect(isTurnRunning(ChatState.WaitingForUserInput)).toBe(false);
+    expect(isTurnRunning(ChatState.Thinking)).toBe(true);
   });
 });

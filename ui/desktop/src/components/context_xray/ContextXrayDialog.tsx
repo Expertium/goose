@@ -80,7 +80,7 @@ interface ContextXrayDialogProps {
   /** Live session total; refetched when it changes while idle or a turn finishes. */
   totalTokens: number;
   /** While a turn is running, token updates must not restart the report fetch. */
-  isLoading?: boolean;
+  isTurnRunning?: boolean;
   onCompact: () => void;
   compactDisabled: boolean;
 }
@@ -90,7 +90,7 @@ export function ContextXrayDialog({
   onOpenChange,
   sessionId,
   totalTokens,
-  isLoading = false,
+  isTurnRunning = false,
   onCompact,
   compactDisabled,
 }: ContextXrayDialogProps) {
@@ -118,7 +118,7 @@ export function ContextXrayDialog({
     }
   }, [sessionId]);
 
-  const lastFetchRef = useRef<{ isLoading: boolean; totalTokens: number } | null>(null);
+  const lastFetchRef = useRef<{ isTurnRunning: boolean; totalTokens: number } | null>(null);
   useEffect(() => {
     requestIdRef.current += 1;
     lastFetchRef.current = null;
@@ -134,10 +134,12 @@ export function ContextXrayDialog({
     }
     const last = lastFetchRef.current;
     const shouldFetch =
-      !last || (last.isLoading && !isLoading) || (!isLoading && last.totalTokens !== totalTokens);
-    lastFetchRef.current = { isLoading, totalTokens };
+      !last ||
+      (last.isTurnRunning && !isTurnRunning) ||
+      (!isTurnRunning && last.totalTokens !== totalTokens);
+    lastFetchRef.current = { isTurnRunning, totalTokens };
     if (shouldFetch) void fetchReport();
-  }, [open, isLoading, totalTokens, fetchReport]);
+  }, [open, isTurnRunning, totalTokens, fetchReport]);
 
   const handleCompact = () => {
     onCompact();
