@@ -487,6 +487,33 @@ async function submitMessage(
 
 const PROMPT_CANCEL_SETTLE_TIMEOUT_MS = 10_000;
 
+function schedulePromptCancellationClear(
+  sessionId: string,
+  promptAttemptId: string,
+  onTimeout?: () => void
+): number {
+  return window.setTimeout(() => {
+    acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId);
+    onTimeout?.();
+  }, PROMPT_CANCEL_SETTLE_TIMEOUT_MS);
+}
+
+function waitForPromptCancellationToSettle(
+  sessionId: string,
+  promptAttemptId: string,
+  settled: Promise<void>
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    const settleTimer = schedulePromptCancellationClear(sessionId, promptAttemptId, () =>
+      resolve(false)
+    );
+    void settled.then(() => {
+      window.clearTimeout(settleTimer);
+      resolve(true);
+    });
+  });
+}
+
 function stop(sessionId: string): void {
   const snapshot = acpChatSessionStore.getSnapshot(sessionId);
   const storedPromptAttemptId = snapshot?.activePromptAttemptId;
@@ -496,9 +523,7 @@ function stop(sessionId: string): void {
     acpChatSessionActions.startPromptCancellation(sessionId, storedPromptAttemptId);
     cancelAcpPermissionRequestsForSession(sessionId);
     cancelAcpElicitationRequestsForSession(sessionId);
-    const settleTimer = window.setTimeout(() => {
-      acpChatSessionActions.clearPromptCancellation(sessionId, storedPromptAttemptId);
-    }, PROMPT_CANCEL_SETTLE_TIMEOUT_MS);
+    const settleTimer = schedulePromptCancellationClear(sessionId, storedPromptAttemptId);
     acpCancelPrompt(sessionId).catch((error) => {
       window.clearTimeout(settleTimer);
       console.warn('Failed to cancel ACP prompt:', error);
@@ -595,7 +620,14 @@ async function updateMessage(
 
     cancelAcpPermissionRequestsForSession(sessionId);
     cancelAcpElicitationRequestsForSession(sessionId);
-    await promptCancellationSettled;
+    const settled = await waitForPromptCancellationToSettle(
+      sessionId,
+      pendingToolPermissionPromptAttemptId,
+      promptCancellationSettled
+    );
+    if (!settled) {
+      throw new Error('Cannot update message because the active prompt did not stop in time');
+    }
   }
 
   acpChatSessionActions.setChatState(sessionId, ChatState.Thinking);
