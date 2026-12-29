@@ -3,18 +3,12 @@ import type {
   RequestPermissionResponse,
 } from '@agentclientprotocol/sdk/unstable';
 import type { Permission } from '../types/permissions';
-import {
-  acpChatSessionActions,
-  acpChatSessionStore,
-  acpPermissionUserInputRequestId,
-} from './chatSessionStore';
+import { acpChatSessionActions, acpPermissionUserInputRequestId } from './chatSessionStore';
 import type { AcpPermissionRequest } from './permissionRequestTypes';
-import { isStalePromptRequest, promptRequestOwner } from './requestOwnership';
 
 interface PendingPermissionRequest {
   request: RequestPermissionRequest;
   generation: string;
-  promptAttemptId?: string;
   resolve: (response: RequestPermissionResponse) => void;
 }
 
@@ -34,8 +28,7 @@ export async function requestAcpPermission(
       generation: globalThis.crypto.randomUUID(),
       request,
     };
-    const promptAttemptId = promptRequestOwner(acpChatSessionStore.getSnapshot(request.sessionId));
-    pendingRequests.set(key, { ...permissionRequest, promptAttemptId, resolve });
+    pendingRequests.set(key, { ...permissionRequest, resolve });
     acpChatSessionActions.applyPermissionRequest(permissionRequest);
   });
 }
@@ -52,19 +45,7 @@ export function resolveAcpPermissionRequest(
     return false;
   }
 
-  const snapshot = acpChatSessionStore.getSnapshot(sessionId);
-  const cancelling = isStalePromptRequest(snapshot, pending.promptAttemptId);
   pendingRequests.delete(key);
-  if (cancelling) {
-    acpChatSessionActions.cancelPermissionRequest(
-      sessionId,
-      pending.request.toolCall.toolCallId,
-      pending.generation
-    );
-    pending.resolve(cancelledPermissionResponse());
-    return true;
-  }
-
   acpChatSessionActions.resolveUserInputRequest(
     sessionId,
     acpPermissionUserInputRequestId(toolCallId)
@@ -73,16 +54,9 @@ export function resolveAcpPermissionRequest(
   return true;
 }
 
-export function cancelAcpPermissionRequestsForSession(
-  sessionId: string,
-  promptAttemptId?: string
-): void {
+export function cancelAcpPermissionRequestsForSession(sessionId: string): void {
   for (const [key, pending] of pendingRequests) {
-    if (
-      pending.request.sessionId === sessionId &&
-      (promptAttemptId === undefined ||
-        pending.promptAttemptId === promptAttemptId)
-    ) {
+    if (pending.request.sessionId === sessionId) {
       pendingRequests.delete(key);
       acpChatSessionActions.cancelPermissionRequest(
         sessionId,

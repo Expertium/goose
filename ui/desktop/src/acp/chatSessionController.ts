@@ -427,7 +427,6 @@ async function submitMessage(
   try {
     const outcome = await promptOrSteer(sessionId, userMessage);
     if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
-      cancelSessionRequestsIfSafe(sessionId, promptAttemptId);
       return true;
     }
     if (outcome.kind === 'steered') {
@@ -451,7 +450,6 @@ async function submitMessage(
       void options.onFinish({ status: 'completed' });
       return true;
     }
-    cancelSessionRequestsIfSafe(sessionId, promptAttemptId);
     const finished = acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId);
     if (finished) {
       void options.onFinish({ status: 'completed' });
@@ -459,7 +457,6 @@ async function submitMessage(
     return true;
   } catch (error) {
     if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
-      cancelSessionRequestsIfSafe(sessionId, promptAttemptId);
       return true;
     }
 
@@ -474,7 +471,6 @@ async function submitMessage(
         createAcpCreditsExhaustedMessage(creditsExhaustedError),
       ];
       acpChatSessionActions.setMessages(sessionId, messages);
-      cancelSessionRequestsIfSafe(sessionId, promptAttemptId);
       if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
         void options.onFinish({ status: 'failed' });
       }
@@ -482,7 +478,6 @@ async function submitMessage(
     }
 
     const message = formatAcpError(error);
-    cancelSessionRequestsIfSafe(sessionId, promptAttemptId);
     if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
       void options.onFinish({ status: 'failed', message });
     }
@@ -490,49 +485,37 @@ async function submitMessage(
   }
 }
 
-const PROMPT_CANCEL_SETTLE_TIMEOUT_MS = 10_000;
+export const PROMPT_CANCEL_SETTLE_TIMEOUT_MS = 10_000;
 
-function cancelSessionRequestsIfSafe(sessionId: string, promptAttemptId: string): void {
-  cancelAcpPermissionRequestsForSession(sessionId, promptAttemptId);
-  cancelAcpElicitationRequestsForSession(sessionId, promptAttemptId);
-}
+type PromptCancelOutcome = 'settled' | 'failed' | 'timeout';
 
-function restorePromptCancellation(sessionId: string, promptAttemptId: string): void {
-  const snapshot = acpChatSessionActions.restorePromptCancellation(sessionId, promptAttemptId);
-  if (snapshot?.activePromptAttemptId !== promptAttemptId) {
-    cancelAcpPermissionRequestsForSession(sessionId, promptAttemptId);
-    cancelAcpElicitationRequestsForSession(sessionId, promptAttemptId);
-  }
-}
-
-function schedulePromptCancellationTimeout(
+function waitForPromptCancel(
   sessionId: string,
   promptAttemptId: string,
-  onTimeout?: () => void
-): number {
-  return window.setTimeout(() => {
-    restorePromptCancellation(sessionId, promptAttemptId);
-    onTimeout?.();
-  }, PROMPT_CANCEL_SETTLE_TIMEOUT_MS);
-}
-
-function waitForPromptCancellationToSettle(
-  sessionId: string,
-  promptAttemptId: string,
-  settled: Promise<void>
-): { promise: Promise<boolean>; cancel: () => void } {
-  let resolveSettled: (settled: boolean) => void = () => {};
-  const promise = new Promise<boolean>((resolve) => {
-    resolveSettled = resolve;
+  cancelPrompt: Promise<void>
+): Promise<PromptCancelOutcome> {
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<'timeout'>((resolve) => {
+    timeoutId = setTimeout(() => resolve('timeout'), PROMPT_CANCEL_SETTLE_TIMEOUT_MS);
   });
-  const settleTimer = schedulePromptCancellationTimeout(sessionId, promptAttemptId, () =>
-    resolveSettled(false)
+  const cancelResult = cancelPrompt.then(
+    () => 'sent' as const,
+    (error) => {
+      console.warn('Failed to cancel ACP prompt:', error);
+      return 'failed' as const;
+    }
   );
-  void settled.then(() => {
-    window.clearTimeout(settleTimer);
-    resolveSettled(true);
+  const settled = acpChatSessionActions.waitForPromptCancellation(sessionId, promptAttemptId);
+  return Promise.race([
+    Promise.all([cancelResult, settled]).then(([result]) =>
+      result === 'sent' ? ('settled' as const) : ('failed' as const)
+    ),
+    timeout,
+  ]).finally(() => {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
   });
-  return { promise, cancel: () => window.clearTimeout(settleTimer) };
 }
 
 function stop(sessionId: string): void {
@@ -542,15 +525,17 @@ function stop(sessionId: string): void {
 
   if (hasStoredAcpPrompt) {
     acpChatSessionActions.startPromptCancellation(sessionId, storedPromptAttemptId);
-    const settleTimer = schedulePromptCancellationTimeout(sessionId, storedPromptAttemptId);
-    void acpCancelPrompt(sessionId).then(
-      () => cancelSessionRequestsIfSafe(sessionId, storedPromptAttemptId),
-      (error) => {
-        window.clearTimeout(settleTimer);
-        console.warn('Failed to cancel ACP prompt:', error);
-        restorePromptCancellation(sessionId, storedPromptAttemptId);
+    cancelAcpPermissionRequestsForSession(sessionId);
+    cancelAcpElicitationRequestsForSession(sessionId);
+    void waitForPromptCancel(
+      sessionId,
+      storedPromptAttemptId,
+      acpCancelPrompt(sessionId)
+    ).then((outcome) => {
+      if (outcome !== 'settled') {
+        acpChatSessionActions.restorePromptCancellation(sessionId, storedPromptAttemptId);
       }
-    );
+    });
     return;
   }
 
@@ -625,58 +610,25 @@ async function updateMessage(
       throw new Error('Cannot update message while prompt is active');
     }
 
-    const promptCancellationSettled = acpChatSessionActions.waitForPromptCancellation(
-      sessionId,
-      pendingToolPermissionPromptAttemptId
-    );
-    const cancelSettle = waitForPromptCancellationToSettle(
+    const outcome = await waitForPromptCancel(
       sessionId,
       pendingToolPermissionPromptAttemptId,
-      promptCancellationSettled
+      acpCancelPrompt(sessionId)
     );
-    const cancelRequest = acpCancelPrompt(sessionId).then(
-      () => {
-        cancelSessionRequestsIfSafe(sessionId, pendingToolPermissionPromptAttemptId);
-        return 'sent' as const;
-      },
-      () => 'failed' as const
-    );
-    const first = await Promise.race([
-      cancelRequest,
-      cancelSettle.promise.then((didSettle) =>
-        didSettle ? ('settled' as const) : ('timeout' as const)
-      ),
-    ]);
-    if (first === 'failed') {
-      cancelSettle.cancel();
-      restorePromptCancellation(sessionId, pendingToolPermissionPromptAttemptId);
-      throw new Error('Cannot update message because the active prompt could not be cancelled');
+    if (outcome !== 'settled') {
+      acpChatSessionActions.restorePromptCancellation(
+        sessionId,
+        pendingToolPermissionPromptAttemptId
+      );
+      throw new Error(
+        outcome === 'timeout'
+          ? 'Cannot update message because the active prompt did not stop in time'
+          : 'Cannot update message because the active prompt could not be cancelled'
+      );
     }
-    if (first === 'settled') {
-      let cancelTimer: ReturnType<typeof setTimeout> | undefined;
-      const cancelOutcome = await Promise.race([
-        cancelRequest,
-        new Promise<'timeout'>((resolve) => {
-          cancelTimer = setTimeout(
-            () => resolve('timeout'),
-            PROMPT_CANCEL_SETTLE_TIMEOUT_MS
-          );
-        }),
-      ]);
-      if (cancelTimer !== undefined) {
-        clearTimeout(cancelTimer);
-      }
-      if (cancelOutcome === 'timeout') {
-        throw new Error('Cannot update message because the cancel request did not finish in time');
-      }
-    }
-    if (first === 'sent' || first === 'settled') {
-      cancelSessionRequestsIfSafe(sessionId, pendingToolPermissionPromptAttemptId);
-    }
-    const settled = await cancelSettle.promise;
-    if (!settled) {
-      throw new Error('Cannot update message because the active prompt did not stop in time');
-    }
+
+    cancelAcpPermissionRequestsForSession(sessionId);
+    cancelAcpElicitationRequestsForSession(sessionId);
   }
 
   acpChatSessionActions.setChatState(sessionId, ChatState.Thinking);

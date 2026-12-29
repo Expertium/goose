@@ -33,7 +33,6 @@ export interface AcpChatSessionSnapshot {
   activePromptAttemptId: string | null;
   activeRunId: string | null;
   pendingCancelPromptAttemptId: string | null;
-  pendingCancelRunId?: string | null;
   stateVersion?: number;
 }
 
@@ -576,13 +575,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   ) => {
     const entry = getOrCreateEntry(sessionId);
     const activeRunChanged = entry.activeRunId !== activeRunId;
-    if (
-      entry.pendingCancelPromptAttemptId &&
-      entry.promptCancellationRestoreState &&
-      entry.promptCancellationRestoreState.activeRunId !== activeRunId
-    ) {
-      entry.promptCancellationRestoreState.activeRunIdInvalidated = true;
-    }
+    markCancellationRunChanged(entry, activeRunId);
     entry.activeRunId = activeRunId;
     let chatStateChanged = false;
     if (!entry.activePromptAttemptId) {
@@ -740,12 +733,8 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       return undefined;
     }
 
-    const hasNewActiveRun = entry.activeRunId !== null;
     entry.pendingCancelPromptAttemptId = null;
     entry.promptCancellationRestoreState = null;
-    if (!hasNewActiveRun) {
-      entry.progressMessage = undefined;
-    }
     entry.chatState = pendingRequestChatState(entry);
     return notify(sessionId, entry);
   };
@@ -1081,13 +1070,7 @@ function applyChatStateChanges(entry: StoreEntry, changes: AcpChatStateChange[])
           entry.session = { ...entry.session, name: change.name };
         }
         if (change.activeRunId !== undefined) {
-          if (
-            entry.pendingCancelPromptAttemptId &&
-            entry.promptCancellationRestoreState &&
-            entry.promptCancellationRestoreState.activeRunId !== change.activeRunId
-          ) {
-            entry.promptCancellationRestoreState.activeRunIdInvalidated = true;
-          }
+          markCancellationRunChanged(entry, change.activeRunId);
           entry.activeRunId = change.activeRunId;
           if (!entry.replaying && !entry.activePromptAttemptId) {
             if (
@@ -1222,6 +1205,16 @@ const isGooseReplayNotification = (
   (notification as { update?: { sessionUpdate?: string } }).update?.sessionUpdate ===
   'message_usage';
 
+function markCancellationRunChanged(entry: StoreEntry, activeRunId: string | null): void {
+  if (
+    entry.pendingCancelPromptAttemptId &&
+    entry.promptCancellationRestoreState &&
+    entry.promptCancellationRestoreState.activeRunId !== activeRunId
+  ) {
+    entry.promptCancellationRestoreState.activeRunIdInvalidated = true;
+  }
+}
+
 function pendingRequestChatState(entry: StoreEntry): ChatState {
   if (entry.pendingCancelPromptAttemptId) return ChatState.Idle;
   if (entry.pendingUserInputRequestIds.size > 0) return ChatState.WaitingForUserInput;
@@ -1246,7 +1239,6 @@ function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
     activePromptAttemptId: entry.activePromptAttemptId,
     activeRunId: entry.activeRunId,
     pendingCancelPromptAttemptId: entry.pendingCancelPromptAttemptId,
-    pendingCancelRunId: entry.promptCancellationRestoreState?.activeRunId ?? null,
     stateVersion: entry.stateVersion ?? 0,
   };
 }

@@ -8,10 +8,9 @@ import {
   requestAcpPermission,
   resolveAcpPermissionRequest,
 } from '../permissionRequests';
-import { acpChatSessionActions, acpChatSessionStore } from '../chatSessionStore';
+import { acpChatSessionActions } from '../chatSessionStore';
 
 vi.mock('../chatSessionStore', () => ({
-  acpChatSessionStore: { getSnapshot: vi.fn() },
   acpPermissionUserInputRequestId: (toolCallId: string) => `permission:${toolCallId}`,
   acpChatSessionActions: {
     applyPermissionRequest: vi.fn(),
@@ -67,7 +66,6 @@ function appliedGeneration(callIndex = 0): string {
 describe('ACP permission requests', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(undefined);
     for (const sessionId of TEST_SESSION_IDS) {
       cancelAcpPermissionRequestsForSession(sessionId);
     }
@@ -95,24 +93,6 @@ describe('ACP permission requests', () => {
         outcome: 'selected',
         optionId: 'allow-once',
       },
-    });
-  });
-
-  it('resolves a new run permission while an older prompt cancellation is pending', async () => {
-    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
-      pendingCancelPromptAttemptId: 'attempt-a',
-      activeRunId: 'run-b',
-      activePromptAttemptId: null,
-    } as ReturnType<typeof acpChatSessionStore.getSnapshot>);
-
-    const response = requestAcpPermission(permissionRequest('session-1', 'tool-1'));
-    const generation = appliedGeneration();
-    await expectStillPending(response);
-
-    expect(resolveAcpPermissionRequest('session-1', 'tool-1', generation, 'allow_once')).toBe(true);
-    expect(acpChatSessionActions.cancelPermissionRequest).not.toHaveBeenCalled();
-    await expect(response).resolves.toEqual({
-      outcome: { outcome: 'selected', optionId: 'allow-once' },
     });
   });
 
@@ -181,44 +161,6 @@ describe('ACP permission requests', () => {
 
     expect(resolveAcpPermissionRequest('session-1', 'tool-1', undefined, 'allow_once')).toBe(false);
     await expectStillPending(response);
-  });
-
-  it.each([null, 'run-a'])(
-    'cancels post-stop requests and blocks approval with activeRunId %s',
-    async (activeRunId) => {
-      vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
-        pendingCancelPromptAttemptId: 'attempt-a',
-        pendingCancelRunId: 'run-a',
-        activeRunId,
-        activePromptAttemptId: null,
-      } as ReturnType<typeof acpChatSessionStore.getSnapshot>);
-
-      const approval = requestAcpPermission(permissionRequest('session-1', 'tool-1'));
-      expect(
-        resolveAcpPermissionRequest('session-1', 'tool-1', appliedGeneration(), 'allow_once')
-      ).toBe(true);
-      await expect(approval).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
-
-      const cleanup = requestAcpPermission(permissionRequest('session-1', 'tool-2'));
-      cancelAcpPermissionRequestsForSession('session-1', 'attempt-a');
-      await expect(cleanup).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
-    }
-  );
-
-  it('cancels an old tagged request after its cancellation marker is cleared', async () => {
-    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
-      activePromptAttemptId: 'attempt-old',
-    } as ReturnType<typeof acpChatSessionStore.getSnapshot>);
-    const response = requestAcpPermission(permissionRequest('session-1', 'tool-1'));
-    const generation = appliedGeneration();
-    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
-      activePromptAttemptId: 'attempt-new',
-      pendingCancelPromptAttemptId: null,
-    } as ReturnType<typeof acpChatSessionStore.getSnapshot>);
-
-    expect(resolveAcpPermissionRequest('session-1', 'tool-1', generation, 'allow_once')).toBe(true);
-    await expect(response).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
-    expect(acpChatSessionActions.resolveUserInputRequest).not.toHaveBeenCalled();
   });
 
   it('keeps distinct tool call IDs independently resolvable', async () => {

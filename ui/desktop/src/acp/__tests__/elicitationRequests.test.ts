@@ -9,10 +9,9 @@ import {
   requestAcpElicitation,
   resolveAcpElicitationRequest,
 } from '../elicitationRequests';
-import { acpChatSessionActions, acpChatSessionStore } from '../chatSessionStore';
+import { acpChatSessionActions } from '../chatSessionStore';
 
 vi.mock('../chatSessionStore', () => ({
-  acpChatSessionStore: { getSnapshot: vi.fn() },
   acpElicitationUserInputRequestId: (elicitationId: string) => `elicitation:${elicitationId}`,
   acpChatSessionActions: {
     applyElicitationRequest: vi.fn(),
@@ -59,7 +58,6 @@ async function expectStillPending(promise: Promise<CreateElicitationResponse>): 
 describe('ACP elicitation requests', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(undefined);
     for (const sessionId of TEST_SESSION_IDS) {
       cancelAcpElicitationRequestsForSession(sessionId);
     }
@@ -103,32 +101,6 @@ describe('ACP elicitation requests', () => {
       content: {
         project: 'goose',
       },
-    });
-  });
-
-  it('accepts a new run form while an older prompt cancellation is pending', async () => {
-    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
-      pendingCancelPromptAttemptId: 'attempt-a',
-      activeRunId: 'run-b',
-      activePromptAttemptId: null,
-    } as ReturnType<typeof acpChatSessionStore.getSnapshot>);
-
-    const response = requestAcpElicitation(formRequest('session-1'));
-    const appliedRequest = vi.mocked(acpChatSessionActions.applyElicitationRequest).mock
-      .calls[0][0];
-    await expectStillPending(response);
-
-    expect(
-      resolveAcpElicitationRequest('session-1', appliedRequest.id, { project: 'goose' })
-    ).toBe(true);
-    expect(acpChatSessionActions.setElicitationStatus).toHaveBeenCalledWith(
-      'session-1',
-      appliedRequest.id,
-      'submitted'
-    );
-    await expect(response).resolves.toEqual({
-      action: 'accept',
-      content: { project: 'goose' },
     });
   });
 
@@ -204,49 +176,6 @@ describe('ACP elicitation requests', () => {
       content: {},
     });
     expect(resolveAcpElicitationRequest('session-1', sessionOneRequest.id, {})).toBe(false);
-  });
-
-  it.each([null, 'run-a'])(
-    'cancels post-stop forms and blocks approval with activeRunId %s',
-    async (activeRunId) => {
-      vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
-        pendingCancelPromptAttemptId: 'attempt-a',
-        pendingCancelRunId: 'run-a',
-        activeRunId,
-        activePromptAttemptId: null,
-      } as ReturnType<typeof acpChatSessionStore.getSnapshot>);
-
-      const approval = requestAcpElicitation(formRequest('session-1'));
-      const appliedRequest = vi.mocked(acpChatSessionActions.applyElicitationRequest).mock
-        .calls[0][0];
-      expect(resolveAcpElicitationRequest('session-1', appliedRequest.id, {})).toBe(true);
-      await expect(approval).resolves.toEqual({ action: 'cancel' });
-
-      const cleanup = requestAcpElicitation(formRequest('session-1'));
-      cancelAcpElicitationRequestsForSession('session-1', 'attempt-a');
-      await expect(cleanup).resolves.toEqual({ action: 'cancel' });
-    }
-  );
-
-  it('cancels an old tagged form after its cancellation marker is cleared', async () => {
-    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
-      activePromptAttemptId: 'attempt-old',
-    } as ReturnType<typeof acpChatSessionStore.getSnapshot>);
-    const response = requestAcpElicitation(formRequest('session-1'));
-    const appliedRequest = vi.mocked(acpChatSessionActions.applyElicitationRequest).mock
-      .calls[0][0];
-    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
-      activePromptAttemptId: null,
-      pendingCancelPromptAttemptId: null,
-    } as ReturnType<typeof acpChatSessionStore.getSnapshot>);
-
-    expect(resolveAcpElicitationRequest('session-1', appliedRequest.id, { project: 'x' })).toBe(true);
-    await expect(response).resolves.toEqual({ action: 'cancel' });
-    expect(acpChatSessionActions.setElicitationStatus).toHaveBeenCalledWith(
-      'session-1',
-      appliedRequest.id,
-      'cancelled'
-    );
   });
 
   it('cancels pending requests when they expire', async () => {
