@@ -493,21 +493,16 @@ async function submitMessage(
 const PROMPT_CANCEL_SETTLE_TIMEOUT_MS = 10_000;
 
 function cancelSessionRequestsIfSafe(sessionId: string, promptAttemptId: string): void {
-  const snapshot = acpChatSessionStore.getSnapshot(sessionId);
-  if (!snapshot) {
-    return;
-  }
-  if (snapshot.activePromptAttemptId && snapshot.activePromptAttemptId !== promptAttemptId) {
-    return;
-  }
-  if (
-    snapshot.pendingCancelPromptAttemptId &&
-    snapshot.pendingCancelPromptAttemptId !== promptAttemptId
-  ) {
-    return;
-  }
   cancelAcpPermissionRequestsForSession(sessionId, promptAttemptId);
   cancelAcpElicitationRequestsForSession(sessionId, promptAttemptId);
+}
+
+function restorePromptCancellation(sessionId: string, promptAttemptId: string): void {
+  const snapshot = acpChatSessionActions.restorePromptCancellation(sessionId, promptAttemptId);
+  if (snapshot && snapshot.activePromptAttemptId !== promptAttemptId) {
+    cancelAcpPermissionRequestsForSession(sessionId, promptAttemptId);
+    cancelAcpElicitationRequestsForSession(sessionId, promptAttemptId);
+  }
 }
 
 function schedulePromptCancellationTimeout(
@@ -516,7 +511,7 @@ function schedulePromptCancellationTimeout(
   onTimeout?: () => void
 ): number {
   return window.setTimeout(() => {
-    acpChatSessionActions.restorePromptCancellation(sessionId, promptAttemptId);
+    restorePromptCancellation(sessionId, promptAttemptId);
     onTimeout?.();
   }, PROMPT_CANCEL_SETTLE_TIMEOUT_MS);
 }
@@ -553,7 +548,7 @@ function stop(sessionId: string): void {
       (error) => {
         window.clearTimeout(settleTimer);
         console.warn('Failed to cancel ACP prompt:', error);
-        acpChatSessionActions.restorePromptCancellation(sessionId, storedPromptAttemptId);
+        restorePromptCancellation(sessionId, storedPromptAttemptId);
       }
     );
     return;
@@ -654,10 +649,7 @@ async function updateMessage(
     ]);
     if (first === 'failed') {
       cancelSettle.cancel();
-      acpChatSessionActions.restorePromptCancellation(
-        sessionId,
-        pendingToolPermissionPromptAttemptId
-      );
+      restorePromptCancellation(sessionId, pendingToolPermissionPromptAttemptId);
       throw new Error('Cannot update message because the active prompt could not be cancelled');
     }
     if (first === 'settled') {

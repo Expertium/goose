@@ -206,6 +206,28 @@ describe('ACP elicitation requests', () => {
     expect(resolveAcpElicitationRequest('session-1', sessionOneRequest.id, {})).toBe(false);
   });
 
+  it.each([null, 'run-a'])(
+    'cancels post-stop forms and blocks approval with activeRunId %s',
+    async (activeRunId) => {
+      vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+        pendingCancelPromptAttemptId: 'attempt-a',
+        pendingCancelRunId: 'run-a',
+        activeRunId,
+        activePromptAttemptId: null,
+      } as ReturnType<typeof acpChatSessionStore.getSnapshot>);
+
+      const approval = requestAcpElicitation(formRequest('session-1'));
+      const appliedRequest = vi.mocked(acpChatSessionActions.applyElicitationRequest).mock
+        .calls[0][0];
+      expect(resolveAcpElicitationRequest('session-1', appliedRequest.id, {})).toBe(true);
+      await expect(approval).resolves.toEqual({ action: 'cancel' });
+
+      const cleanup = requestAcpElicitation(formRequest('session-1'));
+      cancelAcpElicitationRequestsForSession('session-1', 'attempt-a');
+      await expect(cleanup).resolves.toEqual({ action: 'cancel' });
+    }
+  );
+
   it('cancels pending requests when they expire', async () => {
     vi.useFakeTimers();
     try {

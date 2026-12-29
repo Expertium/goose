@@ -59,6 +59,21 @@ function hasPermissionCard(
   );
 }
 
+function permissionGeneration(sessionId: string, toolCallId = 'tool-1'): string | undefined {
+  const part = acpChatSessionStore
+    .getSnapshot(sessionId)
+    ?.messages.flatMap((message) => message.content)
+    .find(
+      (item) =>
+        item.type === 'actionRequired' &&
+        item.data.actionType === 'toolConfirmation' &&
+        item.data.id === toolCallId
+    );
+  return part?.type === 'actionRequired' && 'generation' in part.data
+    ? (part.data.generation as string)
+    : undefined;
+}
+
 describe('acpChatSessionController cancellation timeout with the real store', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -291,17 +306,8 @@ describe('acpChatSessionController cancellation timeout with the real store', ()
     vi.mocked(acpCancelPrompt).mockReturnValue(new Promise(() => {}));
     acpChatSessionController.stop(sessionId);
 
-    const snapshot = acpChatSessionStore.getSnapshot(sessionId)!;
-    const card = snapshot.messages
-      .flatMap((message) => message.content)
-      .find((part) => part.type === 'actionRequired');
-    const generation =
-      card?.type === 'actionRequired' && 'generation' in card.data
-        ? (card.data.generation as string)
-        : undefined;
-
     expect(
-      resolveAcpPermissionRequest(sessionId, 'tool-1', generation, 'allow_once')
+      resolveAcpPermissionRequest(sessionId, 'tool-1', permissionGeneration(sessionId), 'allow_once')
     ).toBe(true);
     await expect(permission).resolves.toMatchObject({ outcome: { outcome: 'cancelled' } });
     expect(hasPermissionCard(sessionId)).toBe(false);
@@ -329,6 +335,58 @@ describe('acpChatSessionController cancellation timeout with the real store', ()
     await expect(oldPermission).resolves.toMatchObject({ outcome: { outcome: 'cancelled' } });
     expect(hasPermissionCard(sessionId, 'tool-1')).toBe(false);
     expect(hasPermissionCard(sessionId, 'tool-2')).toBe(true);
+  });
+
+  it('cancels old tagged requests after a new local prompt starts', async () => {
+    vi.useFakeTimers();
+    const sessionId = 'cancel-old-tag-new-prompt-test';
+    acpChatSessionActions.startPromptAttempt(sessionId, 'attempt-10');
+    const oldPermission = requestAcpPermission(permissionRequest(sessionId, 'tool-1'));
+    let resolveCancel!: () => void;
+    vi.mocked(acpCancelPrompt).mockReturnValue(
+      new Promise<void>((resolve) => {
+        resolveCancel = resolve;
+      })
+    );
+    acpChatSessionController.stop(sessionId);
+    acpChatSessionActions.startPromptAttempt(sessionId, 'attempt-20');
+    void requestAcpPermission(permissionRequest(sessionId, 'tool-2'));
+
+    resolveCancel();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await expect(oldPermission).resolves.toMatchObject({ outcome: { outcome: 'cancelled' } });
+    expect(hasPermissionCard(sessionId, 'tool-1')).toBe(false);
+    expect(hasPermissionCard(sessionId, 'tool-2')).toBe(true);
+  });
+
+  it('cancels permission requests emitted after stop during pending cancellation', async () => {
+    vi.useFakeTimers();
+    const sessionId = 'after-stop-permission-test';
+    acpChatSessionActions.startPromptAttempt(sessionId, 'attempt-30');
+    acpChatSessionActions.setSessionActiveRunId(sessionId, 'run-30');
+    vi.mocked(acpCancelPrompt).mockReturnValue(new Promise(() => {}));
+    acpChatSessionController.stop(sessionId);
+    const afterStop = requestAcpPermission(permissionRequest(sessionId, 'tool-1'));
+    acpChatSessionActions.setSessionActiveRunId(sessionId, 'run-30');
+    const lateUpdate = requestAcpPermission(permissionRequest(sessionId, 'tool-2'));
+
+    expect(
+      resolveAcpPermissionRequest(sessionId, 'tool-1', permissionGeneration(sessionId), 'allow_once')
+    ).toBe(true);
+    expect(
+      resolveAcpPermissionRequest(
+        sessionId,
+        'tool-2',
+        permissionGeneration(sessionId, 'tool-2'),
+        'allow_once'
+      )
+    ).toBe(true);
+    await expect(afterStop).resolves.toMatchObject({ outcome: { outcome: 'cancelled' } });
+    await expect(lateUpdate).resolves.toMatchObject({ outcome: { outcome: 'cancelled' } });
+    expect(hasPermissionCard(sessionId, 'tool-1')).toBe(false);
+    expect(hasPermissionCard(sessionId, 'tool-2')).toBe(false);
   });
 
   it('does not resurrect a run id that changed during cancellation', () => {
@@ -396,11 +454,11 @@ describe('acpChatSessionController cancellation timeout with the real store', ()
     const restored = acpChatSessionStore.getSnapshot(sessionId)!;
     expect(restored.activePromptAttemptId).toBeNull();
     expect(restored.activeRunId).toBe('new-run');
+    await expect(oldPermission).resolves.toMatchObject({ outcome: { outcome: 'cancelled' } });
+    expect(hasPermissionCard(sessionId, 'tool-1')).toBe(false);
 
     resolvePrompt();
     await expect(submit).resolves.toBe(true);
-    await expect(oldPermission).resolves.toMatchObject({ outcome: { outcome: 'cancelled' } });
-    expect(hasPermissionCard(sessionId, 'tool-1')).toBe(false);
     expect(hasPermissionCard(sessionId, 'tool-2')).toBe(true);
     const settled = acpChatSessionStore.getSnapshot(sessionId)!;
     expect(settled.activeRunId).toBe('new-run');

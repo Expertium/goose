@@ -11,6 +11,7 @@ import {
   acpChatSessionStore,
   acpElicitationUserInputRequestId,
 } from './chatSessionStore';
+import { promptRequestOwner, requestOwnedByPendingCancel } from './requestOwnership';
 
 type SessionScopedFormElicitationRequest = CreateElicitationRequest & {
   mode: 'form';
@@ -73,8 +74,9 @@ export async function requestAcpElicitation(
       pending.resolve(cancelledElicitationResponse());
     }, ACP_ELICITATION_TIMEOUT_SECONDS * 1000);
 
-    const snapshot = acpChatSessionStore.getSnapshot(elicitationRequest.sessionId);
-    const promptAttemptId = snapshot?.activePromptAttemptId ?? undefined;
+    const promptAttemptId = promptRequestOwner(
+      acpChatSessionStore.getSnapshot(elicitationRequest.sessionId)
+    );
     pendingRequests.set(key, { request: elicitationRequest, promptAttemptId, resolve, timeoutId });
     acpChatSessionActions.applyElicitationRequest(elicitationRequest);
   });
@@ -92,9 +94,7 @@ export function resolveAcpElicitationRequest(
   }
 
   const snapshot = acpChatSessionStore.getSnapshot(sessionId);
-  const cancelling =
-    snapshot?.pendingCancelPromptAttemptId != null &&
-    !(snapshot.activeRunId != null && pending.promptAttemptId === undefined);
+  const cancelling = requestOwnedByPendingCancel(snapshot, pending.promptAttemptId);
   pendingRequests.delete(key);
   clearTimeout(pending.timeoutId);
   if (cancelling) {

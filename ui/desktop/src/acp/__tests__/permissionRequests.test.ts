@@ -183,6 +183,28 @@ describe('ACP permission requests', () => {
     await expectStillPending(response);
   });
 
+  it.each([null, 'run-a'])(
+    'cancels post-stop requests and blocks approval with activeRunId %s',
+    async (activeRunId) => {
+      vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+        pendingCancelPromptAttemptId: 'attempt-a',
+        pendingCancelRunId: 'run-a',
+        activeRunId,
+        activePromptAttemptId: null,
+      } as ReturnType<typeof acpChatSessionStore.getSnapshot>);
+
+      const approval = requestAcpPermission(permissionRequest('session-1', 'tool-1'));
+      expect(
+        resolveAcpPermissionRequest('session-1', 'tool-1', appliedGeneration(), 'allow_once')
+      ).toBe(true);
+      await expect(approval).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+
+      const cleanup = requestAcpPermission(permissionRequest('session-1', 'tool-2'));
+      cancelAcpPermissionRequestsForSession('session-1', 'attempt-a');
+      await expect(cleanup).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+    }
+  );
+
   it('keeps distinct tool call IDs independently resolvable', async () => {
     const firstResponse = requestAcpPermission(permissionRequest('session-1', 'tool-1'));
     const firstGeneration = appliedGeneration();

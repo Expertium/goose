@@ -33,6 +33,7 @@ export interface AcpChatSessionSnapshot {
   activePromptAttemptId: string | null;
   activeRunId: string | null;
   pendingCancelPromptAttemptId: string | null;
+  pendingCancelRunId?: string | null;
   stateVersion?: number;
 }
 
@@ -1245,6 +1246,7 @@ function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
     activePromptAttemptId: entry.activePromptAttemptId,
     activeRunId: entry.activeRunId,
     pendingCancelPromptAttemptId: entry.pendingCancelPromptAttemptId,
+    pendingCancelRunId: entry.promptCancellationRestoreState?.activeRunId ?? null,
     stateVersion: entry.stateVersion ?? 0,
   };
 }
