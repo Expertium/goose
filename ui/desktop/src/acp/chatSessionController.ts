@@ -502,16 +502,19 @@ function waitForPromptCancellationToSettle(
   sessionId: string,
   promptAttemptId: string,
   settled: Promise<void>
-): Promise<boolean> {
-  return new Promise((resolve) => {
-    const settleTimer = schedulePromptCancellationClear(sessionId, promptAttemptId, () =>
-      resolve(false)
-    );
-    void settled.then(() => {
-      window.clearTimeout(settleTimer);
-      resolve(true);
-    });
+): { promise: Promise<boolean>; cancel: () => void } {
+  let resolveSettled: (settled: boolean) => void = () => {};
+  const promise = new Promise<boolean>((resolve) => {
+    resolveSettled = resolve;
   });
+  const settleTimer = schedulePromptCancellationClear(sessionId, promptAttemptId, () =>
+    resolveSettled(false)
+  );
+  void settled.then(() => {
+    window.clearTimeout(settleTimer);
+    resolveSettled(true);
+  });
+  return { promise, cancel: () => window.clearTimeout(settleTimer) };
 }
 
 function stop(sessionId: string): void {
@@ -607,24 +610,30 @@ async function updateMessage(
       sessionId,
       pendingToolPermissionPromptAttemptId
     );
-
-    try {
-      await acpCancelPrompt(sessionId);
-    } catch {
+    const cancelSettle = waitForPromptCancellationToSettle(
+      sessionId,
+      pendingToolPermissionPromptAttemptId,
+      promptCancellationSettled
+    );
+    cancelAcpPermissionRequestsForSession(sessionId);
+    cancelAcpElicitationRequestsForSession(sessionId);
+    const cancelRequest = acpCancelPrompt(sessionId).then(
+      () => 'sent' as const,
+      () => 'failed' as const
+    );
+    const first = await Promise.race([
+      cancelRequest,
+      cancelSettle.promise.then(() => 'timeout' as const),
+    ]);
+    if (first === 'failed') {
+      cancelSettle.cancel();
       acpChatSessionActions.restorePromptCancellation(
         sessionId,
         pendingToolPermissionPromptAttemptId
       );
       throw new Error('Cannot update message because the active prompt could not be cancelled');
     }
-
-    cancelAcpPermissionRequestsForSession(sessionId);
-    cancelAcpElicitationRequestsForSession(sessionId);
-    const settled = await waitForPromptCancellationToSettle(
-      sessionId,
-      pendingToolPermissionPromptAttemptId,
-      promptCancellationSettled
-    );
+    const settled = await cancelSettle.promise;
     if (!settled) {
       throw new Error('Cannot update message because the active prompt did not stop in time');
     }
