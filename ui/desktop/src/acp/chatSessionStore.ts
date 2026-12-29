@@ -11,7 +11,7 @@ import {
   type AcpSessionNotificationAdapter,
 } from './sessionNotificationAdapter';
 import type { ElicitationStatus } from './adapter/elicitations';
-import { cloneMessage } from './adapter/shared';
+import { cloneMessage, isCreatedFallback, markCreatedFallback } from './adapter/shared';
 import type { AcpElicitationRequest } from './elicitationRequests';
 import type { AcpPermissionRequest } from './permissionRequestTypes';
 import type { AcpReplayNotification } from './sessions';
@@ -61,6 +61,7 @@ interface StoreEntry extends AcpChatSessionSnapshot {
   // array (see applyAcpSessionNotification / getSnapshot).
   lastSnapshot?: AcpChatSessionSnapshot;
   historyExtended: boolean;
+  loadingFullHistory: boolean;
   pendingEarlierPages: PendingEarlierPage[];
   tailStartMessageId?: string | null;
 }
@@ -106,7 +107,7 @@ export interface AcpChatSessionActions {
   ): AcpChatSessionSnapshot | undefined;
 
   setSessionMetadata(sessionId: string, session: Session | undefined): AcpChatSessionSnapshot;
-  startSessionLoad(sessionId: string): AcpChatSessionSnapshot;
+  startSessionLoad(sessionId: string, options?: { fullHistory?: boolean }): AcpChatSessionSnapshot;
   finishSessionLoad(
     sessionId: string,
     session: Session,
@@ -280,6 +281,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       earlierCursor: undefined,
       fullHistory: false,
       historyExtended: false,
+      loadingFullHistory: false,
       pendingEarlierPages: [],
       adapter: createAcpSessionNotificationAdapter(),
     };
@@ -316,8 +318,13 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     return notify(sessionId, entry);
   };
 
-  const startSessionLoad: AcpChatSessionActions['startSessionLoad'] = (sessionId) => {
+  const startSessionLoad: AcpChatSessionActions['startSessionLoad'] = (sessionId, options) => {
     const entry = getOrCreateEntry(sessionId);
+    if (entry.replaying && options?.fullHistory) {
+      entry.loadingFullHistory = true;
+      return entry.lastSnapshot ?? snapshotFromEntry(entry);
+    }
+    entry.loadingFullHistory = options?.fullHistory === true;
     // A chat that is already on screen keeps its messages and its chat state while the server
     // replays: blanking the view showed "loading conversation..." for a second or two every time
     // another device added a turn.
@@ -424,6 +431,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.earlierCursor = nextEarlierCursor;
     entry.historyExtended = nextHistoryExtended;
     entry.fullHistory = fullHistory;
+    entry.loadingFullHistory = false;
     entry.tailStartMessageId = fullHistory ? undefined : replayedMessages[0]?.id;
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
@@ -475,6 +483,205 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     return notify(sessionId, entry);
   };
 
+  const preserveReplayedMessages = (entry: StoreEntry, fullHistory: boolean) => {
+    const replayed = entry.adapter.getMessages();
+    if (!replayed.length) return false;
+    if (!entry.messages.length) {
+      entry.messages = replayed;
+      return false;
+    }
+    const existing = entry.messages;
+    const messageKeyById = (message: Message) =>
+      message.id ? `${message.role}\u0000${message.id}` : undefined;
+    const existingIndexById = new Map<string, number>();
+    existing.forEach((message, index) => {
+      const key = messageKeyById(message);
+      if (key) existingIndexById.set(key, index);
+    });
+    const orderKey = (message: Message): number | undefined => {
+      if (isCreatedFallback(message) || !Number.isFinite(message.created)) return undefined;
+      return message.created;
+    };
+    const messageSize = (message: Message) => {
+      let size = message.metadata.inference ? 1 : 0;
+      for (const block of message.content) {
+        if (block.type === 'text') size += block.text.length;
+        else if (block.type === 'thinking') size += block.thinking.length;
+        else size += 1;
+      }
+      return size;
+    };
+    const reconcileMessage = (existingMessage: Message, replayedMessage: Message) => {
+      const pendingSteer = existingMessage.id
+        ? entry.pendingLocalSteerMessages.get(existingMessage.id)
+        : undefined;
+      const hasLocalSteer = Boolean(pendingSteer || existingMessage.metadata.steer);
+      const sizes = [messageSize(existingMessage), messageSize(replayedMessage)];
+      const useReplayed = sizes[1] > sizes[0] || (!hasLocalSteer && sizes[1] === sizes[0]);
+      const chosen = useReplayed ? replayedMessage : existingMessage;
+      const other = useReplayed ? existingMessage : replayedMessage;
+      const metadata = { ...chosen.metadata };
+      if (metadata.inference == null && other.metadata.inference != null) {
+        metadata.inference = other.metadata.inference;
+      }
+      if (metadata.operationLogs == null && other.metadata.operationLogs != null) {
+        metadata.operationLogs = other.metadata.operationLogs;
+      }
+      if (metadata.usage == null && other.metadata.usage != null) {
+        metadata.usage = other.metadata.usage;
+      }
+      if (hasLocalSteer && !metadata.steer) metadata.steer = true;
+      const merged = { ...chosen, metadata };
+      if (!merged.id) merged.id = existingMessage.id ?? replayedMessage.id;
+      const trustedCreated = orderKey(chosen) ?? orderKey(other);
+      if (trustedCreated !== undefined) merged.created = trustedCreated;
+      else if (isCreatedFallback(chosen)) markCreatedFallback(merged);
+      return merged;
+    };
+    const idlessKey = (message: Message) =>
+      `${message.role}\u0000${JSON.stringify(message.content)}`;
+    const idlessContentAgrees = (existingMessage: Message, replayedMessage: Message) => {
+      if (!existingMessage.content.every((part) => part.type === 'text')) return false;
+      if (!replayedMessage.content.every((part) => part.type === 'text')) return false;
+      const existingText = existingMessage.content.map((part) => (part.type === 'text' ? part.text : '')).join('');
+      const replayedText = replayedMessage.content
+        .map((part) => (part.type === 'text' ? part.text : ''))
+        .join('');
+      return (
+        existingText.length > 0 &&
+        replayedText.length > 0 &&
+        (existingText.startsWith(replayedText) || replayedText.startsWith(existingText))
+      );
+    };
+    const consumedExisting = new Set<number>();
+    const findMatch = (
+      message: Message,
+      accepts: (candidate: Message) => boolean
+    ): number | undefined => {
+      const replayedCreated = orderKey(message);
+      const contentKey = idlessKey(message);
+      const candidates = existing
+        .map((candidate, index) => ({ candidate, index }))
+        .filter(
+          ({ candidate, index }) =>
+            !consumedExisting.has(index) &&
+            candidate.role === message.role &&
+            accepts(candidate)
+        );
+      const exact = candidates.filter(({ candidate }) => idlessKey(candidate) === contentKey);
+      const preferTrusted = (items: typeof candidates) =>
+        replayedCreated === undefined
+          ? items[0]
+          : (items.find(({ candidate }) => orderKey(candidate) === replayedCreated) ??
+            items.find(({ candidate }) => orderKey(candidate) === undefined));
+      const contentMatch = (items: typeof candidates) =>
+        items
+          .filter(({ candidate }) => idlessContentAgrees(candidate, message))
+          .sort((a, b) => idlessKey(b.candidate).length - idlessKey(a.candidate).length)[0];
+      const matched =
+        preferTrusted(exact) ??
+        (replayedCreated === undefined
+          ? undefined
+          : contentMatch(
+              candidates.filter(({ candidate }) => orderKey(candidate) === replayedCreated)
+            )) ??
+        contentMatch(candidates.filter(({ candidate }) => orderKey(candidate) === undefined));
+      return matched?.index;
+    };
+    const replacements = new Map<number, Message>();
+    const buckets = new Map<number, Message[]>();
+    const insert = (index: number, messages: Message[]) => {
+      const bucket = buckets.get(index);
+      if (bucket) bucket.push(...messages);
+      else buckets.set(index, [...messages]);
+    };
+    let pending: Message[] = [];
+    let previousAnchor: number | undefined;
+    let prepended = false;
+    const flush = (nextAnchor?: number) => {
+      if (!pending.length) return;
+      const start = previousAnchor === undefined ? 0 : previousAnchor + 1;
+      const end = nextAnchor ?? existing.length;
+      const anchor = nextAnchor === undefined ? undefined : existing[nextAnchor];
+      const anchorCreated = anchor ? orderKey(anchor) : undefined;
+      for (const message of pending) {
+        const created = orderKey(message);
+        let index = existing.length;
+        if (
+          created !== undefined &&
+          (!anchor || anchorCreated === undefined || created <= anchorCreated)
+        ) {
+          index = end;
+          for (let at = start; at < end; at++) {
+            const itemCreated = orderKey(existing[at]);
+            if (
+              itemCreated === undefined ||
+              (fullHistory ? created <= itemCreated : created < itemCreated)
+            ) {
+              index = at;
+              break;
+            }
+          }
+        }
+        if (index === 0) prepended = true;
+        insert(index, [message]);
+      }
+      pending = [];
+    };
+    for (const message of replayed) {
+      const messageKey = messageKeyById(message);
+      let anchor = messageKey ? existingIndexById.get(messageKey) : undefined;
+      if (anchor === undefined) {
+        anchor = findMatch(message, (candidate) => !candidate.id);
+        if (anchor === undefined && !message.id) {
+          anchor = findMatch(message, (candidate) => Boolean(candidate.id));
+        }
+      }
+      if (anchor === undefined) pending.push(message);
+      else {
+        consumedExisting.add(anchor);
+        flush(anchor);
+        replacements.set(anchor, reconcileMessage(existing[anchor], message));
+        previousAnchor = anchor;
+      }
+    }
+    flush();
+    if (!buckets.size && !replacements.size) return false;
+    const merged: Message[] = [];
+    for (let index = 0; index <= existing.length; index++) {
+      const bucket = buckets.get(index);
+      if (bucket) merged.push(...bucket);
+      if (index < existing.length) merged.push(replacements.get(index) ?? existing[index]);
+    }
+    entry.messages = merged;
+    return prepended;
+  };
+
+  const applyReplayFailureMetadata = (
+    entry: StoreEntry,
+    hadVisibleMessages: boolean,
+    prependedReplay: boolean,
+    previousFirstId: string | undefined
+  ) => {
+    if (!hadVisibleMessages) {
+      const hasPreservedMessages = entry.messages.length > 0;
+      entry.hasEarlier = hasPreservedMessages;
+      entry.earlierCursor = undefined;
+      entry.historyExtended = false;
+      entry.fullHistory = false;
+      entry.tailStartMessageId = hasPreservedMessages ? entry.messages[0]?.id : undefined;
+      return;
+    }
+    if (!prependedReplay) return;
+    entry.hasEarlier = true;
+    entry.earlierCursor = undefined;
+    entry.historyExtended = true;
+    entry.fullHistory = false;
+    if (!entry.tailStartMessageId && previousFirstId) {
+      entry.tailStartMessageId = previousFirstId;
+    }
+  };
+
   const preservePendingRequestMessages = (entry: StoreEntry) => {
     if (!entry.pendingUserInputRequestIds.size) return;
     const knownIds = new Set(entry.messages.map((message) => message.id));
@@ -509,7 +716,13 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.earlierHistoryError = undefined;
     entry.progressMessage = undefined;
     entry.chatState = pendingRequestChatState(entry);
+    const loadingFullHistory = entry.loadingFullHistory;
+    const hadVisibleMessages = entry.messages.length > 0;
+    const previousFirstId = entry.messages[0]?.id ?? undefined;
+    const prependedReplay = preserveReplayedMessages(entry, loadingFullHistory);
+    entry.loadingFullHistory = false;
     preservePendingRequestMessages(entry);
+    applyReplayFailureMetadata(entry, hadVisibleMessages, prependedReplay, previousFirstId);
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     return notify(sessionId, entry);
@@ -531,7 +744,13 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.replaying = false;
     entry.pendingEarlierPages = [];
     entry.chatState = pendingRequestChatState(entry);
+    const loadingFullHistory = entry.loadingFullHistory;
+    const hadVisibleMessages = entry.messages.length > 0;
+    const previousFirstId = entry.messages[0]?.id ?? undefined;
+    const prependedReplay = preserveReplayedMessages(entry, loadingFullHistory);
+    entry.loadingFullHistory = false;
     preservePendingRequestMessages(entry);
+    applyReplayFailureMetadata(entry, hadVisibleMessages, prependedReplay, previousFirstId);
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     entry.sessionRefreshError = sessionRefreshError;

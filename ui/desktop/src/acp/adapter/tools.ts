@@ -15,6 +15,8 @@ import {
   type GooseMessageMeta,
   getGooseMessageMeta,
   isRecord,
+  markCreatedFallback,
+  clearCreatedFallback,
   messagesChange,
   rawInputToArguments,
   toolIdentity,
@@ -136,6 +138,7 @@ function getOrCreateAssistantMessageForUpdate(
       ...(gooseMeta.operationLogs ? { operationLogs: gooseMeta.operationLogs } : {}),
     },
   };
+  if (gooseMeta.created === undefined) markCreatedFallback(message);
   state.messages.push(message);
   return message;
 }
@@ -149,6 +152,10 @@ function getOrCreateToolResponseMessageForUpdate(
       (message) => message.id === gooseMeta.messageId && message.role === 'user'
     );
     if (existing) {
+      if (gooseMeta.created !== undefined) {
+        existing.created = gooseMeta.created;
+        clearCreatedFallback(existing);
+      }
       return existing;
     }
   }
@@ -160,6 +167,7 @@ function getOrCreateToolResponseMessageForUpdate(
     content: [],
     metadata: { ...DEFAULT_VISIBLE_MESSAGE_METADATA },
   };
+  if (gooseMeta.created === undefined) markCreatedFallback(message);
   state.messages.push(message);
   return message;
 }

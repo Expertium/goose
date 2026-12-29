@@ -1443,5 +1443,44 @@ describe('createAcpSessionNotificationAdapter', () => {
       const changes = adapter.apply(acpUpdate({ sessionUpdate: 'session_info_update' }));
       expect(changes).toEqual([]);
     });
+    it('updates created time when a later chunk for an existing id supplies it', () => {
+      const adapter = createAcpSessionNotificationAdapter();
+      adapter.apply(
+        acpUpdate({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Hello' },
+          _meta: { goose: { messageId: 'message-1' } },
+        })
+      );
+      adapter.apply(
+        acpUpdate({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: ' world' },
+          _meta: { goose: { messageId: 'message-1', created: 123456 } },
+        })
+      );
+
+      expect(adapter.getMessages()).toHaveLength(1);
+      expect(adapter.getMessages()[0].created).toBe(123456);
+    });
+    it('updates created time when a later id-less chunk supplies it', () => {
+      const adapter = createAcpSessionNotificationAdapter();
+      adapter.apply(
+        acpUpdate({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Hello' },
+        })
+      );
+      adapter.apply(
+        acpUpdate({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: ' world' },
+          _meta: { goose: { created: 123456 } },
+        })
+      );
+
+      expect(adapter.getMessages()).toHaveLength(1);
+      expect(adapter.getMessages()[0].created).toBe(123456);
+    });
   });
 });

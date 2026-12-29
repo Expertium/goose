@@ -65,12 +65,28 @@ export function messagesChange(state: AdapterState): AcpChatStateChange[] {
   return [{ type: 'messages', messages: state.messages }];
 }
 
+const createdFallbackMessages = new WeakSet<Message>();
+
+export function markCreatedFallback(message: Message): void {
+  createdFallbackMessages.add(message);
+}
+
+export function clearCreatedFallback(message: Message): void {
+  createdFallbackMessages.delete(message);
+}
+
+export function isCreatedFallback(message: Message): boolean {
+  return createdFallbackMessages.has(message);
+}
+
 export function cloneMessage(message: Message): Message {
-  return {
+  const cloned: Message = {
     ...message,
     content: message.content.map((content) => ({ ...content })),
     metadata: { ...message.metadata },
   };
+  if (isCreatedFallback(message)) markCreatedFallback(cloned);
+  return cloned;
 }
 
 const OUTPUT_TOKEN_LIMIT_KINDS: readonly OutputTokenLimitKind[] = ['partial', 'empty', 'reasoning'];
