@@ -114,7 +114,8 @@ function toolProgressNotification(sessionId: string): SessionNotification {
 function agentMessageChunkNotification(
   sessionId: string,
   messageId: string,
-  text: string
+  text: string,
+  created?: number
 ): SessionNotification {
   return {
     sessionId,
@@ -125,6 +126,7 @@ function agentMessageChunkNotification(
         type: 'text',
         text,
       },
+      ...(created === undefined ? {} : { _meta: { goose: { created } } }),
     },
   };
 }
@@ -1237,6 +1239,33 @@ describe('acpChatSessionStore', () => {
     );
     const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
     expect(snapshot.messages.map((item) => item.id)).toEqual(['history-1', 'live-1']);
+  });
+  it('prepends earlier replay messages when a full-history refresh fails', () => {
+    const id = sessionId('session-failed-full-history');
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-601', 'Tail 601', 601)
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-1000', 'Tail 1000', 1000)
+    );
+    acpChatSessionActions.finishSessionLoad(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'replay-1', 'Replay 1', 1)
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'replay-2', 'Replay 2', 2)
+    );
+    const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
+    expect(snapshot.messages.map((item) => item.id)).toEqual([
+      'replay-1',
+      'replay-2',
+      'tail-601',
+      'tail-1000',
+    ]);
   });
   it('keeps an external run busy when a session load fails', () => {
     const id = sessionId('session-failed-load-busy');

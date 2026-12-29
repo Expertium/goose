@@ -476,9 +476,56 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   };
 
   const preserveReplayedMessages = (entry: StoreEntry) => {
-    const knownIds = new Set(entry.messages.map((message) => message.id));
-    const additions = entry.adapter.getMessages().filter((message) => !knownIds.has(message.id));
-    if (additions.length) entry.messages = [...entry.messages, ...additions];
+    const replayed = entry.adapter.getMessages();
+    if (!replayed.length) return;
+    if (!entry.messages.length) {
+      entry.messages = replayed;
+      return;
+    }
+    const existing = entry.messages;
+    const existingIndexById = new Map<string, number>();
+    existing.forEach((message, index) => {
+      if (message.id) existingIndexById.set(message.id, index);
+    });
+    const buckets = new Map<number, Message[]>();
+    const insert = (index: number, messages: Message[]) => {
+      const bucket = buckets.get(index);
+      if (bucket) bucket.push(...messages);
+      else buckets.set(index, [...messages]);
+    };
+    let pending: Message[] = [];
+    let previousAnchor: number | undefined;
+    const flush = (nextAnchor?: number) => {
+      if (!pending.length) return;
+      if (nextAnchor !== undefined) {
+        insert(nextAnchor, pending);
+      } else if (previousAnchor !== undefined) {
+        insert(previousAnchor + 1, pending);
+      } else {
+        for (const message of pending) {
+          const index = existing.findIndex((item) => item.created > message.created);
+          insert(index < 0 ? existing.length : index, [message]);
+        }
+      }
+      pending = [];
+    };
+    for (const message of replayed) {
+      const anchor = message.id ? existingIndexById.get(message.id) : undefined;
+      if (anchor === undefined) pending.push(message);
+      else {
+        flush(anchor);
+        previousAnchor = anchor;
+      }
+    }
+    flush();
+    if (!buckets.size) return;
+    const merged: Message[] = [];
+    for (let index = 0; index <= existing.length; index++) {
+      const bucket = buckets.get(index);
+      if (bucket) merged.push(...bucket);
+      if (index < existing.length) merged.push(existing[index]);
+    }
+    entry.messages = merged;
   };
 
   const preservePendingRequestMessages = (entry: StoreEntry) => {
