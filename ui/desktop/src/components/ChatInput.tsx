@@ -164,9 +164,9 @@ const mergeById = <T extends { id: string }>(submitted: T[], current: T[]) =>
 const containsDraft = (current: string, draft: string) =>
   !!draft && `\n${current}\n`.includes(`\n${draft}\n`);
 const isSameDraft = (a: string, b: string) => !b || a === b || containsDraft(a, b);
-const mergeDraftText = (submitted: string, current: string) => {
-  const [longer, shorter] = [submitted, current].sort((a, b) => b.length - a.length);
-  return isSameDraft(longer, shorter) ? longer : `${submitted}\n${current}`;
+const mergeDraftText = (s: string, t: string, edited = false) => {
+  const [a, b] = [s, t].sort((x, y) => y.length - x.length);
+  return isSameDraft(a, b) && !(edited && t !== s && t.length <= s.length) ? a : `${s}\n${t}`;
 };
 const hashImageData = (data: string) =>
   [...data].reduce((h, c) => Math.imul(h ^ c.charCodeAt(0), 16777619), 2166136261) >>> 0;
@@ -729,7 +729,7 @@ export default function ChatInput({
   useEffect(() => {
     const key = draftRef ?? sessionId;
     const filtered = [pastedImages, localDroppedFiles, droppedFiles].map((items) =>
-      items.filter((i) => !i.isLoading)
+      items.some((i) => i.isLoading) ? items : items.filter((i) => !i.isLoading)
     ) as [PastedImage[], DroppedFile[], DroppedFile[]];
     const draft = displayValue ? [{ version: ++draftSequence, text: displayValue }] : [];
     if (draft.length || filtered.some((i) => i.length))
@@ -1287,10 +1287,11 @@ export default function ChatInput({
         setHasUserTyped(false);
         const restoreDraft = () => {
           const textArea = textAreaRef.current;
+          const edit = editRef.current !== submittedRev;
           if (!textArea) {
             const key = draftRef ?? sessionId;
             const [chunks = [], images = [], local = [], files = []] = pendingDrafts.get(key) ?? [];
-            if (draftRef) draftRef.current = mergeDraftText(submittedDraft, draftRef.current);
+            if (draftRef) draftRef.current = mergeDraftText(submittedDraft, draftRef.current, edit);
             const text = draftRef?.current ?? submittedDraft;
             const kept = chunks.filter((chunk) => !draftRef || !containsDraft(text, chunk.text));
             storePendingDraft(key, [
@@ -1304,9 +1305,8 @@ export default function ChatInput({
           }
           const current = textArea.value;
           const last = lastRestoredDraftRef.current;
-          const edit = editRef.current !== submittedRev;
           const own = current === last || (!edit && ['', submittedDraft, last].includes(current));
-          const draftText = own ? submittedDraft : mergeDraftText(submittedDraft, current);
+          const draftText = own ? submittedDraft : mergeDraftText(submittedDraft, current, edit);
           const list = current === last ? [...refusedDraftsRef.current] : [];
           const typed = wasUserTyped || edit || !own;
           const same = list.find((draft) => draft.text === draftText);

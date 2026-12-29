@@ -133,7 +133,7 @@ describe('ChatInput dictation', () => {
   });
   it.each([
     ['b', 'abc', 'b\nabc'],
-    ['old\nnew', 'new', 'old\nnew'],
+    ['old\nnew', 'new', 'old\nnew\nnew'],
     ['hello world', 'hello', 'hello world\nhello'],
     ['same', 'same', 'same'],
   ])('merges refused draft with newer text', async (draft, current, expected) => {
@@ -207,14 +207,15 @@ describe('ChatInput dictation', () => {
     expect(rev.input).toHaveValue('first\nsecond');
   });
   it.each([
-    ['new', 'old\nnew'],
-    ['', 'old'],
-  ])('unmounted Hub failure merges draft %j', async (draft, expected) => {
+    { sent: 'old', draft: 'new', expected: 'old\nnew' },
+    { sent: 'old\nnew', draft: 'new', expected: 'old\nnew\nnew', edited: true },
+  ])('unmounted Hub failure merges draft $draft', async ({ sent, draft, expected, edited }) => {
     let resolve!: (ok: boolean) => void;
     const draftRef = { current: '' };
     const pending = () => new Promise<boolean>((r) => (resolve = r));
     const { input, unmount } = renderComposer('', pending, undefined, null, undefined, draftRef);
-    submitDraft(input, 'old');
+    submitDraft(input, sent);
+    if (edited) fireEvent.change(input, { target: { value: draft } });
     unmount();
     draftRef.current = draft;
     await act(async () => resolve(false));
@@ -241,8 +242,7 @@ describe('ChatInput dictation', () => {
     void (fireEvent.paste(c.input, { clipboardData: { files: [imageFile()] } }), c.unmount());
     const next = renderComposer('', undefined, undefined, 'r');
     expect(next.input).toHaveValue('old');
-    fireEvent.submit(next.input.closest('form')!);
-    expect(next.handleSubmit).toHaveBeenCalledWith({ msg: 'old', images: [] });
+    expect(document.querySelector('.animate-spin')).toBeInTheDocument();
     for (let i = 0; i <= 49; i++) renderComposer('draft', undefined, undefined, `b${i}`).unmount();
     for (const id of ['b0', 'b50']) renderComposer('draft', undefined, undefined, id).unmount();
     expect(renderComposer('', undefined, undefined, 'b0').input).toHaveValue('draft');
