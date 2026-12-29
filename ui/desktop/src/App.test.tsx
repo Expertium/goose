@@ -314,15 +314,14 @@ describe('App Component - Brand New State', () => {
     const { rerender } = render(<AppInner />, { wrapper: AppInnerTestWrapper });
     await waitFor(() => expect(mockElectron.reactReady).toHaveBeenCalled());
     const input = { msg: 'Retry', images: [] };
-    const session = { sessionId: 'restored', initialMessage: input };
     const fire = (type: string, detail: object) =>
       window.dispatchEvent(new CustomEvent(type, { detail }));
     act(() => {
-      fire(AppEvents.ADD_ACTIVE_SESSION, { ...session, noAutoSubmit: false });
-      fire(AppEvents.RESTORE_INITIAL_MESSAGE, session);
+      fire(AppEvents.ADD_ACTIVE_SESSION, { sessionId: 'restored', noAutoSubmit: false });
+      fire(AppEvents.RESTORE_INITIAL_MESSAGE, { sessionId: 'restored', input });
     });
     const layout = () => screen.getByTestId('app-layout');
-    await waitFor(() => expect(layout()).toHaveTextContent('"noAutoSubmit":true'));
+    await waitFor(() => expect(layout()).toHaveTextContent('"initialMessage":{"msg":"Retry"'));
     mockLocation.pathname = '/settings';
     rerender(<AppInner />);
     mockLocation.pathname = '/pair';

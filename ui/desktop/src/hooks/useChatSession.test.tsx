@@ -103,7 +103,7 @@ describe('useChatSession handleSubmit', () => {
   });
 
   it.each([
-    ['replaying', { replaying: true }, true],
+    ['replaying', { replaying: true }, false],
     ['busy', { chatState: ChatState.Streaming }, true],
     ['unloaded', { session: undefined }, false],
     ['loading', { chatState: ChatState.LoadingConversation }, false],

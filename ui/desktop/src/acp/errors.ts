@@ -91,7 +91,8 @@ export function isAcpJsonRpcError(error: unknown): boolean {
   );
 }
 export function formatAcpError(error: unknown): string {
-  if (error instanceof RequestError && error.code === AUTH_REQUIRED_CODE) {
+  const candidate = isRecord(error) && isRecord(error.error) ? error.error : error;
+  if (isRecord(candidate) && candidate.code === AUTH_REQUIRED_CODE && !isAcpTurnError(error)) {
     return 'Sign in to your provider, then try again.';
   }
   return acpErrorMessage(error) ?? errorMessage(error);

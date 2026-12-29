@@ -165,7 +165,7 @@ describe('ChatInput dictation', () => {
   it('orders unmounted refused drafts and restores late failures after remount', async () => {
     const resolvers: ((ok: boolean) => void)[] = [];
     const pending = () => new Promise<boolean>((resolve) => resolvers.push(resolve));
-    const { input, unmount } = renderComposer('first', pending, undefined, 's2');
+    const { input, unmount } = renderComposer('first', pending, undefined, 's');
     fireEvent.submit(input.closest('form')!);
     fireEvent.change(input, { target: { value: 'second' } });
     fireEvent.submit(input.closest('form')!);
@@ -173,9 +173,7 @@ describe('ChatInput dictation', () => {
     unmount();
     await act(async () => resolvers[0](false));
     await act(async () => resolvers[1](false));
-    expect(renderComposer('', undefined, undefined, 's2').input).toHaveValue(
-      'first\nsecond\nthird'
-    );
+    expect(renderComposer('', undefined, undefined, 's').input).toHaveValue('first\nsecond\nthird');
     let resolve!: (ok: boolean) => void;
     const wait = () => new Promise<boolean>((r) => (resolve = r));
     const late = renderComposer('late', wait, undefined, 's3');
