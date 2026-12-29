@@ -161,6 +161,12 @@ const mergeById = <T extends { id: string }>(submitted: T[], current: T[]) =>
   current.length === 0
     ? submitted
     : [...submitted, ...current.filter((item) => !submitted.some((other) => other.id === item.id))];
+const containsDraft = (current: string, draft: string) =>
+  !!draft && `\n${current}\n`.includes(`\n${draft}\n`);
+const mergeDraftText = (submitted: string, current: string) =>
+  !current || !submitted || containsDraft(current, submitted)
+    ? current || submitted
+    : `${submitted}\n${current}`;
 const hashImageData = (data: string) => {
   let hash = 2166136261;
   for (let index = 0; index < data.length; index++)
@@ -609,7 +615,7 @@ export default function ChatInput({
       if (currentValue !== restoredInput.msg) applyInputValue(restoredInput.msg);
       setHasUserTyped(true);
       textAreaRef.current?.focus();
-    } else if (restoredInput.msg && !currentValue.includes(restoredInput.msg)) {
+    } else if (restoredInput.msg && !containsDraft(currentValue, restoredInput.msg)) {
       applyInputValue(`${restoredInput.msg}\n${currentValue}`);
       setHasUserTyped(true);
     }
@@ -689,11 +695,13 @@ export default function ChatInput({
     if (!pending) return;
     pendingDrafts.delete(key);
     const [text, images, localFiles, parentFiles] = pending;
-    if (!draftRef?.current || draftRef.current === text) applyInputValue(text);
+    const restored = mergeDraftText(text, draftRef?.current ?? textAreaRef.current?.value ?? '');
+    if (restored) applyInputValue(restored);
+    if (draftRef) draftRef.current = restored;
     if (images.length) setPastedImages((prev) => mergeById(images, prev));
     if (localFiles.length) setLocalDroppedFiles((prev) => mergeById(localFiles, prev));
     if (parentFiles.length) onFilesRestored?.(parentFiles);
-  }, [applyInputValue, draftRef, onFilesRestored, sessionId, setLocalDroppedFiles]);
+  }, [applyInputValue, draftRef, onFilesRestored, sessionId, setLocalDroppedFiles, textAreaRef]);
   useEffect(() => {
     if (textAreaRef.current) {
       textAreaRef.current.focus();
@@ -1251,13 +1259,14 @@ export default function ChatInput({
         const restoreDraft = () => {
           const textArea = textAreaRef.current;
           if (!textArea) {
-            if (draftRef && (!draftRef.current || draftRef.current === submittedDraft))
-              draftRef.current = submittedDraft;
-            pendingDrafts.set(draftRef ?? sessionId, [
-              submittedDraft,
-              submittedImages,
-              submittedLocalFiles,
-              submittedFiles,
+            const key = draftRef ?? sessionId;
+            const [text = '', images = [], local = [], files = []] = pendingDrafts.get(key) ?? [];
+            if (draftRef) draftRef.current = mergeDraftText(submittedDraft, draftRef.current);
+            pendingDrafts.set(key, [
+              mergeDraftText(text, draftRef?.current ?? submittedDraft),
+              mergeById(images, submittedImages),
+              mergeById(local, submittedLocalFiles),
+              mergeById(files, submittedFiles),
             ]);
             return;
           }
@@ -1268,9 +1277,7 @@ export default function ChatInput({
             currentDraft === lastRestoredDraftRef.current;
           const draftText = isOwnDraft
             ? submittedDraft
-            : currentDraft.includes(submittedDraft)
-              ? currentDraft
-              : [submittedDraft, currentDraft].filter(Boolean).join('\n');
+            : mergeDraftText(submittedDraft, currentDraft);
           const drafts = [
             ...(currentDraft === lastRestoredDraftRef.current ? refusedDraftsRef.current : []),
             {

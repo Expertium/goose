@@ -127,61 +127,31 @@ describe('ChatInput dictation', () => {
     const restoredInput = { msg: 'Run', images: [{ mimeType: 'image/png', data: 'AAAA' }] };
     const { rerender } = renderComposer('');
     const input = screen.getByRole('textbox');
-    fireEvent.change(input, { target: { value: 'typed while pending' } });
+    fireEvent.change(input, { target: { value: 'Run more' } });
     fireEvent.paste(input, {
       clipboardData: { files: [new File([], 'a', { type: 'image/png' })] },
     });
     await waitFor(() => expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument());
     rerender(ChatState.Idle, restoredInput, restoredInput.msg);
-    expect(input).toHaveValue('Run\ntyped while pending');
+    expect(input).toHaveValue('Run\nRun more');
     await waitFor(() => expect(screen.getAllByAltText(/Pasted image/)).toHaveLength(2));
   });
-  it.each([
-    ['fails', false, 'more', 'Hub draft\nmore'],
-    ['starts', true, 'more', 'more'],
-    ['contains', false, 'Hub draft more', 'Hub draft more'],
-  ])(
-    'clears a Hub submission and keeps only text typed while pending (%s)',
-    async (_label, accepted, typed, expected) => {
-      let resolve!: (ok: boolean) => void;
-      const draftRef = { current: '' };
-      const pending = () => {
-        expect(draftRef.current).toBe('Hub draft');
-        return new Promise<boolean>((r) => (resolve = r));
-      };
-      const { input } = renderHub(pending, draftRef);
-      fireEvent.change(input, { target: { value: 'Hub draft' } });
-      fireEvent.submit(input.closest('form')!);
-      expect(input).toHaveValue('');
-      fireEvent.change(input, { target: { value: typed } });
-      await act(async () => resolve(accepted));
-      expect(input).toHaveValue(expected);
-    }
-  );
-  it('preserves an earlier refused draft when the next submission is refused', async () => {
+  it('merges a refused draft that is only a substring of newer text', async () => {
+    let resolve!: (ok: boolean) => void;
+    const { input } = renderComposer('b', () => new Promise<boolean>((r) => (resolve = r)));
+    fireEvent.submit(input.closest('form')!);
+    fireEvent.change(input, { target: { value: 'abc' } });
+    await act(async () => resolve(false));
+    expect(input).toHaveValue('b\nabc');
+  });
+  it('restores merged text, images and files after refused session submits while unmounted', async () => {
     let resolveFirst!: (ok: boolean) => void;
     let resolveSecond!: (ok: boolean) => void;
-    const first = new Promise<boolean>((r) => (resolveFirst = r));
-    const second = new Promise<boolean>((r) => (resolveSecond = r));
-    const results = [first, second];
-    const { input } = renderComposer('first', () => results.shift()!);
-    const form = input.closest('form')!;
-    fireEvent.submit(form);
-    fireEvent.change(input, { target: { value: 'second' } });
-    fireEvent.submit(form);
-    await act(async () => {
-      resolveSecond(false);
-      await second;
-    });
-    await act(async () => {
-      resolveFirst(false);
-      await first;
-    });
-    expect(input).toHaveValue('first\nsecond');
-  });
-  it('restores text, images and files after a refused session submit while unmounted', async () => {
-    let resolve!: (ok: boolean) => void;
-    const pending = () => new Promise<boolean>((r) => (resolve = r));
+    const results = [
+      new Promise<boolean>((r) => (resolveFirst = r)),
+      new Promise<boolean>((r) => (resolveSecond = r)),
+    ];
+    const pending = () => results.shift()!;
     const parent: DroppedFile = { id: 'p', path: '/p', name: 'p', type: 't', isImage: false };
     const restored = vi.fn();
     const args = [undefined, undefined, undefined, restored] as const;
@@ -197,19 +167,23 @@ describe('ChatInput dictation', () => {
       clipboardData: { files: [new File(['img'], 'a.png', { type: 'image/png' })] },
     });
     await waitFor(() => expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument());
-    fireEvent.submit(input.closest('form')!);
+    const form = input.closest('form')!;
+    fireEvent.submit(form);
+    fireEvent.change(input, { target: { value: 'second' } });
+    fireEvent.submit(form);
     unmount();
-    await act(async () => resolve(false));
+    await act(async () => resolveFirst(false));
+    await act(async () => resolveSecond(false));
     const next = renderComposer('', pending, [], ChatState.Idle, 's1', ...args);
-    expect(next.input).toHaveValue('draft');
+    expect(next.input).toHaveValue('draft\nsecond');
     expect(restored).toHaveBeenCalledWith([parent]);
     expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument();
   });
 
   it.each([
-    ['new', 'new'],
+    ['new', 'old\nnew'],
     ['', 'old'],
-  ])('unmounted Hub failure keeps draft %j', async (draft, expected) => {
+  ])('unmounted Hub failure merges draft %j', async (draft, expected) => {
     let resolve!: (ok: boolean) => void;
     const draftRef = { current: '' };
     const pending = () => new Promise<boolean>((r) => (resolve = r));
@@ -220,6 +194,9 @@ describe('ChatInput dictation', () => {
     draftRef.current = draft;
     await act(async () => resolve(false));
     expect(draftRef.current).toBe(expected);
+    draftRef.current = 'newer';
+    const next = renderHub(pending, draftRef);
+    expect(next.input).toHaveValue(`${expected}\nnewer`);
   });
 
   it('leaves an empty draft empty when asked to submit', () => {

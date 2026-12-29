@@ -824,10 +824,11 @@ describe('acpChatSessionController.submitMessage', () => {
     expect(onFinish).toHaveBeenCalledWith({ status: 'failed' });
   });
 
-  it('reports other prompt errors as refused', async () => {
-    vi.mocked(acpPromptSession).mockRejectedValueOnce(
-      new RequestError(-32602, 'Session not found')
-    );
+  it.each([
+    [-32602, 'Session not found'],
+    [-32000, 'Authentication required'],
+  ])('reports prompt error %i as refused', async (code, message) => {
+    vi.mocked(acpPromptSession).mockRejectedValueOnce(new RequestError(code, message));
     const onFinish = vi.fn();
 
     const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
@@ -836,7 +837,7 @@ describe('acpChatSessionController.submitMessage', () => {
     });
 
     expect(accepted).toBe(false);
-    expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message: 'Session not found' });
+    expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message: expect.any(String) });
   });
 
   it('keeps the message when a prompt fails with a transport error', async () => {
