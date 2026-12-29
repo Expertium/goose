@@ -70,9 +70,8 @@ function acpApp(value: unknown): GooseApp | null {
 }
 
 export async function listMcpApps(sessionId?: string): Promise<GooseApp[]> {
-  const client = await getAcpClient();
   const response = await withAcpRequestTimeout(
-    client.goose.appsList_unstable(sessionId ? { sessionId } : {}),
+    getAcpClient().then((client) => client.goose.appsList_unstable(sessionId ? { sessionId } : {})),
     'Listing apps'
   );
   return (response.apps ?? []).map(acpApp).filter((app): app is GooseApp => !!app);

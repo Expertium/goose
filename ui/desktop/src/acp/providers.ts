@@ -303,12 +303,13 @@ export async function acpGetCanonicalModelInfo(
   provider: string,
   model: string
 ): Promise<CanonicalModelInfoDto | null> {
-  const client = await getAcpClient();
   const { modelInfo } = await withAcpRequestTimeout(
-    client.goose.providersCanonicalModelInfo_unstable({
-      provider,
-      model,
-    }),
+    getAcpClient().then((client) =>
+      client.goose.providersCanonicalModelInfo_unstable({
+        provider,
+        model,
+      })
+    ),
     'Fetching canonical model info'
   );
   return modelInfo ?? null;
