@@ -7,8 +7,10 @@ import {
   type AcpChatStateChange,
   type AdapterState,
   applyInferenceMeta,
+  clearCreatedFallback,
   DEFAULT_VISIBLE_MESSAGE_METADATA,
   getGooseMessageMeta,
+  markCreatedFallback,
   messagesChange,
 } from './shared';
 
@@ -84,6 +86,7 @@ export function applyContentChunk(
         ...(gooseMeta.operationLogs ? { operationLogs: gooseMeta.operationLogs } : {}),
       },
     };
+    if (gooseMeta.created === undefined) markCreatedFallback(message);
     applyInferenceMeta(message, gooseMeta);
     state.messages.push(message);
     // A steer this client never drew still streams; the next chunk appends to this one.
@@ -115,6 +118,7 @@ export function applyThoughtChunk(
       content: [],
       metadata: { ...DEFAULT_VISIBLE_MESSAGE_METADATA },
     };
+    if (gooseMeta.created === undefined) markCreatedFallback(message);
     state.messages.push(message);
   }
 
@@ -179,7 +183,10 @@ export function findMessageForChunk(
   const pending = lastMergeableMessageWithRole(state, role);
   if (pending && !pending.id) {
     pending.id = messageId;
-    pending.created = created ?? pending.created;
+    if (created !== undefined) {
+      pending.created = created;
+      clearCreatedFallback(pending);
+    }
     return pending;
   }
 

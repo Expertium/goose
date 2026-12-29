@@ -11,7 +11,7 @@ import {
   type AcpSessionNotificationAdapter,
 } from './sessionNotificationAdapter';
 import type { ElicitationStatus } from './adapter/elicitations';
-import { cloneMessage } from './adapter/shared';
+import { cloneMessage, isCreatedFallback, markCreatedFallback } from './adapter/shared';
 import type { AcpElicitationRequest } from './elicitationRequests';
 import type { AcpPermissionRequest } from './permissionRequestTypes';
 import type { AcpReplayNotification } from './sessions';
@@ -61,6 +61,7 @@ interface StoreEntry extends AcpChatSessionSnapshot {
   // array (see applyAcpSessionNotification / getSnapshot).
   lastSnapshot?: AcpChatSessionSnapshot;
   historyExtended: boolean;
+  loadingFullHistory: boolean;
   pendingEarlierPages: PendingEarlierPage[];
   tailStartMessageId?: string | null;
 }
@@ -106,7 +107,7 @@ export interface AcpChatSessionActions {
   ): AcpChatSessionSnapshot | undefined;
 
   setSessionMetadata(sessionId: string, session: Session | undefined): AcpChatSessionSnapshot;
-  startSessionLoad(sessionId: string): AcpChatSessionSnapshot;
+  startSessionLoad(sessionId: string, options?: { fullHistory?: boolean }): AcpChatSessionSnapshot;
   finishSessionLoad(
     sessionId: string,
     session: Session,
@@ -280,6 +281,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       earlierCursor: undefined,
       fullHistory: false,
       historyExtended: false,
+      loadingFullHistory: false,
       pendingEarlierPages: [],
       adapter: createAcpSessionNotificationAdapter(),
     };
@@ -316,8 +318,9 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     return notify(sessionId, entry);
   };
 
-  const startSessionLoad: AcpChatSessionActions['startSessionLoad'] = (sessionId) => {
+  const startSessionLoad: AcpChatSessionActions['startSessionLoad'] = (sessionId, options) => {
     const entry = getOrCreateEntry(sessionId);
+    entry.loadingFullHistory = options?.fullHistory === true;
     // A chat that is already on screen keeps its messages and its chat state while the server
     // replays: blanking the view showed "loading conversation..." for a second or two every time
     // another device added a turn.
@@ -424,6 +427,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.earlierCursor = nextEarlierCursor;
     entry.historyExtended = nextHistoryExtended;
     entry.fullHistory = fullHistory;
+    entry.loadingFullHistory = false;
     entry.tailStartMessageId = fullHistory ? undefined : replayedMessages[0]?.id;
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
@@ -475,18 +479,22 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     return notify(sessionId, entry);
   };
 
-  const preserveReplayedMessages = (entry: StoreEntry) => {
+  const preserveReplayedMessages = (entry: StoreEntry, fullHistory: boolean) => {
     const replayed = entry.adapter.getMessages();
-    if (!replayed.length) return;
+    if (!replayed.length) return false;
     if (!entry.messages.length) {
       entry.messages = replayed;
-      return;
+      return false;
     }
     const existing = entry.messages;
     const existingIndexById = new Map<string, number>();
     existing.forEach((message, index) => {
       if (message.id) existingIndexById.set(message.id, index);
     });
+    const orderKey = (message: Message): number | undefined => {
+      if (isCreatedFallback(message) || !Number.isFinite(message.created)) return undefined;
+      return message.created;
+    };
     const messageSize = (message: Message) => {
       let size = message.metadata.inference ? 1 : 0;
       for (const block of message.content) {
@@ -504,9 +512,12 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       const sizes = [messageSize(existingMessage), messageSize(replayedMessage)];
       const useReplayed = sizes[1] > sizes[0] || (!hasLocalSteer && sizes[1] === sizes[0]);
       const chosen = useReplayed ? replayedMessage : existingMessage;
-      return hasLocalSteer && !chosen.metadata.steer
-        ? { ...chosen, metadata: { ...chosen.metadata, steer: true } }
-        : chosen;
+      if (hasLocalSteer && !chosen.metadata.steer) {
+        const merged = { ...chosen, metadata: { ...chosen.metadata, steer: true } };
+        if (isCreatedFallback(chosen)) markCreatedFallback(merged);
+        return merged;
+      }
+      return chosen;
     };
     const replacements = new Map<number, Message>();
     const buckets = new Map<number, Message[]>();
@@ -524,9 +535,26 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       } else if (previousAnchor !== undefined) {
         insert(previousAnchor + 1, pending);
       } else {
+        // No message id is shared with the visible transcript (for example a full-history
+        // replay that failed before reaching the tail). Order by timestamp when it is
+        // trustworthy; ties and fallback timestamps are anchored before the visible tail for
+        // full-history loads and after it for ordinary refreshes so live messages stay last.
+        let lastIndex = 0;
         for (const message of pending) {
-          const index = existing.findIndex((item) => item.created > message.created);
-          insert(index < 0 ? existing.length : index, [message]);
+          const created = orderKey(message);
+          let index: number;
+          if (created === undefined) {
+            index = fullHistory ? 0 : existing.length;
+          } else {
+            const found = existing.findIndex((item) => {
+              const itemCreated = orderKey(item);
+              if (itemCreated === undefined) return fullHistory;
+              return fullHistory ? itemCreated >= created : itemCreated > created;
+            });
+            index = found < 0 ? existing.length : found;
+          }
+          lastIndex = Math.max(lastIndex, index);
+          insert(lastIndex, [message]);
         }
       }
       pending = [];
@@ -541,14 +569,46 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       }
     }
     flush();
-    if (!buckets.size && !replacements.size) return;
+    if (!buckets.size && !replacements.size) return false;
     const merged: Message[] = [];
     for (let index = 0; index <= existing.length; index++) {
       const bucket = buckets.get(index);
       if (bucket) merged.push(...bucket);
       if (index < existing.length) merged.push(replacements.get(index) ?? existing[index]);
     }
+    const previousFirst = existing[0];
+    const previousFirstIndex = merged.findIndex(
+      (message) =>
+        message === previousFirst ||
+        (previousFirst.id !== undefined && message.id === previousFirst.id)
+    );
     entry.messages = merged;
+    return previousFirstIndex > 0;
+  };
+
+  const applyReplayFailureMetadata = (
+    entry: StoreEntry,
+    hadVisibleMessages: boolean,
+    prependedReplay: boolean,
+    previousFirstId: string | undefined
+  ) => {
+    if (!hadVisibleMessages) {
+      const hasPreservedMessages = entry.messages.length > 0;
+      entry.hasEarlier = hasPreservedMessages;
+      entry.earlierCursor = undefined;
+      entry.historyExtended = false;
+      entry.fullHistory = false;
+      entry.tailStartMessageId = hasPreservedMessages ? entry.messages[0]?.id : undefined;
+      return;
+    }
+    if (!prependedReplay) return;
+    entry.hasEarlier = true;
+    entry.earlierCursor = undefined;
+    entry.historyExtended = true;
+    entry.fullHistory = false;
+    if (!entry.tailStartMessageId && previousFirstId) {
+      entry.tailStartMessageId = previousFirstId;
+    }
   };
 
   const preservePendingRequestMessages = (entry: StoreEntry) => {
@@ -585,8 +645,13 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.earlierHistoryError = undefined;
     entry.progressMessage = undefined;
     entry.chatState = pendingRequestChatState(entry);
-    preserveReplayedMessages(entry);
+    const loadingFullHistory = entry.loadingFullHistory;
+    const hadVisibleMessages = entry.messages.length > 0;
+    const previousFirstId = entry.messages[0]?.id ?? undefined;
+    const prependedReplay = preserveReplayedMessages(entry, loadingFullHistory);
+    entry.loadingFullHistory = false;
     preservePendingRequestMessages(entry);
+    applyReplayFailureMetadata(entry, hadVisibleMessages, prependedReplay, previousFirstId);
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     return notify(sessionId, entry);
@@ -608,8 +673,13 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.replaying = false;
     entry.pendingEarlierPages = [];
     entry.chatState = pendingRequestChatState(entry);
-    preserveReplayedMessages(entry);
+    const loadingFullHistory = entry.loadingFullHistory;
+    const hadVisibleMessages = entry.messages.length > 0;
+    const previousFirstId = entry.messages[0]?.id ?? undefined;
+    const prependedReplay = preserveReplayedMessages(entry, loadingFullHistory);
+    entry.loadingFullHistory = false;
     preservePendingRequestMessages(entry);
+    applyReplayFailureMetadata(entry, hadVisibleMessages, prependedReplay, previousFirstId);
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     entry.sessionRefreshError = sessionRefreshError;

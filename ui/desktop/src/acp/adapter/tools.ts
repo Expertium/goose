@@ -15,6 +15,7 @@ import {
   type GooseMessageMeta,
   getGooseMessageMeta,
   isRecord,
+  markCreatedFallback,
   messagesChange,
   rawInputToArguments,
   toolIdentity,
@@ -136,6 +137,7 @@ function getOrCreateAssistantMessageForUpdate(
       ...(gooseMeta.operationLogs ? { operationLogs: gooseMeta.operationLogs } : {}),
     },
   };
+  if (gooseMeta.created === undefined) markCreatedFallback(message);
   state.messages.push(message);
   return message;
 }
@@ -160,6 +162,7 @@ function getOrCreateToolResponseMessageForUpdate(
     content: [],
     metadata: { ...DEFAULT_VISIBLE_MESSAGE_METADATA },
   };
+  if (gooseMeta.created === undefined) markCreatedFallback(message);
   state.messages.push(message);
   return message;
 }

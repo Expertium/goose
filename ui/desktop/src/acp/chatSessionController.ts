@@ -233,14 +233,15 @@ async function loadSessionFromServer(
   sessionId: string,
   options: AcpLoadSessionOptions = {}
 ): Promise<void> {
+  const fullHistory =
+    options.fullHistory === true ||
+    acpChatSessionStore.getSnapshot(sessionId)?.fullHistory === true;
   if (!isAcpSessionLoadInFlight(sessionId)) {
-    acpChatSessionActions.startSessionLoad(sessionId);
+    if (fullHistory) acpChatSessionActions.startSessionLoad(sessionId, { fullHistory: true });
+    else acpChatSessionActions.startSessionLoad(sessionId);
   }
 
   try {
-    const fullHistory =
-      options.fullHistory === true ||
-      acpChatSessionStore.getSnapshot(sessionId)?.fullHistory === true;
     const { sessionInfo, meta, replayMessageCount } = fullHistory
       ? await acpLoadSession(sessionId, { fullHistory: true })
       : await acpLoadSession(sessionId);
