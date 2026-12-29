@@ -1306,6 +1306,31 @@ describe('acpChatSessionStore', () => {
     const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
     expect(snapshot.messages.map((item) => item.id)).toEqual(['replay-1', 'replay-2', 'tail-601']);
   });
+  it('inserts pending replay messages before the next anchor when timestamps tie', () => {
+    const id = sessionId('session-replay-anchor-timestamp-tie');
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'a', 'A', 1000)
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'b', 'B', 1000)
+    );
+    acpChatSessionActions.finishSessionLoad(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'a', 'A', 1000)
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'x', 'X', 1000)
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'b', 'B', 1000)
+    );
+    const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
+    expect(snapshot.messages.map((item) => item.id)).toEqual(['a', 'x', 'b']);
+  });
   it('keeps unmatched messages without timestamps after the visible tail', () => {
     const id = sessionId('session-failed-missing-timestamps');
     const s = session(id);

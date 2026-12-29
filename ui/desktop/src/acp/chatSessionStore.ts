@@ -582,9 +582,20 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     };
     const flush = (nextAnchor?: number) => {
       if (!pending.length) return;
-      if (nextAnchor !== undefined || previousAnchor !== undefined) {
-        const anchor =
-          nextAnchor !== undefined ? existing[nextAnchor] : existing[previousAnchor! + 1];
+      if (nextAnchor !== undefined) {
+        const beforeAnchor: Message[] = [];
+        const afterTail: Message[] = [];
+        for (const message of pending) {
+          if (orderKey(message) !== undefined) beforeAnchor.push(message);
+          else afterTail.push(message);
+        }
+        if (beforeAnchor.length) {
+          if (nextAnchor === 0) prepended = true;
+          insert(nextAnchor, beforeAnchor);
+        }
+        if (afterTail.length) insert(existing.length, afterTail);
+      } else if (previousAnchor !== undefined) {
+        const anchor = existing[previousAnchor + 1];
         const older: Message[] = [];
         const newer: Message[] = [];
         for (const message of pending) {
@@ -592,7 +603,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
           else newer.push(message);
         }
         if (older.length) {
-          const olderAnchor = nextAnchor !== undefined ? nextAnchor : previousAnchor! + 1;
+          const olderAnchor = previousAnchor + 1;
           if (olderAnchor === 0) prepended = true;
           insert(olderAnchor, older);
         }
