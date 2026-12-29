@@ -713,29 +713,33 @@ describe('acpChatSessionController.stop', () => {
     expect(acpChatSessionActions.setChatState).not.toHaveBeenCalled();
   });
 
-  it('abandons the prompt immediately when the cancel request rejects', async () => {
+  it('restores prompt tracking when the cancel request rejects', async () => {
     vi.useFakeTimers();
     try {
+      const sessionId = 'cancel-reject-session';
       vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(
         snapshotWithActivePrompt('attempt-1')
-      );
-      vi.mocked(acpChatSessionActions.clearPromptCancellation).mockReturnValue(
-        snapshotWithActivePrompt(null)
       );
       vi.mocked(acpCancelPrompt).mockRejectedValue(new Error('cancel failed'));
       vi.mocked(acpChatSessionActions.waitForPromptCancellation).mockReturnValue(
         new Promise(() => {})
       );
+      void requestAcpPermission({
+        sessionId,
+        toolCall: { toolCallId: 'tool-call-1' },
+        options: [],
+      } as never);
 
-      acpChatSessionController.stop(SESSION_ID);
+      acpChatSessionController.stop(sessionId);
       for (let tick = 0; tick < 8; tick++) await Promise.resolve();
 
-      expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
-        SESSION_ID,
+      expect(acpChatSessionActions.restorePromptCancellation).toHaveBeenCalledWith(
+        sessionId,
         'attempt-1'
       );
+      expect(acpChatSessionActions.clearPromptCancellation).not.toHaveBeenCalled();
       expect(acpChatSessionActions.clearActivePromptAttempt).not.toHaveBeenCalled();
-      expect(acpChatSessionActions.restorePromptCancellation).not.toHaveBeenCalled();
+      expect(acpChatSessionActions.cancelPermissionRequest).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
@@ -847,10 +851,19 @@ describe('acpChatSessionController.stop', () => {
         }
         for (let i = 0; i < 8; i++) await Promise.resolve();
 
-        expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
-          SESSION_ID,
-          'attempt-1'
-        );
+        if (ending === 'reject') {
+          expect(acpChatSessionActions.restorePromptCancellation).toHaveBeenCalledWith(
+            SESSION_ID,
+            'attempt-1'
+          );
+          expect(acpChatSessionActions.clearPromptCancellation).not.toHaveBeenCalled();
+        } else {
+          expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
+            SESSION_ID,
+            'attempt-1'
+          );
+          expect(acpChatSessionActions.restorePromptCancellation).not.toHaveBeenCalled();
+        }
         expect(acpChatSessionActions.clearActivePromptAttempt).not.toHaveBeenCalled();
       } finally {
         vi.useRealTimers();
@@ -1186,6 +1199,54 @@ describe('acpChatSessionController.updateMessage', () => {
       expect.any(String)
     );
     expect(acpTruncateSessionConversation).toHaveBeenCalled();
+  });
+
+  it('restores prompt tracking and keeps pending requests when edit cancellation rejects', async () => {
+    const sessionId = 'edit-cancel-fail-session';
+    const existingMessage = userMessage();
+    const permissionMessage = pendingToolPermissionMessage();
+    const activeSnapshot: AcpChatSessionSnapshot = {
+      ...snapshotWithActivePrompt('attempt-1'),
+      chatState: ChatState.WaitingForUserInput,
+      messages: [existingMessage, permissionMessage],
+    };
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(activeSnapshot);
+    vi.mocked(acpChatSessionActions.startPromptCancellation).mockReturnValue({
+      ...activeSnapshot,
+      activePromptAttemptId: null,
+      pendingCancelPromptAttemptId: 'attempt-1',
+    });
+    vi.mocked(acpCancelPrompt).mockRejectedValue(new Error('cancel failed'));
+    vi.mocked(acpChatSessionActions.waitForPromptCancellation).mockReturnValue(
+      new Promise(() => {})
+    );
+    void requestAcpPermission({
+      sessionId,
+      toolCall: { toolCallId: 'tool-call-1' },
+      options: [],
+    } as never);
+
+    await expect(
+      acpChatSessionController.updateMessage(
+        sessionId,
+        existingMessage.id,
+        'Updated',
+        'edit',
+        [],
+        {
+          getCurrentSnapshot: () => activeSnapshot,
+          onFinish: vi.fn(),
+        }
+      )
+    ).rejects.toThrow('active prompt could not be cancelled');
+
+    expect(acpChatSessionActions.restorePromptCancellation).toHaveBeenCalledWith(
+      sessionId,
+      'attempt-1'
+    );
+    expect(acpChatSessionActions.clearPromptCancellation).not.toHaveBeenCalled();
+    expect(acpChatSessionActions.cancelPermissionRequest).not.toHaveBeenCalled();
+    expect(acpTruncateSessionConversation).not.toHaveBeenCalled();
   });
 
   it.each(['resolves', 'rejects'] as const)(

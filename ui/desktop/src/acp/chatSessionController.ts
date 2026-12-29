@@ -502,13 +502,17 @@ function raceCancelPhase<T>(promise: Promise<T>, timeoutResult: T): Promise<T> {
 async function waitForPromptCancel(
   sessionId: string,
   promptAttemptId: string,
-  cancelPrompt: Promise<void>
+  cancelPrompt: Promise<void>,
+  onCancelAccepted: () => void
 ): Promise<PromptCancelOutcome> {
   const settled = Promise.resolve(
     acpChatSessionActions.waitForPromptCancellation(sessionId, promptAttemptId)
   ).then(() => 'settled' as const);
   const cancelResult = cancelPrompt.then(
-    () => 'sent' as const,
+    () => {
+      onCancelAccepted();
+      return 'sent' as const;
+    },
     (error) => {
       console.warn('Failed to cancel ACP prompt:', error);
       return 'failed' as const;
@@ -522,6 +526,18 @@ async function waitForPromptCancel(
   return raceCancelPhase(settled, 'timeout' as const);
 }
 
+function createRequestCanceller(sessionId: string): () => void {
+  let cancelled = false;
+  return () => {
+    if (cancelled) {
+      return;
+    }
+    cancelled = true;
+    cancelAcpPermissionRequestsForSession(sessionId);
+    cancelAcpElicitationRequestsForSession(sessionId);
+  };
+}
+
 function stop(sessionId: string): void {
   const snapshot = acpChatSessionStore.getSnapshot(sessionId);
   const storedPromptAttemptId = snapshot?.activePromptAttemptId;
@@ -529,14 +545,19 @@ function stop(sessionId: string): void {
 
   if (hasStoredAcpPrompt) {
     acpChatSessionActions.startPromptCancellation(sessionId, storedPromptAttemptId);
-    cancelAcpPermissionRequestsForSession(sessionId);
-    cancelAcpElicitationRequestsForSession(sessionId);
+    const cancelRequests = createRequestCanceller(sessionId);
     void waitForPromptCancel(
       sessionId,
       storedPromptAttemptId,
-      acpCancelPrompt(sessionId)
+      acpCancelPrompt(sessionId),
+      cancelRequests
     ).then((outcome) => {
-      if (outcome !== 'settled') {
+      if (outcome === 'settled') {
+        cancelRequests();
+      } else if (outcome === 'failed') {
+        acpChatSessionActions.restorePromptCancellation(sessionId, storedPromptAttemptId);
+      } else {
+        cancelRequests();
         acpChatSessionActions.clearPromptCancellation(sessionId, storedPromptAttemptId);
       }
     });
@@ -614,16 +635,28 @@ async function updateMessage(
       throw new Error('Cannot update message while prompt is active');
     }
 
-    cancelAcpPermissionRequestsForSession(sessionId);
-    cancelAcpElicitationRequestsForSession(sessionId);
-
+    const cancelRequests = createRequestCanceller(sessionId);
     const outcome = await waitForPromptCancel(
       sessionId,
       pendingToolPermissionPromptAttemptId,
-      acpCancelPrompt(sessionId)
+      acpCancelPrompt(sessionId),
+      cancelRequests
     );
-    if (outcome !== 'settled') {
-      acpChatSessionActions.clearPromptCancellation(sessionId, pendingToolPermissionPromptAttemptId);
+    if (outcome === 'settled') {
+      cancelRequests();
+    } else {
+      if (outcome === 'failed') {
+        acpChatSessionActions.restorePromptCancellation(
+          sessionId,
+          pendingToolPermissionPromptAttemptId
+        );
+      } else {
+        cancelRequests();
+        acpChatSessionActions.clearPromptCancellation(
+          sessionId,
+          pendingToolPermissionPromptAttemptId
+        );
+      }
       throw new Error(
         outcome === 'timeout'
           ? 'Cannot update message because the active prompt did not stop in time'
