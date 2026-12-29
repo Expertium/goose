@@ -69,6 +69,9 @@ export interface AcpLoadSessionResult {
   sessionInfo: SessionInfo;
   response: LoadSessionResponse;
   meta: LoadSessionMeta;
+  // Message count from before session.load: the replay snapshot can lag behind the
+  // post-load count, so the latter must not be used as the mirror-poll baseline.
+  replayMessageCount?: number;
 }
 
 const inFlightSessionLoads = new Map<string, Promise<AcpLoadSessionResult>>();
@@ -276,6 +279,7 @@ async function loadAcpSession(
   const client = await getAcpClient();
   const initialSessionInfoResponse = await client.goose.sessionInfo_unstable({ sessionId });
   const initialSessionInfo = initialSessionInfoResponse.session;
+  const replayMessageCount = sessionInfoMeta(initialSessionInfo).messageCount;
   const response = await client.connection.agent.request(methods.agent.session.load, {
     sessionId,
     cwd: initialSessionInfo.cwd,
@@ -289,6 +293,7 @@ async function loadAcpSession(
     sessionInfo: sessionInfoResponse.session,
     response,
     meta: parseLoadMeta(response),
+    replayMessageCount,
   };
 }
 

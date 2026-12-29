@@ -798,12 +798,16 @@ describe('acpChatSessionStore', () => {
     expect(failed.sessionLoadError).toBeUndefined();
     expect(failed.sessionRefreshError).toBe('refresh failed');
     expect(failed.replaying).toBe(false);
-    expect(failed.messages.map((item) => item.id)).toEqual(['message-1']);
+    expect(failed.messages.map((item) => item.id)).toEqual(['message-1', 'message-partial']);
 
     const late = acpChatSessionActions.applyAcpSessionNotification(
       agentMessageChunkNotification(currentSessionId, 'message-2', 'Later')
     );
-    expect(late.messages.map((item) => item.id)).toEqual(['message-1', 'message-2']);
+    expect(late.messages.map((item) => item.id)).toEqual([
+      'message-1',
+      'message-partial',
+      'message-2',
+    ]);
   });
 
   it('accepts a steered prompt attempt and tracks its run until it ends', () => {
@@ -869,7 +873,7 @@ describe('acpChatSessionStore', () => {
     expect(finishedSnapshot.messages[0].content).toEqual([{ type: 'text', text: 'Hello' }]);
   });
 
-  it('keeps only the late notification when one arrives after a failed session load', () => {
+  it('keeps replayed messages when a session load fails', () => {
     const currentSessionId = sessionId('session-1');
 
     acpChatSessionActions.startSessionLoad(currentSessionId);
@@ -879,16 +883,16 @@ describe('acpChatSessionStore', () => {
 
     const failedSnapshot = acpChatSessionActions.failSessionLoad(currentSessionId, 'boom');
     expect(failedSnapshot.sessionLoadError).toBe('boom');
-    expect(failedSnapshot.messages).toEqual([]);
+    expect(failedSnapshot.messages.map((item) => item.id)).toEqual(['message-1']);
 
     const lateSnapshot = acpChatSessionActions.applyAcpSessionNotification(
       agentMessageChunkNotification(currentSessionId, 'message-2', 'World')
     );
 
-    expect(lateSnapshot.messages.map((item) => item.id)).toEqual(['message-2']);
+    expect(lateSnapshot.messages.map((item) => item.id)).toEqual(['message-1', 'message-2']);
     expect(
       acpChatSessionStore.getSnapshot(currentSessionId)?.messages.map((item) => item.id)
-    ).toEqual(['message-2']);
+    ).toEqual(['message-1', 'message-2']);
   });
 
   it('applies permission requests as waiting action-required messages', () => {
@@ -1217,6 +1221,22 @@ describe('acpChatSessionStore', () => {
     const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
     expect(snapshot.activeRunId).toBe('run_bg');
     expect(snapshot.chatState).toBe(ChatState.Streaming);
+  });
+  it('keeps a live message received while a session refresh fails', () => {
+    const id = sessionId('session-failed-refresh-message');
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'history-1', 'History')
+    );
+    acpChatSessionActions.finishSessionLoad(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'live-1', 'Live')
+    );
+    const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
+    expect(snapshot.messages.map((item) => item.id)).toEqual(['history-1', 'live-1']);
   });
   it('keeps an external run busy when a session load fails', () => {
     const id = sessionId('session-failed-load-busy');

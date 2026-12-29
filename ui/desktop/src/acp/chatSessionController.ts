@@ -241,7 +241,7 @@ async function loadSessionFromServer(
     const fullHistory =
       options.fullHistory === true ||
       acpChatSessionStore.getSnapshot(sessionId)?.fullHistory === true;
-    const { sessionInfo, meta } = fullHistory
+    const { sessionInfo, meta, replayMessageCount } = fullHistory
       ? await acpLoadSession(sessionId, { fullHistory: true })
       : await acpLoadSession(sessionId);
 
@@ -250,6 +250,11 @@ async function loadSessionFromServer(
       new CustomEvent(AppEvents.SESSION_EXTENSIONS_LOADED, { detail: { sessionId } })
     );
     const session = sessionInfoToSession(sessionInfo, meta);
+    // The mirror poll compares the live message count with session.message_count;
+    // baseline it on the count from before the replay snapshot was taken.
+    if (replayMessageCount !== undefined) {
+      session.message_count = replayMessageCount;
+    }
     if (meta.earliestCursor) {
       acpChatSessionActions.finishSessionLoad(
         sessionId,

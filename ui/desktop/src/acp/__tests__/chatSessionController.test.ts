@@ -174,6 +174,21 @@ describe('acpChatSessionController.loadSession', () => {
     );
   });
 
+  it('uses the pre-load message count as the replay baseline', async () => {
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    vi.mocked(acpLoadSession).mockResolvedValue({ ...mockLoadResult(), replayMessageCount: 2 });
+    vi.mocked(sessionInfoToSession).mockReturnValue({ ...loadedSession(), message_count: 5 });
+
+    await acpChatSessionController.loadSession(SESSION_ID);
+
+    expect(acpChatSessionActions.finishSessionLoad).toHaveBeenCalledWith(
+      SESSION_ID,
+      { ...loadedSession(), message_count: 2 },
+      false,
+      false
+    );
+  });
+
   it('picks up an already-running background turn right after loading', async () => {
     vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
     vi.mocked(acpGetSessionListItem).mockResolvedValue({

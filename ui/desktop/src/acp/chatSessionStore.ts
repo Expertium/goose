@@ -475,6 +475,12 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     return notify(sessionId, entry);
   };
 
+  const preserveReplayedMessages = (entry: StoreEntry) => {
+    const knownIds = new Set(entry.messages.map((message) => message.id));
+    const additions = entry.adapter.getMessages().filter((message) => !knownIds.has(message.id));
+    if (additions.length) entry.messages = [...entry.messages, ...additions];
+  };
+
   const preservePendingRequestMessages = (entry: StoreEntry) => {
     if (!entry.pendingUserInputRequestIds.size) return;
     const knownIds = new Set(entry.messages.map((message) => message.id));
@@ -509,6 +515,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.earlierHistoryError = undefined;
     entry.progressMessage = undefined;
     entry.chatState = pendingRequestChatState(entry);
+    preserveReplayedMessages(entry);
     preservePendingRequestMessages(entry);
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
@@ -531,6 +538,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.replaying = false;
     entry.pendingEarlierPages = [];
     entry.chatState = pendingRequestChatState(entry);
+    preserveReplayedMessages(entry);
     preservePendingRequestMessages(entry);
     mergePendingLocalSteerMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
