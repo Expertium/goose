@@ -677,6 +677,41 @@ describe('acpChatSessionController.stop', () => {
     expect(acpCancelPrompt).toHaveBeenCalledWith(SESSION_ID);
   });
 
+  it('clears a pending cancellation after 10s if the prompt does not settle', () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(
+        snapshotWithActivePrompt('attempt-1')
+      );
+
+      acpChatSessionController.stop(SESSION_ID);
+      expect(acpChatSessionActions.clearPromptCancellation).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(10_000);
+      expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
+        SESSION_ID,
+        'attempt-1'
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('clears a pending cancellation when the cancel request fails', async () => {
+    vi.mocked(acpCancelPrompt).mockRejectedValueOnce(new Error('offline'));
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(
+      snapshotWithActivePrompt('attempt-1')
+    );
+
+    acpChatSessionController.stop(SESSION_ID);
+    await Promise.resolve();
+
+    expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
+      SESSION_ID,
+      'attempt-1'
+    );
+  });
+
   it('leaves the chat state alone when stopping during a session load', () => {
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
       ...snapshotWithActivePrompt(null),

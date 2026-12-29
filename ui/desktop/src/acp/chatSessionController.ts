@@ -485,6 +485,8 @@ async function submitMessage(
   }
 }
 
+const PROMPT_CANCEL_SETTLE_TIMEOUT_MS = 10_000;
+
 function stop(sessionId: string): void {
   const snapshot = acpChatSessionStore.getSnapshot(sessionId);
   const storedPromptAttemptId = snapshot?.activePromptAttemptId;
@@ -494,8 +496,13 @@ function stop(sessionId: string): void {
     acpChatSessionActions.startPromptCancellation(sessionId, storedPromptAttemptId);
     cancelAcpPermissionRequestsForSession(sessionId);
     cancelAcpElicitationRequestsForSession(sessionId);
+    const settleTimer = window.setTimeout(() => {
+      acpChatSessionActions.clearPromptCancellation(sessionId, storedPromptAttemptId);
+    }, PROMPT_CANCEL_SETTLE_TIMEOUT_MS);
     acpCancelPrompt(sessionId).catch((error) => {
+      window.clearTimeout(settleTimer);
       console.warn('Failed to cancel ACP prompt:', error);
+      acpChatSessionActions.clearPromptCancellation(sessionId, storedPromptAttemptId);
     });
     return;
   }
