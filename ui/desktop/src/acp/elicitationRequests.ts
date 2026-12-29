@@ -95,9 +95,14 @@ export function resolveAcpElicitationRequest(
     return false;
   }
 
+  const pendingCancelAttemptId =
+    acpChatSessionStore.getSnapshot(sessionId)?.pendingCancelPromptAttemptId;
   pendingRequests.delete(key);
   clearTimeout(pending.timeoutId);
-  if (acpChatSessionStore.getSnapshot(sessionId)?.pendingCancelPromptAttemptId) {
+  if (
+    pendingCancelAttemptId != null &&
+    pending.promptAttemptId === pendingCancelAttemptId
+  ) {
     acpChatSessionActions.setElicitationStatus(sessionId, elicitationId, 'cancelled');
     acpChatSessionActions.resolveUserInputRequest(
       sessionId,

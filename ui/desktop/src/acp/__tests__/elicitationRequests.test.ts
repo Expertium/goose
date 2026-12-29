@@ -9,7 +9,7 @@ import {
   requestAcpElicitation,
   resolveAcpElicitationRequest,
 } from '../elicitationRequests';
-import { acpChatSessionActions } from '../chatSessionStore';
+import { acpChatSessionActions, acpChatSessionStore } from '../chatSessionStore';
 
 vi.mock('../chatSessionStore', () => ({
   acpChatSessionStore: { getSnapshot: vi.fn() },
@@ -59,6 +59,7 @@ async function expectStillPending(promise: Promise<CreateElicitationResponse>): 
 describe('ACP elicitation requests', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(undefined);
     for (const sessionId of TEST_SESSION_IDS) {
       cancelAcpElicitationRequestsForSession(sessionId);
     }
@@ -102,6 +103,32 @@ describe('ACP elicitation requests', () => {
       content: {
         project: 'goose',
       },
+    });
+  });
+
+  it('accepts a new run form while an older prompt cancellation is pending', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      pendingCancelPromptAttemptId: 'attempt-a',
+      activeRunId: 'run-b',
+      activePromptAttemptId: null,
+    } as ReturnType<typeof acpChatSessionStore.getSnapshot>);
+
+    const response = requestAcpElicitation(formRequest('session-1'));
+    const appliedRequest = vi.mocked(acpChatSessionActions.applyElicitationRequest).mock
+      .calls[0][0];
+    await expectStillPending(response);
+
+    expect(
+      resolveAcpElicitationRequest('session-1', appliedRequest.id, { project: 'goose' })
+    ).toBe(true);
+    expect(acpChatSessionActions.setElicitationStatus).toHaveBeenCalledWith(
+      'session-1',
+      appliedRequest.id,
+      'submitted'
+    );
+    await expect(response).resolves.toEqual({
+      action: 'accept',
+      content: { project: 'goose' },
     });
   });
 

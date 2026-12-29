@@ -56,9 +56,13 @@ export function resolveAcpPermissionRequest(
     return false;
   }
 
-  const cancelling = Boolean(acpChatSessionStore.getSnapshot(sessionId)?.pendingCancelPromptAttemptId);
+  const pendingCancelAttemptId =
+    acpChatSessionStore.getSnapshot(sessionId)?.pendingCancelPromptAttemptId;
   pendingRequests.delete(key);
-  if (cancelling) {
+  if (
+    pendingCancelAttemptId != null &&
+    pending.promptAttemptId === pendingCancelAttemptId
+  ) {
     acpChatSessionActions.cancelPermissionRequest(
       sessionId,
       pending.request.toolCall.toolCallId,
