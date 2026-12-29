@@ -706,8 +706,13 @@ export default function ChatInput({
   }, [applyInputValue, draftRef, onFilesRestored, sessionId, setLocalDroppedFiles, textAreaRef]);
   useEffect(() => {
     const key = draftRef ?? sessionId;
-    if (displayValue || pastedImages.length || localDroppedFiles.length || droppedFiles.length)
-      pendingDrafts.set(key, [displayValue, pastedImages, localDroppedFiles, droppedFiles]);
+    const filtered: [PastedImage[], DroppedFile[], DroppedFile[]] = [
+      pastedImages.filter((i) => !i.isLoading),
+      localDroppedFiles.filter((i) => !i.isLoading),
+      droppedFiles.filter((i) => !i.isLoading),
+    ];
+    if (displayValue || filtered.some((items) => items.length))
+      pendingDrafts.set(key, [displayValue, ...filtered]);
     else pendingDrafts.delete(key);
   }, [displayValue, droppedFiles, draftRef, localDroppedFiles, pastedImages, sessionId]);
   useEffect(() => {

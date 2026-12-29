@@ -107,11 +107,9 @@ describe('useChatSession handleSubmit', () => {
     const question = createUserMessage('Question');
     const { result } = renderChatSession([question], { replaying: true });
     let accepted: unknown;
-
     await act(async () => {
       accepted = await result.current.handleSubmit({ msg: 'Next', images: [] });
     });
-
     expect(accepted).toBe(false);
     expect(mocks.submitMessage).not.toHaveBeenCalled();
     expect(mocks.toastError).toHaveBeenCalled();
@@ -124,7 +122,6 @@ describe('useChatSession handleSubmit', () => {
     await act(async () => {
       accepted = await result.current.handleSubmit({ msg: 'Next', images: [] });
     });
-
     expect(accepted).toBe(false);
     expect(mocks.setMessages).not.toHaveBeenCalled();
     expect(mocks.submitMessage).not.toHaveBeenCalled();
@@ -148,7 +145,6 @@ describe('useChatSession handleSubmit', () => {
     });
     expect(mocks.setMessages).toHaveBeenLastCalledWith('sess-1', [question, streamed]);
   });
-
   it('keeps concurrent messages when a refused /clear rolls back', async () => {
     const question = createUserMessage('Question');
     let resolve!: (accepted: boolean) => void;
@@ -167,7 +163,6 @@ describe('useChatSession handleSubmit', () => {
     });
     expect(mocks.setMessages).toHaveBeenLastCalledWith('sess-1', [question, concurrent]);
   });
-
   it('does not reload a hidden chat when the window regains focus', async () => {
     renderChatSession([createUserMessage('Question')], {}, { isActive: false });
     mocks.loadSession.mockClear();

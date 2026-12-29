@@ -200,18 +200,22 @@ describe('ChatInput dictation', () => {
     expect(handleSubmit).not.toHaveBeenCalled();
   });
 
-  it('keeps a restored input after clearing initial message and remounting', () => {
+  it('keeps a restored input and drops loading images on remount', () => {
     const dispatch = vi.spyOn(window, 'dispatchEvent');
     const restored = { msg: 'old', images: [] };
     const c = renderComposer('old', undefined, undefined, ChatState.Idle, 'r', restored);
     c.rerender(ChatState.Idle, undefined, '');
+    fireEvent.paste(c.input, {
+      clipboardData: { files: [new File(['img'], 'a.png', { type: 'image/png' })] },
+    });
     c.unmount();
     const next = renderComposer('', undefined, undefined, ChatState.Idle, 'r');
     expect(next.input).toHaveValue('old');
+    fireEvent.submit(next.input.closest('form')!);
+    expect(next.handleSubmit).toHaveBeenCalledWith({ msg: 'old', images: [] });
     expect(dispatch).toHaveBeenCalled();
     dispatch.mockRestore();
   });
-
   it('leaves an empty draft empty when asked to submit', () => {
     const { handleSubmit, transcribe, input } = renderComposer('');
     transcribe('submit');

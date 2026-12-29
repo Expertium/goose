@@ -216,7 +216,6 @@ describe('Hub', () => {
     const result = await act(() => captured.chatInput!.handleSubmit({ msg: DRAFT, images: [] }));
     expect(result).toBe(starts);
   });
-
   it('keeps the draft when the chat fails to start', async () => {
     const session = pendingSession();
     const draftRef = { current: DRAFT };

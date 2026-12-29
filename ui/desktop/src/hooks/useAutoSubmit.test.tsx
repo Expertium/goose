@@ -195,7 +195,6 @@ describe('useAutoSubmit', () => {
     openSettingsAndGoBack(router);
     expect(handleSubmit).toHaveBeenCalledTimes(1);
   });
-
   it('sends the edited message of a fork once, also after Settings and Back', () => {
     const handleSubmit = vi.fn();
     const props: AutoSubmitProps = {

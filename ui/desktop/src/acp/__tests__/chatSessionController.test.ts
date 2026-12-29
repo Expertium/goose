@@ -794,12 +794,10 @@ describe('acpChatSessionController.submitMessage', () => {
     async ({ code, message, data }) => {
       vi.mocked(acpPromptSession).mockRejectedValueOnce({ code, message, data });
       const onFinish = vi.fn();
-
       const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
         getCurrentSnapshot: () => snapshotWithActivePrompt(null),
         onFinish,
       });
-
       expect(accepted).toBe(true);
       expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message });
     }
@@ -830,12 +828,10 @@ describe('acpChatSessionController.submitMessage', () => {
   ])('reports prompt error %i as refused', async (code, message) => {
     vi.mocked(acpPromptSession).mockRejectedValueOnce(new RequestError(code, message));
     const onFinish = vi.fn();
-
     const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
       getCurrentSnapshot: () => snapshotWithActivePrompt(null),
       onFinish,
     });
-
     expect(accepted).toBe(false);
     expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message: expect.any(String) });
   });
