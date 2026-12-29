@@ -627,6 +627,7 @@ export default function ChatInput({
       }));
       setPastedImages((prev) => mergeById(restoredImages, prev));
     }
+    appliedInitialValueRef.current = '';
     clearInitialMessage();
   }, [applyInputValue, clearInitialMessage, restoredInput, textAreaRef]);
   useEffect(() => {
@@ -697,6 +698,7 @@ export default function ChatInput({
     const [text, images, localFiles, parentFiles] = pending;
     const restored = mergeDraftText(text, draftRef?.current ?? textAreaRef.current?.value ?? '');
     if (restored) applyInputValue(restored);
+    setHasUserTyped((typed) => typed || !!restored);
     if (draftRef) draftRef.current = restored;
     if (images.length) setPastedImages((prev) => mergeById(images, prev));
     if (localFiles.length) setLocalDroppedFiles((prev) => mergeById(localFiles, prev));
