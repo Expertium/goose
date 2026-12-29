@@ -81,7 +81,8 @@ export function useChatSession({
   const earlierCursor = acpSnapshot?.earlierCursor;
   const earlierHistoryError = acpSnapshot?.earlierHistoryError;
   const tokenState = acpSnapshot?.tokenState ?? initialTokenState;
-  const queueProcessingBlocked = acpSnapshot?.pendingCancelPromptAttemptId != null;
+  const queueProcessingBlocked =
+    !session || acpSnapshot?.replaying || acpSnapshot?.pendingCancelPromptAttemptId != null;
   const hasActiveRun = acpSnapshot?.activeRunId != null;
 
   const snapshotRef = useRef(acpSnapshot);
@@ -363,15 +364,13 @@ export function useChatSession({
       }
 
       const rollbackOptimistic = () => {
+        if (!clearsConversation && !hasNewMessage) return;
         const latest = acpChatSessionStore.getSnapshot(sessionId)?.messages ?? currentMessages;
-        if (clearsConversation) {
-          const knownIds = new Set(currentMessages.map((message) => message.id));
-          const moved = latest.filter((message) => !knownIds.has(message.id));
-          acpChatSessionActions.setMessages(sessionId, [...currentMessages, ...moved]);
-        } else if (hasNewMessage) {
-          const messages = latest.filter((message) => message.id !== newMessage.id);
-          acpChatSessionActions.setMessages(sessionId, messages);
-        }
+        const knownIds = new Set(currentMessages.map((message) => message.id));
+        const rollback = clearsConversation
+          ? [...currentMessages, ...latest.filter((message) => !knownIds.has(message.id))]
+          : latest.filter((message) => message.id !== newMessage.id);
+        acpChatSessionActions.setMessages(sessionId, rollback);
       };
       try {
         if (await submitToAcpSession(sessionId, newMessage)) return true;

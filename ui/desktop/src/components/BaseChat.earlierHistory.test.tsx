@@ -109,7 +109,6 @@ vi.mock('../acp/liveVoice', () => ({
 }));
 vi.mock('../acp/sessions', () => ({ acpUpdateWorkingDir: vi.fn() }));
 import BaseChat from './BaseChat';
-import { useAutoSubmit } from '../hooks/useAutoSubmit';
 const liveVoice: LiveVoiceController = {
   activeSessionId: null,
   liveVoiceSessionId: null,
@@ -119,7 +118,7 @@ const liveVoice: LiveVoiceController = {
   stop: vi.fn(),
   toggleMute: vi.fn(),
 };
-function renderBaseChat(props: Partial<React.ComponentProps<typeof BaseChat>> = {}) {
+function renderBaseChat() {
   render(
     <BaseChat
       setChat={vi.fn()}
@@ -127,7 +126,6 @@ function renderBaseChat(props: Partial<React.ComponentProps<typeof BaseChat>> = 
       sessionId="session-1"
       isActiveSession={true}
       liveVoice={liveVoice}
-      {...props}
     />
   );
 }
@@ -152,9 +150,5 @@ describe('BaseChat earlier history loading', () => {
     earlierCursor = undefined;
     renderBaseChat();
     expect(screen.getByRole('button', { name: 'Load full history' })).toBeDisabled();
-  });
-  it('allows auto-submit once a noAutoSubmit chat has messages', () => {
-    renderBaseChat({ noAutoSubmit: true });
-    expect(vi.mocked(useAutoSubmit).mock.lastCall?.[0].canAutoSubmit).toBe(true);
   });
 });

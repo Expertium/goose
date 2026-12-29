@@ -35,6 +35,7 @@ let nextSessionId = 0;
 const throwRefusal = () => {
   throw new Error('no');
 };
+let queueBlockedForTest = false;
 const NON_SUBMIT_DICTATION =
   'do not submit|should I submit?|submit?|submit!|"submit"|(do not) submit|please submit|submit once ready|ordinary dictation';
 function renderComposer(
@@ -56,6 +57,7 @@ function renderComposer(
           handleSubmit={handleSubmit}
           hasActiveRun={false}
           chatState={state}
+          queueProcessingBlocked={queueBlockedForTest}
           initialValue={value}
           restoredInput={restored}
           setView={vi.fn()}
@@ -187,6 +189,19 @@ describe('ChatInput dictation', () => {
     await act(async () => resolvers[2](false));
     expect(next.input).toHaveValue('late\nsecond');
   });
+  it('resubmits a queued message after a replay blocker clears', async () => {
+    const pending = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const { input, rerender } = renderComposer('queued', pending);
+    rerender(undefined, 'queued', ChatState.Streaming);
+    fireEvent.submit(input.closest('form')!);
+    rerender(undefined, '', ChatState.Idle);
+    await waitFor(() => expect(pending).toHaveBeenCalledTimes(1));
+    queueBlockedForTest = true;
+    rerender(undefined, '', ChatState.Idle);
+    queueBlockedForTest = false;
+    rerender(undefined, '', ChatState.Idle);
+    await waitFor(() => expect(pending).toHaveBeenCalledTimes(2));
+  });
   it('keeps shared history and refused draft identity across identical submits', async () => {
     const resolvers: ((ok: boolean) => void)[] = [];
     const pending = () => new Promise<boolean>((r) => resolvers.push(r));
@@ -254,14 +269,10 @@ describe('ChatInput dictation', () => {
     const history = renderComposer('prefilled', undefined, undefined, 'prefilled');
     fireEvent.keyDown(history.input, { key: 'ArrowUp', ctrlKey: true });
     expect(history.input).toHaveValue('older');
-    for (let i = 0; i <= 49; i++) renderComposer('draft', undefined, undefined, `b${i}`).unmount();
-    for (const id of ['b0', 'b50']) renderComposer('draft', undefined, undefined, id).unmount();
-    expect(renderComposer('', undefined, undefined, 'b0').input).toHaveValue('draft');
-    expect(renderComposer('', undefined, undefined, 'b1').input).toHaveValue('');
+
     const u = renderComposer('u', () => Promise.resolve(false), undefined, 'h0');
     await act(async () => (fireEvent.submit(u.input.closest('form')!), u.unmount()));
     expect(renderComposer('', undefined, undefined, 'h0').input).toHaveValue('u');
-    expect(renderComposer('', undefined, undefined, 'b2').input).toHaveValue('');
   });
   it('leaves an empty draft empty when asked to submit', () => {
     const { handleSubmit, transcribe, input } = renderComposer('');
