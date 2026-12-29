@@ -489,15 +489,24 @@ export const PROMPT_CANCEL_SETTLE_TIMEOUT_MS = 10_000;
 
 type PromptCancelOutcome = 'settled' | 'failed' | 'timeout';
 
+function raceCancelPhase<T>(promise: Promise<T>, timeoutResult: T): Promise<T> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(timeoutResult), PROMPT_CANCEL_SETTLE_TIMEOUT_MS);
+    void promise.then((value) => {
+      clearTimeout(timer);
+      resolve(value);
+    });
+  });
+}
+
 async function waitForPromptCancel(
   sessionId: string,
   promptAttemptId: string,
   cancelPrompt: Promise<void>
 ): Promise<PromptCancelOutcome> {
-  let timeoutId: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<'timeout'>((resolve) => {
-    timeoutId = setTimeout(() => resolve('timeout'), PROMPT_CANCEL_SETTLE_TIMEOUT_MS);
-  });
+  const settled = Promise.resolve(
+    acpChatSessionActions.waitForPromptCancellation(sessionId, promptAttemptId)
+  ).then(() => 'settled' as const);
   const cancelResult = cancelPrompt.then(
     () => 'sent' as const,
     (error) => {
@@ -505,17 +514,14 @@ async function waitForPromptCancel(
       return 'failed' as const;
     }
   );
-  const settled = acpChatSessionActions.waitForPromptCancellation(sessionId, promptAttemptId);
-  try {
-    const result = await Promise.race([cancelResult, timeout]);
-    if (result !== 'sent') {
-      return result;
-    }
-    return await Promise.race([Promise.resolve(settled).then(() => 'settled' as const), timeout]);
-  } finally {
-    if (timeoutId !== undefined) {
-      clearTimeout(timeoutId);
-    }
+  const result = await raceCancelPhase(cancelResult, 'timeout' as const);
+  if (result !== 'sent') return result;
+  return raceCancelPhase(settled, 'timeout' as const);
+}
+
+function abandonPromptCancellation(sessionId: string, promptAttemptId: string): void {
+  if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
+    acpChatSessionActions.clearActivePromptAttempt(sessionId);
   }
 }
 
@@ -534,7 +540,7 @@ function stop(sessionId: string): void {
       acpCancelPrompt(sessionId)
     ).then((outcome) => {
       if (outcome !== 'settled') {
-        acpChatSessionActions.restorePromptCancellation(sessionId, storedPromptAttemptId);
+        abandonPromptCancellation(sessionId, storedPromptAttemptId);
       }
     });
     return;
@@ -620,10 +626,7 @@ async function updateMessage(
       acpCancelPrompt(sessionId)
     );
     if (outcome !== 'settled') {
-      acpChatSessionActions.restorePromptCancellation(
-        sessionId,
-        pendingToolPermissionPromptAttemptId
-      );
+      abandonPromptCancellation(sessionId, pendingToolPermissionPromptAttemptId);
       throw new Error(
         outcome === 'timeout'
           ? 'Cannot update message because the active prompt did not stop in time'
