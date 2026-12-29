@@ -514,7 +514,10 @@ async function waitForPromptCancel(
       return 'failed' as const;
     }
   );
-  const result = await raceCancelPhase(cancelResult, 'timeout' as const);
+  const result = await raceCancelPhase(
+    Promise.race([cancelResult, settled]),
+    'timeout' as const
+  );
   if (result !== 'sent') return result;
   return raceCancelPhase(settled, 'timeout' as const);
 }

@@ -728,7 +728,7 @@ describe('acpChatSessionController.stop', () => {
       );
 
       acpChatSessionController.stop(SESSION_ID);
-      for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+      for (let tick = 0; tick < 8; tick++) await Promise.resolve();
 
       expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
         SESSION_ID,
@@ -845,7 +845,7 @@ describe('acpChatSessionController.stop', () => {
         if (ending === 'timeout') {
           await vi.advanceTimersByTimeAsync(PROMPT_CANCEL_SETTLE_TIMEOUT_MS);
         }
-        for (let i = 0; i < 4; i++) await Promise.resolve();
+        for (let i = 0; i < 8; i++) await Promise.resolve();
 
         expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
           SESSION_ID,
@@ -1187,6 +1187,58 @@ describe('acpChatSessionController.updateMessage', () => {
     );
     expect(acpTruncateSessionConversation).toHaveBeenCalled();
   });
+
+  it.each(['resolves', 'rejects'] as const)(
+    'applies the edit when the prompt settles before the cancel request %s',
+    async (ending) => {
+      const existingMessage = userMessage();
+      const permissionMessage = pendingToolPermissionMessage();
+      const activeSnapshot: AcpChatSessionSnapshot = {
+        ...snapshotWithActivePrompt('attempt-1'),
+        chatState: ChatState.WaitingForUserInput,
+        messages: [existingMessage, permissionMessage],
+      };
+      let storedSnapshot = activeSnapshot;
+      vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(() => storedSnapshot);
+      vi.mocked(acpChatSessionActions.startPromptCancellation).mockReturnValue({
+        ...activeSnapshot,
+        activePromptAttemptId: null,
+        pendingCancelPromptAttemptId: 'attempt-1',
+      });
+      let rejectCancel!: (error: Error) => void;
+      vi.mocked(acpCancelPrompt).mockReturnValue(
+        new Promise((_resolve, reject) => {
+          rejectCancel = reject;
+        })
+      );
+      let resolveSettled!: () => void;
+      vi.mocked(acpChatSessionActions.waitForPromptCancellation).mockReturnValue(
+        new Promise<void>((resolve) => {
+          resolveSettled = resolve;
+        })
+      );
+
+      const updatePromise = acpChatSessionController.updateMessage(
+        SESSION_ID,
+        existingMessage.id,
+        'Updated',
+        'edit',
+        [],
+        { getCurrentSnapshot: () => activeSnapshot, onFinish: vi.fn() }
+      );
+      await Promise.resolve();
+      storedSnapshot = {
+        ...snapshotWithActivePrompt(null),
+        messages: [existingMessage, permissionMessage],
+      };
+      resolveSettled();
+      await Promise.resolve();
+      if (ending === 'rejects') rejectCancel(new Error('cancel failed'));
+
+      await expect(updatePromise).resolves.toBeUndefined();
+      expect(acpTruncateSessionConversation).toHaveBeenCalled();
+    }
+  );
 
   it('abandons the prompt and does not truncate when cancellation times out', async () => {
     const existingMessage = userMessage();
