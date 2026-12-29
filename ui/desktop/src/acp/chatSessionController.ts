@@ -615,8 +615,6 @@ async function updateMessage(
       pendingToolPermissionPromptAttemptId,
       promptCancellationSettled
     );
-    cancelAcpPermissionRequestsForSession(sessionId);
-    cancelAcpElicitationRequestsForSession(sessionId);
     const cancelRequest = acpCancelPrompt(sessionId).then(
       () => 'sent' as const,
       () => 'failed' as const
@@ -632,6 +630,10 @@ async function updateMessage(
         pendingToolPermissionPromptAttemptId
       );
       throw new Error('Cannot update message because the active prompt could not be cancelled');
+    }
+    if (first === 'sent') {
+      cancelAcpPermissionRequestsForSession(sessionId);
+      cancelAcpElicitationRequestsForSession(sessionId);
     }
     const settled = await cancelSettle.promise;
     if (!settled) {
