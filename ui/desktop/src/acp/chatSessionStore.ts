@@ -532,6 +532,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       }
       if (hasLocalSteer && !metadata.steer) metadata.steer = true;
       const merged = { ...chosen, metadata };
+      if (!merged.id) merged.id = existingMessage.id ?? replayedMessage.id;
       const trustedCreated = orderKey(chosen) ?? orderKey(other);
       if (trustedCreated !== undefined) merged.created = trustedCreated;
       else if (isCreatedFallback(chosen)) markCreatedFallback(merged);
@@ -552,23 +553,42 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
         (existingText.startsWith(replayedText) || replayedText.startsWith(existingText))
       );
     };
-    const existingIdlessIndexes = new Map<string, number[]>();
-    const existingIdlessTimestamps = new Map<string, number[]>();
-    const consumedIdless = new Set<number>();
-    existing.forEach((message, index) => {
-      if (message.id) return;
-      const key = idlessKey(message);
-      const indexes = existingIdlessIndexes.get(key);
-      if (indexes) indexes.push(index);
-      else existingIdlessIndexes.set(key, [index]);
-      const created = orderKey(message);
-      if (created !== undefined) {
-        const timestampKey = `${message.role}\u0000${created}`;
-        const timestampIndexes = existingIdlessTimestamps.get(timestampKey);
-        if (timestampIndexes) timestampIndexes.push(index);
-        else existingIdlessTimestamps.set(timestampKey, [index]);
-      }
-    });
+    const consumedExisting = new Set<number>();
+    const findMatch = (
+      message: Message,
+      accepts: (candidate: Message) => boolean
+    ): number | undefined => {
+      const replayedCreated = orderKey(message);
+      const contentKey = idlessKey(message);
+      const candidates = existing
+        .map((candidate, index) => ({ candidate, index }))
+        .filter(
+          ({ candidate, index }) =>
+            !consumedExisting.has(index) &&
+            candidate.role === message.role &&
+            accepts(candidate)
+        );
+      const exact = candidates.filter(({ candidate }) => idlessKey(candidate) === contentKey);
+      const preferTrusted = (items: typeof candidates) =>
+        replayedCreated === undefined
+          ? items[0]
+          : (items.find(({ candidate }) => orderKey(candidate) === replayedCreated) ??
+            items.find(({ candidate }) => orderKey(candidate) === undefined));
+      const matched =
+        preferTrusted(exact) ??
+        (replayedCreated !== undefined
+          ? candidates.find(
+              ({ candidate }) =>
+                orderKey(candidate) === replayedCreated &&
+                idlessContentAgrees(candidate, message)
+            )
+          : undefined) ??
+        candidates.find(
+          ({ candidate }) =>
+            orderKey(candidate) === undefined && idlessContentAgrees(candidate, message)
+        );
+      return matched?.index;
+    };
     const replacements = new Map<number, Message>();
     const buckets = new Map<number, Message[]>();
     const insert = (index: number, messages: Message[]) => {
@@ -590,13 +610,13 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
         let index = existing.length;
         if (
           created !== undefined &&
-          (!anchor || created <= (anchorCreated ?? anchor.created))
+          (!anchor || anchorCreated === undefined || created <= anchorCreated)
         ) {
           index = end;
           for (let at = start; at < end; at++) {
-            const itemCreated = existing[at].created;
+            const itemCreated = orderKey(existing[at]);
             if (
-              Number.isFinite(itemCreated) &&
+              itemCreated === undefined ||
               (fullHistory ? created <= itemCreated : created < itemCreated)
             ) {
               index = at;
@@ -612,44 +632,15 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     for (const message of replayed) {
       const messageKey = messageKeyById(message);
       let anchor = messageKey ? existingIndexById.get(messageKey) : undefined;
-      if (anchor === undefined && !message.id) {
-        const replayedCreated = orderKey(message);
-        const candidates =
-          existingIdlessIndexes
-            .get(idlessKey(message))
-            ?.filter((index) => !consumedIdless.has(index)) ?? [];
-        let matched =
-          replayedCreated === undefined
-            ? candidates[0]
-            : (candidates.find((index) => orderKey(existing[index]) === replayedCreated) ??
-              candidates.find((index) => orderKey(existing[index]) === undefined));
-        if (matched === undefined && replayedCreated !== undefined) {
-          const timestampKey = `${message.role}\u0000${replayedCreated}`;
-          matched = existingIdlessTimestamps
-            .get(timestampKey)
-            ?.find(
-              (index) =>
-                !consumedIdless.has(index) && idlessContentAgrees(existing[index], message)
-            );
-        }
-        if (matched === undefined) {
-          matched = existing.findIndex(
-            (existingMessage, index) =>
-              !existingMessage.id &&
-              !consumedIdless.has(index) &&
-              existingMessage.role === message.role &&
-              orderKey(existingMessage) === undefined &&
-              idlessContentAgrees(existingMessage, message)
-          );
-          if (matched < 0) matched = undefined;
-        }
-        if (matched !== undefined) {
-          consumedIdless.add(matched);
-          anchor = matched;
+      if (anchor === undefined) {
+        anchor = findMatch(message, (candidate) => !candidate.id);
+        if (anchor === undefined && !message.id) {
+          anchor = findMatch(message, (candidate) => Boolean(candidate.id));
         }
       }
       if (anchor === undefined) pending.push(message);
       else {
+        consumedExisting.add(anchor);
         flush(anchor);
         replacements.set(anchor, reconcileMessage(existing[anchor], message));
         previousAnchor = anchor;
