@@ -1155,6 +1155,23 @@ describe('acpChatSessionStore', () => {
     acpChatSessionActions.setSessionActiveRunId(id, null);
     expect(acpChatSessionStore.getSnapshot(id)?.chatState).toBe(ChatState.Idle);
   });
+  it('does not notify for a notification that changes nothing', () => {
+    const id = sessionId('session-noop-notification');
+    acpChatSessionActions.startSessionLoad(id);
+    const before = acpChatSessionActions.finishSessionLoad(id, session(id));
+    const listener = vi.fn();
+    const unsubscribe = acpChatSessionStore.subscribe(id, listener);
+    const snapshot = acpChatSessionActions.applyAcpSessionNotification({
+      sessionId: id,
+      update: { sessionUpdate: 'session_info_update' },
+    } as SessionNotification);
+    expect(snapshot).toBe(before);
+    expect(listener).not.toHaveBeenCalled();
+    const read = acpChatSessionStore.getSnapshot(id);
+    expect(read?.notifications).toBe(before.notifications);
+    expect(read?.tokenState).toBe(before.tokenState);
+    unsubscribe();
+  });
   it('renders an incoming agent message from an external run immediately', () => {
     const id = sessionId('session-agent-message');
     acpChatSessionActions.startSessionLoad(id);

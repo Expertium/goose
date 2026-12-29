@@ -828,7 +828,9 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     notification
   ) => {
     const entry = getOrCreateEntry(notification.sessionId);
-    if (shouldClearProgressMessage(notification)) {
+    const clearedProgress =
+      entry.progressMessage !== undefined && shouldClearProgressMessage(notification);
+    if (clearedProgress) {
       entry.progressMessage = undefined;
     }
     const changes = entry.adapter.apply(notification);
@@ -842,6 +844,9 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
         changes.filter((change) => change.type !== 'messages')
       );
       return entry.lastSnapshot;
+    }
+    if (!changes.length && !clearedProgress) {
+      return entry.lastSnapshot ?? snapshotFromEntry(entry);
     }
     applyChatStateChanges(entry, changes);
     return notify(notification.sessionId, entry);
@@ -858,6 +863,9 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
           changes.filter((change) => change.type !== 'messages')
         );
         return entry.lastSnapshot;
+      }
+      if (!changes.length) {
+        return entry.lastSnapshot ?? snapshotFromEntry(entry);
       }
       applyChatStateChanges(entry, changes);
       return notify(notification.sessionId, entry);
@@ -1211,10 +1219,10 @@ function pendingRequestChatState(entry: StoreEntry): ChatState {
 function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
   return {
     session: entry.session,
-    // Each mutation replaces entry.messages with a fresh array, so snapshots can share it.
+    // Each mutation replaces these fields with fresh immutable values, so snapshots can share them.
     messages: entry.messages,
-    tokenState: { ...entry.tokenState },
-    notifications: [...entry.notifications],
+    tokenState: entry.tokenState,
+    notifications: entry.notifications,
     progressMessage: entry.progressMessage,
     chatState: entry.chatState,
     sessionLoadError: entry.sessionLoadError,

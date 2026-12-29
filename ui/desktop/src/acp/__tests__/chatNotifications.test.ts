@@ -171,6 +171,16 @@ describe('handleAcpSessionNotification', () => {
     );
   });
 
+  it('does not read a session snapshot for notifications without a title update', async () => {
+    await handleAcpSessionNotification({
+      sessionId: SESSION_ID,
+      update: { sessionUpdate: 'usage_update' },
+    } as SessionNotification);
+
+    expect(acpChatSessionStore.getSnapshot).not.toHaveBeenCalled();
+    expect(acpChatSessionActions.applyAcpSessionNotification).toHaveBeenCalled();
+  });
+
   it('forwards live ACP platform events to the desktop platform event handler', async () => {
     await handleAcpSessionNotification(platformEventToolUpdate('in_progress'));
 
