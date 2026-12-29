@@ -487,6 +487,28 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     existing.forEach((message, index) => {
       if (message.id) existingIndexById.set(message.id, index);
     });
+    const messageSize = (message: Message) => {
+      let size = message.metadata.inference ? 1 : 0;
+      for (const block of message.content) {
+        if (block.type === 'text') size += block.text.length;
+        else if (block.type === 'thinking') size += block.thinking.length;
+        else size += 1;
+      }
+      return size;
+    };
+    const reconcileMessage = (existingMessage: Message, replayedMessage: Message) => {
+      const pendingSteer = existingMessage.id
+        ? entry.pendingLocalSteerMessages.get(existingMessage.id)
+        : undefined;
+      const hasLocalSteer = Boolean(pendingSteer || existingMessage.metadata.steer);
+      const sizes = [messageSize(existingMessage), messageSize(replayedMessage)];
+      const useReplayed = sizes[1] > sizes[0] || (!hasLocalSteer && sizes[1] === sizes[0]);
+      const chosen = useReplayed ? replayedMessage : existingMessage;
+      return hasLocalSteer && !chosen.metadata.steer
+        ? { ...chosen, metadata: { ...chosen.metadata, steer: true } }
+        : chosen;
+    };
+    const replacements = new Map<number, Message>();
     const buckets = new Map<number, Message[]>();
     const insert = (index: number, messages: Message[]) => {
       const bucket = buckets.get(index);
@@ -514,16 +536,17 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       if (anchor === undefined) pending.push(message);
       else {
         flush(anchor);
+        replacements.set(anchor, reconcileMessage(existing[anchor], message));
         previousAnchor = anchor;
       }
     }
     flush();
-    if (!buckets.size) return;
+    if (!buckets.size && !replacements.size) return;
     const merged: Message[] = [];
     for (let index = 0; index <= existing.length; index++) {
       const bucket = buckets.get(index);
       if (bucket) merged.push(...bucket);
-      if (index < existing.length) merged.push(existing[index]);
+      if (index < existing.length) merged.push(replacements.get(index) ?? existing[index]);
     }
     entry.messages = merged;
   };

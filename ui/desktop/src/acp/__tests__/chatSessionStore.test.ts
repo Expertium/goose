@@ -1240,6 +1240,24 @@ describe('acpChatSessionStore', () => {
     const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
     expect(snapshot.messages.map((item) => item.id)).toEqual(['history-1', 'live-1']);
   });
+  it('reconciles a partial visible message with its finalized replay copy on refresh failure', () => {
+    const currentSessionId = sessionId('session-1');
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-1', 'Partial')
+    );
+    acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-1', 'Partial reply finalized')
+    );
+    const snapshot = acpChatSessionActions.failSessionRefresh(currentSessionId, 'refresh failed');
+    expect(snapshot.messages).toHaveLength(1);
+    expect(snapshot.messages[0].content).toEqual([
+      { type: 'text', text: 'Partial reply finalized' },
+    ]);
+  });
+
   it('prepends earlier replay messages when a full-history refresh fails', () => {
     const id = sessionId('session-failed-full-history');
     const s = session(id);
