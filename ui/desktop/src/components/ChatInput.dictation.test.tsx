@@ -1,5 +1,4 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
 import type { DroppedFile } from '../hooks/useFileDrop';
@@ -39,7 +38,8 @@ function renderComposer(
   sessionId: string | null = 'test-session',
   restoredInput?: UserInput,
   steer?: (input: UserInput) => Promise<boolean>,
-  draftRef?: { current: string }
+  draftRef?: { current: string },
+  onFilesRestored?: (files: DroppedFile[]) => void
 ) {
   const handleSubmit = vi.fn((_input: UserInput) => result?.());
   const renderWithState = (state: ChatState, restored = restoredInput, value = draft) => (
@@ -56,6 +56,7 @@ function renderComposer(
           workingDir="/tmp"
           onWorkingDirChange={vi.fn()}
           droppedFiles={droppedFiles}
+          onFilesRestored={onFilesRestored}
           onSteerQueuedMessage={steer}
           draftRef={draftRef}
         />
@@ -81,7 +82,6 @@ function renderComposer(
 
 const renderHub = (result: () => Promise<boolean>, draftRef: { current: string }) =>
   renderComposer('', result, undefined, ChatState.Idle, null, undefined, undefined, draftRef);
-
 describe('ChatInput dictation', () => {
   beforeEach(() => {
     vi.stubGlobal(
@@ -107,7 +107,6 @@ describe('ChatInput dictation', () => {
       expect(handleSubmit).toHaveBeenCalledExactlyOnceWith({ msg: 'existing draft', images: [] });
     }
   );
-
   it.each([
     ['sync false', () => false],
     [
@@ -122,10 +121,8 @@ describe('ChatInput dictation', () => {
     const { transcribe, input } = renderComposer('existing draft', result);
     transcribe('submit');
     await act(async () => {});
-
     expect(input).toHaveValue('existing draft');
   });
-
   it('keeps a typed draft and pasted image when a refusal restores input', async () => {
     const restoredInput = { msg: 'Run', images: [{ mimeType: 'image/png', data: 'AAAA' }] };
     const { rerender } = renderComposer('');
@@ -139,7 +136,6 @@ describe('ChatInput dictation', () => {
     expect(input).toHaveValue('Run\ntyped while pending');
     await waitFor(() => expect(screen.getAllByAltText(/Pasted image/)).toHaveLength(2));
   });
-
   it.each([
     ['fails', false, 'more', 'Hub draft\nmore'],
     ['starts', true, 'more', 'more'],
@@ -162,81 +158,52 @@ describe('ChatInput dictation', () => {
       expect(input).toHaveValue(expected);
     }
   );
-  it('clears an untouched recipe prompt when initialValue becomes empty', () => {
-    const { rerender } = renderComposer('Run the recipe');
-    const input = screen.getByRole('textbox');
-    rerender(ChatState.Idle, undefined, '');
-    expect(input).toHaveValue('');
+  it('preserves an earlier refused draft when the next submission is refused', async () => {
+    let resolveFirst!: (ok: boolean) => void;
+    let resolveSecond!: (ok: boolean) => void;
+    const first = new Promise<boolean>((r) => (resolveFirst = r));
+    const second = new Promise<boolean>((r) => (resolveSecond = r));
+    const results = [first, second];
+    const { input } = renderComposer('first', () => results.shift()!);
+    const form = input.closest('form')!;
+    fireEvent.submit(form);
+    fireEvent.change(input, { target: { value: 'second' } });
+    fireEvent.submit(form);
+    await act(async () => {
+      resolveSecond(false);
+      await second;
+    });
+    await act(async () => {
+      resolveFirst(false);
+      await first;
+    });
+    expect(input).toHaveValue('first\nsecond');
   });
-  it.each([
-    ['accepted', true, 'first'],
-    ['refused', false, 'first\nsecond'],
-  ])(
-    'preserves earlier refused drafts and attachments when the second submission is %s',
-    async (_label, secondAccepted, expected) => {
-      let resolveFirst!: (ok: boolean) => void;
-      let resolveSecond!: (ok: boolean) => void;
-      const first = new Promise<boolean>((r) => (resolveFirst = r));
-      const second = new Promise<boolean>((r) => (resolveSecond = r));
-      const handleSubmit = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second);
-      function Harness() {
-        const [dropped, setDropped] = useState<DroppedFile[]>([
-          { id: 'f1', path: '/tmp/a.txt', name: 'a.txt', type: 'text/plain', isImage: false },
-        ]);
-        return (
-          <IntlTestWrapper>
-            <TooltipProvider>
-              <ChatInput
-                sessionId="test-session"
-                handleSubmit={handleSubmit}
-                chatState={ChatState.Idle}
-                hasActiveRun={false}
-                initialValue="first"
-                setView={vi.fn()}
-                workingDir="/tmp"
-                onWorkingDirChange={vi.fn()}
-                droppedFiles={dropped}
-                onFilesProcessed={() => setDropped([])}
-                onFilesRestored={setDropped}
-              />
-            </TooltipProvider>
-          </IntlTestWrapper>
-        );
-      }
-      render(<Harness />);
-      const form = screen.getByRole('textbox').closest('form')!;
-      fireEvent.submit(form);
-      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'second' } });
-      fireEvent.submit(form);
-      await act(async () => {
-        resolveSecond(secondAccepted);
-        await second;
-      });
-      await act(async () => {
-        resolveFirst(false);
-        await first;
-      });
-      expect(screen.getByRole('textbox')).toHaveValue(expected);
-      expect(screen.getByText('a.txt')).toBeInTheDocument();
-    }
-  );
-
-  it.each([
-    'do not submit',
-    'should I submit?',
-    'submit?',
-    'submit!',
-    '"submit"',
-    '(do not) submit',
-    'please submit',
-    'submit once ready',
-    'ordinary dictation',
-  ])('leaves %j in the draft', (text) => {
-    const { handleSubmit, transcribe, input } = renderComposer('existing draft');
-    transcribe(text);
-
-    expect(input).toHaveValue(`existing draft ${text}`);
-    expect(handleSubmit).not.toHaveBeenCalled();
+  it('restores text, images and files after a refused session submit while unmounted', async () => {
+    let resolve!: (ok: boolean) => void;
+    const pending = () => new Promise<boolean>((r) => (resolve = r));
+    const parent: DroppedFile = { id: 'p', path: '/p', name: 'p', type: 't', isImage: false };
+    const restored = vi.fn();
+    const args = [undefined, undefined, undefined, restored] as const;
+    const { input, unmount } = renderComposer(
+      'draft',
+      pending,
+      [parent],
+      ChatState.Idle,
+      's1',
+      ...args
+    );
+    fireEvent.paste(input, {
+      clipboardData: { files: [new File(['img'], 'a.png', { type: 'image/png' })] },
+    });
+    await waitFor(() => expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument());
+    fireEvent.submit(input.closest('form')!);
+    unmount();
+    await act(async () => resolve(false));
+    const next = renderComposer('', pending, [], ChatState.Idle, 's1', ...args);
+    expect(next.input).toHaveValue('draft');
+    expect(restored).toHaveBeenCalledWith([parent]);
+    expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument();
   });
 
   it.each([

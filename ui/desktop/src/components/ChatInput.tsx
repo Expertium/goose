@@ -161,14 +161,14 @@ const mergeById = <T extends { id: string }>(submitted: T[], current: T[]) =>
   current.length === 0
     ? submitted
     : [...submitted, ...current.filter((item) => !submitted.some((other) => other.id === item.id))];
-
 const hashImageData = (data: string) => {
   let hash = 2166136261;
   for (let index = 0; index < data.length; index++)
     hash = Math.imul(hash ^ data.charCodeAt(index), 16777619);
   return (hash >>> 0).toString(36);
 };
-
+type PendingDraft = [string, PastedImage[], DroppedFile[], DroppedFile[]];
+const pendingDrafts = new Map<unknown, PendingDraft>();
 interface ChatInputProps {
   sessionId: string | null;
   handleSubmit: (input: UserInput) => void | boolean | Promise<boolean | void>;
@@ -335,7 +335,6 @@ export default function ChatInput({
       );
     }
   }, [sessionId]);
-
   const dropdownRef: React.RefObject<HTMLDivElement> = useRef<HTMLDivElement>(
     null
   ) as React.RefObject<HTMLDivElement>;
@@ -452,7 +451,6 @@ export default function ChatInput({
       clearInitialMessage,
     ]
   );
-
   // Queue processing
   useEffect(() => {
     const becameAvailable = wasSubmissionBusyRef.current && !isSubmissionBusy;
@@ -624,7 +622,6 @@ export default function ChatInput({
       setPastedImages((prev) => mergeById(restoredImages, prev));
     }
   }, [applyInputValue, restoredInput, textAreaRef]);
-
   useEffect(() => {
     const currentValue = textAreaRef.current?.value ?? '';
     if (
@@ -686,6 +683,17 @@ export default function ChatInput({
     setPastedImages((currentImages) => currentImages.filter((img) => img.id !== idToRemove));
   };
 
+  useEffect(() => {
+    const key = draftRef ?? sessionId;
+    const pending = pendingDrafts.get(key);
+    if (!pending) return;
+    pendingDrafts.delete(key);
+    const [text, images, localFiles, parentFiles] = pending;
+    if (!draftRef?.current || draftRef.current === text) applyInputValue(text);
+    if (images.length) setPastedImages((prev) => mergeById(images, prev));
+    if (localFiles.length) setLocalDroppedFiles((prev) => mergeById(localFiles, prev));
+    if (parentFiles.length) onFilesRestored?.(parentFiles);
+  }, [applyInputValue, draftRef, onFilesRestored, sessionId, setLocalDroppedFiles]);
   useEffect(() => {
     if (textAreaRef.current) {
       textAreaRef.current.focus();
@@ -1128,7 +1136,6 @@ export default function ChatInput({
   const lastRestoredDraftRef = useRef<string | null>(null);
   const isAnyImageLoading = pastedImages.some((img) => img.isLoading);
   const isAnyDroppedFileLoading = allDroppedFiles.some((file) => file.isLoading);
-
   const handleInterruptionAndQueue = () => {
     if (
       isAnyImageLoading ||
@@ -1186,7 +1193,6 @@ export default function ChatInput({
 
   const droppedFilesRef = useRef(droppedFiles);
   droppedFilesRef.current = droppedFiles;
-
   const canSubmit =
     !isSubmissionBusy &&
     !queueProcessingBlocked &&
@@ -1210,7 +1216,6 @@ export default function ChatInput({
               .map((file) => file.path)
               .join(' ');
         const submissionVersion = ++draftVersionRef.current;
-
         const submittedDraft = textAreaRef.current?.value ?? displayValue;
         const submittedImages = pastedImages;
         const submittedLocalFiles = localDroppedFiles;
@@ -1237,19 +1242,23 @@ export default function ChatInput({
           requeuedMessageIdRef.current = previousRequeuedMessageId;
           setLastInterruption(pausedOnInterruption);
         };
-
         const wasUserTyped = hasUserTyped;
         const wasHistory = { index: historyIndex, savedInput, inGlobalHistory: isInGlobalHistory };
         setHistoryIndex(-1);
         setSavedInput('');
         setIsInGlobalHistory(false);
         setHasUserTyped(false);
-
         const restoreDraft = () => {
           const textArea = textAreaRef.current;
           if (!textArea) {
             if (draftRef && (!draftRef.current || draftRef.current === submittedDraft))
               draftRef.current = submittedDraft;
+            pendingDrafts.set(draftRef ?? sessionId, [
+              submittedDraft,
+              submittedImages,
+              submittedLocalFiles,
+              submittedFiles,
+            ]);
             return;
           }
           const currentDraft = textArea.value;
@@ -1289,7 +1298,6 @@ export default function ChatInput({
           if (submittedFiles.length > 0)
             onFilesRestored?.(mergeById(submittedFiles, droppedFilesRef.current));
         };
-
         const historyId = historyText ? LocalMessageStorage.addMessage(historyText) : null;
         const discardHistory = () => {
           if (historyId !== null) LocalMessageStorage.removeMessage(historyId);
@@ -1298,8 +1306,7 @@ export default function ChatInput({
           try {
             const submitted = handleSubmit({ msg: textToSend, images: imageData });
             clearInputState();
-            const accepted = await submitted;
-            if (accepted === false) {
+            if ((await submitted) === false) {
               discardHistory();
               restoreDraft();
               restoreQueue();
