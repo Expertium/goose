@@ -320,6 +320,10 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
   const startSessionLoad: AcpChatSessionActions['startSessionLoad'] = (sessionId, options) => {
     const entry = getOrCreateEntry(sessionId);
+    if (entry.replaying && options?.fullHistory) {
+      entry.loadingFullHistory = true;
+      return entry.lastSnapshot ?? snapshotFromEntry(entry);
+    }
     entry.loadingFullHistory = options?.fullHistory === true;
     // A chat that is already on screen keeps its messages and its chat state while the server
     // replays: blanking the view showed "loading conversation..." for a second or two every time
@@ -528,21 +532,46 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     };
     let pending: Message[] = [];
     let previousAnchor: number | undefined;
+    let prepended = false;
+    const isOlderThanAnchor = (
+      message: Message,
+      anchor: Message | undefined,
+      fullHistory: boolean
+    ) => {
+      if (!anchor) return false;
+      const created = orderKey(message);
+      const anchorCreated = orderKey(anchor);
+      if (created !== undefined && anchorCreated !== undefined) {
+        return fullHistory ? created <= anchorCreated : created < anchorCreated;
+      }
+      if (created === undefined) return fullHistory;
+      return message.created < anchor.created;
+    };
     const flush = (nextAnchor?: number) => {
       if (!pending.length) return;
-      if (nextAnchor !== undefined) {
-        insert(nextAnchor, pending);
-      } else if (previousAnchor !== undefined) {
-        insert(previousAnchor + 1, pending);
+      if (nextAnchor !== undefined || previousAnchor !== undefined) {
+        const anchor =
+          nextAnchor !== undefined ? existing[nextAnchor] : existing[previousAnchor! + 1];
+        const older: Message[] = [];
+        const newer: Message[] = [];
+        for (const message of pending) {
+          if (isOlderThanAnchor(message, anchor, fullHistory)) older.push(message);
+          else newer.push(message);
+        }
+        if (older.length) {
+          const olderAnchor = nextAnchor !== undefined ? nextAnchor : previousAnchor! + 1;
+          if (olderAnchor === 0) prepended = true;
+          insert(olderAnchor, older);
+        }
+        if (newer.length) insert(existing.length, newer);
       } else {
         // No message id is shared with the visible transcript (for example a full-history
         // replay that failed before reaching the tail). Order by timestamp when it is
         // trustworthy; ties and fallback timestamps are anchored before the visible tail for
         // full-history loads and after it for ordinary refreshes so live messages stay last.
-        let lastIndex = 0;
         for (const message of pending) {
           const created = orderKey(message);
-          let index: number;
+          let index = existing.length;
           if (created === undefined) {
             index = fullHistory ? 0 : existing.length;
           } else {
@@ -551,10 +580,10 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
               if (itemCreated === undefined) return fullHistory;
               return fullHistory ? itemCreated >= created : itemCreated > created;
             });
-            index = found < 0 ? existing.length : found;
+            if (found >= 0) index = found;
           }
-          lastIndex = Math.max(lastIndex, index);
-          insert(lastIndex, [message]);
+          if (index === 0) prepended = true;
+          insert(index, [message]);
         }
       }
       pending = [];
@@ -576,14 +605,8 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       if (bucket) merged.push(...bucket);
       if (index < existing.length) merged.push(replacements.get(index) ?? existing[index]);
     }
-    const previousFirst = existing[0];
-    const previousFirstIndex = merged.findIndex(
-      (message) =>
-        message === previousFirst ||
-        (previousFirst.id !== undefined && message.id === previousFirst.id)
-    );
     entry.messages = merged;
-    return previousFirstIndex > 0;
+    return prepended;
   };
 
   const applyReplayFailureMetadata = (

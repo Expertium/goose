@@ -150,6 +150,24 @@ describe('ACP sessions', () => {
     expect(sessionInfoToSession(result.sessionInfo).message_count).toBe(5);
   });
 
+  it('omits the replay baseline when the message count is missing', async () => {
+    const client = {
+      connection: { agent: { request: vi.fn().mockResolvedValue({}) } },
+      goose: {
+        sessionInfo_unstable: vi.fn().mockResolvedValue({
+          session: sessionInfo({ _meta: { messageCount: null } }),
+        }),
+      },
+    };
+    vi.mocked(getAcpClient).mockResolvedValue(
+      client as unknown as Awaited<ReturnType<typeof getAcpClient>>
+    );
+
+    const result = await acpLoadSession('session-1');
+
+    expect(result.replayMessageCount).toBeUndefined();
+  });
+
   it('omits replayTail when full history is requested', async () => {
     const client = {
       connection: {

@@ -279,7 +279,13 @@ async function loadAcpSession(
   const client = await getAcpClient();
   const initialSessionInfoResponse = await client.goose.sessionInfo_unstable({ sessionId });
   const initialSessionInfo = initialSessionInfoResponse.session;
-  const replayMessageCount = sessionInfoMeta(initialSessionInfo).messageCount;
+  const rawReplayMessageCount = sessionInfoMeta(initialSessionInfo).messageCount;
+  const replayMessageCount =
+    typeof rawReplayMessageCount === 'number' &&
+    Number.isFinite(rawReplayMessageCount) &&
+    rawReplayMessageCount >= 0
+      ? rawReplayMessageCount
+      : undefined;
   const response = await client.connection.agent.request(methods.agent.session.load, {
     sessionId,
     cwd: initialSessionInfo.cwd,

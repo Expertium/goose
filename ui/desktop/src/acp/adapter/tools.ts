@@ -16,6 +16,7 @@ import {
   getGooseMessageMeta,
   isRecord,
   markCreatedFallback,
+  clearCreatedFallback,
   messagesChange,
   rawInputToArguments,
   toolIdentity,
@@ -151,6 +152,10 @@ function getOrCreateToolResponseMessageForUpdate(
       (message) => message.id === gooseMeta.messageId && message.role === 'user'
     );
     if (existing) {
+      if (gooseMeta.created !== undefined) {
+        existing.created = gooseMeta.created;
+        clearCreatedFallback(existing);
+      }
       return existing;
     }
   }

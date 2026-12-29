@@ -236,10 +236,8 @@ async function loadSessionFromServer(
   const fullHistory =
     options.fullHistory === true ||
     acpChatSessionStore.getSnapshot(sessionId)?.fullHistory === true;
-  if (!isAcpSessionLoadInFlight(sessionId)) {
-    if (fullHistory) acpChatSessionActions.startSessionLoad(sessionId, { fullHistory: true });
-    else acpChatSessionActions.startSessionLoad(sessionId);
-  }
+  if (fullHistory) acpChatSessionActions.startSessionLoad(sessionId, { fullHistory: true });
+  else if (!isAcpSessionLoadInFlight(sessionId)) acpChatSessionActions.startSessionLoad(sessionId);
 
   try {
     const { sessionInfo, meta, replayMessageCount } = fullHistory

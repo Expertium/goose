@@ -177,6 +177,10 @@ export function findMessageForChunk(
     (message) => message.id === messageId && message.role === role
   );
   if (existing) {
+    if (created !== undefined) {
+      existing.created = created;
+      clearCreatedFallback(existing);
+    }
     return existing;
   }
 
