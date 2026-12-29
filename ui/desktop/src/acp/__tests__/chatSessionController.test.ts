@@ -786,16 +786,13 @@ describe('acpChatSessionController.submitMessage', () => {
   });
 
   it.each([
-    { code: -32603, message: 'Network error: connection refused' },
-    { code: -32000, message: 'Authentication required' },
+    { code: -32603, message: 'Network error: connection refused', data: { reason: 'turn_failed' } },
+    { code: -32000, message: 'Authentication required', data: { reason: 'turn_failed' } },
+    { code: -32603, message: 'Error in agent response stream', data: undefined },
   ])(
     'reports a failed accepted turn without refusing the message ($code)',
-    async ({ code, message }) => {
-      vi.mocked(acpPromptSession).mockRejectedValueOnce({
-        code,
-        message,
-        data: { reason: 'turn_failed' },
-      });
+    async ({ code, message, data }) => {
+      vi.mocked(acpPromptSession).mockRejectedValueOnce({ code, message, data });
       const onFinish = vi.fn();
 
       const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
