@@ -169,21 +169,26 @@ describe('useChatSession handleSubmit', () => {
         resolveInfo = resolve;
       })
     );
-    renderChatSession([createUserMessage('Question')], {}, { isActive: true });
+    const { rerender } = renderChatSession([createUserMessage('Question')], {}, { isActive: true });
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1500);
     });
     expect(mocks.getSessionListItem).toHaveBeenCalledTimes(1);
 
-    const snapshot = mocks.snapshot as { replaying: boolean };
-    mocks.snapshot = { ...snapshot, replaying: true };
+    await act(async () => {
+      mocks.snapshot = { ...(mocks.snapshot as object), replaying: true };
+      rerender();
+    });
     mocks.getSessionListItem.mockResolvedValue({ messageCount: 1 });
     await act(async () => {
       resolveInfo({ messageCount: 1 });
       await Promise.resolve();
     });
-    mocks.snapshot = { ...snapshot, replaying: false };
+    await act(async () => {
+      mocks.snapshot = { ...(mocks.snapshot as object), replaying: false };
+      rerender();
+    });
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1500);
