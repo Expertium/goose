@@ -14,7 +14,11 @@ export class LocalMessageStorage {
       const stored = localStorage.getItem(STORAGE_KEY);
       if (!stored) return [];
 
-      const messages = JSON.parse(stored) as StoredMessage[];
+      const storedMessages = JSON.parse(stored) as StoredMessage[];
+      const missingId = storedMessages.some((msg) => !msg.id);
+      const messages = storedMessages.map((msg) =>
+        msg.id ? msg : { ...msg, id: globalThis.crypto.randomUUID() }
+      );
       const now = Date.now();
       const expiryTime = now - EXPIRY_DAYS * 24 * 60 * 60 * 1000;
 
@@ -24,7 +28,7 @@ export class LocalMessageStorage {
         .slice(-MAX_MESSAGES);
 
       // If we filtered any messages, update storage
-      if (validMessages.length !== messages.length) {
+      if (missingId || validMessages.length !== messages.length) {
         this.setStoredMessages(validMessages);
       }
 
@@ -48,6 +52,7 @@ export class LocalMessageStorage {
 
     const messages = this.getStoredMessages();
     const last = messages[messages.length - 1];
+    // Don't add duplicate of last message
     if (last?.content === content) return { id: last.id, created: false };
     const id = globalThis.crypto.randomUUID();
     messages.push({ id, content, timestamp: Date.now() });

@@ -590,8 +590,14 @@ export default function ChatInput({
   const textAreaRef = inputRef || internalTextAreaRef;
   const timeoutRefsRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const appliedInitialValueRef = useRef(initialValue);
+  const initialRef = useRef(initialValue);
+  initialRef.current = initialValue;
 
   useEffect(() => {
+    // The draft is restored here rather than through `initialValue`, because this
+    // effect also runs on mount and would overwrite a value seeded into `useState`.
+    // It stays a ref for the same reason: a prop that changed on every keystroke
+    // would re-run this effect and reset the state it clears below.
     const nextValue = draftRef?.current || initialValue;
     const applied = appliedInitialValueRef.current;
     if (nextValue === applied) return;
@@ -615,7 +621,11 @@ export default function ChatInput({
       if (currentValue !== restoredInput.msg) applyInputValue(restoredInput.msg);
       setHasUserTyped(true);
       textAreaRef.current?.focus();
-    } else if (restoredInput.msg && !containsDraft(currentValue, restoredInput.msg)) {
+    } else if (
+      restoredInput.msg &&
+      !currentValue.startsWith(restoredInput.msg) &&
+      !containsDraft(currentValue, restoredInput.msg)
+    ) {
       applyInputValue(`${restoredInput.msg}\n${currentValue}`);
       setHasUserTyped(true);
     }
@@ -696,7 +706,8 @@ export default function ChatInput({
     if (!pending) return;
     pendingDrafts.delete(draftRef ?? sessionId);
     const [text, images, localFiles, parentFiles] = pending;
-    const restored = mergeDraftText(text, draftRef?.current ?? textAreaRef.current?.value ?? '');
+    const current = draftRef?.current ?? textAreaRef.current?.value ?? '';
+    const restored = text && current === initialRef.current ? text : mergeDraftText(text, current);
     if (restored) applyInputValue(restored);
     setHasUserTyped((typed) => typed || !!restored);
     if (draftRef) draftRef.current = restored;
@@ -1231,6 +1242,7 @@ export default function ChatInput({
       const textToSend = appendDroppedFilePaths(text ?? displayValue.trim());
 
       if (textToSend || imageData.length > 0) {
+        // Store original message in history
         const historyText = displayValue.trim()
           ? displayValue
           : allDroppedFiles

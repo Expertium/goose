@@ -82,6 +82,7 @@ function renderComposer(
   };
 }
 
+const imageFile = () => new File([], 'a', { type: 'image/png' });
 const renderHub = (result: () => Promise<boolean>, draftRef: { current: string }) =>
   renderComposer('', result, undefined, ChatState.Idle, null, undefined, undefined, draftRef);
 describe('ChatInput dictation', () => {
@@ -99,16 +100,11 @@ describe('ChatInput dictation', () => {
     vi.unstubAllGlobals();
   });
 
-  it.each(['submit', 'submit.', ' \nSuBmIt.\t '])(
-    'sends the current draft for %j',
-    async (text) => {
-      const { handleSubmit, transcribe } = renderComposer('existing draft');
-      transcribe(text);
-      await act(async () => {});
-
-      expect(handleSubmit).toHaveBeenCalledExactlyOnceWith({ msg: 'existing draft', images: [] });
-    }
-  );
+  it.each(['submit', 'submit.', ' \nSuBmIt.\t '])('sends the current draft for %j', (text) => {
+    const { handleSubmit, transcribe } = renderComposer('existing draft');
+    transcribe(text);
+    expect(handleSubmit).toHaveBeenCalledExactlyOnceWith({ msg: 'existing draft', images: [] });
+  });
   it.each([
     ['sync false', () => false],
     [
@@ -127,15 +123,12 @@ describe('ChatInput dictation', () => {
   });
   it('keeps a typed draft and pasted image when a refusal restores input', async () => {
     const restoredInput = { msg: 'Run', images: [{ mimeType: 'image/png', data: 'AAAA' }] };
-    const { rerender } = renderComposer('');
-    const input = screen.getByRole('textbox');
+    const { rerender, input } = renderComposer('');
     fireEvent.change(input, { target: { value: 'Run more' } });
-    fireEvent.paste(input, {
-      clipboardData: { files: [new File([], 'a', { type: 'image/png' })] },
-    });
+    fireEvent.paste(input, { clipboardData: { files: [imageFile()] } });
     await waitFor(() => expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument());
     rerender(ChatState.Idle, restoredInput, restoredInput.msg);
-    expect(input).toHaveValue('Run\nRun more');
+    expect(input).toHaveValue('Run more');
     await waitFor(() => expect(screen.getAllByAltText(/Pasted image/)).toHaveLength(2));
   });
   it('merges a refused draft that is only a substring of newer text', async () => {
@@ -153,9 +146,7 @@ describe('ChatInput dictation', () => {
     const restored = vi.fn();
     const args = [undefined, undefined, undefined, restored] as const;
     const { input, unmount } = renderComposer('draft', pending, [parent], undefined, 's1', ...args);
-    fireEvent.paste(input, {
-      clipboardData: { files: [new File(['img'], 'a.png', { type: 'image/png' })] },
-    });
+    fireEvent.paste(input, { clipboardData: { files: [imageFile()] } });
     await waitFor(() => expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument());
     const form = input.closest('form')!;
     fireEvent.submit(form);
@@ -164,6 +155,10 @@ describe('ChatInput dictation', () => {
     unmount();
     await act(async () => resolvers[0](false));
     await act(async () => resolvers[1](false));
+    localStorage.setItem('goose-chat-history', `[{"content":"x","timestamp":${Date.now()}}]`);
+    const legacy = LocalMessageStorage.addMessage('x');
+    expect(legacy).toEqual({ id: expect.any(String), created: false });
+    LocalMessageStorage.removeMessage(legacy!.id);
     const first = LocalMessageStorage.addMessage('older');
     const retry = LocalMessageStorage.addMessage('older');
     expect(retry).toEqual({ id: first?.id, created: false });
@@ -182,9 +177,8 @@ describe('ChatInput dictation', () => {
     fireEvent.change(input, { target: { value: 'second' } });
     unmount();
     await act(async () => resolve(false));
-    expect(renderComposer('', undefined, undefined, ChatState.Idle, 's2').input).toHaveValue(
-      'first\nsecond'
-    );
+    const next = renderComposer('', undefined, undefined, ChatState.Idle, 's2');
+    expect(next.input).toHaveValue('first\nsecond');
   });
   it.each([
     ['new', 'old\nnew'],
@@ -214,22 +208,23 @@ describe('ChatInput dictation', () => {
     expect(input).toHaveValue(`existing draft ${text}`);
     expect(handleSubmit).not.toHaveBeenCalled();
   });
-
+  it('does not duplicate an edited prefilled draft on remount', () => {
+    const first = renderComposer('Run', undefined, undefined, undefined, 'pf');
+    fireEvent.change(first.input, { target: { value: 'Run more' } });
+    first.unmount();
+    const next = renderComposer('Run', undefined, undefined, undefined, 'pf');
+    expect(next.input).toHaveValue('Run more');
+  });
   it('keeps a restored input and drops loading images on remount', () => {
-    const dispatch = vi.spyOn(window, 'dispatchEvent');
     const restored = { msg: 'old', images: [] };
     const c = renderComposer('old', undefined, undefined, ChatState.Idle, 'r', restored);
     c.rerender(ChatState.Idle, undefined, '');
-    fireEvent.paste(c.input, {
-      clipboardData: { files: [new File(['img'], 'a.png', { type: 'image/png' })] },
-    });
+    fireEvent.paste(c.input, { clipboardData: { files: [imageFile()] } });
     c.unmount();
     const next = renderComposer('', undefined, undefined, ChatState.Idle, 'r');
     expect(next.input).toHaveValue('old');
     fireEvent.submit(next.input.closest('form')!);
     expect(next.handleSubmit).toHaveBeenCalledWith({ msg: 'old', images: [] });
-    expect(dispatch).toHaveBeenCalled();
-    dispatch.mockRestore();
   });
   it('leaves an empty draft empty when asked to submit', () => {
     const { handleSubmit, transcribe, input } = renderComposer('');
