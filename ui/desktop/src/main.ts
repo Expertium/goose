@@ -277,7 +277,7 @@ function listGitWorktreeDirs(dir: string): Promise<string[]> {
         'list',
         '--porcelain',
       ],
-      { timeout: 3000 },
+      { timeout: 3000, windowsHide: true },
       (error, stdout) => {
         if (error) {
           resolve([]);

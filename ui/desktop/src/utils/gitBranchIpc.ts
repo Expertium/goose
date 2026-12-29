@@ -13,7 +13,7 @@ const gitArgs = (dir: string, args: string[]) => [
 
 const git = (dir: string, args: string[], timeout = 3000) =>
   new Promise<string>((resolve, reject) => {
-    execFile('git', gitArgs(dir, args), { timeout }, (error, stdout) => {
+    execFile('git', gitArgs(dir, args), { timeout, windowsHide: true }, (error, stdout) => {
       if (error) reject(error);
       else resolve(stdout.trim());
     });
