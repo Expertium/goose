@@ -107,6 +107,7 @@ export default function AppsView() {
         setApps(cachedApps.filter((a) => a.mcpServers?.includes('apps')));
       } catch (err) {
         console.warn('Failed to load cached apps:', err);
+        setError(errorMessage(err, 'Failed to load apps'));
       } finally {
         setLoading(false);
       }
@@ -182,8 +183,6 @@ export default function AppsView() {
   }, [sessionId, refreshAppsExtensionList]);
 
   const loadApps = useCallback(async () => {
-    if (!sessionId) return;
-
     try {
       setLoading(true);
       await refreshAppsExtensionList(sessionId);
