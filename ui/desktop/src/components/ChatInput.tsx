@@ -163,15 +163,20 @@ const mergeById = <T extends { id: string }>(submitted: T[], current: T[]) =>
     : [...submitted, ...current.filter((item) => !submitted.some((other) => other.id === item.id))];
 const containsDraft = (current: string, draft: string) =>
   !!draft && `\n${current}\n`.includes(`\n${draft}\n`);
-const overlaps = (a: string, b: string) => a.startsWith(b) || a.endsWith(b) || containsDraft(a, b);
+const isSameDraft = (a: string, b: string) => !b || a === b || containsDraft(a, b);
 const mergeDraftText = (submitted: string, current: string) => {
   const [longer, shorter] = [submitted, current].sort((a, b) => b.length - a.length);
-  return !shorter || overlaps(longer, shorter) ? longer : `${submitted}\n${current}`;
+  return isSameDraft(longer, shorter) ? longer : `${submitted}\n${current}`;
 };
 const hashImageData = (data: string) =>
   [...data].reduce((h, c) => Math.imul(h ^ c.charCodeAt(0), 16777619), 2166136261) >>> 0;
 type Chunk = { version: number; text: string };
-const pendingDrafts = new Map<unknown, [Chunk[], PastedImage[], DroppedFile[], DroppedFile[]]>();
+type PendingDraft = [Chunk[], PastedImage[], DroppedFile[], DroppedFile[]];
+const pendingDrafts = new Map<unknown, PendingDraft>();
+const storePendingDraft = (key: unknown, draft: PendingDraft) => {
+  void (pendingDrafts.delete(key), pendingDrafts.set(key, draft));
+  if (pendingDrafts.size > 50) pendingDrafts.delete(pendingDrafts.keys().next().value!);
+};
 const activeHistory = new Map<string, { pending: number; created: boolean; keep: boolean }>();
 const historyAction = (history: { id: string; created: boolean } | null, failed?: boolean) => {
   if (!history) return history;
@@ -452,10 +457,7 @@ export default function ChatInput({
         clearPendingSendAfterStop(message.id);
         requeuedMessageIdRef.current = message.id;
         setLastInterruption(previousInterruption);
-        setQueuedMessages((prev) => {
-          pauseRemainingQueue();
-          return [message, ...prev.filter((item) => item.id !== message.id)];
-        });
+        setQueuedMessages((prev) => [message, ...prev.filter((item) => item.id !== message.id)]);
       };
       void Promise.resolve()
         .then(() => handleSubmit({ msg: message.content, images: message.images }))
@@ -464,19 +466,14 @@ export default function ChatInput({
           else void (historyAction(history, false), clearInitialMessage());
         }, requeue);
     },
-    [
-      handleSubmit,
-      clearPendingSendAfterStop,
-      pauseRemainingQueue,
-      lastInterruption,
-      clearInitialMessage,
-    ]
+    [handleSubmit, clearPendingSendAfterStop, lastInterruption, clearInitialMessage]
   );
   // Queue processing
   useEffect(() => {
     const becameAvailable = wasSubmissionBusyRef.current && !isSubmissionBusy;
     const becameUnblocked = wasQueueProcessingBlockedRef.current && !queueProcessingBlocked;
     const hasSendNowInFlight = sendNowInFlightMessageIdsRef.current.size > 0;
+    if (becameAvailable || becameUnblocked) requeuedMessageIdRef.current = null;
 
     if (
       (becameAvailable || (becameUnblocked && !isSubmissionBusy)) &&
@@ -735,10 +732,9 @@ export default function ChatInput({
       items.filter((i) => !i.isLoading)
     ) as [PastedImage[], DroppedFile[], DroppedFile[]];
     const draft = displayValue ? [{ version: ++draftSequence, text: displayValue }] : [];
-    if (draft.length || filtered.some((i) => i.length)) {
-      pendingDrafts.set(key, [draft, ...filtered]);
-      if (pendingDrafts.size > 50) pendingDrafts.delete(pendingDrafts.keys().next().value!);
-    } else pendingDrafts.delete(key);
+    if (draft.length || filtered.some((i) => i.length))
+      storePendingDraft(key, [draft, ...filtered]);
+    else pendingDrafts.delete(key);
   }, [displayValue, droppedFiles, draftRef, localDroppedFiles, pastedImages, sessionId]);
   useEffect(() => {
     if (textAreaRef.current) {
@@ -1297,7 +1293,7 @@ export default function ChatInput({
             if (draftRef) draftRef.current = mergeDraftText(submittedDraft, draftRef.current);
             const text = draftRef?.current ?? submittedDraft;
             const kept = chunks.filter((chunk) => !draftRef || !containsDraft(text, chunk.text));
-            pendingDrafts.set(key, [
+            storePendingDraft(key, [
               addPendingText(kept, subVersion, text),
               mergeById(images, subImages),
               mergeById(local, subLocal),

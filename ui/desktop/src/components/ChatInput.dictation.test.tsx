@@ -130,8 +130,7 @@ describe('ChatInput dictation', () => {
   it.each([
     ['b', 'abc', 'b\nabc'],
     ['old\nnew', 'new', 'old\nnew'],
-    ['foo', 'foo bar', 'foo bar'],
-    ['bar', 'foo bar', 'foo bar'],
+    ['hello world', 'hello', 'hello world\nhello'],
     ['same', 'same', 'same'],
   ])('merges refused draft with newer text', async (draft, current, expected) => {
     let resolve!: (ok: boolean) => void;
@@ -236,7 +235,7 @@ describe('ChatInput dictation', () => {
     expect(input).toHaveValue(`existing draft ${text}`);
     expect(handleSubmit).not.toHaveBeenCalled();
   });
-  it('keeps remounted drafts without duplicating prefilled or loading images', () => {
+  it('keeps remounted drafts without duplicating prefilled or loading images', async () => {
     const first = renderComposer('Run', undefined, undefined, 'pf');
     fireEvent.change(first.input, { target: { value: 'Run more' } });
     first.unmount();
@@ -253,8 +252,14 @@ describe('ChatInput dictation', () => {
     expect(next.input).toHaveValue('old');
     fireEvent.submit(next.input.closest('form')!);
     expect(next.handleSubmit).toHaveBeenCalledWith({ msg: 'old', images: [] });
-    for (let i = 0; i <= 50; i++) renderComposer('draft', undefined, undefined, `b${i}`).unmount();
-    expect(renderComposer('', undefined, undefined, 'b0').input).toHaveValue('');
+    for (let i = 0; i <= 49; i++) renderComposer('draft', undefined, undefined, `b${i}`).unmount();
+    for (const id of ['b0', 'b50']) renderComposer('draft', undefined, undefined, id).unmount();
+    expect(renderComposer('', undefined, undefined, 'b0').input).toHaveValue('draft');
+    expect(renderComposer('', undefined, undefined, 'b1').input).toHaveValue('');
+    const u = renderComposer('u', () => Promise.resolve(false), undefined, 'h0');
+    await act(async () => (fireEvent.submit(u.input.closest('form')!), u.unmount()));
+    expect(renderComposer('', undefined, undefined, 'h0').input).toHaveValue('u');
+    expect(renderComposer('', undefined, undefined, 'b2').input).toHaveValue('');
   });
   it('leaves an empty draft empty when asked to submit', () => {
     const { handleSubmit, transcribe, input } = renderComposer('');

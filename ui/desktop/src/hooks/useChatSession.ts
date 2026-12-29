@@ -318,7 +318,7 @@ export function useChatSession({
         toastError({ title: "Couldn't send message", msg });
         return false;
       };
-      if (isAcpRecovering()) return refuse('Your message was not sent and is still in the input.');
+      if (isAcpRecovering()) return refuse('Your message was not sent and was kept.');
 
       const { msg: userMessage, images } = input;
       const currentSnapshot = getCurrentSnapshot();
@@ -334,7 +334,7 @@ export function useChatSession({
       ) {
         const { chatState, replaying } = currentSnapshot ?? {};
         if (currentSnapshot?.session && !replaying && chatState !== ChatState.LoadingConversation)
-          return refuse('The session is busy; your message is still in the input.');
+          return refuse('The session is busy; your message was not sent.');
         return false;
       }
 
