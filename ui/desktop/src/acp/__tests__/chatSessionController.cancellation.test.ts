@@ -172,6 +172,100 @@ describe('acpChatSessionController cancellation timeout with the real store', ()
     expect(hasPermissionCard(sessionId)).toBe(false);
   });
 
+  it('cancels a pending permission when stop resolves after timeout and the prompt settles', async () => {
+    vi.useFakeTimers();
+    const sessionId = 'stop-timeout-late-cancel-test';
+    acpChatSessionActions.startPromptAttempt(sessionId, 'attempt-5');
+    const permission = requestAcpPermission(permissionRequest(sessionId));
+    let resolveCancel!: () => void;
+    vi.mocked(acpCancelPrompt).mockReturnValue(
+      new Promise<void>((resolve) => {
+        resolveCancel = resolve;
+      })
+    );
+
+    acpChatSessionController.stop(sessionId);
+    vi.advanceTimersByTime(10_000);
+    expect(hasPermissionCard(sessionId)).toBe(true);
+
+    resolveCancel();
+    await Promise.resolve();
+    await Promise.resolve();
+    await expect(permission).resolves.toMatchObject({ outcome: { outcome: 'cancelled' } });
+    expect(hasPermissionCard(sessionId)).toBe(false);
+
+    acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, 'attempt-5');
+    const snapshot = acpChatSessionStore.getSnapshot(sessionId)!;
+    expect(snapshot.activePromptAttemptId).toBeNull();
+    expect(snapshot.chatState).toBe(ChatState.Idle);
+    expect(hasPermissionCard(sessionId)).toBe(false);
+  });
+
+  it('cancels a pending permission when an edit cancel resolves after timeout', async () => {
+    vi.useFakeTimers();
+    const sessionId = 'edit-timeout-late-cancel-test';
+    acpChatSessionActions.startPromptAttempt(sessionId, 'attempt-6');
+    acpChatSessionActions.setMessages(sessionId, [
+      {
+        id: 'user-1',
+        role: 'user',
+        created: 100,
+        content: [{ type: 'text', text: 'Edit me' }],
+        metadata: { userVisible: true, agentVisible: true },
+      },
+    ]);
+    const permission = requestAcpPermission(permissionRequest(sessionId));
+    let resolveCancel!: () => void;
+    vi.mocked(acpCancelPrompt).mockReturnValue(
+      new Promise<void>((resolve) => {
+        resolveCancel = resolve;
+      })
+    );
+
+    const update = acpChatSessionController.updateMessage(
+      sessionId,
+      'user-1',
+      'Updated',
+      'edit',
+      [],
+      {
+        getCurrentSnapshot: () => acpChatSessionStore.getSnapshot(sessionId)!,
+        onFinish: vi.fn(),
+      }
+    );
+    const rejection = expect(update).rejects.toThrow('did not stop in time');
+    await Promise.resolve();
+    await Promise.resolve();
+    vi.advanceTimersByTime(10_000);
+    await rejection;
+    expect(hasPermissionCard(sessionId)).toBe(true);
+
+    resolveCancel();
+    await Promise.resolve();
+    await Promise.resolve();
+    await expect(permission).resolves.toMatchObject({ outcome: { outcome: 'cancelled' } });
+    const snapshot = acpChatSessionStore.getSnapshot(sessionId)!;
+    expect(hasPermissionCard(sessionId)).toBe(false);
+    expect(snapshot.activePromptAttemptId).toBe('attempt-6');
+    expect(snapshot.chatState).toBe(ChatState.Streaming);
+  });
+
+  it('keeps a new active run and its pending permission when clearing cancellation', async () => {
+    const sessionId = 'clear-cancellation-new-run-test';
+    acpChatSessionActions.startPromptAttempt(sessionId, 'attempt-old');
+    acpChatSessionActions.startPromptCancellation(sessionId, 'attempt-old');
+    acpChatSessionActions.setSessionActiveRunId(sessionId, 'new-run');
+    void requestAcpPermission(permissionRequest(sessionId));
+
+    acpChatSessionActions.clearPromptCancellation(sessionId, 'attempt-old');
+
+    const snapshot = acpChatSessionStore.getSnapshot(sessionId)!;
+    expect(snapshot.pendingCancelPromptAttemptId).toBeNull();
+    expect(snapshot.activeRunId).toBe('new-run');
+    expect(snapshot.chatState).toBe(ChatState.WaitingForUserInput);
+    expect(hasPermissionCard(sessionId)).toBe(true);
+  });
+
   it('does not resurrect a run id that changed during cancellation', () => {
     vi.useFakeTimers();
     const sessionId = 'stop-timeout-run-id-test';

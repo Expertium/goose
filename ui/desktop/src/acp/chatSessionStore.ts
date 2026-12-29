@@ -735,11 +735,13 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       return undefined;
     }
 
+    const hasNewActiveRun = entry.activeRunId !== null;
     entry.pendingCancelPromptAttemptId = null;
     entry.promptCancellationRestoreState = null;
-    entry.pendingUserInputRequestIds.clear();
-    entry.progressMessage = undefined;
-    entry.chatState = ChatState.Idle;
+    if (!hasNewActiveRun) {
+      entry.progressMessage = undefined;
+    }
+    entry.chatState = pendingRequestChatState(entry);
     return notify(sessionId, entry);
   };
 
