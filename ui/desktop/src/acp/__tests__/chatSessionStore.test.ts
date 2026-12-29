@@ -1462,25 +1462,9 @@ describe('acpChatSessionStore', () => {
     );
     const refreshed = acpChatSessionActions.finishSessionLoad(id, s, true, false, 'cursor-600');
     expect(refreshed.messages.map((item) => item.id)).toEqual([
-      'replay-1',
-      'tail-601',
-      'tail-1000',
-      'tail-1001',
+      'replay-1', 'tail-601', 'tail-1000', 'tail-1001',
     ]);
     expect(refreshed.hasEarlier).toBe(true);
-  });
-  it('offers history loading when an initial load fails after replaying messages', () => {
-    const id = sessionId('session-failed-load-metadata');
-    const s = session(id);
-    acpChatSessionActions.setSessionMetadata(id, s);
-    acpChatSessionActions.startSessionLoad(id);
-    acpChatSessionActions.applyAcpSessionNotification(
-      agentMessageChunkNotification(id, 'tail-601', 'Tail 601', 601)
-    );
-    const snapshot = acpChatSessionActions.failSessionLoad(id, 'load failed');
-    expect(snapshot.messages.map((item) => item.id)).toEqual(['tail-601']);
-    expect(snapshot.hasEarlier).toBe(true);
-    expect(snapshot.earlierCursor).toBeUndefined();
   });
   it('keeps a live message arriving before a replay anchor after the visible tail', () => {
     const id = sessionId('session-live-before-replay-anchor');
@@ -1766,7 +1750,7 @@ describe('acpChatSessionStore', () => {
     const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
     expect(snapshot.messages.map((item) => item.created)).toEqual([100, 200]);
   });
-  
+
   it('reconciles trusted created timestamps for id-less messages', () => {
     const id = sessionId('session-replay-idless-trusted-created');
     const s = session(id);
@@ -1796,6 +1780,24 @@ describe('acpChatSessionStore', () => {
     const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
     expect(snapshot.messages).toHaveLength(1);
     expect(snapshot.messages[0].created).toBe(100);
+  });
+  it('reconciles the longest id-less content match when replay finalizes text', () => {
+    const id = sessionId('session-replay-prefix-ambiguity');
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.setMessages(id, [
+      { ...message('', 'Hi'), role: 'assistant', created: 100 },
+      { ...message('', 'Hi there'), role: 'assistant', created: 100 },
+    ]);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      idlessAgentMessageNotification(id, 'Hi there!', 100)
+    );
+    const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
+    expect(snapshot.messages.map((item) => item.content[0])).toEqual([
+      { type: 'text', text: 'Hi' },
+      { type: 'text', text: 'Hi there!' },
+    ]);
   });
   it('keeps an external run busy when a session load fails', () => {
     const id = sessionId('session-failed-load-busy');

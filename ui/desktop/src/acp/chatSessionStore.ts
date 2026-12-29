@@ -574,19 +574,18 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
           ? items[0]
           : (items.find(({ candidate }) => orderKey(candidate) === replayedCreated) ??
             items.find(({ candidate }) => orderKey(candidate) === undefined));
+      const contentMatch = (items: typeof candidates) =>
+        items
+          .filter(({ candidate }) => idlessContentAgrees(candidate, message))
+          .sort((a, b) => idlessKey(b.candidate).length - idlessKey(a.candidate).length)[0];
       const matched =
         preferTrusted(exact) ??
-        (replayedCreated !== undefined
-          ? candidates.find(
-              ({ candidate }) =>
-                orderKey(candidate) === replayedCreated &&
-                idlessContentAgrees(candidate, message)
-            )
-          : undefined) ??
-        candidates.find(
-          ({ candidate }) =>
-            orderKey(candidate) === undefined && idlessContentAgrees(candidate, message)
-        );
+        (replayedCreated === undefined
+          ? undefined
+          : contentMatch(
+              candidates.filter(({ candidate }) => orderKey(candidate) === replayedCreated)
+            )) ??
+        contentMatch(candidates.filter(({ candidate }) => orderKey(candidate) === undefined));
       return matched?.index;
     };
     const replacements = new Map<number, Message>();
