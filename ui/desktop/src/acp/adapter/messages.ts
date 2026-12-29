@@ -170,7 +170,12 @@ export function findMessageForChunk(
   created: number | undefined
 ): Message | undefined {
   if (!messageId) {
-    return lastMergeableMessageWithRole(state, role);
+    const pending = lastMergeableMessageWithRole(state, role);
+    if (pending && created !== undefined) {
+      pending.created = created;
+      clearCreatedFallback(pending);
+    }
+    return pending;
   }
 
   const existing = state.messages.find(

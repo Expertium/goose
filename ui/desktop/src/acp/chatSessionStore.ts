@@ -491,9 +491,12 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       return false;
     }
     const existing = entry.messages;
+    const messageKeyById = (message: Message) =>
+      message.id ? `${message.role}\u0000${message.id}` : undefined;
     const existingIndexById = new Map<string, number>();
     existing.forEach((message, index) => {
-      if (message.id) existingIndexById.set(message.id, index);
+      const key = messageKeyById(message);
+      if (key) existingIndexById.set(key, index);
     });
     const orderKey = (message: Message): number | undefined => {
       if (isCreatedFallback(message) || !Number.isFinite(message.created)) return undefined;
@@ -607,7 +610,8 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       pending = [];
     };
     for (const message of replayed) {
-      let anchor = message.id ? existingIndexById.get(message.id) : undefined;
+      const messageKey = messageKeyById(message);
+      let anchor = messageKey ? existingIndexById.get(messageKey) : undefined;
       if (anchor === undefined && !message.id) {
         const indexes = existingIdlessIndexes.get(idlessKey(message));
         if (indexes?.length) {

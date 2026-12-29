@@ -1463,5 +1463,24 @@ describe('createAcpSessionNotificationAdapter', () => {
       expect(adapter.getMessages()).toHaveLength(1);
       expect(adapter.getMessages()[0].created).toBe(123456);
     });
+    it('updates created time when a later id-less chunk supplies it', () => {
+      const adapter = createAcpSessionNotificationAdapter();
+      adapter.apply(
+        acpUpdate({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Hello' },
+        })
+      );
+      adapter.apply(
+        acpUpdate({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: ' world' },
+          _meta: { goose: { created: 123456 } },
+        })
+      );
+
+      expect(adapter.getMessages()).toHaveLength(1);
+      expect(adapter.getMessages()[0].created).toBe(123456);
+    });
   });
 });
