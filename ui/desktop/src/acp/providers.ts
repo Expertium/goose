@@ -14,6 +14,7 @@ import type {
   UpdateCustomProviderRequest,
 } from '../types/providers';
 import { getAcpClient } from './acpConnection';
+import { withAcpRequestTimeout } from './requestTimeout';
 
 export type { CanonicalModelInfoDto, ProviderSecretDto };
 
@@ -302,11 +303,15 @@ export async function acpGetCanonicalModelInfo(
   provider: string,
   model: string
 ): Promise<CanonicalModelInfoDto | null> {
-  const client = await getAcpClient();
-  const { modelInfo } = await client.goose.providersCanonicalModelInfo_unstable({
-    provider,
-    model,
-  });
+  const { modelInfo } = await withAcpRequestTimeout(
+    getAcpClient().then((client) =>
+      client.goose.providersCanonicalModelInfo_unstable({
+        provider,
+        model,
+      })
+    ),
+    'Fetching canonical model info'
+  );
   return modelInfo ?? null;
 }
 

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAcpClient } from '../acpConnection';
+import { ACP_REQUEST_TIMEOUT_MS } from '../requestTimeout';
 import { getSessionExtensions, removeSessionExtension } from '../session-extensions';
 
 vi.mock('../acpConnection', () => ({
@@ -44,6 +45,32 @@ describe('ACP session extensions', () => {
     await expect(getSessionExtensions('session')).rejects.toThrow(
       "Duplicate session extension key 'duplicate'"
     );
+  });
+
+  it('times out when the extensions list request never resolves', async () => {
+    vi.useFakeTimers();
+    try {
+      list.mockReturnValue(new Promise(() => {}));
+      const result = getSessionExtensions('session');
+      const assertion = expect(result).rejects.toThrow('Listing session extensions timed out');
+      await vi.advanceTimersByTimeAsync(ACP_REQUEST_TIMEOUT_MS);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('times out when ACP client acquisition never resolves', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(getAcpClient).mockReturnValueOnce(new Promise(() => {}));
+      const result = getSessionExtensions('session');
+      const assertion = expect(result).rejects.toThrow('Listing session extensions timed out');
+      await vi.advanceTimersByTimeAsync(ACP_REQUEST_TIMEOUT_MS);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('removes by the backend identity', async () => {

@@ -1,12 +1,15 @@
 import type { ExtensionConfig } from '../types/extensions';
 import { getAcpClient } from './acpConnection';
 import { extensionConfigToGooseExtension, gooseExtensionToExtensionConfig } from './extensions';
+import { withAcpRequestTimeout } from './requestTimeout';
 
 export type SessionExtension = ExtensionConfig & { extensionKey: string };
 
 export async function getSessionExtensions(sessionId: string): Promise<SessionExtension[]> {
-  const client = await getAcpClient();
-  const response = await client.goose.sessionExtensionsList_unstable({ sessionId });
+  const response = await withAcpRequestTimeout(
+    getAcpClient().then((client) => client.goose.sessionExtensionsList_unstable({ sessionId })),
+    'Listing session extensions'
+  );
   const extensionKeys = new Set<string>();
   const extensions: SessionExtension[] = [];
 

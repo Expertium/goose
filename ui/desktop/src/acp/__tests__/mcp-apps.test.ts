@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAcpClient } from '../acpConnection';
+import { ACP_REQUEST_TIMEOUT_MS } from '../requestTimeout';
 import {
   deleteMcpApp,
   callMcpAppTool,
@@ -37,6 +38,32 @@ describe('ACP MCP app helpers', () => {
     vi.mocked(getAcpClient).mockResolvedValue(
       client as unknown as Awaited<ReturnType<typeof getAcpClient>>
     );
+  });
+
+  it('times out when the apps list request never resolves', async () => {
+    vi.useFakeTimers();
+    try {
+      client.goose.appsList_unstable.mockReturnValue(new Promise(() => {}));
+      const result = listMcpApps();
+      const assertion = expect(result).rejects.toThrow('Listing apps timed out');
+      await vi.advanceTimersByTimeAsync(ACP_REQUEST_TIMEOUT_MS);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('times out when acquiring the ACP client stalls', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(getAcpClient).mockReturnValue(new Promise(() => {}));
+      const result = listMcpApps();
+      const assertion = expect(result).rejects.toThrow('Listing apps timed out');
+      await vi.advanceTimersByTimeAsync(ACP_REQUEST_TIMEOUT_MS);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('flattens ACP resource reads into the renderer resource shape', async () => {

@@ -1,8 +1,10 @@
 import { methods } from '@agentclientprotocol/sdk/unstable';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAcpClient } from '../acpConnection';
+import { ACP_REQUEST_TIMEOUT_MS } from '../requestTimeout';
 import {
   acpEnableProvider,
+  acpGetCanonicalModelInfo,
   acpGetProviderDetails,
   acpListProviderDetails,
   acpListSettingsProviderDetails,
@@ -369,6 +371,39 @@ describe('ACP providers', () => {
 
     await expect(refresh).rejects.toMatchObject({ name: 'AbortError' });
     expect(client.goose.providersList_unstable).toHaveBeenCalledTimes(2);
+  });
+
+  it('times out when canonical model info never resolves', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = {
+        goose: {
+          providersCanonicalModelInfo_unstable: vi.fn().mockReturnValue(new Promise(() => {})),
+        },
+      };
+      vi.mocked(getAcpClient).mockResolvedValue(
+        client as unknown as Awaited<ReturnType<typeof getAcpClient>>
+      );
+      const result = acpGetCanonicalModelInfo('openai', 'gpt-5');
+      const assertion = expect(result).rejects.toThrow('Fetching canonical model info timed out');
+      await vi.advanceTimersByTimeAsync(ACP_REQUEST_TIMEOUT_MS);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('times out when acquiring the ACP client stalls', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(getAcpClient).mockReturnValue(new Promise(() => {}));
+      const result = acpGetCanonicalModelInfo('openai', 'gpt-5');
+      const assertion = expect(result).rejects.toThrow('Fetching canonical model info timed out');
+      await vi.advanceTimersByTimeAsync(ACP_REQUEST_TIMEOUT_MS);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
