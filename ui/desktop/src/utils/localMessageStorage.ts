@@ -64,9 +64,7 @@ export class LocalMessageStorage {
     return { id, created: true };
   }
   static removeMessage(id: string) {
-    const messages = this.getStoredMessages();
-    if (messages.some((message) => message.id === id))
-      this.setStoredMessages(messages.filter((message) => message.id !== id));
+    this.setStoredMessages(this.getStoredMessages().filter((message) => message.id !== id));
   }
 
   static getRecentMessages(): string[] {

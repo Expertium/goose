@@ -314,10 +314,7 @@ export function useChatSession({
 
   const handleSubmit = useCallback(
     async (input: UserInput): Promise<boolean> => {
-      const refuse = (msg: string) => {
-        toastError({ title: "Couldn't send message", msg });
-        return false;
-      };
+      const refuse = (msg: string) => (toastError({ title: "Couldn't send message", msg }), false);
       if (isAcpRecovering()) return refuse('Your message was not sent and was kept.');
 
       const { msg: userMessage, images } = input;
@@ -369,15 +366,11 @@ export function useChatSession({
         const latest = acpChatSessionStore.getSnapshot(sessionId)?.messages ?? currentMessages;
         if (clearsConversation) {
           const knownIds = new Set(currentMessages.map((message) => message.id));
-          acpChatSessionActions.setMessages(sessionId, [
-            ...currentMessages,
-            ...latest.filter((message) => !knownIds.has(message.id)),
-          ]);
+          const moved = latest.filter((message) => !knownIds.has(message.id));
+          acpChatSessionActions.setMessages(sessionId, [...currentMessages, ...moved]);
         } else if (hasNewMessage) {
-          acpChatSessionActions.setMessages(
-            sessionId,
-            latest.filter((message) => message.id !== newMessage.id)
-          );
+          const messages = latest.filter((message) => message.id !== newMessage.id);
+          acpChatSessionActions.setMessages(sessionId, messages);
         }
       };
       try {

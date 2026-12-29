@@ -92,29 +92,26 @@ export function useAutoSubmit({
 
     const submit = (input: UserInput, clear = true) => {
       inFlightRef.current = true;
-      markAutoSubmitted();
       const submittedSessionId = sessionId;
       const settle = (accepted?: boolean | void) => {
         if (sessionIdRef.current !== submittedSessionId) return;
         inFlightRef.current = false;
+        if (accepted === false && !clear) return;
+        markAutoSubmitted();
         if (accepted === false) {
-          if (clear && (input.msg.trim() || input.images.length > 0)) {
+          if (input.msg.trim() || input.images.length > 0) {
             const detail = { sessionId: submittedSessionId, input };
             window.dispatchEvent(new CustomEvent(AppEvents.RESTORE_INITIAL_MESSAGE, { detail }));
-          } else if (clear) clearInitialMessage();
-          return;
-        }
-        if (clear) clearInitialMessage();
+          } else clearInitialMessage();
+        } else if (clear) clearInitialMessage();
       };
-      let result: ReturnType<UseAutoSubmitProps['handleSubmit']>;
       try {
-        result = handleSubmit(input);
+        const result = handleSubmit(input);
+        if (result instanceof Promise) void result.then(settle, () => settle(false));
+        else settle(result);
       } catch {
         settle(false);
-        return;
       }
-      if (result instanceof Promise) void result.then(settle, () => settle(false));
-      else settle(result);
     };
     // Scenario 1: New session with initial message from Hub
     // Hub always creates new sessions, so message_count will be 0

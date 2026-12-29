@@ -161,6 +161,7 @@ const mergeById = <T extends { id: string }>(submitted: T[], current: T[]) =>
   current.length === 0
     ? submitted
     : [...submitted, ...current.filter((item) => !submitted.some((other) => other.id === item.id))];
+const ready = <T extends { isLoading?: boolean }>(items: T[]) => items.filter((i) => !i.isLoading);
 const containsDraft = (current: string, draft: string) =>
   !!draft && `\n${current}\n`.includes(`\n${draft}\n`);
 const isSameDraft = (a: string, b: string) => !b || a === b || containsDraft(a, b);
@@ -171,7 +172,7 @@ const mergeDraftText = (s: string, t: string, edited = false) => {
 const hashImageData = (data: string) =>
   [...data].reduce((h, c) => Math.imul(h ^ c.charCodeAt(0), 16777619), 2166136261) >>> 0;
 type Chunk = { version: number; text: string };
-type PendingDraft = [Chunk[], PastedImage[], DroppedFile[], DroppedFile[]];
+type PendingDraft = [Chunk[], PastedImage[], DroppedFile[], DroppedFile[], boolean?];
 const pendingDrafts = new Map<unknown, PendingDraft>();
 const storePendingDraft = (key: unknown, draft: PendingDraft) => {
   void (pendingDrafts.delete(key), pendingDrafts.set(key, draft));
@@ -703,39 +704,40 @@ export default function ChatInput({
     setPastedImages((currentImages) => currentImages.filter((img) => img.id !== idToRemove));
   };
 
+  const pendingKey = draftRef ?? sessionId;
   useEffect(() => {
-    const key = draftRef ?? sessionId;
     const restore = () => {
-      const pending = pendingDrafts.get(key);
+      const pending = pendingDrafts.get(pendingKey);
       if (!pending) return;
-      pendingDrafts.delete(key);
-      const [chunks, images, localFiles, parentFiles] = pending;
+      pendingDrafts.delete(pendingKey);
+      const [chunks, images, localFiles, parentFiles, wasTyped] = pending;
       const text = chunks.map((chunk) => chunk.text).join('\n');
       const current = draftRef?.current ?? textAreaRef.current?.value ?? '';
       const keep = text && (current === initialRef.current || containsDraft(text, current));
       const restored = keep ? text : mergeDraftText(text, current);
       if (restored) applyInputValue(restored);
-      setHasUserTyped((typed) => typed || !!restored);
+      const edited = !!restored && (restored !== initialRef.current || !!wasTyped);
+      setHasUserTyped((typed) => typed || edited);
       if (draftRef) draftRef.current = restored;
-      if (images.length) setPastedImages((prev) => mergeById(images, prev));
-      if (localFiles.length) setLocalDroppedFiles((prev) => mergeById(localFiles, prev));
-      if (parentFiles.length) onFilesRestored?.(mergeById(parentFiles, droppedFilesRef.current));
+      if (images.length) setPastedImages((prev) => mergeById(ready(images), prev));
+      if (localFiles.length) setLocalDroppedFiles((prev) => mergeById(ready(localFiles), prev));
+      if (parentFiles.length)
+        onFilesRestored?.(mergeById(ready(parentFiles), droppedFilesRef.current));
     };
-    const onPending = (event: Event) => (event as CustomEvent).detail === key && restore();
+    const onPending = (event: Event) => (event as CustomEvent).detail === pendingKey && restore();
     restore();
     window.addEventListener('goose-pending-draft', onPending);
     return () => window.removeEventListener('goose-pending-draft', onPending);
-  }, [applyInputValue, draftRef, onFilesRestored, sessionId, setLocalDroppedFiles, textAreaRef]);
+  }, [applyInputValue, draftRef, onFilesRestored, pendingKey, setLocalDroppedFiles, textAreaRef]);
   useEffect(() => {
-    const key = draftRef ?? sessionId;
     const filtered = [pastedImages, localDroppedFiles, droppedFiles].map((items) =>
-      items.some((i) => i.isLoading) ? items : items.filter((i) => !i.isLoading)
+      items.filter((i) => !i.isLoading)
     ) as [PastedImage[], DroppedFile[], DroppedFile[]];
     const draft = displayValue ? [{ version: ++draftSequence, text: displayValue }] : [];
     if (draft.length || filtered.some((i) => i.length))
-      storePendingDraft(key, [draft, ...filtered]);
-    else pendingDrafts.delete(key);
-  }, [displayValue, droppedFiles, draftRef, localDroppedFiles, pastedImages, sessionId]);
+      storePendingDraft(pendingKey, [draft, ...filtered, hasUserTyped]);
+    else pendingDrafts.delete(pendingKey);
+  }, [displayValue, droppedFiles, hasUserTyped, localDroppedFiles, pastedImages, pendingKey]);
   useEffect(() => {
     if (textAreaRef.current) {
       textAreaRef.current.focus();

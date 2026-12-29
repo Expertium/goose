@@ -69,16 +69,11 @@ export class AcpClientAcquireError extends Error {
   }
 }
 
-export function isAcpClientAcquireError(error: unknown): boolean {
-  return error instanceof AcpClientAcquireError;
-}
-const INVALID_PARAMS_CODE = -32602;
-const RESOURCE_NOT_FOUND_CODE = -32002;
 export function isAcpPromptRejectedError(error: unknown): boolean {
-  if (isAcpClientAcquireError(error)) return true;
+  if (error instanceof AcpClientAcquireError) return true;
   const candidate = isRecord(error) && isRecord(error.error) ? error.error : error;
   const code = isRecord(candidate) ? candidate.code : undefined;
-  if (code === INVALID_PARAMS_CODE || code === RESOURCE_NOT_FOUND_CODE) return true;
+  if (code === -32602 || code === -32002) return true;
   return code === AUTH_REQUIRED_CODE && !isAcpTurnError(error);
 }
 export function isAcpJsonRpcError(error: unknown): boolean {

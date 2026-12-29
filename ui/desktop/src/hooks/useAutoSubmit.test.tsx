@@ -152,8 +152,8 @@ describe('useAutoSubmit', () => {
     expect(dispatchEventSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('resumes once and does not resume again after Settings and Back', () => {
-    const handleSubmit = vi.fn();
+  it.each([true, false])('resumes once only when accepted (%s)', async (accepted) => {
+    const handleSubmit = accepted ? vi.fn() : vi.fn().mockResolvedValue(false);
     const { router } = renderChatWithSettingsRoute({
       sessionId: 'sess-1',
       session: makeSession({ message_count: 2 }),
@@ -163,14 +163,13 @@ describe('useAutoSubmit', () => {
       canAutoSubmit: true,
       handleSubmit,
     });
-
     expect(handleSubmit).toHaveBeenCalledTimes(1);
     expect(handleSubmit).toHaveBeenCalledWith({ msg: '', images: [] });
-
     openSettingsAndGoBack(router);
+    await act(async () => {});
 
-    expect(handleSubmit).toHaveBeenCalledTimes(1);
-    expect(router.search).toBe('?resumeSessionId=sess-1');
+    expect(handleSubmit).toHaveBeenCalledTimes(accepted ? 1 : 2);
+    expect(router.search).toMatch(accepted ? /sess-1$/ : /shouldStartAgent/);
   });
 
   it.each([

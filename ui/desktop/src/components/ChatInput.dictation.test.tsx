@@ -32,7 +32,7 @@ vi.mock('./bottom_menu/BottomMenuExtensionSelection', () => ({
 }));
 
 let nextSessionId = 0;
-const throwRefusal = (): never => {
+const throwRefusal = () => {
   throw new Error('no');
 };
 const NON_SUBMIT_DICTATION =
@@ -146,6 +146,7 @@ describe('ChatInput dictation', () => {
     fireEvent.keyDown(input, { key: 'ArrowUp', ctrlKey: true });
     expect(input).toHaveValue(expected);
   });
+
   it('restores merged text, images and files after refused session submits while unmounted', async () => {
     const resolvers: ((ok: boolean) => void)[] = [];
     const pending = () => new Promise<boolean>((resolve) => resolvers.push(resolve));
@@ -242,7 +243,14 @@ describe('ChatInput dictation', () => {
     void (fireEvent.paste(c.input, { clipboardData: { files: [imageFile()] } }), c.unmount());
     const next = renderComposer('', undefined, undefined, 'r');
     expect(next.input).toHaveValue('old');
-    expect(document.querySelector('.animate-spin')).toBeInTheDocument();
+    expect(document.querySelector('.animate-spin')).not.toBeInTheDocument();
+    fireEvent.submit(next.input.closest('form')!);
+    expect(next.handleSubmit).toHaveBeenCalledWith({ msg: 'old', images: [] });
+    renderComposer('prefilled', undefined, undefined, 'prefilled').unmount();
+    LocalMessageStorage.addMessage('older');
+    const history = renderComposer('prefilled', undefined, undefined, 'prefilled');
+    fireEvent.keyDown(history.input, { key: 'ArrowUp', ctrlKey: true });
+    expect(history.input).toHaveValue('older');
     for (let i = 0; i <= 49; i++) renderComposer('draft', undefined, undefined, `b${i}`).unmount();
     for (const id of ['b0', 'b50']) renderComposer('draft', undefined, undefined, id).unmount();
     expect(renderComposer('', undefined, undefined, 'b0').input).toHaveValue('draft');
