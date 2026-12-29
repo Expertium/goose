@@ -540,12 +540,21 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     const idlessKey = (message: Message) =>
       `${message.role}\u0000${JSON.stringify(message.content)}`;
     const existingIdlessIndexes = new Map<string, number[]>();
+    const existingIdlessTimestamps = new Map<string, number[]>();
+    const consumedIdless = new Set<number>();
     existing.forEach((message, index) => {
       if (message.id) return;
       const key = idlessKey(message);
       const indexes = existingIdlessIndexes.get(key);
       if (indexes) indexes.push(index);
       else existingIdlessIndexes.set(key, [index]);
+      const created = orderKey(message);
+      if (created !== undefined) {
+        const timestampKey = `${message.role}\u0000${created}`;
+        const timestampIndexes = existingIdlessTimestamps.get(timestampKey);
+        if (timestampIndexes) timestampIndexes.push(index);
+        else existingIdlessTimestamps.set(timestampKey, [index]);
+      }
     });
     const replacements = new Map<number, Message>();
     const buckets = new Map<number, Message[]>();
@@ -596,11 +605,9 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
           const created = orderKey(message);
           let index = existing.length;
           if (created !== undefined) {
-            const found = existing.findIndex((item) => {
-              const itemCreated = orderKey(item);
-              if (itemCreated === undefined) return fullHistory;
-              return fullHistory ? itemCreated >= created : itemCreated > created;
-            });
+            const found = existing.findIndex((item) =>
+              isOlderThanAnchor(message, item, fullHistory)
+            );
             if (found >= 0) index = found;
           }
           if (index === 0) prepended = true;
@@ -613,16 +620,27 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       const messageKey = messageKeyById(message);
       let anchor = messageKey ? existingIndexById.get(messageKey) : undefined;
       if (anchor === undefined && !message.id) {
-        const indexes = existingIdlessIndexes.get(idlessKey(message));
-        if (indexes?.length) {
-          const replayedCreated = orderKey(message);
-          const matched =
-            replayedCreated === undefined
-              ? 0
-              : indexes.findIndex(
-                  (index) => orderKey(existing[index]) === replayedCreated
-                );
-          anchor = indexes.splice(matched >= 0 ? matched : 0, 1)[0];
+        const replayedCreated = orderKey(message);
+        const candidates =
+          existingIdlessIndexes
+            .get(idlessKey(message))
+            ?.filter((index) => !consumedIdless.has(index)) ?? [];
+        let matched =
+          replayedCreated === undefined
+            ? candidates[0]
+            : candidates.find((index) => {
+                const existingCreated = orderKey(existing[index]);
+                return existingCreated === undefined || existingCreated === replayedCreated;
+              });
+        if (matched === undefined && replayedCreated !== undefined) {
+          const timestampKey = `${message.role}\u0000${replayedCreated}`;
+          matched = existingIdlessTimestamps
+            .get(timestampKey)
+            ?.find((index) => !consumedIdless.has(index));
+        }
+        if (matched !== undefined) {
+          consumedIdless.add(matched);
+          anchor = matched;
         }
       }
       if (anchor === undefined) pending.push(message);
