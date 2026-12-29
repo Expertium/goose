@@ -687,7 +687,7 @@ describe('acpChatSessionController.stop', () => {
     expect(acpCancelPrompt).toHaveBeenCalledWith(SESSION_ID);
   });
 
-  it('clears a pending cancellation after 10s if the prompt does not settle', () => {
+  it('restores a pending cancellation after 10s if the prompt does not settle', () => {
     vi.useFakeTimers();
     try {
       vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(
@@ -695,10 +695,10 @@ describe('acpChatSessionController.stop', () => {
       );
 
       acpChatSessionController.stop(SESSION_ID);
-      expect(acpChatSessionActions.clearPromptCancellation).not.toHaveBeenCalled();
+      expect(acpChatSessionActions.restorePromptCancellation).not.toHaveBeenCalled();
 
       vi.advanceTimersByTime(10_000);
-      expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
+      expect(acpChatSessionActions.restorePromptCancellation).toHaveBeenCalledWith(
         SESSION_ID,
         'attempt-1'
       );
@@ -1147,7 +1147,7 @@ describe('acpChatSessionController.updateMessage', () => {
       vi.advanceTimersByTime(10_000);
       await rejection;
 
-      expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
+      expect(acpChatSessionActions.restorePromptCancellation).toHaveBeenCalledWith(
         SESSION_ID,
         'attempt-1'
       );
@@ -1197,7 +1197,7 @@ describe('acpChatSessionController.updateMessage', () => {
       vi.advanceTimersByTime(10_000);
       await rejection;
 
-      expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
+      expect(acpChatSessionActions.restorePromptCancellation).toHaveBeenCalledWith(
         SESSION_ID,
         'attempt-1'
       );

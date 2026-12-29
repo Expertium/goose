@@ -487,13 +487,13 @@ async function submitMessage(
 
 const PROMPT_CANCEL_SETTLE_TIMEOUT_MS = 10_000;
 
-function schedulePromptCancellationClear(
+function schedulePromptCancellationTimeout(
   sessionId: string,
   promptAttemptId: string,
   onTimeout?: () => void
 ): number {
   return window.setTimeout(() => {
-    acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId);
+    acpChatSessionActions.restorePromptCancellation(sessionId, promptAttemptId);
     onTimeout?.();
   }, PROMPT_CANCEL_SETTLE_TIMEOUT_MS);
 }
@@ -507,7 +507,7 @@ function waitForPromptCancellationToSettle(
   const promise = new Promise<boolean>((resolve) => {
     resolveSettled = resolve;
   });
-  const settleTimer = schedulePromptCancellationClear(sessionId, promptAttemptId, () =>
+  const settleTimer = schedulePromptCancellationTimeout(sessionId, promptAttemptId, () =>
     resolveSettled(false)
   );
   void settled.then(() => {
@@ -526,7 +526,7 @@ function stop(sessionId: string): void {
     acpChatSessionActions.startPromptCancellation(sessionId, storedPromptAttemptId);
     cancelAcpPermissionRequestsForSession(sessionId);
     cancelAcpElicitationRequestsForSession(sessionId);
-    const settleTimer = schedulePromptCancellationClear(sessionId, storedPromptAttemptId);
+    const settleTimer = schedulePromptCancellationTimeout(sessionId, storedPromptAttemptId);
     acpCancelPrompt(sessionId).catch((error) => {
       window.clearTimeout(settleTimer);
       console.warn('Failed to cancel ACP prompt:', error);
