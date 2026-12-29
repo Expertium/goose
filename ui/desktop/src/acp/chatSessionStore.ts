@@ -583,11 +583,22 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     const flush = (nextAnchor?: number) => {
       if (!pending.length) return;
       if (nextAnchor !== undefined) {
+        const anchor = existing[nextAnchor];
+        const anchorCreated = anchor ? orderKey(anchor) : undefined;
         const beforeAnchor: Message[] = [];
         const afterTail: Message[] = [];
         for (const message of pending) {
-          if (orderKey(message) !== undefined) beforeAnchor.push(message);
-          else afterTail.push(message);
+          const created =
+            orderKey(message) === undefined ? undefined : message.created;
+          if (
+            created !== undefined &&
+            anchor &&
+            created <= (anchorCreated ?? anchor.created)
+          ) {
+            beforeAnchor.push(message);
+          } else {
+            afterTail.push(message);
+          }
         }
         if (beforeAnchor.length) {
           if (nextAnchor === 0) prepended = true;

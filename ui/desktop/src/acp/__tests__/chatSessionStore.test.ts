@@ -1374,6 +1374,7 @@ describe('acpChatSessionStore', () => {
       sessionId: id,
       update: {
         sessionUpdate: 'user_message_chunk',
+        _meta: { goose: { created: 1000 } },
         content: { type: 'text', text: 'Live' },
       },
     } as SessionNotification);
