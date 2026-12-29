@@ -8,6 +8,12 @@ describe('formatAcpError', () => {
       'Sign in to your provider, then try again.'
     );
   });
+  it.each([
+    [{ error: { code: -32603, message: 'timeout', data: { reason: 'turn_failed' } } }, 'timeout'],
+    [{ error: { code: -32000, message: 'auth' } }, 'Sign in to your provider, then try again.'],
+  ])('formats wrapped JSON-RPC errors', (error, expected) => {
+    expect(formatAcpError(error)).toBe(expected);
+  });
 });
 
 describe('parseAcpCreditsExhaustedError', () => {

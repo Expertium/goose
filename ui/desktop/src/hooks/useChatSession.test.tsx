@@ -6,7 +6,10 @@ const mocks = vi.hoisted(() => ({
   submitMessage: vi.fn(),
   loadSession: vi.fn(),
   getSessionListItem: vi.fn(),
+  setMessages: vi.fn(),
+  toastError: vi.fn(),
 }));
+vi.mock('../toasts', () => ({ toastError: mocks.toastError }));
 
 vi.mock('../acp/chatSessionController', () => ({
   acpChatSessionController: {
@@ -19,7 +22,7 @@ vi.mock('../acp/chatSessionController', () => ({
 vi.mock('../acp/chatSessionStore', () => ({
   useAcpChatSessionSnapshot: () => mocks.snapshot,
   acpChatSessionStore: { getSnapshot: () => mocks.snapshot },
-  acpChatSessionActions: { setMessages: vi.fn(), setSessionActiveRunId: vi.fn() },
+  acpChatSessionActions: { setMessages: mocks.setMessages, setSessionActiveRunId: vi.fn() },
 }));
 
 vi.mock('../acp/sessions', () => ({
@@ -99,15 +102,41 @@ describe('useChatSession handleSubmit', () => {
     expect(mocks.submitMessage).toHaveBeenCalledWith('sess-1', question, expect.anything());
   });
 
-  it('does not submit while the transcript is replaying', async () => {
+  it.each([
+    ['replaying', { replaying: true }, false],
+    ['busy', { chatState: ChatState.Streaming }, true],
+    ['unloaded', { session: undefined }, false],
+    ['loading', { chatState: ChatState.LoadingConversation }, false],
+  ])('does not submit while %s', async (_state, options, toasted) => {
     const question = createUserMessage('Question');
-    const { result } = renderChatSession([question], { replaying: true });
-
-    await act(() => result.current.handleSubmit({ msg: 'Next', images: [] }));
-
+    const { result } = renderChatSession([question], options);
+    const accepted = await act(() => result.current.handleSubmit({ msg: 'Next', images: [] }));
+    expect(accepted).toBe(false);
     expect(mocks.submitMessage).not.toHaveBeenCalled();
+    expect(mocks.toastError).toHaveBeenCalledTimes(toasted ? 1 : 0);
+    expect(mocks.setMessages).not.toHaveBeenCalled();
   });
-
+  it.each([
+    ['Next', true],
+    ['/clear', false],
+  ])('keeps concurrent messages after refused %s rollback', async (msg, optimistic) => {
+    const question = createUserMessage('Question');
+    let resolve!: (accepted: boolean) => void;
+    mocks.submitMessage.mockReturnValueOnce(new Promise<boolean>((r) => (resolve = r)));
+    const { result } = renderChatSession([question]);
+    let pending!: Promise<boolean>;
+    await act(async () => void (pending = result.current.handleSubmit({ msg, images: [] })));
+    if (!optimistic) expect(mocks.setMessages).toHaveBeenCalledWith('sess-1', []);
+    const streamed = createUserMessage('From phone');
+    const during = optimistic ? [...(mocks.setMessages.mock.calls[0][1] as Message[])] : [];
+    during.push(streamed);
+    mocks.snapshot = { ...(mocks.snapshot as object), messages: during };
+    await act(async () => {
+      resolve(false);
+      expect(await pending).toBe(false);
+    });
+    expect(mocks.setMessages).toHaveBeenLastCalledWith('sess-1', [question, streamed]);
+  });
   it('does not reload a hidden chat when the window regains focus', async () => {
     renderChatSession([createUserMessage('Question')], {}, { isActive: false });
     mocks.loadSession.mockClear();

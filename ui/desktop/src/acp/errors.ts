@@ -62,11 +62,35 @@ export function isAcpTurnError(error: unknown): boolean {
   return asAcpJsonRpcError(error)?.data?.reason === TURN_FAILED_REASON;
 }
 
+export class AcpClientAcquireError extends Error {
+  constructor(cause: unknown) {
+    super(errorMessage(cause));
+    this.name = 'AcpClientAcquireError';
+  }
+}
+
+export function isAcpPromptRejectedError(error: unknown): boolean {
+  if (error instanceof AcpClientAcquireError) return true;
+  const candidate = isRecord(error) && isRecord(error.error) ? error.error : error;
+  const code = isRecord(candidate) ? candidate.code : undefined;
+  if (code === -32602 || code === -32002) return true;
+  return code === AUTH_REQUIRED_CODE && !isAcpTurnError(error);
+}
+export function isAcpJsonRpcError(error: unknown): boolean {
+  if (error instanceof RequestError) return true;
+  if (!isRecord(error)) return false;
+  if (isRecord(error.error))
+    return typeof error.error.code === 'number' && typeof error.error.message === 'string';
+  return (
+    error.jsonrpc === '2.0' && typeof error.code === 'number' && typeof error.message === 'string'
+  );
+}
 export function formatAcpError(error: unknown): string {
-  if (error instanceof RequestError && error.code === AUTH_REQUIRED_CODE) {
+  const candidate = isRecord(error) && isRecord(error.error) ? error.error : error;
+  if (isRecord(candidate) && candidate.code === AUTH_REQUIRED_CODE && !isAcpTurnError(error)) {
     return 'Sign in to your provider, then try again.';
   }
-  return errorMessage(error);
+  return acpErrorMessage(error) ?? errorMessage(error);
 }
 
 interface AcpJsonRpcError {

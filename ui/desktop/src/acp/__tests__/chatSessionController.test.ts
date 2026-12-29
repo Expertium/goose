@@ -722,17 +722,43 @@ describe('acpChatSessionController.submitMessage', () => {
     );
     const onFinish = vi.fn();
 
-    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
       getCurrentSnapshot: () => snapshotWithActivePrompt(null),
       onFinish,
     });
 
+    expect(accepted).toBe(true);
     expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
       SESSION_ID,
       expect.any(String)
     );
     expect(acpChatSessionActions.finishPromptAttemptIfCurrent).not.toHaveBeenCalled();
     expect(onFinish).not.toHaveBeenCalled();
+  });
+  it('returns true when stop() cancels an in-flight prompt', async () => {
+    let attemptId = '';
+    let resolve!: (value: { stopReason: string }) => void;
+    const snapshot = () => snapshotWithActivePrompt(attemptId || null);
+    vi.mocked(acpPromptSession).mockReturnValueOnce(new Promise((r) => (resolve = r)) as never);
+    vi.mocked(acpChatSessionActions.startPromptAttempt).mockImplementation((_sid, id) =>
+      snapshotWithActivePrompt((attemptId = id))
+    );
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    vi.mocked(acpChatSessionActions.startPromptCancellation).mockImplementation(snapshot);
+    vi.mocked(acpChatSessionActions.clearPromptCancellation).mockImplementation((_sid, id) =>
+      id === attemptId ? snapshotWithActivePrompt(null) : undefined
+    );
+    const accepted = acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt(null),
+      onFinish: vi.fn(),
+    });
+    await Promise.resolve();
+    void (acpChatSessionController.stop(SESSION_ID), resolve({ stopReason: 'cancelled' }));
+    await expect(accepted).resolves.toBe(true);
+    expect(acpChatSessionActions.startPromptCancellation).toHaveBeenCalledWith(
+      SESSION_ID,
+      attemptId
+    );
   });
 
   it('rejects while a cancellation barrier is pending', async () => {
@@ -753,23 +779,22 @@ describe('acpChatSessionController.submitMessage', () => {
   });
 
   it.each([
-    { code: -32603, message: 'Network error: connection refused' },
-    { code: -32000, message: 'Authentication required' },
-  ])('finishes a failed turn without a submit error ($code)', async ({ code, message }) => {
-    vi.mocked(acpPromptSession).mockRejectedValueOnce({
-      code,
-      message,
-      data: { reason: 'turn_failed' },
-    });
-    const onFinish = vi.fn();
-
-    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
-      getCurrentSnapshot: () => snapshotWithActivePrompt(null),
-      onFinish,
-    });
-
-    expect(onFinish).toHaveBeenCalledWith({ status: 'failed' });
-  });
+    { code: -32603, message: 'Network error: connection refused', data: { reason: 'turn_failed' } },
+    { code: -32000, message: 'Authentication required', data: { reason: 'turn_failed' } },
+    { code: -32603, message: 'Error in agent response stream', data: undefined },
+  ])(
+    'reports a failed accepted turn without refusing the message ($code)',
+    async ({ code, message, data }) => {
+      vi.mocked(acpPromptSession).mockRejectedValueOnce({ code, message, data });
+      const onFinish = vi.fn();
+      const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+        getCurrentSnapshot: () => snapshotWithActivePrompt(null),
+        onFinish,
+      });
+      expect(accepted).toBe(true);
+      expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message });
+    }
+  );
 
   it('finishes a credits failure without a submit error', async () => {
     vi.mocked(acpChatSessionActions.isCurrentPromptAttempt).mockReturnValue(true);
@@ -780,25 +805,41 @@ describe('acpChatSessionController.submitMessage', () => {
     });
     const onFinish = vi.fn();
 
-    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
       getCurrentSnapshot: () => snapshotWithActivePrompt(null),
       onFinish,
     });
 
+    expect(accepted).toBe(true);
     expect(acpChatSessionActions.setMessages).toHaveBeenCalled();
     expect(onFinish).toHaveBeenCalledWith({ status: 'failed' });
   });
 
-  it('reports other prompt errors as a submit error', async () => {
-    vi.mocked(acpPromptSession).mockRejectedValueOnce(new Error('Session not found'));
+  it.each([
+    [-32602, 'Session not found'],
+    [-32000, 'Authentication required'],
+  ])('reports prompt error %i as refused', async (code, message) => {
+    vi.mocked(acpPromptSession).mockRejectedValueOnce(new RequestError(code, message));
     const onFinish = vi.fn();
-
-    await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
       getCurrentSnapshot: () => snapshotWithActivePrompt(null),
       onFinish,
     });
+    expect(accepted).toBe(false);
+    expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message: expect.any(String) });
+  });
 
-    expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message: 'Session not found' });
+  it('keeps the message when a prompt fails with a transport error', async () => {
+    vi.mocked(acpPromptSession).mockRejectedValueOnce(
+      Object.assign(new Error('connection reset'), { name: 'NetworkError', code: 19 })
+    );
+    const onFinish = vi.fn();
+    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt(null),
+      onFinish,
+    });
+    expect(accepted).toBe(true);
+    expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message: 'connection reset' });
   });
 });
 

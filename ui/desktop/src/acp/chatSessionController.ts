@@ -19,7 +19,7 @@ import { cancelAcpElicitationRequestsForSession } from './elicitationRequests';
 import {
   acpErrorMessage,
   formatAcpError,
-  isAcpTurnError,
+  isAcpPromptRejectedError,
   parseAcpCreditsExhaustedError,
   type AcpCreditsExhaustedError,
 } from './errors';
@@ -70,7 +70,7 @@ export interface AcpChatSessionController {
     sessionId: string,
     userMessage: Message,
     options: AcpSubmitMessageOptions
-  ): Promise<void>;
+  ): Promise<boolean>;
   stop(sessionId: string): void;
   updateMessage(
     sessionId: string,
@@ -413,12 +413,12 @@ async function submitMessage(
   sessionId: string,
   userMessage: Message,
   options: AcpSubmitMessageOptions
-): Promise<void> {
+): Promise<boolean> {
   assertNoPendingPromptCancellation(sessionId);
 
   const snapshot = acpChatSessionStore.getSnapshot(sessionId);
   if (snapshot?.activePromptAttemptId) {
-    return;
+    return false;
   }
 
   const promptAttemptId = uuidv7();
@@ -427,7 +427,7 @@ async function submitMessage(
   try {
     const outcome = await promptOrSteer(sessionId, userMessage);
     if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
-      return;
+      return true;
     }
     if (outcome.kind === 'steered') {
       const steeredMessage: Message = {
@@ -443,25 +443,27 @@ async function submitMessage(
         steeredMessage
       );
       if (!accepted) {
-        return;
+        return true;
       }
       await waitForActiveRunEnd(sessionId, outcome.runId);
       acpChatSessionActions.finishTrackedSteer(sessionId, outcome.runId);
       void options.onFinish({ status: 'completed' });
-      return;
+      return true;
     }
-    if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
+    const finished = acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId);
+    if (finished) {
       void options.onFinish({ status: 'completed' });
     }
+    return true;
   } catch (error) {
     if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
-      return;
+      return true;
     }
 
     const creditsExhaustedError = parseAcpCreditsExhaustedError(error);
     if (creditsExhaustedError) {
       if (!acpChatSessionActions.isCurrentPromptAttempt(sessionId, promptAttemptId)) {
-        return;
+        return false;
       }
 
       const messages = [
@@ -472,13 +474,14 @@ async function submitMessage(
       if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
         void options.onFinish({ status: 'failed' });
       }
-      return;
+      return true;
     }
 
-    const message = isAcpTurnError(error) ? undefined : formatAcpError(error);
+    const message = formatAcpError(error);
     if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
       void options.onFinish({ status: 'failed', message });
     }
+    return !isAcpPromptRejectedError(error);
   }
 }
 

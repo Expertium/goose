@@ -5,12 +5,15 @@ import type {
 } from '@aaif/goose-acp-client';
 import type { Message } from '../types/message';
 import { getAcpClient } from './acpConnection';
+import { AcpClientAcquireError } from './errors';
+const requireAcpClient = () =>
+  getAcpClient().catch((error) => Promise.reject(new AcpClientAcquireError(error)));
 
 export async function acpPromptSession(
   sessionId: string,
   message: Message
 ): Promise<PromptResponse> {
-  const client = await getAcpClient();
+  const client = await requireAcpClient();
   return client.connection.agent.request(methods.agent.session.prompt, {
     sessionId,
     prompt: messageToAcpPromptContent(message),
@@ -27,7 +30,7 @@ export async function acpSteerSession(
   message: Message,
   expectedRunId: string
 ): Promise<SteerSessionResponse_unstable> {
-  const client = await getAcpClient();
+  const client = await requireAcpClient();
   return client.goose.sessionSteer_unstable({
     sessionId,
     expectedRunId,

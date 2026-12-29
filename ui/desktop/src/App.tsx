@@ -401,13 +401,21 @@ export function AppInner() {
       setActiveSessions((prev) => {
         return prev.map((session) => {
           if (session.sessionId === sessionId) {
-            return { ...session, initialMessage: undefined };
+            return { ...session, initialMessage: undefined, noAutoSubmit: false };
           }
           return session;
         });
       });
     };
 
+    const handleRestoreInitialMessage = (event: Event) => {
+      const { sessionId, input } = (event as CustomEvent<{ sessionId: string; input?: UserInput }>)
+        .detail;
+      setActiveSessions((prev) => {
+        const patch = { noAutoSubmit: true, ...(input ? { initialMessage: input } : {}) };
+        return prev.map((s) => (s.sessionId === sessionId ? { ...s, ...patch } : s));
+      });
+    };
     const handleSessionDeleted = (event: Event) => {
       const { sessionId } = (event as CustomEvent<{ sessionId: string }>).detail;
 
@@ -418,10 +426,12 @@ export function AppInner() {
 
     window.addEventListener(AppEvents.ADD_ACTIVE_SESSION, handleAddActiveSession);
     window.addEventListener(AppEvents.CLEAR_INITIAL_MESSAGE, handleClearInitialMessage);
+    window.addEventListener(AppEvents.RESTORE_INITIAL_MESSAGE, handleRestoreInitialMessage);
     window.addEventListener(AppEvents.SESSION_DELETED, handleSessionDeleted);
     return () => {
       window.removeEventListener(AppEvents.ADD_ACTIVE_SESSION, handleAddActiveSession);
       window.removeEventListener(AppEvents.CLEAR_INITIAL_MESSAGE, handleClearInitialMessage);
+      window.removeEventListener(AppEvents.RESTORE_INITIAL_MESSAGE, handleRestoreInitialMessage);
       window.removeEventListener(AppEvents.SESSION_DELETED, handleSessionDeleted);
     };
   }, []);

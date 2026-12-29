@@ -1,4 +1,5 @@
 interface StoredMessage {
+  id: string;
   content: string;
   timestamp: number;
 }
@@ -13,7 +14,11 @@ export class LocalMessageStorage {
       const stored = localStorage.getItem(STORAGE_KEY);
       if (!stored) return [];
 
-      const messages = JSON.parse(stored) as StoredMessage[];
+      const storedMessages = JSON.parse(stored) as StoredMessage[];
+      const missingId = storedMessages.some((msg) => !msg.id);
+      const messages = storedMessages.map((msg) =>
+        msg.id ? msg : { ...msg, id: globalThis.crypto.randomUUID() }
+      );
       const now = Date.now();
       const expiryTime = now - EXPIRY_DAYS * 24 * 60 * 60 * 1000;
 
@@ -23,7 +28,7 @@ export class LocalMessageStorage {
         .slice(-MAX_MESSAGES);
 
       // If we filtered any messages, update storage
-      if (validMessages.length !== messages.length) {
+      if (missingId || validMessages.length !== messages.length) {
         this.setStoredMessages(validMessages);
       }
 
@@ -42,32 +47,31 @@ export class LocalMessageStorage {
     }
   }
 
-  static addMessage(content: string) {
-    if (!content.trim()) return;
+  static addMessage(content: string): { id: string; created: boolean } | null {
+    if (!content.trim()) return null;
 
     const messages = this.getStoredMessages();
-    const now = Date.now();
-
+    const last = messages[messages.length - 1];
     // Don't add duplicate of last message
-    if (messages.length > 0 && messages[messages.length - 1].content === content) {
-      return;
-    }
-
-    messages.push({
-      content,
-      timestamp: now,
-    });
+    if (last?.content === content) return { id: last.id, created: false };
+    const id = globalThis.crypto.randomUUID();
+    messages.push({ id, content, timestamp: Date.now() });
 
     // Keep only the most recent MAX_MESSAGES
     const validMessages = messages.slice(-MAX_MESSAGES);
 
     this.setStoredMessages(validMessages);
+    return { id, created: true };
+  }
+  static removeMessage(id: string) {
+    this.setStoredMessages(this.getStoredMessages().filter((message) => message.id !== id));
   }
 
   static getRecentMessages(): string[] {
     return this.getStoredMessages()
-      .map((msg) => msg.content)
-      .reverse(); // Most recent first
+      .reverse()
+      .filter((message, i, all) => !i || all[i - 1].content !== message.content)
+      .map((message) => message.content);
   }
 
   static clearHistory() {

@@ -5,7 +5,7 @@
  */
 import React from 'react';
 import { EventEmitter } from 'node:events';
-import { screen, render, waitFor } from '@testing-library/react';
+import { act, screen, render, waitFor } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { AppInner, PairRouteWrapper, resolveSessionInitialMessage } from './App';
 import { IntlTestWrapper } from './i18n/test-utils';
@@ -14,6 +14,8 @@ import { reconnectAcpAfterSystemResume } from './acp/acpConnection';
 import { createSession } from './sessions';
 import { RecipeParameterScopesUnsupportedError } from './acp/errors';
 import { acpChatSessionActions, acpChatSessionStore } from './acp/chatSessionStore';
+import { AppEvents } from './constants/events';
+import { acpReadDefaults } from './acp/providers';
 import type { Session } from './types/session';
 
 const mockToastError = vi.hoisted(() => vi.fn());
@@ -92,6 +94,11 @@ vi.mock('./components/ErrorBoundary', () => ({
   ErrorUI: ({ error }: { error: Error }) => <div>Error: {error.message}</div>,
 }));
 
+vi.mock('./components/Layout/AppLayout', () => ({
+  AppLayout: ({ activeSessions }: { activeSessions: object[] }) => (
+    <div data-testid="app-layout">{JSON.stringify(activeSessions)} </div>
+  ),
+}));
 vi.mock('./components/ModelAndProviderContext', () => ({
   ModelAndProviderProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   useModelAndProvider: () => ({
@@ -302,6 +309,27 @@ describe('App Component - Brand New State', () => {
     expect(mockNavigate).not.toHaveBeenCalled();
   });
 
+  it('keeps a restored initial message suppressed after Settings and back', async () => {
+    vi.mocked(acpReadDefaults).mockResolvedValueOnce({ providerId: 'openai', modelId: 'gpt-4' });
+    const { rerender } = render(<AppInner />, { wrapper: AppInnerTestWrapper });
+    await waitFor(() => expect(mockElectron.reactReady).toHaveBeenCalled());
+    const input = { msg: 'Retry', images: [] };
+    const fire = (type: string, detail: object) =>
+      window.dispatchEvent(new CustomEvent(type, { detail }));
+    act(() => {
+      fire(AppEvents.ADD_ACTIVE_SESSION, { sessionId: 'restored', noAutoSubmit: false });
+      fire(AppEvents.RESTORE_INITIAL_MESSAGE, { sessionId: 'restored', input });
+    });
+    const layout = () => screen.getByTestId('app-layout');
+    await waitFor(() => expect(layout()).toHaveTextContent('"initialMessage":{"msg":"Retry"'));
+    mockLocation.pathname = '/settings';
+    rerender(<AppInner />);
+    mockLocation.pathname = '/pair';
+    rerender(<AppInner />);
+    expect(layout()).toHaveTextContent('"noAutoSubmit":true');
+    act(() => fire(AppEvents.CLEAR_INITIAL_MESSAGE, { sessionId: 'restored' }));
+    await waitFor(() => expect(layout()).toHaveTextContent('"noAutoSubmit":false'));
+  });
   it('shows the scoped-parameter incompatibility before returning home', async () => {
     mockAppConfig.get.mockImplementation((key: string): string | null => {
       if (key === 'GOOSE_WORKING_DIR') return '/test/dir';

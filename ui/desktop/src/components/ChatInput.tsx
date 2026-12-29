@@ -18,6 +18,7 @@ import { acpGetProviderDetails } from '../acp/providers';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
 import { useFocusOnTyping } from '../hooks/useFocusOnTyping';
 import { toastError } from '../toasts';
+import { errorMessage } from '../utils/conversionUtils';
 import MentionPopover, { DisplayItemWithMatch } from './MentionPopover';
 import { COST_TRACKING_ENABLED } from '../updates';
 import { CostTracker } from './bottom_menu/CostTracker';
@@ -37,6 +38,7 @@ import { UserInput, ImageData } from '../types/message';
 import { compressImageDataUrl } from '../utils/conversionUtils';
 import { fetchCanonicalModelInfo } from '../utils/canonical';
 import { getTextDirection } from '../utils/textDirection';
+import { AppEvents } from '../constants/events';
 import { defineMessages, useIntl } from '../i18n';
 import TurndownService from 'turndown';
 import type { NextChatExtensionDraft } from '../utils/nextChatExtensions';
@@ -155,9 +157,49 @@ const i18n = defineMessages({
   },
 });
 
+const mergeById = <T extends { id: string }>(submitted: T[], current: T[]) =>
+  current.length === 0
+    ? submitted
+    : [...submitted, ...current.filter((item) => !submitted.some((other) => other.id === item.id))];
+const ready = <T extends { isLoading?: boolean }>(items: T[]) => items.filter((i) => !i.isLoading);
+const containsDraft = (current: string, draft: string) =>
+  !!draft && `\n${current}\n`.includes(`\n${draft}\n`);
+const isSameDraft = (a: string, b: string) => !b || a === b || containsDraft(a, b);
+const mergeDraftText = (s: string, t: string, edited = false) => {
+  if (!t) return s;
+  const [a, b] = [s, t].sort((x, y) => y.length - x.length);
+  return isSameDraft(a, b) && !(edited && t !== s && t.length <= s.length) ? a : `${s}\n${t}`;
+};
+const hashImageData = (data: string) =>
+  [...data].reduce((h, c) => Math.imul(h ^ c.charCodeAt(0), 16777619), 2166136261) >>> 0;
+type Chunk = { version: number; text: string };
+type PendingDraft = [Chunk[], PastedImage[], DroppedFile[], DroppedFile[], boolean?];
+const pendingDrafts = new Map<unknown, PendingDraft>();
+const storePendingDraft = (key: unknown, draft: PendingDraft) => {
+  void (pendingDrafts.delete(key), pendingDrafts.set(key, draft));
+  if (pendingDrafts.size > 50) pendingDrafts.delete(pendingDrafts.keys().next().value!);
+};
+const activeHistory = new Map<string, { pending: number; created: boolean; keep: boolean }>();
+const historyAction = (history: { id: string; created: boolean } | null, failed?: boolean) => {
+  if (!history) return history;
+  const item = activeHistory.get(history.id) ?? { pending: 0, created: false, keep: false };
+  if (failed === undefined)
+    void (item.pending++, (item.created ||= history.created), activeHistory.set(history.id, item));
+  else if (((item.keep ||= !failed), --item.pending === 0)) {
+    activeHistory.delete(history.id);
+    if (item.created && !item.keep) LocalMessageStorage.removeMessage(history.id);
+  }
+  return history;
+};
+let draftSequence = 0;
+const addPendingText = (chunks: Chunk[], version: number, text: string) => {
+  if (!text || chunks.some((chunk) => containsDraft(chunk.text, text))) return chunks;
+  const next = chunks.filter((chunk) => !containsDraft(text, chunk.text));
+  return [...next, { version, text }].sort((a, b) => a.version - b.version);
+};
 interface ChatInputProps {
   sessionId: string | null;
-  handleSubmit: (input: UserInput) => void;
+  handleSubmit: (input: UserInput) => void | boolean | Promise<boolean | void>;
   chatState: ChatState;
   hasActiveRun: boolean;
   onStop?: () => void;
@@ -166,6 +208,7 @@ interface ChatInputProps {
   queueProcessingBlocked?: boolean;
   commandHistory?: string[];
   initialValue?: string;
+  restoredInput?: UserInput;
   /**
    * Unsent input, held above the route outlet so it outlives the unmount.
    * Only New Chat passes it: every other chat stays mounted in
@@ -174,6 +217,7 @@ interface ChatInputProps {
   draftRef?: React.RefObject<string>;
   droppedFiles?: DroppedFile[];
   onFilesProcessed?: () => void;
+  onFilesRestored?: (files: DroppedFile[]) => void;
   setView: (view: View) => void;
   totalTokens?: number;
   contextLimit?: number;
@@ -211,9 +255,11 @@ export default function ChatInput({
   queueProcessingBlocked = false,
   commandHistory = [],
   initialValue = '',
+  restoredInput,
   draftRef,
   droppedFiles = [],
   onFilesProcessed,
+  onFilesRestored,
   setView,
   totalTokens,
   contextLimit,
@@ -247,10 +293,12 @@ export default function ChatInput({
 
   // Every path that puts text in the input goes through here, so the draft cannot
   // miss one: typing, dictation, link paste, history, file and mention insertion.
+  const editRef = useRef(0);
   const applyInputValue = useCallback(
-    (next: string) => {
+    (next: string, own = false) => {
       setDisplayValue(next);
       setValue(next);
+      if (!own) editRef.current++;
       if (draftRef) {
         draftRef.current = next;
       }
@@ -280,6 +328,7 @@ export default function ChatInput({
     new Set()
   );
   const [lastInterruption, setLastInterruption] = useState<string | null>(null);
+  const requeuedMessageIdRef = useRef<string | null>(null);
 
   const setSendNowInFlightMessage = useCallback((messageId: string, isInFlight: boolean) => {
     const nextMessageIds = new Set(sendNowInFlightMessageIdsRef.current);
@@ -305,9 +354,15 @@ export default function ChatInput({
   const clearQueueState = useCallback(() => {
     queuePausedRef.current = false;
     sendAfterStopMessageIdRef.current = null;
+    requeuedMessageIdRef.current = null;
     setLastInterruption(null);
   }, []);
 
+  const clearInitialMessage = useCallback(() => {
+    if (sessionId === null) return;
+    const detail = { sessionId };
+    window.dispatchEvent(new CustomEvent(AppEvents.CLEAR_INITIAL_MESSAGE, { detail }));
+  }, [sessionId]);
   const dropdownRef: React.RefObject<HTMLDivElement> = useRef<HTMLDivElement>(
     null
   ) as React.RefObject<HTMLDivElement>;
@@ -395,11 +450,32 @@ export default function ChatInput({
     };
   }, [lastInterruption]); // Include lastInterruption in dependency array
 
+  const submitQueuedMessage = useCallback(
+    (message: QueuedMessage) => {
+      const history = historyAction(LocalMessageStorage.addMessage(message.content));
+      const previousInterruption = lastInterruption;
+      const requeue = () => {
+        historyAction(history, true);
+        clearPendingSendAfterStop(message.id);
+        requeuedMessageIdRef.current = message.id;
+        setLastInterruption(previousInterruption);
+        setQueuedMessages((prev) => [message, ...prev.filter((item) => item.id !== message.id)]);
+      };
+      void Promise.resolve()
+        .then(() => handleSubmit({ msg: message.content, images: message.images }))
+        .then((accepted) => {
+          if (accepted === false) requeue();
+          else void (historyAction(history, false), clearInitialMessage());
+        }, requeue);
+    },
+    [handleSubmit, clearPendingSendAfterStop, lastInterruption, clearInitialMessage]
+  );
   // Queue processing
   useEffect(() => {
     const becameAvailable = wasSubmissionBusyRef.current && !isSubmissionBusy;
     const becameUnblocked = wasQueueProcessingBlockedRef.current && !queueProcessingBlocked;
     const hasSendNowInFlight = sendNowInFlightMessageIdsRef.current.size > 0;
+    if (becameAvailable || becameUnblocked) requeuedMessageIdRef.current = null;
 
     if (
       (becameAvailable || (becameUnblocked && !isSubmissionBusy)) &&
@@ -428,9 +504,9 @@ export default function ChatInput({
       const shouldSendAfterStop = pendingSendAfterStopId === messageToSend.id;
       const shouldProcessQueue = !queuePausedRef.current || lastInterruption || shouldSendAfterStop;
 
-      if (shouldProcessQueue) {
-        LocalMessageStorage.addMessage(messageToSend.content);
-        handleSubmit({ msg: messageToSend.content, images: messageToSend.images });
+      if (requeuedMessageIdRef.current !== messageToSend.id && shouldProcessQueue) {
+        requeuedMessageIdRef.current = null;
+        submitQueuedMessage(messageToSend);
         if (shouldSendAfterStop) {
           clearPendingSendAfterStop(messageToSend.id);
         }
@@ -462,7 +538,7 @@ export default function ChatInput({
     isSubmissionBusy,
     queueProcessingBlocked,
     queuedMessages,
-    handleSubmit,
+    submitQueuedMessage,
     lastInterruption,
     clearPendingSendAfterStop,
     clearQueueState,
@@ -527,23 +603,54 @@ export default function ChatInput({
   const internalTextAreaRef = useRef<HTMLTextAreaElement>(null);
   const textAreaRef = inputRef || internalTextAreaRef;
   const timeoutRefsRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const appliedInitialValueRef = useRef(initialValue);
+  const initialRef = useRef(initialValue);
+  initialRef.current = initialValue;
 
   useEffect(() => {
     // The draft is restored here rather than through `initialValue`, because this
     // effect also runs on mount and would overwrite a value seeded into `useState`.
     // It stays a ref for the same reason: a prop that changed on every keystroke
     // would re-run this effect and reset the state it clears below.
-    const restored = draftRef?.current || initialValue;
-    setValue(restored);
-    setDisplayValue(restored);
-    setPastedImages([]);
+    const nextValue = draftRef?.current || initialValue;
+    const applied = appliedInitialValueRef.current;
+    const currentValue = textAreaRef.current?.value ?? '';
+    if (nextValue === applied || (currentValue !== applied && (!nextValue || currentValue))) return;
+    appliedInitialValueRef.current = nextValue;
+    applyInputValue(nextValue);
+    if (!nextValue) setPastedImages([]);
     setHistoryIndex(-1);
     setIsInGlobalHistory(false);
     setHasUserTyped(false);
-  }, [initialValue, draftRef]);
+  }, [applyInputValue, initialValue, draftRef, textAreaRef]);
 
   useEffect(() => {
-    if (initialPrompt && messages.length === 0) {
+    if (!restoredInput) return;
+    const currentValue = textAreaRef.current?.value ?? '';
+    const message = restoredInput.msg;
+    if (currentValue === '' || currentValue === message) {
+      if (currentValue !== message) applyInputValue(message);
+      setHasUserTyped(true);
+      textAreaRef.current?.focus();
+    } else if (!currentValue.startsWith(message) && !containsDraft(currentValue, message)) {
+      applyInputValue(`${message}\n${currentValue}`);
+      setHasUserTyped(true);
+    }
+    if (restoredInput.images.length > 0) {
+      const restoredImages = restoredInput.images.map((image, index) => ({
+        id: `restored-${image.mimeType}-${image.data.length}-${hashImageData(image.data)}-${index}`,
+        dataUrl: `data:${image.mimeType};base64,${image.data}`,
+        isLoading: false,
+      }));
+      setPastedImages((prev) => mergeById(restoredImages, prev));
+    }
+    appliedInitialValueRef.current = '';
+    clearInitialMessage();
+  }, [applyInputValue, clearInitialMessage, restoredInput, textAreaRef]);
+  useEffect(() => {
+    const currentValue = textAreaRef.current?.value ?? '';
+    const emptyInput = currentValue === '' || currentValue === initialPrompt;
+    if (initialPrompt && messages.length === 0 && emptyInput) {
       setDisplayValue(initialPrompt);
       setValue(initialPrompt);
       setTimeout(() => {
@@ -598,6 +705,40 @@ export default function ChatInput({
     setPastedImages((currentImages) => currentImages.filter((img) => img.id !== idToRemove));
   };
 
+  const pendingKey = draftRef ?? sessionId;
+  useEffect(() => {
+    const restore = () => {
+      const pending = pendingDrafts.get(pendingKey);
+      if (!pending) return;
+      pendingDrafts.delete(pendingKey);
+      const [chunks, images, localFiles, parentFiles, wasTyped] = pending;
+      const text = chunks.map((chunk) => chunk.text).join('\n');
+      const current = draftRef?.current ?? textAreaRef.current?.value ?? '';
+      const keep = text && (current === initialRef.current || containsDraft(text, current));
+      const restored = keep ? text : mergeDraftText(text, current);
+      if (restored) applyInputValue(restored);
+      const edited = !!restored && (restored !== initialRef.current || !!wasTyped);
+      setHasUserTyped((typed) => typed || edited);
+      if (draftRef) draftRef.current = restored;
+      if (images.length) setPastedImages((prev) => mergeById(ready(images), prev));
+      if (localFiles.length) setLocalDroppedFiles((prev) => mergeById(ready(localFiles), prev));
+      if (parentFiles.length)
+        onFilesRestored?.(mergeById(ready(parentFiles), droppedFilesRef.current));
+    };
+    const onPending = (event: Event) => (event as CustomEvent).detail === pendingKey && restore();
+    restore();
+    window.addEventListener('goose-pending-draft', onPending);
+    return () => window.removeEventListener('goose-pending-draft', onPending);
+  }, [applyInputValue, draftRef, onFilesRestored, pendingKey, setLocalDroppedFiles, textAreaRef]);
+  useEffect(() => {
+    const filtered = [pastedImages, localDroppedFiles, droppedFiles].map((items) =>
+      items.filter((i) => !i.isLoading)
+    ) as [PastedImage[], DroppedFile[], DroppedFile[]];
+    const draft = displayValue ? [{ version: ++draftSequence, text: displayValue }] : [];
+    if (draft.length || filtered.some((i) => i.length))
+      storePendingDraft(pendingKey, [draft, ...filtered, hasUserTyped]);
+    else pendingDrafts.delete(pendingKey);
+  }, [displayValue, droppedFiles, hasUserTyped, localDroppedFiles, pastedImages, pendingKey]);
   useEffect(() => {
     if (textAreaRef.current) {
       textAreaRef.current.focus();
@@ -1035,7 +1176,12 @@ export default function ChatInput({
     }
   };
 
+  const refusedDraftsRef = useRef<{ version: number; text: string; userTyped: boolean }[]>([]);
+  const lastRestoredDraftRef = useRef<string | null>(null);
+  const isAnyImageLoading = pastedImages.some((img) => img.isLoading);
+  const isAnyDroppedFileLoading = allDroppedFiles.some((file) => file.isLoading);
   const handleInterruptionAndQueue = () => {
+    if (isAnyImageLoading || isAnyDroppedFileLoading) return false;
     if (!isSubmissionBusy || !hasSubmittableContent) {
       return false;
     }
@@ -1085,51 +1231,123 @@ export default function ChatInput({
     return true;
   };
 
+  const droppedFilesRef = useRef(droppedFiles);
+  droppedFilesRef.current = droppedFiles;
   const canSubmit =
     !isSubmissionBusy &&
     !queueProcessingBlocked &&
+    !isAnyImageLoading &&
+    !isAnyDroppedFileLoading &&
     (displayValue.trim() ||
       pastedImages.some((img) => img.dataUrl && !img.error && !img.isLoading) ||
       allDroppedFiles.some((file) => !file.error && !file.isLoading));
 
   const performSubmit = useCallback(
     (text?: string) => {
+      if (isAnyImageLoading || isAnyDroppedFileLoading) return;
       const imageData = convertImagesToImageData();
       const textToSend = appendDroppedFilePaths(text ?? displayValue.trim());
 
       if (textToSend || imageData.length > 0) {
         // Store original message in history
-        if (displayValue.trim()) {
-          LocalMessageStorage.addMessage(displayValue);
-        } else {
-          const droppedFilePaths = allDroppedFiles
-            .filter((file) => !file.isImage && !file.error && !file.isLoading)
-            .map((file) => file.path);
-          if (droppedFilePaths.length > 0) {
-            LocalMessageStorage.addMessage(droppedFilePaths.join(' '));
-          }
-        }
-
-        handleSubmit({ msg: textToSend, images: imageData });
+        const historyText = displayValue.trim()
+          ? displayValue
+          : allDroppedFiles
+              .filter((file) => !file.isImage && !file.error && !file.isLoading)
+              .map((file) => file.path)
+              .join(' ');
+        const subVersion = ++draftSequence,
+          submittedRev = editRef.current;
+        const submittedDraft = textAreaRef.current?.value ?? displayValue;
+        const [subImages, subLocal, subFiles] = [pastedImages, localDroppedFiles, droppedFiles];
+        refusedDraftsRef.current = [];
+        lastRestoredDraftRef.current = null;
 
         // Auto-resume queue after sending a NON-interruption message (if it was paused due to interruption)
-        if (
+        const pausedOnInterruption = lastInterruption;
+        const previousRequeuedMessageId = requeuedMessageIdRef.current;
+        const resumeQueue =
           queuePausedRef.current &&
           lastInterruption &&
           textToSend &&
-          !detectInterruption(textToSend)
-        ) {
+          !detectInterruption(textToSend);
+        if (resumeQueue) {
           queuePausedRef.current = false;
+          requeuedMessageIdRef.current = null;
           setLastInterruption(null);
         }
-
-        if (sessionId !== null) {
-          clearInputState();
-        }
+        const restoreQueue = () => {
+          if (!resumeQueue) return;
+          queuePausedRef.current = true;
+          requeuedMessageIdRef.current = previousRequeuedMessageId;
+          setLastInterruption(pausedOnInterruption);
+        };
+        const wasUserTyped = hasUserTyped;
+        const wasHistory = { index: historyIndex, savedInput, inGlobalHistory: isInGlobalHistory };
         setHistoryIndex(-1);
         setSavedInput('');
         setIsInGlobalHistory(false);
         setHasUserTyped(false);
+        const restoreDraft = () => {
+          const textArea = textAreaRef.current;
+          const edit = editRef.current !== submittedRev;
+          if (!textArea) {
+            const key = draftRef ?? sessionId;
+            const [chunks = [], images = [], local = [], files = []] = pendingDrafts.get(key) ?? [];
+            if (draftRef) draftRef.current = mergeDraftText(submittedDraft, draftRef.current, edit);
+            const text = draftRef?.current ?? submittedDraft;
+            const kept = chunks.filter((chunk) => !draftRef || !containsDraft(text, chunk.text));
+            storePendingDraft(key, [
+              addPendingText(kept, subVersion, text),
+              mergeById(images, subImages),
+              mergeById(local, subLocal),
+              mergeById(files, subFiles),
+            ]);
+            window.dispatchEvent(new CustomEvent('goose-pending-draft', { detail: key }));
+            return;
+          }
+          const current = textArea.value;
+          const last = lastRestoredDraftRef.current;
+          const own = current === last || (!edit && ['', submittedDraft, last].includes(current));
+          const draftText = own ? submittedDraft : mergeDraftText(submittedDraft, current, edit);
+          const list = current === last ? [...refusedDraftsRef.current] : [];
+          const typed = wasUserTyped || edit || !own;
+          const same = list.find((draft) => draft.text === draftText);
+          if (same) same.userTyped ||= typed;
+          else if (draftText) list.push({ version: subVersion, text: draftText, userTyped: typed });
+          list.sort((a, b) => a.version - b.version);
+          const restoredText = list.map((draft) => draft.text).join('\n');
+          refusedDraftsRef.current = list;
+          lastRestoredDraftRef.current = restoredText;
+          applyInputValue(restoredText, true);
+          setHasUserTyped(list.some((draft) => draft.userTyped));
+          if (sessionId === null) {
+            setHistoryIndex(wasHistory.index);
+            setSavedInput(wasHistory.savedInput);
+            setIsInGlobalHistory(wasHistory.inGlobalHistory);
+          }
+          if (subImages.length) setPastedImages((prev) => mergeById(subImages, prev));
+          if (subLocal.length) setLocalDroppedFiles((prev) => mergeById(subLocal, prev));
+          if (subFiles.length) onFilesRestored?.(mergeById(subFiles, droppedFilesRef.current));
+        };
+        const history = historyAction(LocalMessageStorage.addMessage(historyText));
+        void (async () => {
+          try {
+            const submitted = handleSubmit({ msg: textToSend, images: imageData });
+            clearInputState();
+            if ((await submitted) !== false) {
+              historyAction(history, false);
+              clearInitialMessage();
+              return;
+            }
+            historyAction(history, true);
+          } catch (error) {
+            historyAction(history, true);
+            toastError({ title: "Couldn't send message", msg: errorMessage(error) });
+          }
+          restoreDraft();
+          restoreQueue();
+        })();
       }
     },
     [
@@ -1137,10 +1355,25 @@ export default function ChatInput({
       appendDroppedFilePaths,
       displayValue,
       allDroppedFiles,
+      droppedFiles,
+      localDroppedFiles,
+      onFilesRestored,
+      draftRef,
       handleSubmit,
       lastInterruption,
       clearInputState,
+      applyInputValue,
+      hasUserTyped,
+      pastedImages,
+      isAnyImageLoading,
+      isAnyDroppedFileLoading,
       sessionId,
+      historyIndex,
+      savedInput,
+      isInGlobalHistory,
+      setLocalDroppedFiles,
+      textAreaRef,
+      clearInitialMessage,
     ]
   );
 
@@ -1212,12 +1445,6 @@ export default function ChatInput({
       handleInterruptionAndQueue();
       return;
     }
-    const canSubmit =
-      !isSubmissionBusy &&
-      !queueProcessingBlocked &&
-      (displayValue.trim() ||
-        pastedImages.some((img) => img.dataUrl && !img.error && !img.isLoading) ||
-        allDroppedFiles.some((file) => !file.error && !file.isLoading));
     if (canSubmit) {
       performSubmit();
     }
@@ -1321,8 +1548,6 @@ export default function ChatInput({
     displayValue.trim() ||
     pastedImages.some((img) => img.dataUrl && !img.error && !img.isLoading) ||
     allDroppedFiles.some((file) => !file.error && !file.isLoading);
-  const isAnyImageLoading = pastedImages.some((img) => img.isLoading);
-  const isAnyDroppedFileLoading = allDroppedFiles.some((file) => file.isLoading);
   const isSubmitButtonDisabled =
     !hasSubmittableContent ||
     isAnyImageLoading ||
@@ -1374,11 +1599,11 @@ export default function ChatInput({
     const messageToSend = queuedMessages.find((msg) => msg.id === messageId);
     if (!messageToSend) return;
     if (queueProcessingBlocked) return;
+    requeuedMessageIdRef.current = null;
 
     if (!isSubmissionBusy) {
       setQueuedMessages((prev) => removeQueuedMessage(prev, messageId));
-      LocalMessageStorage.addMessage(messageToSend.content);
-      handleSubmit({ msg: messageToSend.content, images: messageToSend.images });
+      submitQueuedMessage(messageToSend);
       return;
     }
 
@@ -1398,6 +1623,7 @@ export default function ChatInput({
 
         if (steerAccepted) {
           LocalMessageStorage.addMessage(messageToSend.content);
+          clearInitialMessage();
           clearPendingSendAfterStop(messageId);
           setQueuedMessages((prev) => {
             const newQueue = removeQueuedMessage(prev, messageId);
@@ -1423,8 +1649,7 @@ export default function ChatInput({
           }
           return newQueue;
         });
-        LocalMessageStorage.addMessage(messageToSend.content);
-        handleSubmit({ msg: messageToSend.content, images: messageToSend.images });
+        submitQueuedMessage(messageToSend);
         return;
       }
     }
@@ -1444,11 +1669,11 @@ export default function ChatInput({
 
   const handleResumeQueue = () => {
     queuePausedRef.current = false;
+    requeuedMessageIdRef.current = null;
     setLastInterruption(null);
     if (!isSubmissionBusy && !queueProcessingBlocked && queuedMessages.length > 0) {
       const nextMessage = queuedMessages[0];
-      LocalMessageStorage.addMessage(nextMessage.content);
-      handleSubmit({ msg: nextMessage.content, images: nextMessage.images });
+      submitQueuedMessage(nextMessage);
       setQueuedMessages((prev) => {
         const newQueue = prev.slice(1);
         // If queue becomes empty after processing, clear the paused state

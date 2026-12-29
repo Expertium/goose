@@ -19,7 +19,7 @@ interface UseAutoSubmitProps {
   chatState: ChatState;
   initialMessage: UserInput | undefined;
   canAutoSubmit: boolean;
-  handleSubmit: (input: UserInput) => void;
+  handleSubmit: (input: UserInput) => void | boolean | Promise<boolean | void>;
 }
 
 interface UseAutoSubmitReturn {
@@ -37,10 +37,15 @@ export function useAutoSubmit({
 }: UseAutoSubmitProps): UseAutoSubmitReturn {
   const [searchParams, setSearchParams] = useSearchParams();
   const hasAutoSubmittedRef = useRef(false);
+  const inFlightRef = useRef(false);
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const lastMessageRole = messages[messages.length - 1]?.role;
 
   // Reset auto-submit flag when session changes
   useEffect(() => {
     hasAutoSubmittedRef.current = false;
+    inFlightRef.current = false;
   }, [sessionId]);
 
   const clearInitialMessage = useCallback(() => {
@@ -57,7 +62,7 @@ export function useAutoSubmit({
     const isCurrentSession = currentSessionId === sessionId;
     const shouldStartAgent = isCurrentSession && searchParams.get('shouldStartAgent') === 'true';
 
-    if (!session || hasAutoSubmittedRef.current) {
+    if (!session || hasAutoSubmittedRef.current || inFlightRef.current) {
       return;
     }
 
@@ -85,21 +90,40 @@ export function useAutoSubmit({
       }
     };
 
+    const submit = (input: UserInput, clear = true) => {
+      inFlightRef.current = true;
+      const submittedSessionId = sessionId;
+      const settle = (accepted?: boolean | void) => {
+        if (sessionIdRef.current !== submittedSessionId) return;
+        inFlightRef.current = false;
+        if (accepted === false && !clear) return;
+        markAutoSubmitted();
+        if (accepted === false) {
+          if (input.msg.trim() || input.images.length > 0) {
+            const detail = { sessionId: submittedSessionId, input };
+            window.dispatchEvent(new CustomEvent(AppEvents.RESTORE_INITIAL_MESSAGE, { detail }));
+          } else clearInitialMessage();
+        } else if (clear) clearInitialMessage();
+      };
+      try {
+        const result = handleSubmit(input);
+        if (result instanceof Promise) void result.then(settle, () => settle(false));
+        else settle(result);
+      } catch {
+        settle(false);
+      }
+    };
     // Scenario 1: New session with initial message from Hub
     // Hub always creates new sessions, so message_count will be 0
     if (initialMessage && session.message_count === 0 && messages.length === 0) {
-      markAutoSubmitted();
-      handleSubmit(initialMessage);
-      clearInitialMessage();
+      submit(initialMessage);
       return;
     }
 
     // Scenario 2: Forked session with edited message
     if (shouldStartAgent && initialMessage) {
       if (messages.length > 0) {
-        markAutoSubmitted();
-        handleSubmit(initialMessage);
-        clearInitialMessage();
+        submit(initialMessage);
         return;
       }
       return;
@@ -107,8 +131,11 @@ export function useAutoSubmit({
 
     // Scenario 3: Resume with shouldStartAgent (continue existing conversation)
     if (shouldStartAgent) {
-      markAutoSubmitted();
-      handleSubmit({ msg: '', images: [] });
+      if (lastMessageRole !== 'user') {
+        markAutoSubmitted();
+        return;
+      }
+      submit({ msg: '', images: [] }, false);
       return;
     }
   }, [
@@ -119,6 +146,7 @@ export function useAutoSubmit({
     handleSubmit,
     sessionId,
     messages.length,
+    lastMessageRole,
     chatState,
     canAutoSubmit,
     clearInitialMessage,

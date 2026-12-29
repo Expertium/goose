@@ -279,7 +279,7 @@ export default function BaseChat({
   // (goose://new-session?prompt=...). Once the conversation has messages, later flows
   // such as forks or resumes should auto-submit normally.
   const suppressInitialAutoSubmit = noAutoSubmit && messages.length === 0;
-  const canAutoSubmit = !acpRecovering && !suppressInitialAutoSubmit;
+  const canAutoSubmit = !acpRecovering && !suppressInitialAutoSubmit && !queueProcessingBlocked;
 
   useAutoSubmit({
     sessionId,
@@ -335,7 +335,7 @@ export default function BaseChat({
     if (recipe && input.msg.trim()) {
       setHasStartedUsingRecipe(true);
     }
-    handleSubmit(input);
+    return handleSubmit(input);
   };
 
   const sessionModel = session?.model_config?.model_name ?? null;
@@ -535,9 +535,7 @@ export default function BaseChat({
                 </div>
                 <Button
                   variant="outline"
-                  disabled={
-                    loadingFullHistory || (!earlierCursor && chatState !== ChatState.Idle)
-                  }
+                  disabled={loadingFullHistory || (!earlierCursor && chatState !== ChatState.Idle)}
                   onClick={() => void handleLoadFullHistory()}
                 >
                   {loadingFullHistory
@@ -677,10 +675,12 @@ export default function BaseChat({
               }
               droppedFiles={droppedFiles}
               onFilesProcessed={() => setDroppedFiles([])} // Clear dropped files after processing
+              onFilesRestored={setDroppedFiles}
               messages={messages}
               disableAnimation={disableAnimation}
               recipe={recipe}
               initialPrompt={initialPrompt}
+              restoredInput={noAutoSubmit ? initialMessage : undefined}
               sessionModel={sessionModel}
               sessionProvider={sessionProvider}
               sessionLoaded={sessionLoaded}
