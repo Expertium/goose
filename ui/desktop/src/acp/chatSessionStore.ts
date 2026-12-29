@@ -516,13 +516,34 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       const sizes = [messageSize(existingMessage), messageSize(replayedMessage)];
       const useReplayed = sizes[1] > sizes[0] || (!hasLocalSteer && sizes[1] === sizes[0]);
       const chosen = useReplayed ? replayedMessage : existingMessage;
-      if (hasLocalSteer && !chosen.metadata.steer) {
-        const merged = { ...chosen, metadata: { ...chosen.metadata, steer: true } };
-        if (isCreatedFallback(chosen)) markCreatedFallback(merged);
-        return merged;
+      const other = useReplayed ? existingMessage : replayedMessage;
+      const metadata = { ...chosen.metadata };
+      if (metadata.inference == null && other.metadata.inference != null) {
+        metadata.inference = other.metadata.inference;
       }
-      return chosen;
+      if (metadata.operationLogs == null && other.metadata.operationLogs != null) {
+        metadata.operationLogs = other.metadata.operationLogs;
+      }
+      if (metadata.usage == null && other.metadata.usage != null) {
+        metadata.usage = other.metadata.usage;
+      }
+      if (hasLocalSteer && !metadata.steer) metadata.steer = true;
+      const merged = { ...chosen, metadata };
+      if (isCreatedFallback(chosen)) markCreatedFallback(merged);
+      return merged;
     };
+    const idlessKey = (message: Message) => {
+      const created = orderKey(message);
+      return `${message.role}\u0000${created ?? 'unknown'}\u0000${JSON.stringify(message.content)}`;
+    };
+    const existingIdlessIndexes = new Map<string, number[]>();
+    existing.forEach((message, index) => {
+      if (message.id) return;
+      const key = idlessKey(message);
+      const indexes = existingIdlessIndexes.get(key);
+      if (indexes) indexes.push(index);
+      else existingIdlessIndexes.set(key, [index]);
+    });
     const replacements = new Map<number, Message>();
     const buckets = new Map<number, Message[]>();
     const insert = (index: number, messages: Message[]) => {
@@ -589,7 +610,11 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       pending = [];
     };
     for (const message of replayed) {
-      const anchor = message.id ? existingIndexById.get(message.id) : undefined;
+      let anchor = message.id ? existingIndexById.get(message.id) : undefined;
+      if (anchor === undefined && !message.id) {
+        const indexes = existingIdlessIndexes.get(idlessKey(message));
+        if (indexes?.length) anchor = indexes.shift();
+      }
       if (anchor === undefined) pending.push(message);
       else {
         flush(anchor);

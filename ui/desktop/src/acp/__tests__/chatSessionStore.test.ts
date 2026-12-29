@@ -1445,6 +1445,49 @@ describe('acpChatSessionStore', () => {
       'live-1',
     ]);
   });
+  it('preserves existing message usage when a failed refresh replays it without usage', () => {
+    const id = sessionId('session-reconcile-usage');
+    const s = session(id);
+    const existing = message('message-1', 'Hello');
+    existing.metadata = {
+      ...existing.metadata,
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+    };
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.setMessages(id, [existing]);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'message-1', 'Hello')
+    );
+    const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
+    expect(snapshot.messages[0].metadata.usage).toEqual({
+      inputTokens: 10,
+      outputTokens: 5,
+      totalTokens: 15,
+    });
+  });
+  it('deduplicates id-less replay messages already visible on a failed refresh', () => {
+    const id = sessionId('session-replay-idless');
+    const s = session(id);
+    const idless = (): SessionNotification =>
+      ({
+        sessionId: id,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Hello' },
+          _meta: { goose: { created: 100 } },
+        },
+      }) as SessionNotification;
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(idless());
+    acpChatSessionActions.finishSessionLoad(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(idless());
+    const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
+    expect(snapshot.messages).toHaveLength(1);
+    expect(snapshot.messages[0].content).toEqual([{ type: 'text', text: 'Hello' }]);
+  });
   it('keeps an external run busy when a session load fails', () => {
     const id = sessionId('session-failed-load-busy');
     const s = session(id);
