@@ -109,6 +109,7 @@ vi.mock('../acp/liveVoice', () => ({
 }));
 vi.mock('../acp/sessions', () => ({ acpUpdateWorkingDir: vi.fn() }));
 import BaseChat from './BaseChat';
+import { useAutoSubmit } from '../hooks/useAutoSubmit';
 const liveVoice: LiveVoiceController = {
   activeSessionId: null,
   liveVoiceSessionId: null,
@@ -118,7 +119,7 @@ const liveVoice: LiveVoiceController = {
   stop: vi.fn(),
   toggleMute: vi.fn(),
 };
-function renderBaseChat() {
+function renderBaseChat(props: Partial<React.ComponentProps<typeof BaseChat>> = {}) {
   render(
     <BaseChat
       setChat={vi.fn()}
@@ -126,6 +127,7 @@ function renderBaseChat() {
       sessionId="session-1"
       isActiveSession={true}
       liveVoice={liveVoice}
+      {...props}
     />
   );
 }
@@ -150,5 +152,9 @@ describe('BaseChat earlier history loading', () => {
     earlierCursor = undefined;
     renderBaseChat();
     expect(screen.getByRole('button', { name: 'Load full history' })).toBeDisabled();
+  });
+  it('suppresses restored auto-submit with existing messages', () => {
+    renderBaseChat({ noAutoSubmit: true, initialMessage: { msg: 'Retry', images: [] } });
+    expect(vi.mocked(useAutoSubmit).mock.lastCall?.[0].canAutoSubmit).toBe(false);
   });
 });

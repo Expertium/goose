@@ -275,10 +275,8 @@ export default function BaseChat({
 
   const recipe = session?.recipe as Recipe | null | undefined;
 
-  // noAutoSubmit only suppresses auto-submitting the initial prompt of a fresh session
-  // (goose://new-session?prompt=...). Once the conversation has messages, later flows
-  // such as forks or resumes should auto-submit normally.
-  const suppressInitialAutoSubmit = noAutoSubmit && messages.length === 0;
+  // noAutoSubmit suppresses auto-submitting initial messages, including restored drafts.
+  const suppressInitialAutoSubmit = noAutoSubmit;
   const canAutoSubmit = !acpRecovering && !suppressInitialAutoSubmit && !queueProcessingBlocked;
 
   useAutoSubmit({

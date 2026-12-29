@@ -86,6 +86,10 @@ function renderComposer(
 }
 
 const imageFile = () => new File([], 'a', { type: 'image/png' });
+const submitDraft = (input: Element, value?: string) => {
+  if (value !== undefined) fireEvent.change(input, { target: { value } });
+  fireEvent.submit(input.closest('form')!);
+};
 describe('ChatInput dictation', () => {
   beforeEach(() => {
     vi.stubGlobal(
@@ -135,8 +139,7 @@ describe('ChatInput dictation', () => {
   ])('merges refused draft with newer text', async (draft, current, expected) => {
     let resolve!: (ok: boolean) => void;
     const { input } = renderComposer(draft, () => new Promise<boolean>((r) => (resolve = r)));
-    fireEvent.submit(input.closest('form')!);
-    fireEvent.change(input, { target: { value: current } });
+    void (submitDraft(input), fireEvent.change(input, { target: { value: current } }));
     await act(async () => resolve(false));
     expect(input).toHaveValue(expected);
     localStorage.setItem('goose-chat-history', `[{"content":"older","timestamp":${Date.now()}}]`);
@@ -153,10 +156,7 @@ describe('ChatInput dictation', () => {
     const { input, unmount } = renderComposer('draft', pending, [parent], 's1', ...args);
     fireEvent.paste(input, { clipboardData: { files: [imageFile()] } });
     await waitFor(() => expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument());
-    fireEvent.submit(input.closest('form')!);
-    fireEvent.change(input, { target: { value: 'second' } });
-    fireEvent.submit(input.closest('form')!);
-    unmount();
+    void (submitDraft(input), submitDraft(input, 'second'), unmount());
     await act(async () => (resolvers[0](false), resolvers[1](false)));
     localStorage.setItem('goose-chat-history', `[{"content":"x","timestamp":${Date.now()}}]`);
     expect(LocalMessageStorage.addMessage('x')).toEqual({ id: expect.any(String), created: false });
@@ -172,16 +172,12 @@ describe('ChatInput dictation', () => {
     const resolvers: ((ok: boolean) => void)[] = [];
     const pending = () => new Promise<boolean>((resolve) => resolvers.push(resolve));
     const { input, unmount } = renderComposer('first', pending, undefined, 's');
-    fireEvent.submit(input.closest('form')!);
-    fireEvent.change(input, { target: { value: 'second' } });
-    fireEvent.submit(input.closest('form')!);
-    fireEvent.change(input, { target: { value: 'third' } });
-    unmount();
+    void (submitDraft(input), submitDraft(input, 'second'));
+    void (fireEvent.change(input, { target: { value: 'third' } }), unmount());
     await act(async () => (resolvers[0](false), resolvers[1](false)));
     expect(renderComposer('', undefined, undefined, 's').input).toHaveValue('first\nsecond\nthird');
     const late = renderComposer('late', pending, undefined, 's3');
-    fireEvent.submit(late.input.closest('form')!);
-    late.unmount();
+    void (submitDraft(late.input), late.unmount());
     const next = renderComposer('', pending, undefined, 's3');
     fireEvent.change(next.input, { target: { value: 'second' } });
     await act(async () => resolvers[2](false));
@@ -191,29 +187,22 @@ describe('ChatInput dictation', () => {
     const resolvers: ((ok: boolean) => void)[] = [];
     const pending = () => new Promise<boolean>((r) => resolvers.push(r));
     const { input, rerender } = renderComposer('hello', pending);
-    fireEvent.submit(input.closest('form')!);
-    fireEvent.change(input, { target: { value: 'hello' } });
-    fireEvent.submit(input.closest('form')!);
+    void (submitDraft(input), submitDraft(input, 'hello'));
     await act(async () => (resolvers[0](false), resolvers[1](true)));
     expect(LocalMessageStorage.getRecentMessages()).toContain('hello');
     rerender(undefined, 'queued', ChatState.Streaming);
     fireEvent.submit(input.closest('form')!);
     rerender(undefined, '', ChatState.Idle);
     await act(async () => {});
-    fireEvent.change(input, { target: { value: 'queued' } });
-    fireEvent.submit(input.closest('form')!);
+    submitDraft(input, 'queued');
     await act(async () => (resolvers[2](false), resolvers[3](true)));
     expect(LocalMessageStorage.getRecentMessages()).toContain('queued');
     const dup = renderComposer('same', pending);
-    fireEvent.submit(dup.input.closest('form')!);
-    fireEvent.change(dup.input, { target: { value: 'same' } });
-    fireEvent.submit(dup.input.closest('form')!);
+    void (submitDraft(dup.input), submitDraft(dup.input, 'same'));
     await act(async () => (resolvers[4](false), resolvers[5](false)));
     expect(dup.input).toHaveValue('same');
     const rev = renderComposer('first', pending);
-    fireEvent.submit(rev.input.closest('form')!);
-    fireEvent.change(rev.input, { target: { value: 'second' } });
-    fireEvent.submit(rev.input.closest('form')!);
+    void (submitDraft(rev.input), submitDraft(rev.input, 'second'));
     for (const i of [7, 6]) await act(async () => resolvers[i](false));
     expect(rev.input).toHaveValue('first\nsecond');
   });
@@ -225,8 +214,7 @@ describe('ChatInput dictation', () => {
     const draftRef = { current: '' };
     const pending = () => new Promise<boolean>((r) => (resolve = r));
     const { input, unmount } = renderComposer('', pending, undefined, null, undefined, draftRef);
-    fireEvent.change(input, { target: { value: 'old' } });
-    fireEvent.submit(input.closest('form')!);
+    submitDraft(input, 'old');
     unmount();
     draftRef.current = draft;
     await act(async () => resolve(false));
@@ -243,17 +231,14 @@ describe('ChatInput dictation', () => {
   });
   it('keeps remounted drafts without duplicating prefilled or loading images', async () => {
     const first = renderComposer('Run', undefined, undefined, 'pf');
-    fireEvent.change(first.input, { target: { value: 'Run more' } });
-    first.unmount();
+    void (fireEvent.change(first.input, { target: { value: 'Run more' } }), first.unmount());
     const edited = renderComposer('Run', undefined, undefined, 'pf');
     expect(edited.input).toHaveValue('Run more');
-    fireEvent.change(edited.input, { target: { value: 'Run' } });
-    edited.unmount();
+    void (fireEvent.change(edited.input, { target: { value: 'Run' } }), edited.unmount());
     expect(renderComposer('Run', undefined, undefined, 'pf').input).toHaveValue('Run');
     const c = renderComposer('old', undefined, undefined, 'r', { msg: 'old', images: [] });
     c.rerender(undefined, '');
-    fireEvent.paste(c.input, { clipboardData: { files: [imageFile()] } });
-    c.unmount();
+    void (fireEvent.paste(c.input, { clipboardData: { files: [imageFile()] } }), c.unmount());
     const next = renderComposer('', undefined, undefined, 'r');
     expect(next.input).toHaveValue('old');
     fireEvent.submit(next.input.closest('form')!);
