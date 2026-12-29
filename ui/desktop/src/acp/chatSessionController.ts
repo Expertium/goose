@@ -451,6 +451,7 @@ async function submitMessage(
       void options.onFinish({ status: 'completed' });
       return true;
     }
+    cancelSessionRequestsIfSafe(sessionId, promptAttemptId);
     const finished = acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId);
     if (finished) {
       void options.onFinish({ status: 'completed' });
@@ -473,6 +474,7 @@ async function submitMessage(
         createAcpCreditsExhaustedMessage(creditsExhaustedError),
       ];
       acpChatSessionActions.setMessages(sessionId, messages);
+      cancelSessionRequestsIfSafe(sessionId, promptAttemptId);
       if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
         void options.onFinish({ status: 'failed' });
       }
@@ -480,6 +482,7 @@ async function submitMessage(
     }
 
     const message = formatAcpError(error);
+    cancelSessionRequestsIfSafe(sessionId, promptAttemptId);
     if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
       void options.onFinish({ status: 'failed', message });
     }

@@ -759,10 +759,10 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     }
 
     const restoreState = entry.promptCancellationRestoreState;
-    entry.activePromptAttemptId = promptAttemptId;
-    entry.activeRunId =
-      entry.activeRunId ??
-      (restoreState.activeRunIdInvalidated ? null : restoreState.activeRunId);
+    if (entry.activeRunId === null) {
+      entry.activePromptAttemptId = promptAttemptId;
+      entry.activeRunId = restoreState.activeRunIdInvalidated ? null : restoreState.activeRunId;
+    }
     entry.pendingCancelPromptAttemptId = null;
     entry.promptCancellationRestoreState = null;
     entry.chatState = pendingRequestChatState(entry);

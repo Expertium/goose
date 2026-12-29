@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RequestPermissionRequest } from '@agentclientprotocol/sdk/unstable';
 import { ChatState } from '../../types/chatState';
+import type { Message } from '../../types/message';
 import { acpChatSessionActions, acpChatSessionStore } from '../chatSessionStore';
 import { acpChatSessionController } from '../chatSessionController';
 import { requestAcpPermission, resolveAcpPermissionRequest } from '../permissionRequests';
-import { acpCancelPrompt } from '../prompt';
+import { acpCancelPrompt, acpPromptSession } from '../prompt';
 
 vi.mock('../prompt', () => ({
   acpCancelPrompt: vi.fn(),
@@ -30,6 +31,16 @@ function permissionRequest(
         },
       ],
     },
+  };
+}
+
+function userMessage(): Message & { id: string } {
+  return {
+    id: 'message-1',
+    role: 'user',
+    created: 123,
+    content: [{ type: 'text', text: 'Hello' }],
+    metadata: { userVisible: true, agentVisible: true },
   };
 }
 
@@ -334,5 +345,80 @@ describe('acpChatSessionController cancellation timeout with the real store', ()
     const snapshot = acpChatSessionStore.getSnapshot(sessionId)!;
     expect(snapshot.activePromptAttemptId).toBe('attempt-4');
     expect(snapshot.activeRunId).toBeNull();
+  });
+
+  it('cancels permission requests when a restored prompt settles', async () => {
+    vi.useFakeTimers();
+    const sessionId = 'restored-settle-permission-test';
+    let resolvePrompt!: () => void;
+    vi.mocked(acpPromptSession).mockReturnValue(
+      new Promise((resolve) => {
+        resolvePrompt = resolve as () => void;
+      }) as never
+    );
+    const submit = acpChatSessionController.submitMessage(sessionId, userMessage(), {
+      getCurrentSnapshot: () => acpChatSessionStore.getSnapshot(sessionId)!,
+      onFinish: vi.fn(),
+    });
+    const attemptId = acpChatSessionStore.getSnapshot(sessionId)!.activePromptAttemptId!;
+    const permission = requestAcpPermission(permissionRequest(sessionId));
+    vi.mocked(acpCancelPrompt).mockReturnValue(new Promise(() => {}));
+    acpChatSessionController.stop(sessionId);
+    vi.advanceTimersByTime(10_000);
+    expect(acpChatSessionStore.getSnapshot(sessionId)!.activePromptAttemptId).toBe(attemptId);
+
+    resolvePrompt();
+    await expect(submit).resolves.toBe(true);
+    await expect(permission).resolves.toMatchObject({ outcome: { outcome: 'cancelled' } });
+    expect(hasPermissionCard(sessionId)).toBe(false);
+  });
+
+  it('keeps a new run when an old prompt settles after timeout restore', async () => {
+    vi.useFakeTimers();
+    const sessionId = 'new-run-timeout-settle-test';
+    let resolvePrompt!: () => void;
+    vi.mocked(acpPromptSession).mockReturnValue(
+      new Promise((resolve) => {
+        resolvePrompt = resolve as () => void;
+      }) as never
+    );
+    const submit = acpChatSessionController.submitMessage(sessionId, userMessage(), {
+      getCurrentSnapshot: () => acpChatSessionStore.getSnapshot(sessionId)!,
+      onFinish: vi.fn(),
+    });
+    const oldPermission = requestAcpPermission(permissionRequest(sessionId, 'tool-1'));
+    vi.mocked(acpCancelPrompt).mockReturnValue(new Promise(() => {}));
+    acpChatSessionController.stop(sessionId);
+    acpChatSessionActions.setSessionActiveRunId(sessionId, 'new-run');
+    const newPermission = requestAcpPermission(permissionRequest(sessionId, 'tool-2'));
+    vi.advanceTimersByTime(10_000);
+
+    const restored = acpChatSessionStore.getSnapshot(sessionId)!;
+    expect(restored.activePromptAttemptId).toBeNull();
+    expect(restored.activeRunId).toBe('new-run');
+
+    resolvePrompt();
+    await expect(submit).resolves.toBe(true);
+    await expect(oldPermission).resolves.toMatchObject({ outcome: { outcome: 'cancelled' } });
+    expect(hasPermissionCard(sessionId, 'tool-1')).toBe(false);
+    expect(hasPermissionCard(sessionId, 'tool-2')).toBe(true);
+    const settled = acpChatSessionStore.getSnapshot(sessionId)!;
+    expect(settled.activeRunId).toBe('new-run');
+    void newPermission;
+  });
+
+  it('cancels an unowned request when stopping a local prompt', async () => {
+    const sessionId = 'unowned-request-stop-test';
+    acpChatSessionActions.setSessionActiveRunId(sessionId, 'external-run');
+    const permission = requestAcpPermission(permissionRequest(sessionId));
+    acpChatSessionActions.startPromptAttempt(sessionId, 'attempt-local');
+    vi.mocked(acpCancelPrompt).mockResolvedValue(undefined);
+
+    acpChatSessionController.stop(sessionId);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await expect(permission).resolves.toMatchObject({ outcome: { outcome: 'cancelled' } });
+    expect(hasPermissionCard(sessionId)).toBe(false);
   });
 });

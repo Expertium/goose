@@ -84,10 +84,21 @@ export function cancelAcpPermissionRequestsForSession(
   sessionId: string,
   promptAttemptId?: string
 ): void {
+  const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+  const ownsCurrentCancellation =
+    promptAttemptId !== undefined &&
+    (snapshot?.activePromptAttemptId === promptAttemptId ||
+      (snapshot?.pendingCancelPromptAttemptId === promptAttemptId &&
+        snapshot?.activeRunId == null) ||
+      (!snapshot?.activePromptAttemptId &&
+        !snapshot?.pendingCancelPromptAttemptId &&
+        snapshot?.activeRunId == null));
   for (const [key, pending] of pendingRequests) {
     if (
       pending.request.sessionId === sessionId &&
-      (promptAttemptId === undefined || pending.promptAttemptId === promptAttemptId)
+      (promptAttemptId === undefined ||
+        pending.promptAttemptId === promptAttemptId ||
+        (pending.promptAttemptId === undefined && ownsCurrentCancellation))
     ) {
       pendingRequests.delete(key);
       acpChatSessionActions.cancelPermissionRequest(
