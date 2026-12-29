@@ -3,7 +3,7 @@ import type { RequestPermissionRequest } from '@agentclientprotocol/sdk/unstable
 import { ChatState } from '../../types/chatState';
 import { acpChatSessionActions, acpChatSessionStore } from '../chatSessionStore';
 import { acpChatSessionController } from '../chatSessionController';
-import { requestAcpPermission } from '../permissionRequests';
+import { requestAcpPermission, resolveAcpPermissionRequest } from '../permissionRequests';
 import { acpCancelPrompt } from '../prompt';
 
 vi.mock('../prompt', () => ({
@@ -12,12 +12,15 @@ vi.mock('../prompt', () => ({
   acpSteerSession: vi.fn(),
 }));
 
-function permissionRequest(sessionId: string): RequestPermissionRequest {
+function permissionRequest(
+  sessionId: string,
+  toolCallId = 'tool-1'
+): RequestPermissionRequest {
   return {
     sessionId,
     options: [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }],
     toolCall: {
-      toolCallId: 'tool-1',
+      toolCallId,
       title: 'Edit file',
       rawInput: { path: 'README.md' },
       content: [
@@ -30,14 +33,17 @@ function permissionRequest(sessionId: string): RequestPermissionRequest {
   };
 }
 
-function hasPermissionCard(sessionId: string): boolean {
+function hasPermissionCard(
+  sessionId: string,
+  toolCallId = 'tool-1'
+): boolean {
   const messages = acpChatSessionStore.getSnapshot(sessionId)?.messages ?? [];
   return messages.some((message) =>
     message.content.some(
       (part) =>
         part.type === 'actionRequired' &&
         part.data.actionType === 'toolConfirmation' &&
-        part.data.id === 'tool-1'
+        part.data.id === toolCallId
     )
   );
 }
@@ -264,6 +270,54 @@ describe('acpChatSessionController cancellation timeout with the real store', ()
     expect(snapshot.activeRunId).toBe('new-run');
     expect(snapshot.chatState).toBe(ChatState.WaitingForUserInput);
     expect(hasPermissionCard(sessionId)).toBe(true);
+  });
+
+  it('cancels a permission click while prompt cancellation is pending', async () => {
+    vi.useFakeTimers();
+    const sessionId = 'permission-during-cancellation-test';
+    acpChatSessionActions.startPromptAttempt(sessionId, 'attempt-9');
+    const permission = requestAcpPermission(permissionRequest(sessionId));
+    vi.mocked(acpCancelPrompt).mockReturnValue(new Promise(() => {}));
+    acpChatSessionController.stop(sessionId);
+
+    const snapshot = acpChatSessionStore.getSnapshot(sessionId)!;
+    const card = snapshot.messages
+      .flatMap((message) => message.content)
+      .find((part) => part.type === 'actionRequired');
+    const generation =
+      card?.type === 'actionRequired' && 'generation' in card.data
+        ? (card.data.generation as string)
+        : undefined;
+
+    expect(
+      resolveAcpPermissionRequest(sessionId, 'tool-1', generation, 'allow_once')
+    ).toBe(true);
+    await expect(permission).resolves.toMatchObject({ outcome: { outcome: 'cancelled' } });
+    expect(hasPermissionCard(sessionId)).toBe(false);
+  });
+
+  it('cancels only the cancelled prompt permissions when a new run starts', async () => {
+    vi.useFakeTimers();
+    const sessionId = 'cancel-owner-new-run-test';
+    acpChatSessionActions.startPromptAttempt(sessionId, 'attempt-10');
+    const oldPermission = requestAcpPermission(permissionRequest(sessionId, 'tool-1'));
+    let resolveCancel!: () => void;
+    vi.mocked(acpCancelPrompt).mockReturnValue(
+      new Promise<void>((resolve) => {
+        resolveCancel = resolve;
+      })
+    );
+    acpChatSessionController.stop(sessionId);
+    acpChatSessionActions.setSessionActiveRunId(sessionId, 'new-run');
+    void requestAcpPermission(permissionRequest(sessionId, 'tool-2'));
+
+    resolveCancel();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await expect(oldPermission).resolves.toMatchObject({ outcome: { outcome: 'cancelled' } });
+    expect(hasPermissionCard(sessionId, 'tool-1')).toBe(false);
+    expect(hasPermissionCard(sessionId, 'tool-2')).toBe(true);
   });
 
   it('does not resurrect a run id that changed during cancellation', () => {

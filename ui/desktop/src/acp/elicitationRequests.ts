@@ -6,7 +6,11 @@ import type {
 } from '@agentclientprotocol/sdk/unstable';
 import { v7 as uuidv7 } from 'uuid';
 import { isRecord } from './adapter/shared';
-import { acpChatSessionActions, acpElicitationUserInputRequestId } from './chatSessionStore';
+import {
+  acpChatSessionActions,
+  acpChatSessionStore,
+  acpElicitationUserInputRequestId,
+} from './chatSessionStore';
 
 type SessionScopedFormElicitationRequest = CreateElicitationRequest & {
   mode: 'form';
@@ -23,6 +27,7 @@ export interface AcpElicitationRequest {
 
 interface PendingElicitationRequest {
   request: AcpElicitationRequest;
+  promptAttemptId?: string;
   resolve: (response: CreateElicitationResponse) => void;
   timeoutId: ReturnType<typeof setTimeout>;
 }
@@ -68,7 +73,13 @@ export async function requestAcpElicitation(
       pending.resolve(cancelledElicitationResponse());
     }, ACP_ELICITATION_TIMEOUT_SECONDS * 1000);
 
-    pendingRequests.set(key, { request: elicitationRequest, resolve, timeoutId });
+    const snapshot = acpChatSessionStore.getSnapshot(elicitationRequest.sessionId);
+    const promptAttemptId =
+      snapshot?.activePromptAttemptId ??
+      (snapshot?.pendingCancelPromptAttemptId && !snapshot.activeRunId
+        ? snapshot.pendingCancelPromptAttemptId
+        : undefined);
+    pendingRequests.set(key, { request: elicitationRequest, promptAttemptId, resolve, timeoutId });
     acpChatSessionActions.applyElicitationRequest(elicitationRequest);
   });
 }
@@ -86,6 +97,15 @@ export function resolveAcpElicitationRequest(
 
   pendingRequests.delete(key);
   clearTimeout(pending.timeoutId);
+  if (acpChatSessionStore.getSnapshot(sessionId)?.pendingCancelPromptAttemptId) {
+    acpChatSessionActions.setElicitationStatus(sessionId, elicitationId, 'cancelled');
+    acpChatSessionActions.resolveUserInputRequest(
+      sessionId,
+      acpElicitationUserInputRequestId(elicitationId)
+    );
+    pending.resolve(cancelledElicitationResponse());
+    return true;
+  }
   acpChatSessionActions.setElicitationStatus(sessionId, elicitationId, 'submitted');
   acpChatSessionActions.resolveUserInputRequest(
     sessionId,
@@ -95,9 +115,15 @@ export function resolveAcpElicitationRequest(
   return true;
 }
 
-export function cancelAcpElicitationRequestsForSession(sessionId: string): void {
+export function cancelAcpElicitationRequestsForSession(
+  sessionId: string,
+  promptAttemptId?: string
+): void {
   for (const [key, pending] of pendingRequests) {
-    if (pending.request.sessionId === sessionId) {
+    if (
+      pending.request.sessionId === sessionId &&
+      (promptAttemptId === undefined || pending.promptAttemptId === promptAttemptId)
+    ) {
       pendingRequests.delete(key);
       clearTimeout(pending.timeoutId);
       acpChatSessionActions.setElicitationStatus(sessionId, pending.request.id, 'cancelled');

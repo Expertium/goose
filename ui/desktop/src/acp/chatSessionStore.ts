@@ -1214,6 +1214,7 @@ const isGooseReplayNotification = (
   'message_usage';
 
 function pendingRequestChatState(entry: StoreEntry): ChatState {
+  if (entry.pendingCancelPromptAttemptId) return ChatState.Idle;
   if (entry.pendingUserInputRequestIds.size > 0) return ChatState.WaitingForUserInput;
   return entry.activePromptAttemptId || entry.activeRunId ? ChatState.Streaming : ChatState.Idle;
 }

@@ -12,6 +12,7 @@ import {
 import { acpChatSessionActions } from '../chatSessionStore';
 
 vi.mock('../chatSessionStore', () => ({
+  acpChatSessionStore: { getSnapshot: vi.fn() },
   acpElicitationUserInputRequestId: (elicitationId: string) => `elicitation:${elicitationId}`,
   acpChatSessionActions: {
     applyElicitationRequest: vi.fn(),

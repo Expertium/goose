@@ -503,11 +503,8 @@ function cancelSessionRequestsIfSafe(sessionId: string, promptAttemptId: string)
   ) {
     return;
   }
-  if (!snapshot.activePromptAttemptId && !snapshot.pendingCancelPromptAttemptId && snapshot.activeRunId) {
-    return;
-  }
-  cancelAcpPermissionRequestsForSession(sessionId);
-  cancelAcpElicitationRequestsForSession(sessionId);
+  cancelAcpPermissionRequestsForSession(sessionId, promptAttemptId);
+  cancelAcpElicitationRequestsForSession(sessionId, promptAttemptId);
 }
 
 function schedulePromptCancellationTimeout(

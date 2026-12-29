@@ -11,6 +11,7 @@ import {
 import { acpChatSessionActions } from '../chatSessionStore';
 
 vi.mock('../chatSessionStore', () => ({
+  acpChatSessionStore: { getSnapshot: vi.fn() },
   acpPermissionUserInputRequestId: (toolCallId: string) => `permission:${toolCallId}`,
   acpChatSessionActions: {
     applyPermissionRequest: vi.fn(),

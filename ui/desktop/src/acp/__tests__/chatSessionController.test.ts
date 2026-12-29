@@ -1104,8 +1104,8 @@ describe('acpChatSessionController.updateMessage', () => {
     resolvePromptCancellation!();
     await updatePromise;
 
-    expect(cancelAcpPermissionRequestsForSession).toHaveBeenCalledWith(SESSION_ID);
-    expect(cancelAcpElicitationRequestsForSession).toHaveBeenCalledWith(SESSION_ID);
+    expect(cancelAcpPermissionRequestsForSession).toHaveBeenCalledWith(SESSION_ID, 'attempt-1');
+    expect(cancelAcpElicitationRequestsForSession).toHaveBeenCalledWith(SESSION_ID, 'attempt-1');
     expect(acpTruncateSessionConversation).toHaveBeenCalledWith(
       SESSION_ID,
       existingMessage.created
