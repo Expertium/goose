@@ -1952,12 +1952,21 @@ mod tests {
         spot_flex.quantization = Some("unknown".to_string());
         let mut cloudflare = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
         cloudflare.quantization = None;
+        let mut baidu = endpoint("baidu", "Baidu", 60.0e-9, 0.2e-9, 100.0e-9);
+        baidu.quantization = Some("unknown".to_string());
         let routing = OpenRouterRouting::new(OpenRouterRoutingConfig::default(), None);
         let block = routing
             .decide_provider_block(
                 "exception-session",
                 "model",
-                &[allowed, relace, other_fireworks, spot_flex, cloudflare],
+                &[
+                    allowed,
+                    relace,
+                    other_fireworks,
+                    spot_flex,
+                    cloudflare,
+                    baidu,
+                ],
                 None,
                 fixed_time(),
             )
@@ -1965,7 +1974,7 @@ mod tests {
             .provider;
         assert_eq!(
             block["order"],
-            json!(["fireworks/spot/flex", "cloudflare", "allowed/fp8"])
+            json!(["baidu", "fireworks/spot/flex", "cloudflare", "allowed/fp8"])
         );
         let quantizations = block["quantizations"].as_array().unwrap();
         assert!(quantizations.contains(&json!("unknown")));
