@@ -102,15 +102,19 @@ describe('useChatSession handleSubmit', () => {
     expect(mocks.submitMessage).toHaveBeenCalledWith('sess-1', question, expect.anything());
   });
 
-  it.each([true, false])('does not submit while replaying=%s or busy', async (replaying) => {
+  it.each([
+    ['replaying', { replaying: true }, true],
+    ['busy', { chatState: ChatState.Streaming }, true],
+    ['unloaded', { session: undefined }, false],
+    ['loading', { chatState: ChatState.LoadingConversation }, false],
+  ])('does not submit while %s', async (_state, options, toasted) => {
     const question = createUserMessage('Question');
-    const options = replaying ? { replaying: true } : { chatState: ChatState.Streaming };
     const { result } = renderChatSession([question], options);
     const accepted = await act(() => result.current.handleSubmit({ msg: 'Next', images: [] }));
     expect(accepted).toBe(false);
     expect(mocks.submitMessage).not.toHaveBeenCalled();
-    if (replaying) expect(mocks.toastError).toHaveBeenCalled();
-    else expect(mocks.setMessages).not.toHaveBeenCalled();
+    expect(mocks.toastError).toHaveBeenCalledTimes(toasted ? 1 : 0);
+    expect(mocks.setMessages).not.toHaveBeenCalled();
   });
   it.each([
     ['Next', true],

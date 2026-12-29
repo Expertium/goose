@@ -720,7 +720,7 @@ export default function ChatInput({
       if (draftRef) draftRef.current = restored;
       if (images.length) setPastedImages((prev) => mergeById(images, prev));
       if (localFiles.length) setLocalDroppedFiles((prev) => mergeById(localFiles, prev));
-      if (parentFiles.length) onFilesRestored?.(parentFiles);
+      if (parentFiles.length) onFilesRestored?.(mergeById(parentFiles, droppedFilesRef.current));
     };
     const onPending = (event: Event) => (event as CustomEvent).detail === key && restore();
     restore();
@@ -729,20 +729,14 @@ export default function ChatInput({
   }, [applyInputValue, draftRef, onFilesRestored, sessionId, setLocalDroppedFiles, textAreaRef]);
   useEffect(() => {
     const key = draftRef ?? sessionId;
-    const existing = pendingDrafts.get(key)?.[0] ?? [];
-    const kept = existing.filter((chunk) => !displayValue.includes(chunk.text));
-    const chunks = !displayValue
-      ? []
-      : existing.some((chunk) => chunk.text.includes(displayValue))
-        ? existing
-        : addPendingText(kept, ++draftSequence, displayValue);
     const filtered: [PastedImage[], DroppedFile[], DroppedFile[]] = [
       pastedImages.filter((i) => !i.isLoading),
       localDroppedFiles.filter((i) => !i.isLoading),
       droppedFiles.filter((i) => !i.isLoading),
     ];
-    if (chunks.length || filtered.some((items) => items.length))
-      pendingDrafts.set(key, [chunks, ...filtered]);
+    const draft = displayValue ? [{ version: ++draftSequence, text: displayValue }] : [];
+    if (draft.length || filtered.some((i) => i.length))
+      pendingDrafts.set(key, [draft, ...filtered]);
     else pendingDrafts.delete(key);
   }, [displayValue, droppedFiles, draftRef, localDroppedFiles, pastedImages, sessionId]);
   useEffect(() => {

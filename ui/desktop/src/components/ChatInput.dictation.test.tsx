@@ -32,9 +32,9 @@ vi.mock('./bottom_menu/BottomMenuExtensionSelection', () => ({
 }));
 
 let nextSessionId = 0;
-function throwRefusal(): never {
+const throwRefusal = (): never => {
   throw new Error('no');
-}
+};
 const NON_SUBMIT_DICTATION =
   'do not submit|should I submit?|submit?|submit!|"submit"|(do not) submit|please submit|submit once ready|ordinary dictation';
 function renderComposer(
@@ -138,6 +138,7 @@ describe('ChatInput dictation', () => {
     const resolvers: ((ok: boolean) => void)[] = [];
     const pending = () => new Promise<boolean>((resolve) => resolvers.push(resolve));
     const parent: DroppedFile = { id: 'p', path: '/p', name: 'p', type: 't', isImage: false };
+    const newer: DroppedFile = { ...parent, id: 'n', path: '/n', name: 'n' };
     const restored = vi.fn();
     const args = [undefined, undefined, restored] as const;
     const { input, unmount } = renderComposer('draft', pending, [parent], 's1', ...args);
@@ -155,10 +156,10 @@ describe('ChatInput dictation', () => {
     LocalMessageStorage.removeMessage(legacy!.id);
     const first = LocalMessageStorage.addMessage('older');
     expect(LocalMessageStorage.addMessage('older')).toEqual({ id: first?.id, created: false });
-    const next = renderComposer('', pending, [], 's1', ...args);
+    const next = renderComposer('', pending, [newer], 's1', ...args);
     fireEvent.keyDown(next.input, { key: 'ArrowUp', ctrlKey: true });
     expect(next.input).toHaveValue('draft\nsecond');
-    expect(restored).toHaveBeenCalledWith([parent]);
+    expect(restored).toHaveBeenCalledWith([parent, newer]);
     expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument();
   });
   it('orders unmounted refused drafts and restores late failures after remount', async () => {
@@ -226,6 +227,9 @@ describe('ChatInput dictation', () => {
     first.unmount();
     const edited = renderComposer('Run', undefined, undefined, 'pf');
     expect(edited.input).toHaveValue('Run more');
+    fireEvent.change(edited.input, { target: { value: 'Run' } });
+    edited.unmount();
+    expect(renderComposer('Run', undefined, undefined, 'pf').input).toHaveValue('Run');
     const restored = { msg: 'old', images: [] };
     const c = renderComposer('old', undefined, undefined, 'r', restored);
     c.rerender(undefined, '');

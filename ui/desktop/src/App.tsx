@@ -410,11 +410,9 @@ export function AppInner() {
 
     const handleRestoreInitialMessage = (event: Event) => {
       const { sessionId } = (event as CustomEvent<{ sessionId: string }>).detail;
-      setActiveSessions((prev) => {
-        return prev.map((session) =>
-          session.sessionId === sessionId ? { ...session, noAutoSubmit: true } : session
-        );
-      });
+      setActiveSessions((prev) =>
+        prev.map((s) => (s.sessionId === sessionId ? { ...s, noAutoSubmit: true } : s))
+      );
     };
     const handleSessionDeleted = (event: Event) => {
       const { sessionId } = (event as CustomEvent<{ sessionId: string }>).detail;

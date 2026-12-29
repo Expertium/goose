@@ -7,11 +7,9 @@ import type { Message } from '../types/message';
 import { getAcpClient } from './acpConnection';
 import { AcpClientAcquireError } from './errors';
 async function requireAcpClient() {
-  try {
-    return await getAcpClient();
-  } catch (error) {
+  return getAcpClient().catch((error) => {
     throw new AcpClientAcquireError(error);
-  }
+  });
 }
 
 export async function acpPromptSession(

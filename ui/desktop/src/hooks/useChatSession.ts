@@ -332,7 +332,9 @@ export function useChatSession({
         currentSnapshot.chatState === ChatState.Compacting ||
         currentSnapshot.pendingCancelPromptAttemptId !== null
       ) {
-        return refuse('The session is busy. Your message was not sent and is still in the input.');
+        if (currentSnapshot?.session && currentSnapshot.chatState !== ChatState.LoadingConversation)
+          return refuse('The session is busy; your message is still in the input.');
+        return false;
       }
 
       const currentMessages = currentSnapshot.messages;
