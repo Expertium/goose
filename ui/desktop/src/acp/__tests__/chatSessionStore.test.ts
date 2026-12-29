@@ -131,6 +131,21 @@ function agentMessageChunkNotification(
   };
 }
 
+function idlessAgentMessageNotification(
+  sessionId: string,
+  text: string,
+  created?: number
+): SessionNotification {
+  return {
+    sessionId,
+    update: {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text },
+      ...(created === undefined ? {} : { _meta: { goose: { created } } }),
+    },
+  };
+}
+
 function userSteerChunkNotification(
   sessionId: string,
   messageId: string,
@@ -1331,6 +1346,34 @@ describe('acpChatSessionStore', () => {
     const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
     expect(snapshot.messages.map((item) => item.id)).toEqual(['a', 'x', 'b']);
   });
+  it('places trusted replay messages between unmatched visible messages between anchors', () => {
+    const id = sessionId('session-replay-between-visible');
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'a', 'A', 100)
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'l', 'L', 200)
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'b', 'B', 300)
+    );
+    acpChatSessionActions.finishSessionLoad(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'a', 'A', 100)
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'x', 'X', 150)
+    );
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'b', 'B', 300)
+    );
+    const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
+    expect(snapshot.messages.map((item) => item.id)).toEqual(['a', 'x', 'l', 'b']);
+  });
   it('keeps unmatched messages without timestamps after the visible tail', () => {
     const id = sessionId('session-failed-missing-timestamps');
     const s = session(id);
@@ -1559,6 +1602,45 @@ describe('acpChatSessionStore', () => {
     acpChatSessionActions.finishSessionLoad(id, s);
     acpChatSessionActions.startSessionLoad(id);
     acpChatSessionActions.applyAcpSessionNotification(idless('Partial reply finalized'));
+    const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
+    expect(snapshot.messages).toHaveLength(1);
+    expect(snapshot.messages[0].content).toEqual([
+      { type: 'text', text: 'Partial reply finalized' },
+    ]);
+  });
+  it('reconciles a live fallback partial with a trusted replay finalization', () => {
+    const id = sessionId('session-replay-idless-fallback-partial');
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      idlessAgentMessageNotification(id, 'Partial')
+    );
+    acpChatSessionActions.finishSessionLoad(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      idlessAgentMessageNotification(id, 'Partial reply finalized', 100)
+    );
+    const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
+    expect(snapshot.messages).toHaveLength(1);
+    expect(snapshot.messages[0].content).toEqual([
+      { type: 'text', text: 'Partial reply finalized' },
+    ]);
+    expect(snapshot.messages[0].created).toBe(100);
+  });
+  it('reconciles a live fallback partial with an untimestamped replay finalization', () => {
+    const id = sessionId('session-replay-idless-both-fallback');
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      idlessAgentMessageNotification(id, 'Partial')
+    );
+    acpChatSessionActions.finishSessionLoad(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      idlessAgentMessageNotification(id, 'Partial reply finalized')
+    );
     const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
     expect(snapshot.messages).toHaveLength(1);
     expect(snapshot.messages[0].content).toEqual([

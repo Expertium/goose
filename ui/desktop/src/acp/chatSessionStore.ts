@@ -579,75 +579,33 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     let pending: Message[] = [];
     let previousAnchor: number | undefined;
     let prepended = false;
-    const isOlderThanAnchor = (
-      message: Message,
-      anchor: Message | undefined,
-      fullHistory: boolean
-    ) => {
-      if (!anchor) return false;
-      const created = orderKey(message);
-      const anchorCreated = orderKey(anchor);
-      if (created !== undefined && anchorCreated !== undefined) {
-        return fullHistory ? created <= anchorCreated : created < anchorCreated;
-      }
-      if (created === undefined) return false;
-      return message.created < anchor.created;
-    };
     const flush = (nextAnchor?: number) => {
       if (!pending.length) return;
-      if (nextAnchor !== undefined) {
-        const anchor = existing[nextAnchor];
-        const anchorCreated = anchor ? orderKey(anchor) : undefined;
-        const beforeAnchor: Message[] = [];
-        const afterTail: Message[] = [];
-        for (const message of pending) {
-          const created =
-            orderKey(message) === undefined ? undefined : message.created;
-          if (
-            created !== undefined &&
-            anchor &&
-            created <= (anchorCreated ?? anchor.created)
-          ) {
-            beforeAnchor.push(message);
-          } else {
-            afterTail.push(message);
+      const start = previousAnchor === undefined ? 0 : previousAnchor + 1;
+      const end = nextAnchor ?? existing.length;
+      const anchor = nextAnchor === undefined ? undefined : existing[nextAnchor];
+      const anchorCreated = anchor ? orderKey(anchor) : undefined;
+      for (const message of pending) {
+        const created = orderKey(message);
+        let index = existing.length;
+        if (
+          created !== undefined &&
+          (!anchor || created <= (anchorCreated ?? anchor.created))
+        ) {
+          index = end;
+          for (let at = start; at < end; at++) {
+            const itemCreated = existing[at].created;
+            if (
+              Number.isFinite(itemCreated) &&
+              (fullHistory ? created <= itemCreated : created < itemCreated)
+            ) {
+              index = at;
+              break;
+            }
           }
         }
-        if (beforeAnchor.length) {
-          if (nextAnchor === 0) prepended = true;
-          insert(nextAnchor, beforeAnchor);
-        }
-        if (afterTail.length) insert(existing.length, afterTail);
-      } else if (previousAnchor !== undefined) {
-        const anchor = existing[previousAnchor + 1];
-        const older: Message[] = [];
-        const newer: Message[] = [];
-        for (const message of pending) {
-          if (isOlderThanAnchor(message, anchor, fullHistory)) older.push(message);
-          else newer.push(message);
-        }
-        if (older.length) {
-          const olderAnchor = previousAnchor + 1;
-          if (olderAnchor === 0) prepended = true;
-          insert(olderAnchor, older);
-        }
-        if (newer.length) insert(existing.length, newer);
-      } else {
-        // No message id is shared with the visible transcript. Order trusted timestamps
-        // against the visible tail; fallback timestamps stay after it so live messages that
-        // arrive during a replay are never prepended as history.
-        for (const message of pending) {
-          const created = orderKey(message);
-          let index = existing.length;
-          if (created !== undefined) {
-            const found = existing.findIndex((item) =>
-              isOlderThanAnchor(message, item, fullHistory)
-            );
-            if (found >= 0) index = found;
-          }
-          if (index === 0) prepended = true;
-          insert(index, [message]);
-        }
+        if (index === 0) prepended = true;
+        insert(index, [message]);
       }
       pending = [];
     };
@@ -663,10 +621,8 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
         let matched =
           replayedCreated === undefined
             ? candidates[0]
-            : candidates.find((index) => {
-                const existingCreated = orderKey(existing[index]);
-                return existingCreated === undefined || existingCreated === replayedCreated;
-              });
+            : (candidates.find((index) => orderKey(existing[index]) === replayedCreated) ??
+              candidates.find((index) => orderKey(existing[index]) === undefined));
         if (matched === undefined && replayedCreated !== undefined) {
           const timestampKey = `${message.role}\u0000${replayedCreated}`;
           matched = existingIdlessTimestamps
@@ -675,6 +631,17 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
               (index) =>
                 !consumedIdless.has(index) && idlessContentAgrees(existing[index], message)
             );
+        }
+        if (matched === undefined) {
+          matched = existing.findIndex(
+            (existingMessage, index) =>
+              !existingMessage.id &&
+              !consumedIdless.has(index) &&
+              existingMessage.role === message.role &&
+              orderKey(existingMessage) === undefined &&
+              idlessContentAgrees(existingMessage, message)
+          );
+          if (matched < 0) matched = undefined;
         }
         if (matched !== undefined) {
           consumedIdless.add(matched);
