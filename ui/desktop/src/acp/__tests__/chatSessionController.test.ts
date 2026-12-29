@@ -713,6 +713,29 @@ describe('acpChatSessionController.stop', () => {
     expect(acpChatSessionActions.setChatState).not.toHaveBeenCalled();
   });
 
+  it('restores immediately when the cancel request rejects', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(
+        snapshotWithActivePrompt('attempt-1')
+      );
+      vi.mocked(acpCancelPrompt).mockRejectedValue(new Error('cancel failed'));
+      vi.mocked(acpChatSessionActions.waitForPromptCancellation).mockReturnValue(
+        new Promise(() => {})
+      );
+
+      acpChatSessionController.stop(SESSION_ID);
+      for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+
+      expect(acpChatSessionActions.restorePromptCancellation).toHaveBeenCalledWith(
+        SESSION_ID,
+        'attempt-1'
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('restores a timed-out cancellation once and ignores a late cancel rejection', async () => {
     vi.useFakeTimers();
     try {

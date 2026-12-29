@@ -401,6 +401,29 @@ describe('acpChatSessionStore', () => {
     expect(afterElicitation?.chatState).toBe(ChatState.Streaming);
   });
 
+  it('keeps an old prompt tracked when a different active run appears during cancellation', () => {
+    const currentSessionId = sessionId('session-1');
+    acpChatSessionActions.startPromptAttempt(currentSessionId, 'attempt-1');
+    acpChatSessionActions.setSessionActiveRunId(currentSessionId, 'run-1');
+    acpChatSessionActions.startPromptCancellation(currentSessionId, 'attempt-1');
+    acpChatSessionActions.setSessionActiveRunId(currentSessionId, 'run-2');
+
+    const restored = acpChatSessionActions.restorePromptCancellation(
+      currentSessionId,
+      'attempt-1'
+    );
+
+    expect(restored).toMatchObject({
+      activePromptAttemptId: 'attempt-1',
+      activeRunId: 'run-2',
+      pendingCancelPromptAttemptId: null,
+      chatState: ChatState.Streaming,
+    });
+    expect(acpChatSessionActions.finishPromptAttemptIfCurrent(currentSessionId, 'attempt-1')).toBe(
+      true
+    );
+  });
+
   it('waits for prompt cancellation to clear', async () => {
     const currentSessionId = sessionId('session-1');
 

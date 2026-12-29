@@ -489,7 +489,7 @@ export const PROMPT_CANCEL_SETTLE_TIMEOUT_MS = 10_000;
 
 type PromptCancelOutcome = 'settled' | 'failed' | 'timeout';
 
-function waitForPromptCancel(
+async function waitForPromptCancel(
   sessionId: string,
   promptAttemptId: string,
   cancelPrompt: Promise<void>
@@ -506,16 +506,17 @@ function waitForPromptCancel(
     }
   );
   const settled = acpChatSessionActions.waitForPromptCancellation(sessionId, promptAttemptId);
-  return Promise.race([
-    Promise.all([cancelResult, settled]).then(([result]) =>
-      result === 'sent' ? ('settled' as const) : ('failed' as const)
-    ),
-    timeout,
-  ]).finally(() => {
+  try {
+    const result = await Promise.race([cancelResult, timeout]);
+    if (result !== 'sent') {
+      return result;
+    }
+    return await Promise.race([Promise.resolve(settled).then(() => 'settled' as const), timeout]);
+  } finally {
     if (timeoutId !== undefined) {
       clearTimeout(timeoutId);
     }
-  });
+  }
 }
 
 function stop(sessionId: string): void {
