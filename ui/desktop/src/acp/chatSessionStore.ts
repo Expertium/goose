@@ -42,8 +42,7 @@ interface StoreEntry extends AcpChatSessionSnapshot {
   adapter: AcpSessionNotificationAdapter;
   promptCancellationRestoreState: {
     activeRunId: string | null;
-    chatState: ChatState;
-    pendingUserInputRequestIds: Set<string>;
+    activeRunIdInvalidated: boolean;
   } | null;
   pendingUserInputRequestIds: Set<string>;
   pendingLocalSteerMessages: Map<string, Message>;
@@ -576,6 +575,9 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   ) => {
     const entry = getOrCreateEntry(sessionId);
     const activeRunChanged = entry.activeRunId !== activeRunId;
+    if (entry.pendingCancelPromptAttemptId && entry.promptCancellationRestoreState) {
+      entry.promptCancellationRestoreState.activeRunIdInvalidated = true;
+    }
     entry.activeRunId = activeRunId;
     let chatStateChanged = false;
     if (!entry.activePromptAttemptId) {
@@ -713,13 +715,11 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
     entry.promptCancellationRestoreState = {
       activeRunId: entry.activeRunId,
-      chatState: entry.chatState,
-      pendingUserInputRequestIds: new Set(entry.pendingUserInputRequestIds),
+      activeRunIdInvalidated: false,
     };
     entry.activePromptAttemptId = null;
     entry.activeRunId = null;
     entry.pendingCancelPromptAttemptId = promptAttemptId;
-    entry.pendingUserInputRequestIds.clear();
     discardPendingLocalSteerMessages(entry);
     entry.progressMessage = undefined;
     entry.chatState = ChatState.Idle;
@@ -737,6 +737,9 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
     entry.pendingCancelPromptAttemptId = null;
     entry.promptCancellationRestoreState = null;
+    entry.pendingUserInputRequestIds.clear();
+    entry.progressMessage = undefined;
+    entry.chatState = ChatState.Idle;
     return notify(sessionId, entry);
   };
 
@@ -755,11 +758,12 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
     const restoreState = entry.promptCancellationRestoreState;
     entry.activePromptAttemptId = promptAttemptId;
-    entry.activeRunId = restoreState.activeRunId;
+    entry.activeRunId =
+      entry.activeRunId ??
+      (restoreState.activeRunIdInvalidated ? null : restoreState.activeRunId);
     entry.pendingCancelPromptAttemptId = null;
     entry.promptCancellationRestoreState = null;
-    entry.pendingUserInputRequestIds = new Set(restoreState.pendingUserInputRequestIds);
-    entry.chatState = restoreState.chatState;
+    entry.chatState = pendingRequestChatState(entry);
     return notify(sessionId, entry);
   };
 
@@ -1070,6 +1074,9 @@ function applyChatStateChanges(entry: StoreEntry, changes: AcpChatStateChange[])
           entry.session = { ...entry.session, name: change.name };
         }
         if (change.activeRunId !== undefined) {
+          if (entry.pendingCancelPromptAttemptId && entry.promptCancellationRestoreState) {
+            entry.promptCancellationRestoreState.activeRunIdInvalidated = true;
+          }
           entry.activeRunId = change.activeRunId;
           if (!entry.replaying && !entry.activePromptAttemptId) {
             if (

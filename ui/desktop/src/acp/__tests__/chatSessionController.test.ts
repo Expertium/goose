@@ -707,7 +707,7 @@ describe('acpChatSessionController.stop', () => {
     }
   });
 
-  it('clears a pending cancellation when the cancel request fails', async () => {
+  it('restores prompt tracking when the cancel request fails', async () => {
     vi.mocked(acpCancelPrompt).mockRejectedValueOnce(new Error('offline'));
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(
       snapshotWithActivePrompt('attempt-1')
@@ -716,10 +716,11 @@ describe('acpChatSessionController.stop', () => {
     acpChatSessionController.stop(SESSION_ID);
     await Promise.resolve();
 
-    expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
+    expect(acpChatSessionActions.restorePromptCancellation).toHaveBeenCalledWith(
       SESSION_ID,
       'attempt-1'
     );
+    expect(acpChatSessionActions.clearPromptCancellation).not.toHaveBeenCalled();
   });
 
   it('leaves the chat state alone when stopping during a session load', () => {
