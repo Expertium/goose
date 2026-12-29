@@ -1,20 +1,15 @@
 export const ACP_REQUEST_TIMEOUT_MS = 10_000;
 
+/**
+ * Rejects if an ACP request does not settle within the timeout. The SDK request
+ * itself is not aborted, so its late result is ignored and its rejection consumed.
+ */
 export function withAcpRequestTimeout<T>(request: Promise<T>, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`${label} timed out after ${ACP_REQUEST_TIMEOUT_MS}ms`));
-    }, ACP_REQUEST_TIMEOUT_MS);
-
-    request.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        clearTimeout(timer);
-        reject(error);
-      }
-    );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out`)), ACP_REQUEST_TIMEOUT_MS);
+  });
+  return Promise.race([request, timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
   });
 }

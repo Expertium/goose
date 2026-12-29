@@ -391,6 +391,19 @@ describe('ACP providers', () => {
       vi.useRealTimers();
     }
   });
+
+  it('times out when acquiring the ACP client stalls', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(getAcpClient).mockReturnValue(new Promise(() => {}));
+      const result = acpGetCanonicalModelInfo('openai', 'gpt-5');
+      const assertion = expect(result).rejects.toThrow('Fetching canonical model info timed out');
+      await vi.advanceTimersByTimeAsync(10_000);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 function providerEntry(overrides: Record<string, unknown> = {}) {

@@ -97,19 +97,23 @@ export default function AppsView() {
   const [deletesInProgress, setDeletesInProgress] = useState<Set<string>>(new Set());
   const chatContext = useChatContext();
   const sessionId = chatContext?.chat.sessionId;
+  const requestVersionRef = useRef(0);
 
   // Load cached apps immediately on mount
   useEffect(() => {
+    const version = ++requestVersionRef.current;
     const loadCachedApps = async () => {
       try {
         const cachedApps = await listMcpApps();
+        if (requestVersionRef.current !== version) return;
         // Only show apps from the "apps" extension (vibe coded apps built by Goose)
         setApps(cachedApps.filter((a) => a.mcpServers?.includes('apps')));
       } catch (err) {
+        if (requestVersionRef.current !== version) return;
         console.warn('Failed to load cached apps:', err);
         setError(errorMessage(err, 'Failed to load apps'));
       } finally {
-        setLoading(false);
+        if (requestVersionRef.current === version) setLoading(false);
       }
     };
 
@@ -117,6 +121,7 @@ export default function AppsView() {
   }, []);
 
   const refreshAppsExtensionList = useCallback(async (activeSessionId?: string) => {
+    const version = ++requestVersionRef.current;
     const appsExtension = 'apps';
     let cacheApps: GooseApp[] = [];
     let cacheError: unknown;
@@ -127,10 +132,12 @@ export default function AppsView() {
       cacheError = err;
       console.warn('Failed to load cached apps:', err);
     }
+    if (requestVersionRef.current !== version) return;
 
     if (!activeSessionId) {
       setApps(cacheApps);
       setError(cacheError ? errorMessage(cacheError, 'Failed to load apps') : null);
+      setLoading(false);
       return;
     }
 
@@ -138,6 +145,7 @@ export default function AppsView() {
       const sessionApps = (await listMcpApps(activeSessionId)).filter((a) =>
         a.mcpServers?.includes(appsExtension)
       );
+      if (requestVersionRef.current !== version) return;
       const merged = new Map<string, GooseApp>();
       for (const app of cacheApps) {
         merged.set(app.uri, app);
@@ -148,11 +156,14 @@ export default function AppsView() {
       setApps(Array.from(merged.values()));
       setError(null);
     } catch (err) {
+      if (requestVersionRef.current !== version) return;
       console.warn('Failed to refresh apps from session:', err);
       setApps(cacheApps);
       if (cacheApps.length === 0) {
         setError(errorMessage(cacheError ?? err, 'Failed to load apps'));
       }
+    } finally {
+      if (requestVersionRef.current === version) setLoading(false);
     }
   }, []);
 
@@ -162,6 +173,7 @@ export default function AppsView() {
     refreshAppsExtensionList(sessionId).catch((err) => {
       console.warn('Failed to refresh apps:', err);
       setError(errorMessage(err, 'Failed to load apps'));
+      setLoading(false);
     });
   }, [sessionId, refreshAppsExtensionList]);
 
@@ -185,11 +197,13 @@ export default function AppsView() {
   const loadApps = useCallback(async () => {
     try {
       setLoading(true);
-      await refreshAppsExtensionList(sessionId);
+      const refresh = refreshAppsExtensionList(sessionId);
+      const version = requestVersionRef.current;
+      await refresh;
+      if (requestVersionRef.current === version) setLoading(false);
     } catch (err) {
       console.warn('Failed to load apps:', err);
       setError(errorMessage(err, 'Failed to load apps'));
-    } finally {
       setLoading(false);
     }
   }, [sessionId, refreshAppsExtensionList]);
