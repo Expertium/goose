@@ -199,6 +199,26 @@ describe('ChatInput dictation', () => {
     expect(next.input).toHaveValue(`${expected}\nnewer`);
   });
 
+  it.each(
+    'do not submit|should I submit?|submit?|submit!|"submit"|(do not) submit|please submit|submit once ready|ordinary dictation'.split(
+      '|'
+    )
+  )('leaves %j in the draft', (text) => {
+    const { handleSubmit, transcribe, input } = renderComposer('existing draft');
+    transcribe(text);
+    expect(input).toHaveValue(`existing draft ${text}`);
+    expect(handleSubmit).not.toHaveBeenCalled();
+  });
+
+  it('consumes a restored input after applying it', () => {
+    const dispatch = vi.spyOn(window, 'dispatchEvent');
+    const restored = { msg: 'old', images: [] };
+    const { input } = renderComposer('', undefined, undefined, ChatState.Idle, 'r', restored);
+    expect(input).toHaveValue('old');
+    expect(dispatch).toHaveBeenCalled();
+    dispatch.mockRestore();
+  });
+
   it('leaves an empty draft empty when asked to submit', () => {
     const { handleSubmit, transcribe, input } = renderComposer('');
     transcribe('submit');

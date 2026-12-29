@@ -627,7 +627,8 @@ export default function ChatInput({
       }));
       setPastedImages((prev) => mergeById(restoredImages, prev));
     }
-  }, [applyInputValue, restoredInput, textAreaRef]);
+    clearInitialMessage();
+  }, [applyInputValue, clearInitialMessage, restoredInput, textAreaRef]);
   useEffect(() => {
     const currentValue = textAreaRef.current?.value ?? '';
     if (
