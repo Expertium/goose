@@ -117,10 +117,19 @@ export default function AppsView() {
 
   const refreshAppsExtensionList = useCallback(async (activeSessionId?: string) => {
     const appsExtension = 'apps';
-    const cacheApps = (await listMcpApps()).filter((a) => a.mcpServers?.includes(appsExtension));
+    let cacheApps: GooseApp[] = [];
+    let cacheError: unknown;
+
+    try {
+      cacheApps = (await listMcpApps()).filter((a) => a.mcpServers?.includes(appsExtension));
+    } catch (err) {
+      cacheError = err;
+      console.warn('Failed to load cached apps:', err);
+    }
 
     if (!activeSessionId) {
       setApps(cacheApps);
+      setError(cacheError ? errorMessage(cacheError, 'Failed to load apps') : null);
       return;
     }
 
@@ -141,7 +150,7 @@ export default function AppsView() {
       console.warn('Failed to refresh apps from session:', err);
       setApps(cacheApps);
       if (cacheApps.length === 0) {
-        setError(errorMessage(err, 'Failed to load apps'));
+        setError(errorMessage(cacheError ?? err, 'Failed to load apps'));
       }
     }
   }, []);
@@ -149,7 +158,10 @@ export default function AppsView() {
   useEffect(() => {
     if (!sessionId) return;
 
-    refreshAppsExtensionList(sessionId);
+    refreshAppsExtensionList(sessionId).catch((err) => {
+      console.warn('Failed to refresh apps:', err);
+      setError(errorMessage(err, 'Failed to load apps'));
+    });
   }, [sessionId, refreshAppsExtensionList]);
 
   useEffect(() => {
@@ -175,6 +187,9 @@ export default function AppsView() {
     try {
       setLoading(true);
       await refreshAppsExtensionList(sessionId);
+    } catch (err) {
+      console.warn('Failed to load apps:', err);
+      setError(errorMessage(err, 'Failed to load apps'));
     } finally {
       setLoading(false);
     }
@@ -191,9 +206,7 @@ export default function AppsView() {
 
   const handleDeleteApp = async (app: GooseApp) => {
     if (
-      !window.confirm(
-        intl.formatMessage(i18n.deleteConfirm, { name: formatAppName(app.name) })
-      )
+      !window.confirm(intl.formatMessage(i18n.deleteConfirm, { name: formatAppName(app.name) }))
     ) {
       return;
     }
