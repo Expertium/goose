@@ -32,26 +32,29 @@ vi.mock('./bottom_menu/BottomMenuExtensionSelection', () => ({
 }));
 
 let nextSessionId = 0;
+function throwRefusal(): never {
+  throw new Error('no');
+}
+const NON_SUBMIT_DICTATION =
+  'do not submit|should I submit?|submit?|submit!|"submit"|(do not) submit|please submit|submit once ready|ordinary dictation';
 function renderComposer(
   draft: string,
   result?: () => boolean | void | Promise<boolean | void>,
   droppedFiles?: DroppedFile[],
-  chatState = ChatState.Idle,
   sessionId: string | null = `test-session-${++nextSessionId}`,
   restoredInput?: UserInput,
-  steer?: (input: UserInput) => Promise<boolean>,
   draftRef?: { current: string },
   onFilesRestored?: (files: DroppedFile[]) => void
 ) {
   const handleSubmit = vi.fn((_input: UserInput) => result?.());
-  const renderWithState = (state: ChatState, restored = restoredInput, value = draft) => (
+  const renderWithState = (restored = restoredInput, value = draft) => (
     <IntlTestWrapper>
       <TooltipProvider>
         <ChatInput
           sessionId={sessionId}
           handleSubmit={handleSubmit}
-          chatState={state}
           hasActiveRun={false}
+          chatState={ChatState.Idle}
           initialValue={value}
           restoredInput={restored}
           setView={vi.fn()}
@@ -59,13 +62,12 @@ function renderComposer(
           onWorkingDirChange={vi.fn()}
           droppedFiles={droppedFiles}
           onFilesRestored={onFilesRestored}
-          onSteerQueuedMessage={steer}
           draftRef={draftRef}
         />
       </TooltipProvider>
     </IntlTestWrapper>
   );
-  const { rerender, unmount } = render(renderWithState(chatState));
+  const { rerender, unmount } = render(renderWithState());
 
   const transcribe = (text: string) => {
     const [options] = vi.mocked(useAudioRecorder).mock.lastCall!;
@@ -75,16 +77,14 @@ function renderComposer(
   return {
     handleSubmit,
     transcribe,
-    input: screen.getByRole('textbox'),
-    rerender: (state: ChatState, restored = restoredInput, value = draft) =>
-      rerender(renderWithState(state, restored, value)),
+    input: screen.getAllByRole('textbox').pop()!,
+    rerender: (restored = restoredInput, value = draft) =>
+      rerender(renderWithState(restored, value)),
     unmount,
   };
 }
 
 const imageFile = () => new File([], 'a', { type: 'image/png' });
-const renderHub = (result: () => Promise<boolean>, draftRef: { current: string }) =>
-  renderComposer('', result, undefined, ChatState.Idle, null, undefined, undefined, draftRef);
 describe('ChatInput dictation', () => {
   beforeEach(() => {
     vi.stubGlobal(
@@ -107,12 +107,7 @@ describe('ChatInput dictation', () => {
   });
   it.each([
     ['sync false', () => false],
-    [
-      'sync throw',
-      () => {
-        throw new Error('no');
-      },
-    ],
+    ['sync throw', throwRefusal],
     ['async false', () => Promise.resolve(false)],
     ['rejection', () => Promise.reject(new Error('no'))],
   ])('keeps the draft when submit is refused (%s)', async (_label, result) => {
@@ -127,7 +122,7 @@ describe('ChatInput dictation', () => {
     fireEvent.change(input, { target: { value: 'Run more' } });
     fireEvent.paste(input, { clipboardData: { files: [imageFile()] } });
     await waitFor(() => expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument());
-    rerender(ChatState.Idle, restoredInput, restoredInput.msg);
+    rerender(restoredInput, restoredInput.msg);
     expect(input).toHaveValue('Run more');
     await waitFor(() => expect(screen.getAllByAltText(/Pasted image/)).toHaveLength(2));
   });
@@ -144,14 +139,13 @@ describe('ChatInput dictation', () => {
     const pending = () => new Promise<boolean>((resolve) => resolvers.push(resolve));
     const parent: DroppedFile = { id: 'p', path: '/p', name: 'p', type: 't', isImage: false };
     const restored = vi.fn();
-    const args = [undefined, undefined, undefined, restored] as const;
-    const { input, unmount } = renderComposer('draft', pending, [parent], undefined, 's1', ...args);
+    const args = [undefined, undefined, restored] as const;
+    const { input, unmount } = renderComposer('draft', pending, [parent], 's1', ...args);
     fireEvent.paste(input, { clipboardData: { files: [imageFile()] } });
     await waitFor(() => expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument());
-    const form = input.closest('form')!;
-    fireEvent.submit(form);
+    fireEvent.submit(input.closest('form')!);
     fireEvent.change(input, { target: { value: 'second' } });
-    fireEvent.submit(form);
+    fireEvent.submit(input.closest('form')!);
     unmount();
     await act(async () => resolvers[0](false));
     await act(async () => resolvers[1](false));
@@ -160,25 +154,47 @@ describe('ChatInput dictation', () => {
     expect(legacy).toEqual({ id: expect.any(String), created: false });
     LocalMessageStorage.removeMessage(legacy!.id);
     const first = LocalMessageStorage.addMessage('older');
-    const retry = LocalMessageStorage.addMessage('older');
-    expect(retry).toEqual({ id: first?.id, created: false });
-    if (retry?.created) LocalMessageStorage.removeMessage(retry.id);
-    const next = renderComposer('', pending, [], ChatState.Idle, 's1', ...args);
+    expect(LocalMessageStorage.addMessage('older')).toEqual({ id: first?.id, created: false });
+    const next = renderComposer('', pending, [], 's1', ...args);
     fireEvent.keyDown(next.input, { key: 'ArrowUp', ctrlKey: true });
     expect(next.input).toHaveValue('draft\nsecond');
     expect(restored).toHaveBeenCalledWith([parent]);
     expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument();
   });
-  it('orders an unmounted refused draft before newer typed text', async () => {
-    let resolve!: (ok: boolean) => void;
-    const wait = () => new Promise<boolean>((r) => (resolve = r));
-    const { input, unmount } = renderComposer('first', wait, undefined, undefined, 's2');
+  it('orders unmounted refused drafts and restores late failures after remount', async () => {
+    const resolvers: ((ok: boolean) => void)[] = [];
+    const pending = () => new Promise<boolean>((resolve) => resolvers.push(resolve));
+    const { input, unmount } = renderComposer('first', pending, undefined, 's2');
     fireEvent.submit(input.closest('form')!);
     fireEvent.change(input, { target: { value: 'second' } });
+    fireEvent.submit(input.closest('form')!);
+    fireEvent.change(input, { target: { value: 'third' } });
     unmount();
+    await act(async () => resolvers[0](false));
+    await act(async () => resolvers[1](false));
+    expect(renderComposer('', undefined, undefined, 's2').input).toHaveValue(
+      'first\nsecond\nthird'
+    );
+    let resolve!: (ok: boolean) => void;
+    const wait = () => new Promise<boolean>((r) => (resolve = r));
+    const late = renderComposer('late', wait, undefined, 's3');
+    fireEvent.submit(late.input.closest('form')!);
+    late.unmount();
+    const next = renderComposer('', wait, undefined, 's3');
+    fireEvent.change(next.input, { target: { value: 'second' } });
     await act(async () => resolve(false));
-    const next = renderComposer('', undefined, undefined, ChatState.Idle, 's2');
-    expect(next.input).toHaveValue('first\nsecond');
+    expect(next.input).toHaveValue('late\nsecond');
+  });
+  it('keeps shared history when one of two identical submits fails', async () => {
+    const resolvers: ((ok: boolean) => void)[] = [];
+    const pending = () => new Promise<boolean>((r) => resolvers.push(r));
+    const { input } = renderComposer('hello', pending);
+    fireEvent.submit(input.closest('form')!);
+    fireEvent.change(input, { target: { value: 'hello' } });
+    fireEvent.submit(input.closest('form')!);
+    await act(async () => resolvers[0](false));
+    await act(async () => resolvers[1](true));
+    expect(LocalMessageStorage.getRecentMessages()).toContain('hello');
   });
   it.each([
     ['new', 'old\nnew'],
@@ -187,7 +203,7 @@ describe('ChatInput dictation', () => {
     let resolve!: (ok: boolean) => void;
     const draftRef = { current: '' };
     const pending = () => new Promise<boolean>((r) => (resolve = r));
-    const { input, unmount } = renderHub(pending, draftRef);
+    const { input, unmount } = renderComposer('', pending, undefined, null, undefined, draftRef);
     fireEvent.change(input, { target: { value: 'old' } });
     fireEvent.submit(input.closest('form')!);
     unmount();
@@ -195,33 +211,27 @@ describe('ChatInput dictation', () => {
     await act(async () => resolve(false));
     expect(draftRef.current).toBe(expected);
     draftRef.current = 'newer';
-    const next = renderHub(pending, draftRef);
+    const next = renderComposer('', pending, undefined, null, undefined, draftRef);
     expect(next.input).toHaveValue(`${expected}\nnewer`);
   });
-  it.each(
-    'do not submit|should I submit?|submit?|submit!|"submit"|(do not) submit|please submit|submit once ready|ordinary dictation'.split(
-      '|'
-    )
-  )('leaves %j in the draft', (text) => {
+  it.each(NON_SUBMIT_DICTATION.split('|'))('leaves %j in the draft', (text) => {
     const { handleSubmit, transcribe, input } = renderComposer('existing draft');
     transcribe(text);
     expect(input).toHaveValue(`existing draft ${text}`);
     expect(handleSubmit).not.toHaveBeenCalled();
   });
-  it('does not duplicate an edited prefilled draft on remount', () => {
-    const first = renderComposer('Run', undefined, undefined, undefined, 'pf');
+  it('keeps remounted drafts without duplicating prefilled or loading images', () => {
+    const first = renderComposer('Run', undefined, undefined, 'pf');
     fireEvent.change(first.input, { target: { value: 'Run more' } });
     first.unmount();
-    const next = renderComposer('Run', undefined, undefined, undefined, 'pf');
-    expect(next.input).toHaveValue('Run more');
-  });
-  it('keeps a restored input and drops loading images on remount', () => {
+    const edited = renderComposer('Run', undefined, undefined, 'pf');
+    expect(edited.input).toHaveValue('Run more');
     const restored = { msg: 'old', images: [] };
-    const c = renderComposer('old', undefined, undefined, ChatState.Idle, 'r', restored);
-    c.rerender(ChatState.Idle, undefined, '');
+    const c = renderComposer('old', undefined, undefined, 'r', restored);
+    c.rerender(undefined, '');
     fireEvent.paste(c.input, { clipboardData: { files: [imageFile()] } });
     c.unmount();
-    const next = renderComposer('', undefined, undefined, ChatState.Idle, 'r');
+    const next = renderComposer('', undefined, undefined, 'r');
     expect(next.input).toHaveValue('old');
     fireEvent.submit(next.input.closest('form')!);
     expect(next.handleSubmit).toHaveBeenCalledWith({ msg: 'old', images: [] });
@@ -229,7 +239,6 @@ describe('ChatInput dictation', () => {
   it('leaves an empty draft empty when asked to submit', () => {
     const { handleSubmit, transcribe, input } = renderComposer('');
     transcribe('submit');
-
     expect(input).toHaveValue('');
     expect(handleSubmit).not.toHaveBeenCalled();
   });

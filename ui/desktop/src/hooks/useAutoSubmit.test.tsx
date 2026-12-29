@@ -185,9 +185,7 @@ describe('useAutoSubmit', () => {
       handleSubmit,
     };
     const { router } = renderChatWithSettingsRoute(props);
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await act(async () => {});
     expect(handleSubmit).toHaveBeenCalledTimes(1);
     const restoreEvent = dispatchEventSpy.mock.calls[0]?.[0] as CustomEvent;
     expect(restoreEvent.type).toBe(AppEvents.RESTORE_INITIAL_MESSAGE);

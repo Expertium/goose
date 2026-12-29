@@ -738,19 +738,15 @@ describe('acpChatSessionController.submitMessage', () => {
   it('returns true when stop() cancels an in-flight prompt', async () => {
     let attemptId = '';
     let resolvePrompt!: (value: { stopReason: string }) => void;
+    const snapshot = () => snapshotWithActivePrompt(attemptId || null);
     vi.mocked(acpPromptSession).mockReturnValueOnce(
       new Promise((r) => (resolvePrompt = r)) as never
     );
-    vi.mocked(acpChatSessionActions.startPromptAttempt).mockImplementation((_sid, id) => {
-      attemptId = id;
-      return snapshotWithActivePrompt(id);
-    });
-    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(() =>
-      snapshotWithActivePrompt(attemptId || null)
+    vi.mocked(acpChatSessionActions.startPromptAttempt).mockImplementation((_sid, id) =>
+      snapshotWithActivePrompt((attemptId = id))
     );
-    vi.mocked(acpChatSessionActions.startPromptCancellation).mockImplementation(() =>
-      snapshotWithActivePrompt(attemptId)
-    );
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    vi.mocked(acpChatSessionActions.startPromptCancellation).mockImplementation(snapshot);
     vi.mocked(acpChatSessionActions.clearPromptCancellation).mockImplementation((_sid, id) =>
       id === attemptId ? snapshotWithActivePrompt(null) : undefined
     );

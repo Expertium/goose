@@ -65,18 +65,15 @@ export class LocalMessageStorage {
   }
   static removeMessage(id: string) {
     const messages = this.getStoredMessages();
-    const index = messages.findIndex((message) => message.id === id);
-    if (index === -1) return;
-    messages.splice(index, 1);
-    this.setStoredMessages(messages);
+    const next = messages.filter((message) => message.id !== id);
+    if (next.length !== messages.length) this.setStoredMessages(next);
   }
 
   static getRecentMessages(): string[] {
-    const contents: string[] = [];
-    for (const message of this.getStoredMessages().reverse()) {
-      if (contents[contents.length - 1] !== message.content) contents.push(message.content);
-    }
-    return contents;
+    return this.getStoredMessages()
+      .reverse()
+      .filter((message, i, all) => !i || all[i - 1].content !== message.content)
+      .map((message) => message.content);
   }
 
   static clearHistory() {

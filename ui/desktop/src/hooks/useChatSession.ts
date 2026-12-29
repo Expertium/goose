@@ -314,13 +314,11 @@ export function useChatSession({
 
   const handleSubmit = useCallback(
     async (input: UserInput): Promise<boolean> => {
-      if (isAcpRecovering()) {
-        toastError({
-          title: "Couldn't send message",
-          msg: 'Your message was not sent and is still in the input.',
-        });
+      const refuse = (msg: string) => {
+        toastError({ title: "Couldn't send message", msg });
         return false;
-      }
+      };
+      if (isAcpRecovering()) return refuse('Your message was not sent and is still in the input.');
 
       const { msg: userMessage, images } = input;
       const currentSnapshot = getCurrentSnapshot();
@@ -334,11 +332,7 @@ export function useChatSession({
         currentSnapshot.chatState === ChatState.Compacting ||
         currentSnapshot.pendingCancelPromptAttemptId !== null
       ) {
-        toastError({
-          title: "Couldn't send message",
-          msg: 'The session is busy. Your message was not sent and is still in the input.',
-        });
-        return false;
+        return refuse('The session is busy. Your message was not sent and is still in the input.');
       }
 
       const currentMessages = currentSnapshot.messages;
@@ -363,26 +357,20 @@ export function useChatSession({
       }
 
       const newMessage = hasNewMessage ? createUserMessage(userMessage, images) : lastMessage;
-      const messagesForStore = clearsConversation
-        ? []
-        : hasNewMessage
-          ? [...currentMessages, newMessage]
-          : [...currentMessages];
-
+      const messagesForStore = clearsConversation ? [] : [...currentMessages, newMessage];
       if (clearsConversation || hasNewMessage) {
         acpChatSessionActions.setMessages(sessionId, messagesForStore);
       }
 
       const rollbackOptimistic = () => {
+        const latest = acpChatSessionStore.getSnapshot(sessionId)?.messages ?? currentMessages;
         if (clearsConversation) {
-          const latest = acpChatSessionStore.getSnapshot(sessionId)?.messages ?? [];
           const knownIds = new Set(currentMessages.map((message) => message.id));
           acpChatSessionActions.setMessages(sessionId, [
             ...currentMessages,
             ...latest.filter((message) => !knownIds.has(message.id)),
           ]);
         } else if (hasNewMessage) {
-          const latest = acpChatSessionStore.getSnapshot(sessionId)?.messages ?? currentMessages;
           acpChatSessionActions.setMessages(
             sessionId,
             latest.filter((message) => message.id !== newMessage.id)
@@ -390,17 +378,13 @@ export function useChatSession({
         }
       };
       try {
-        const accepted = await submitToAcpSession(sessionId, newMessage);
-        if (accepted === false) {
-          rollbackOptimistic();
-          return false;
-        }
-        return true;
+        if (await submitToAcpSession(sessionId, newMessage)) return true;
+        rollbackOptimistic();
       } catch (error) {
         rollbackOptimistic();
         toastError({ title: "Couldn't send message", msg: errorMessage(error) });
-        return false;
       }
+      return false;
     },
     [getCurrentSnapshot, sessionId, submitToAcpSession]
   );

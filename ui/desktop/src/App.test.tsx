@@ -314,17 +314,12 @@ describe('App Component - Brand New State', () => {
     const { rerender } = render(<AppInner />, { wrapper: AppInnerTestWrapper });
     await waitFor(() => expect(mockElectron.reactReady).toHaveBeenCalled());
     const input = { msg: 'Retry', images: [] };
+    const session = { sessionId: 'restored', initialMessage: input };
+    const fire = (type: string, detail: object) =>
+      window.dispatchEvent(new CustomEvent(type, { detail }));
     act(() => {
-      window.dispatchEvent(
-        new CustomEvent(AppEvents.ADD_ACTIVE_SESSION, {
-          detail: { sessionId: 'restored', initialMessage: input, noAutoSubmit: false },
-        })
-      );
-      window.dispatchEvent(
-        new CustomEvent(AppEvents.RESTORE_INITIAL_MESSAGE, {
-          detail: { sessionId: 'restored', input },
-        })
-      );
+      fire(AppEvents.ADD_ACTIVE_SESSION, { ...session, noAutoSubmit: false });
+      fire(AppEvents.RESTORE_INITIAL_MESSAGE, session);
     });
     const layout = () => screen.getByTestId('app-layout');
     await waitFor(() => expect(layout()).toHaveTextContent('"noAutoSubmit":true'));

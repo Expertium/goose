@@ -78,18 +78,14 @@ export function isAcpPromptRejectedError(error: unknown): boolean {
   if (isAcpClientAcquireError(error)) return true;
   const candidate = isRecord(error) && isRecord(error.error) ? error.error : error;
   const code = isRecord(candidate) ? candidate.code : undefined;
-  return (
-    code === INVALID_PARAMS_CODE ||
-    code === RESOURCE_NOT_FOUND_CODE ||
-    (code === AUTH_REQUIRED_CODE && !isAcpTurnError(error))
-  );
+  if (code === INVALID_PARAMS_CODE || code === RESOURCE_NOT_FOUND_CODE) return true;
+  return code === AUTH_REQUIRED_CODE && !isAcpTurnError(error);
 }
 export function isAcpJsonRpcError(error: unknown): boolean {
   if (error instanceof RequestError) return true;
   if (!isRecord(error)) return false;
-  if (isRecord(error.error)) {
+  if (isRecord(error.error))
     return typeof error.error.code === 'number' && typeof error.error.message === 'string';
-  }
   return (
     error.jsonrpc === '2.0' && typeof error.code === 'number' && typeof error.message === 'string'
   );
