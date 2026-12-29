@@ -181,9 +181,9 @@ const activeHistory = new Map<string, { pending: number; created: boolean; keep:
 const historyAction = (history: { id: string; created: boolean } | null, failed?: boolean) => {
   if (!history) return history;
   const item = activeHistory.get(history.id) ?? { pending: 0, created: false, keep: false };
-  if (failed === undefined) {
+  if (failed === undefined)
     void (item.pending++, (item.created ||= history.created), activeHistory.set(history.id, item));
-  } else if (((item.keep ||= !failed), --item.pending === 0)) {
+  else if (((item.keep ||= !failed), --item.pending === 0)) {
     activeHistory.delete(history.id);
     if (item.created && !item.keep) LocalMessageStorage.removeMessage(history.id);
   }
@@ -1303,12 +1303,12 @@ export default function ChatInput({
             return;
           }
           const current = textArea.value;
-          const lastRestored = lastRestoredDraftRef.current;
-          const userEdited = editRef.current !== submittedRev;
-          const isOwnDraft = !userEdited && ['', submittedDraft, lastRestored].includes(current);
-          const draftText = isOwnDraft ? submittedDraft : mergeDraftText(submittedDraft, current);
-          const list = current === lastRestored ? [...refusedDraftsRef.current] : [];
-          const typed = wasUserTyped || !isOwnDraft;
+          const last = lastRestoredDraftRef.current;
+          const edit = editRef.current !== submittedRev;
+          const own = current === last || (!edit && ['', submittedDraft, last].includes(current));
+          const draftText = own ? submittedDraft : mergeDraftText(submittedDraft, current);
+          const list = current === last ? [...refusedDraftsRef.current] : [];
+          const typed = wasUserTyped || edit || !own;
           const same = list.find((draft) => draft.text === draftText);
           if (same) same.userTyped ||= typed;
           else if (draftText) list.push({ version: subVersion, text: draftText, userTyped: typed });

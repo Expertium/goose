@@ -125,14 +125,11 @@ describe('useChatSession handleSubmit', () => {
     mocks.submitMessage.mockReturnValueOnce(new Promise<boolean>((r) => (resolve = r)));
     const { result } = renderChatSession([question]);
     let pending!: Promise<boolean>;
-    await act(async () => {
-      pending = result.current.handleSubmit({ msg, images: [] });
-    });
+    await act(async () => void (pending = result.current.handleSubmit({ msg, images: [] })));
     if (!optimistic) expect(mocks.setMessages).toHaveBeenCalledWith('sess-1', []);
     const streamed = createUserMessage('From phone');
-    const during = optimistic
-      ? [...(mocks.setMessages.mock.calls[0][1] as Message[]), streamed]
-      : [streamed];
+    const during = optimistic ? [...(mocks.setMessages.mock.calls[0][1] as Message[])] : [];
+    during.push(streamed);
     mocks.snapshot = { ...(mocks.snapshot as object), messages: during };
     await act(async () => {
       resolve(false);

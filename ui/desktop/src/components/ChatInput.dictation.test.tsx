@@ -210,6 +210,12 @@ describe('ChatInput dictation', () => {
     fireEvent.submit(dup.input.closest('form')!);
     await act(async () => (resolvers[4](false), resolvers[5](false)));
     expect(dup.input).toHaveValue('same');
+    const rev = renderComposer('first', pending);
+    fireEvent.submit(rev.input.closest('form')!);
+    fireEvent.change(rev.input, { target: { value: 'second' } });
+    fireEvent.submit(rev.input.closest('form')!);
+    for (const i of [7, 6]) await act(async () => resolvers[i](false));
+    expect(rev.input).toHaveValue('first\nsecond');
   });
   it.each([
     ['new', 'old\nnew'],

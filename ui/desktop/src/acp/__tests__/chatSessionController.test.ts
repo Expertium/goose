@@ -737,11 +737,9 @@ describe('acpChatSessionController.submitMessage', () => {
   });
   it('returns true when stop() cancels an in-flight prompt', async () => {
     let attemptId = '';
-    let resolvePrompt!: (value: { stopReason: string }) => void;
+    let resolve!: (value: { stopReason: string }) => void;
     const snapshot = () => snapshotWithActivePrompt(attemptId || null);
-    vi.mocked(acpPromptSession).mockReturnValueOnce(
-      new Promise((r) => (resolvePrompt = r)) as never
-    );
+    vi.mocked(acpPromptSession).mockReturnValueOnce(new Promise((r) => (resolve = r)) as never);
     vi.mocked(acpChatSessionActions.startPromptAttempt).mockImplementation((_sid, id) =>
       snapshotWithActivePrompt((attemptId = id))
     );
@@ -755,8 +753,7 @@ describe('acpChatSessionController.submitMessage', () => {
       onFinish: vi.fn(),
     });
     await Promise.resolve();
-    acpChatSessionController.stop(SESSION_ID);
-    resolvePrompt({ stopReason: 'cancelled' });
+    void (acpChatSessionController.stop(SESSION_ID), resolve({ stopReason: 'cancelled' }));
     await expect(accepted).resolves.toBe(true);
     expect(acpChatSessionActions.startPromptCancellation).toHaveBeenCalledWith(
       SESSION_ID,
