@@ -1085,7 +1085,12 @@ describe('acpChatSessionController.updateMessage', () => {
       activePromptAttemptId: null,
       pendingCancelPromptAttemptId: 'attempt-1',
     });
-    vi.mocked(acpCancelPrompt).mockReturnValue(new Promise(() => {}));
+    let resolveCancelRequest!: () => void;
+    vi.mocked(acpCancelPrompt).mockReturnValue(
+      new Promise<void>((resolve) => {
+        resolveCancelRequest = resolve;
+      })
+    );
     let resolvePromptCancellation: () => void;
     vi.mocked(acpChatSessionActions.waitForPromptCancellation).mockReturnValue(
       new Promise<void>((resolve) => {
@@ -1102,6 +1107,9 @@ describe('acpChatSessionController.updateMessage', () => {
       { getCurrentSnapshot: () => activeSnapshot, onFinish: vi.fn() }
     );
     resolvePromptCancellation!();
+    await Promise.resolve();
+    expect(acpTruncateSessionConversation).not.toHaveBeenCalled();
+    resolveCancelRequest();
     await updatePromise;
 
     expect(cancelAcpPermissionRequestsForSession).toHaveBeenCalledWith(SESSION_ID, 'attempt-1');

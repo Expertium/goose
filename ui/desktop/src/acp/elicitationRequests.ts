@@ -74,11 +74,7 @@ export async function requestAcpElicitation(
     }, ACP_ELICITATION_TIMEOUT_SECONDS * 1000);
 
     const snapshot = acpChatSessionStore.getSnapshot(elicitationRequest.sessionId);
-    const promptAttemptId =
-      snapshot?.activePromptAttemptId ??
-      (snapshot?.pendingCancelPromptAttemptId && !snapshot.activeRunId
-        ? snapshot.pendingCancelPromptAttemptId
-        : undefined);
+    const promptAttemptId = snapshot?.activePromptAttemptId ?? undefined;
     pendingRequests.set(key, { request: elicitationRequest, promptAttemptId, resolve, timeoutId });
     acpChatSessionActions.applyElicitationRequest(elicitationRequest);
   });
@@ -95,14 +91,13 @@ export function resolveAcpElicitationRequest(
     return false;
   }
 
-  const pendingCancelAttemptId =
-    acpChatSessionStore.getSnapshot(sessionId)?.pendingCancelPromptAttemptId;
+  const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+  const cancelling =
+    snapshot?.pendingCancelPromptAttemptId != null &&
+    !(snapshot.activeRunId != null && pending.promptAttemptId === undefined);
   pendingRequests.delete(key);
   clearTimeout(pending.timeoutId);
-  if (
-    pendingCancelAttemptId != null &&
-    pending.promptAttemptId === pendingCancelAttemptId
-  ) {
+  if (cancelling) {
     acpChatSessionActions.setElicitationStatus(sessionId, elicitationId, 'cancelled');
     acpChatSessionActions.resolveUserInputRequest(
       sessionId,
@@ -124,21 +119,11 @@ export function cancelAcpElicitationRequestsForSession(
   sessionId: string,
   promptAttemptId?: string
 ): void {
-  const snapshot = acpChatSessionStore.getSnapshot(sessionId);
-  const ownsCurrentCancellation =
-    promptAttemptId !== undefined &&
-    (snapshot?.activePromptAttemptId === promptAttemptId ||
-      (snapshot?.pendingCancelPromptAttemptId === promptAttemptId &&
-        snapshot?.activeRunId == null) ||
-      (!snapshot?.activePromptAttemptId &&
-        !snapshot?.pendingCancelPromptAttemptId &&
-        snapshot?.activeRunId == null));
   for (const [key, pending] of pendingRequests) {
     if (
       pending.request.sessionId === sessionId &&
       (promptAttemptId === undefined ||
-        pending.promptAttemptId === promptAttemptId ||
-        (pending.promptAttemptId === undefined && ownsCurrentCancellation))
+        pending.promptAttemptId === promptAttemptId)
     ) {
       pendingRequests.delete(key);
       clearTimeout(pending.timeoutId);

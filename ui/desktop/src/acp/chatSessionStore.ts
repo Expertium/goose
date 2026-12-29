@@ -575,7 +575,11 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   ) => {
     const entry = getOrCreateEntry(sessionId);
     const activeRunChanged = entry.activeRunId !== activeRunId;
-    if (entry.pendingCancelPromptAttemptId && entry.promptCancellationRestoreState) {
+    if (
+      entry.pendingCancelPromptAttemptId &&
+      entry.promptCancellationRestoreState &&
+      entry.promptCancellationRestoreState.activeRunId !== activeRunId
+    ) {
       entry.promptCancellationRestoreState.activeRunIdInvalidated = true;
     }
     entry.activeRunId = activeRunId;
@@ -759,7 +763,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     }
 
     const restoreState = entry.promptCancellationRestoreState;
-    if (entry.activeRunId === null) {
+    if (entry.activeRunId === null || entry.activeRunId === restoreState.activeRunId) {
       entry.activePromptAttemptId = promptAttemptId;
       entry.activeRunId = restoreState.activeRunIdInvalidated ? null : restoreState.activeRunId;
     }
@@ -1076,7 +1080,11 @@ function applyChatStateChanges(entry: StoreEntry, changes: AcpChatStateChange[])
           entry.session = { ...entry.session, name: change.name };
         }
         if (change.activeRunId !== undefined) {
-          if (entry.pendingCancelPromptAttemptId && entry.promptCancellationRestoreState) {
+          if (
+            entry.pendingCancelPromptAttemptId &&
+            entry.promptCancellationRestoreState &&
+            entry.promptCancellationRestoreState.activeRunId !== change.activeRunId
+          ) {
             entry.promptCancellationRestoreState.activeRunIdInvalidated = true;
           }
           entry.activeRunId = change.activeRunId;

@@ -660,6 +660,24 @@ async function updateMessage(
       );
       throw new Error('Cannot update message because the active prompt could not be cancelled');
     }
+    if (first === 'settled') {
+      let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+      const cancelOutcome = await Promise.race([
+        cancelRequest,
+        new Promise<'timeout'>((resolve) => {
+          cancelTimer = setTimeout(
+            () => resolve('timeout'),
+            PROMPT_CANCEL_SETTLE_TIMEOUT_MS
+          );
+        }),
+      ]);
+      if (cancelTimer !== undefined) {
+        clearTimeout(cancelTimer);
+      }
+      if (cancelOutcome === 'timeout') {
+        throw new Error('Cannot update message because the cancel request did not finish in time');
+      }
+    }
     if (first === 'sent' || first === 'settled') {
       cancelSessionRequestsIfSafe(sessionId, pendingToolPermissionPromptAttemptId);
     }

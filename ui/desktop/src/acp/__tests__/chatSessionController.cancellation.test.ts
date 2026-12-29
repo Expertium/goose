@@ -407,11 +407,10 @@ describe('acpChatSessionController cancellation timeout with the real store', ()
     void newPermission;
   });
 
-  it('cancels an unowned request when stopping a local prompt', async () => {
+  it('cancels untagged requests when stopping an external run', async () => {
     const sessionId = 'unowned-request-stop-test';
     acpChatSessionActions.setSessionActiveRunId(sessionId, 'external-run');
     const permission = requestAcpPermission(permissionRequest(sessionId));
-    acpChatSessionActions.startPromptAttempt(sessionId, 'attempt-local');
     vi.mocked(acpCancelPrompt).mockResolvedValue(undefined);
 
     acpChatSessionController.stop(sessionId);
