@@ -43,19 +43,20 @@ export class LocalMessageStorage {
     }
   }
 
-  static addMessage(content: string): string | null {
+  static addMessage(content: string): { id: string; created: boolean } | null {
     if (!content.trim()) return null;
 
     const messages = this.getStoredMessages();
-    const now = Date.now();
+    const last = messages[messages.length - 1];
+    if (last?.content === content) return { id: last.id, created: false };
     const id = globalThis.crypto.randomUUID();
-    messages.push({ id, content, timestamp: now });
+    messages.push({ id, content, timestamp: Date.now() });
 
     // Keep only the most recent MAX_MESSAGES
     const validMessages = messages.slice(-MAX_MESSAGES);
 
     this.setStoredMessages(validMessages);
-    return id;
+    return { id, created: true };
   }
   static removeMessage(id: string) {
     const messages = this.getStoredMessages();

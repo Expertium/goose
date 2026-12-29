@@ -119,7 +119,6 @@ export function useAutoSubmit({
       if (result instanceof Promise) void result.then(settle, () => settle(false));
       else settle(result);
     };
-
     // Scenario 1: New session with initial message from Hub
     // Hub always creates new sessions, so message_count will be 0
     if (initialMessage && session.message_count === 0 && messages.length === 0) {

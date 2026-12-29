@@ -8,7 +8,6 @@ describe('formatAcpError', () => {
       'Sign in to your provider, then try again.'
     );
   });
-
   it('formats wrapped turn_failed JSON-RPC errors', () => {
     expect(
       formatAcpError({

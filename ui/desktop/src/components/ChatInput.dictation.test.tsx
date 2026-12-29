@@ -164,12 +164,27 @@ describe('ChatInput dictation', () => {
     unmount();
     await act(async () => resolvers[0](false));
     await act(async () => resolvers[1](false));
-    LocalMessageStorage.addMessage('older');
+    const first = LocalMessageStorage.addMessage('older');
+    const retry = LocalMessageStorage.addMessage('older');
+    expect(retry).toEqual({ id: first?.id, created: false });
+    if (retry?.created) LocalMessageStorage.removeMessage(retry.id);
     const next = renderComposer('', pending, [], ChatState.Idle, 's1', ...args);
     fireEvent.keyDown(next.input, { key: 'ArrowUp', ctrlKey: true });
     expect(next.input).toHaveValue('draft\nsecond');
     expect(restored).toHaveBeenCalledWith([parent]);
     expect(screen.getByAltText(/Pasted image/)).toBeInTheDocument();
+  });
+  it('orders an unmounted refused draft before newer typed text', async () => {
+    let resolve!: (ok: boolean) => void;
+    const wait = () => new Promise<boolean>((r) => (resolve = r));
+    const { input, unmount } = renderComposer('first', wait, undefined, undefined, 's2');
+    fireEvent.submit(input.closest('form')!);
+    fireEvent.change(input, { target: { value: 'second' } });
+    unmount();
+    await act(async () => resolve(false));
+    expect(renderComposer('', undefined, undefined, ChatState.Idle, 's2').input).toHaveValue(
+      'first\nsecond'
+    );
   });
   it.each([
     ['new', 'old\nnew'],

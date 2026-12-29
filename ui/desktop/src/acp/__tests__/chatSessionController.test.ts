@@ -841,12 +841,10 @@ describe('acpChatSessionController.submitMessage', () => {
       Object.assign(new Error('connection reset'), { name: 'NetworkError', code: 19 })
     );
     const onFinish = vi.fn();
-
     const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
       getCurrentSnapshot: () => snapshotWithActivePrompt(null),
       onFinish,
     });
-
     expect(accepted).toBe(true);
     expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message: 'connection reset' });
   });

@@ -389,7 +389,6 @@ export function useChatSession({
           );
         }
       };
-
       try {
         const accepted = await submitToAcpSession(sessionId, newMessage);
         if (accepted === false) {

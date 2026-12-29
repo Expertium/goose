@@ -96,10 +96,9 @@ vi.mock('./components/ErrorBoundary', () => ({
 
 vi.mock('./components/Layout/AppLayout', () => ({
   AppLayout: ({ activeSessions }: { activeSessions: object[] }) => (
-    <div data-testid="app-layout">{JSON.stringify(activeSessions)}</div>
+    <div data-testid="app-layout">{JSON.stringify(activeSessions)} </div>
   ),
 }));
-
 vi.mock('./components/ModelAndProviderContext', () => ({
   ModelAndProviderProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   useModelAndProvider: () => ({
@@ -335,7 +334,6 @@ describe('App Component - Brand New State', () => {
     rerender(<AppInner />);
     expect(layout()).toHaveTextContent('"noAutoSubmit":true');
   });
-
   it('shows the scoped-parameter incompatibility before returning home', async () => {
     mockAppConfig.get.mockImplementation((key: string): string | null => {
       if (key === 'GOOSE_WORKING_DIR') return '/test/dir';

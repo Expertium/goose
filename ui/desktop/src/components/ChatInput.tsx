@@ -173,7 +173,7 @@ const hashImageData = (data: string) => {
     hash = Math.imul(hash ^ data.charCodeAt(index), 16777619);
   return (hash >>> 0).toString(36);
 };
-type PendingDraft = [string, PastedImage[], DroppedFile[], DroppedFile[]];
+type PendingDraft = [string, PastedImage[], DroppedFile[], DroppedFile[], number?];
 const pendingDrafts = new Map<unknown, PendingDraft>();
 interface ChatInputProps {
   sessionId: string | null;
@@ -430,10 +430,10 @@ export default function ChatInput({
 
   const submitQueuedMessage = useCallback(
     (message: QueuedMessage) => {
-      const historyId = LocalMessageStorage.addMessage(message.content);
+      const history = LocalMessageStorage.addMessage(message.content);
       const previousInterruption = lastInterruption;
       const requeue = () => {
-        if (historyId !== null) LocalMessageStorage.removeMessage(historyId);
+        if (history?.created) LocalMessageStorage.removeMessage(history.id);
         clearPendingSendAfterStop(message.id);
         requeuedMessageIdRef.current = message.id;
         setLastInterruption(previousInterruption);
@@ -711,8 +711,9 @@ export default function ChatInput({
       localDroppedFiles.filter((i) => !i.isLoading),
       droppedFiles.filter((i) => !i.isLoading),
     ];
+    const order = displayValue ? ++draftVersionRef.current : 0;
     if (displayValue || filtered.some((items) => items.length))
-      pendingDrafts.set(key, [displayValue, ...filtered]);
+      pendingDrafts.set(key, [displayValue, ...filtered, order]);
     else pendingDrafts.delete(key);
   }, [displayValue, droppedFiles, draftRef, localDroppedFiles, pastedImages, sessionId]);
   useEffect(() => {
@@ -1273,13 +1274,18 @@ export default function ChatInput({
           const textArea = textAreaRef.current;
           if (!textArea) {
             const key = draftRef ?? sessionId;
-            const [text = '', images = [], local = [], files = []] = pendingDrafts.get(key) ?? [];
+            const [text = '', images = [], local = [], files = [], order = 0] =
+              pendingDrafts.get(key) ?? [];
             if (draftRef) draftRef.current = mergeDraftText(submittedDraft, draftRef.current);
+            const pendingIsNewer = !draftRef && order > submissionVersion;
             pendingDrafts.set(key, [
-              mergeDraftText(text, draftRef?.current ?? submittedDraft),
+              pendingIsNewer
+                ? mergeDraftText(submittedDraft, text)
+                : mergeDraftText(text, draftRef?.current ?? submittedDraft),
               mergeById(images, submittedImages),
               mergeById(local, submittedLocalFiles),
               mergeById(files, submittedFiles),
+              Math.max(order, submissionVersion),
             ]);
             return;
           }
@@ -1318,9 +1324,9 @@ export default function ChatInput({
           if (submittedFiles.length > 0)
             onFilesRestored?.(mergeById(submittedFiles, droppedFilesRef.current));
         };
-        const historyId = historyText ? LocalMessageStorage.addMessage(historyText) : null;
+        const history = historyText ? LocalMessageStorage.addMessage(historyText) : null;
         const discardHistory = () => {
-          if (historyId !== null) LocalMessageStorage.removeMessage(historyId);
+          if (history?.created) LocalMessageStorage.removeMessage(history.id);
         };
         void (async () => {
           try {
