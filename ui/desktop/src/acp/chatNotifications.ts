@@ -10,12 +10,13 @@ import { acpChatSessionActions, acpChatSessionStore } from './chatSessionStore';
 import { publishLiveVoiceInteractionEnded } from './liveVoiceNotifications';
 
 export function handleAcpSessionNotification(notification: SessionNotification): Promise<void> {
-  const sessionNameBeforeNotification = acpChatSessionStore.getSnapshot(notification.sessionId)
-    ?.session?.name;
   const updatedName =
     notification.update.sessionUpdate === 'session_info_update'
       ? notification.update.title
       : undefined;
+  const sessionNameBeforeNotification = updatedName
+    ? acpChatSessionStore.getSnapshot(notification.sessionId)?.session?.name
+    : undefined;
   acpChatSessionActions.applyAcpSessionNotification(notification);
   maybeHandleLivePlatformEvent(notification);
 
