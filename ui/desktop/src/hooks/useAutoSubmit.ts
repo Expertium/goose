@@ -98,12 +98,10 @@ export function useAutoSubmit({
         if (sessionIdRef.current !== submittedSessionId) return;
         inFlightRef.current = false;
         if (accepted === false) {
-          if (clear && (input.msg.trim() || input.images.length > 0))
-            window.dispatchEvent(
-              new CustomEvent(AppEvents.RESTORE_INITIAL_MESSAGE, {
-                detail: { sessionId: submittedSessionId, input },
-              })
-            );
+          if (clear && (input.msg.trim() || input.images.length > 0)) {
+            const detail = { sessionId: submittedSessionId, input };
+            window.dispatchEvent(new CustomEvent(AppEvents.RESTORE_INITIAL_MESSAGE, { detail }));
+          } else if (clear) clearInitialMessage();
           return;
         }
         if (clear) clearInitialMessage();

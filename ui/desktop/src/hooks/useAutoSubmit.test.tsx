@@ -49,8 +49,9 @@ function renderChatWithSettingsRoute(props: AutoSubmitProps) {
     const [restored, setRestored] = useState(false);
     useEffect(() => {
       const restore = () => setRestored(true);
-      window.addEventListener(AppEvents.RESTORE_INITIAL_MESSAGE, restore);
-      return () => window.removeEventListener(AppEvents.RESTORE_INITIAL_MESSAGE, restore);
+      const events = [AppEvents.RESTORE_INITIAL_MESSAGE, AppEvents.CLEAR_INITIAL_MESSAGE];
+      events.forEach((event) => window.addEventListener(event, restore));
+      return () => events.forEach((event) => window.removeEventListener(event, restore));
     }, []);
     const location = useLocation();
     router.navigate = useNavigate();
@@ -172,7 +173,10 @@ describe('useAutoSubmit', () => {
     expect(router.search).toBe('?resumeSessionId=sess-1');
   });
 
-  it('settles a refused auto-submit so it cannot fire again after Settings', async () => {
+  it.each([
+    ['non-empty', initialMessage, AppEvents.RESTORE_INITIAL_MESSAGE],
+    ['empty', { msg: '', images: [] }, AppEvents.CLEAR_INITIAL_MESSAGE],
+  ])('settles a %s refused auto-submit after Settings', async (_label, message, type) => {
     const handleSubmit = vi.fn().mockResolvedValue(false);
     const dispatchEventSpy = vi.spyOn(window, 'dispatchEvent');
     const { router } = renderChatWithSettingsRoute({
@@ -180,15 +184,16 @@ describe('useAutoSubmit', () => {
       session: makeSession(),
       messages: [],
       chatState: ChatState.Idle,
-      initialMessage,
+      initialMessage: message,
       canAutoSubmit: true,
       handleSubmit,
     });
     await act(async () => {});
     expect(handleSubmit).toHaveBeenCalledTimes(1);
     const restoreEvent = dispatchEventSpy.mock.calls[0]?.[0] as CustomEvent;
-    expect(restoreEvent.type).toBe(AppEvents.RESTORE_INITIAL_MESSAGE);
-    expect(restoreEvent.detail).toEqual({ sessionId: 'sess-1', input: initialMessage });
+    expect(restoreEvent.type).toBe(type);
+    if (type === AppEvents.RESTORE_INITIAL_MESSAGE)
+      expect(restoreEvent.detail).toEqual({ sessionId: 'sess-1', input: message });
     openSettingsAndGoBack(router);
     expect(handleSubmit).toHaveBeenCalledTimes(1);
   });

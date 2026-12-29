@@ -130,12 +130,18 @@ describe('ChatInput dictation', () => {
   it.each([
     ['b', 'abc', 'b\nabc'],
     ['old\nnew', 'new', 'old\nnew'],
+    ['foo', 'foo bar', 'foo bar'],
+    ['bar', 'foo bar', 'foo bar'],
+    ['same', 'same', 'same'],
   ])('merges refused draft with newer text', async (draft, current, expected) => {
     let resolve!: (ok: boolean) => void;
     const { input } = renderComposer(draft, () => new Promise<boolean>((r) => (resolve = r)));
     fireEvent.submit(input.closest('form')!);
     fireEvent.change(input, { target: { value: current } });
     await act(async () => resolve(false));
+    expect(input).toHaveValue(expected);
+    localStorage.setItem('goose-chat-history', `[{"content":"older","timestamp":${Date.now()}}]`);
+    fireEvent.keyDown(input, { key: 'ArrowUp', ctrlKey: true });
     expect(input).toHaveValue(expected);
   });
   it('restores merged text, images and files after refused session submits while unmounted', async () => {
@@ -174,17 +180,15 @@ describe('ChatInput dictation', () => {
     unmount();
     await act(async () => (resolvers[0](false), resolvers[1](false)));
     expect(renderComposer('', undefined, undefined, 's').input).toHaveValue('first\nsecond\nthird');
-    let resolve!: (ok: boolean) => void;
-    const wait = () => new Promise<boolean>((r) => (resolve = r));
-    const late = renderComposer('late', wait, undefined, 's3');
+    const late = renderComposer('late', pending, undefined, 's3');
     fireEvent.submit(late.input.closest('form')!);
     late.unmount();
-    const next = renderComposer('', wait, undefined, 's3');
+    const next = renderComposer('', pending, undefined, 's3');
     fireEvent.change(next.input, { target: { value: 'second' } });
-    await act(async () => resolve(false));
+    await act(async () => resolvers[2](false));
     expect(next.input).toHaveValue('late\nsecond');
   });
-  it('keeps shared history when one of two identical submits fails', async () => {
+  it('keeps shared history and refused draft identity across identical submits', async () => {
     const resolvers: ((ok: boolean) => void)[] = [];
     const pending = () => new Promise<boolean>((r) => resolvers.push(r));
     const { input, rerender } = renderComposer('hello', pending);
@@ -201,6 +205,12 @@ describe('ChatInput dictation', () => {
     fireEvent.submit(input.closest('form')!);
     await act(async () => (resolvers[2](false), resolvers[3](true)));
     expect(LocalMessageStorage.getRecentMessages()).toContain('queued');
+    const dup = renderComposer('same', pending);
+    fireEvent.submit(dup.input.closest('form')!);
+    fireEvent.change(dup.input, { target: { value: 'same' } });
+    fireEvent.submit(dup.input.closest('form')!);
+    await act(async () => (resolvers[4](false), resolvers[5](false)));
+    expect(dup.input).toHaveValue('same');
   });
   it.each([
     ['new', 'old\nnew'],
@@ -235,8 +245,7 @@ describe('ChatInput dictation', () => {
     fireEvent.change(edited.input, { target: { value: 'Run' } });
     edited.unmount();
     expect(renderComposer('Run', undefined, undefined, 'pf').input).toHaveValue('Run');
-    const restored = { msg: 'old', images: [] };
-    const c = renderComposer('old', undefined, undefined, 'r', restored);
+    const c = renderComposer('old', undefined, undefined, 'r', { msg: 'old', images: [] });
     c.rerender(undefined, '');
     fireEvent.paste(c.input, { clipboardData: { files: [imageFile()] } });
     c.unmount();

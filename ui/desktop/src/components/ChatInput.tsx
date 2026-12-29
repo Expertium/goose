@@ -163,12 +163,11 @@ const mergeById = <T extends { id: string }>(submitted: T[], current: T[]) =>
     : [...submitted, ...current.filter((item) => !submitted.some((other) => other.id === item.id))];
 const containsDraft = (current: string, draft: string) =>
   !!draft && `\n${current}\n`.includes(`\n${draft}\n`);
-const mergeDraftText = (submitted: string, current: string) =>
-  current && containsDraft(current, submitted)
-    ? current
-    : submitted && containsDraft(submitted, current)
-      ? submitted
-      : [submitted, current].filter(Boolean).join('\n');
+const overlaps = (a: string, b: string) => a.startsWith(b) || a.endsWith(b) || containsDraft(a, b);
+const mergeDraftText = (submitted: string, current: string) => {
+  const [longer, shorter] = [submitted, current].sort((a, b) => b.length - a.length);
+  return !shorter || overlaps(longer, shorter) ? longer : `${submitted}\n${current}`;
+};
 const hashImageData = (data: string) =>
   [...data].reduce((h, c) => Math.imul(h ^ c.charCodeAt(0), 16777619), 2166136261) >>> 0;
 type Chunk = { version: number; text: string };
@@ -287,10 +286,12 @@ export default function ChatInput({
 
   // Every path that puts text in the input goes through here, so the draft cannot
   // miss one: typing, dictation, link paste, history, file and mention insertion.
+  const editRef = useRef(0);
   const applyInputValue = useCallback(
-    (next: string) => {
+    (next: string, own = false) => {
       setDisplayValue(next);
       setValue(next);
+      if (!own) editRef.current++;
       if (draftRef) {
         draftRef.current = next;
       }
@@ -351,10 +352,9 @@ export default function ChatInput({
   }, []);
 
   const clearInitialMessage = useCallback(() => {
-    if (sessionId !== null)
-      window.dispatchEvent(
-        new CustomEvent(AppEvents.CLEAR_INITIAL_MESSAGE, { detail: { sessionId } })
-      );
+    if (sessionId === null) return;
+    const detail = { sessionId };
+    window.dispatchEvent(new CustomEvent(AppEvents.CLEAR_INITIAL_MESSAGE, { detail }));
   }, [sessionId]);
   const dropdownRef: React.RefObject<HTMLDivElement> = useRef<HTMLDivElement>(
     null
@@ -615,7 +615,6 @@ export default function ChatInput({
     // would re-run this effect and reset the state it clears below.
     const nextValue = draftRef?.current || initialValue;
     const applied = appliedInitialValueRef.current;
-    if (nextValue === applied) return;
     const currentValue = textAreaRef.current?.value ?? '';
     if (nextValue === applied || (currentValue !== applied && (!nextValue || currentValue))) return;
     appliedInitialValueRef.current = nextValue;
@@ -629,16 +628,13 @@ export default function ChatInput({
   useEffect(() => {
     if (!restoredInput) return;
     const currentValue = textAreaRef.current?.value ?? '';
-    if (currentValue === '' || currentValue === restoredInput.msg) {
-      if (currentValue !== restoredInput.msg) applyInputValue(restoredInput.msg);
+    const message = restoredInput.msg;
+    if (currentValue === '' || currentValue === message) {
+      if (currentValue !== message) applyInputValue(message);
       setHasUserTyped(true);
       textAreaRef.current?.focus();
-    } else if (
-      restoredInput.msg &&
-      !currentValue.startsWith(restoredInput.msg) &&
-      !containsDraft(currentValue, restoredInput.msg)
-    ) {
-      applyInputValue(`${restoredInput.msg}\n${currentValue}`);
+    } else if (!currentValue.startsWith(message) && !containsDraft(currentValue, message)) {
+      applyInputValue(`${message}\n${currentValue}`);
       setHasUserTyped(true);
     }
     if (restoredInput.images.length > 0) {
@@ -654,11 +650,8 @@ export default function ChatInput({
   }, [applyInputValue, clearInitialMessage, restoredInput, textAreaRef]);
   useEffect(() => {
     const currentValue = textAreaRef.current?.value ?? '';
-    if (
-      initialPrompt &&
-      messages.length === 0 &&
-      (currentValue === '' || currentValue === initialPrompt)
-    ) {
+    const emptyInput = currentValue === '' || currentValue === initialPrompt;
+    if (initialPrompt && messages.length === 0 && emptyInput) {
       setDisplayValue(initialPrompt);
       setValue(initialPrompt);
       setTimeout(() => {
@@ -738,11 +731,9 @@ export default function ChatInput({
   }, [applyInputValue, draftRef, onFilesRestored, sessionId, setLocalDroppedFiles, textAreaRef]);
   useEffect(() => {
     const key = draftRef ?? sessionId;
-    const filtered: [PastedImage[], DroppedFile[], DroppedFile[]] = [
-      pastedImages.filter((i) => !i.isLoading),
-      localDroppedFiles.filter((i) => !i.isLoading),
-      droppedFiles.filter((i) => !i.isLoading),
-    ];
+    const filtered = [pastedImages, localDroppedFiles, droppedFiles].map((items) =>
+      items.filter((i) => !i.isLoading)
+    ) as [PastedImage[], DroppedFile[], DroppedFile[]];
     const draft = displayValue ? [{ version: ++draftSequence, text: displayValue }] : [];
     if (draft.length || filtered.some((i) => i.length)) {
       pendingDrafts.set(key, [draft, ...filtered]);
@@ -1191,12 +1182,8 @@ export default function ChatInput({
   const isAnyImageLoading = pastedImages.some((img) => img.isLoading);
   const isAnyDroppedFileLoading = allDroppedFiles.some((file) => file.isLoading);
   const handleInterruptionAndQueue = () => {
-    if (
-      isAnyImageLoading ||
-      isAnyDroppedFileLoading ||
-      !isSubmissionBusy ||
-      !hasSubmittableContent
-    ) {
+    if (isAnyImageLoading || isAnyDroppedFileLoading) return false;
+    if (!isSubmissionBusy || !hasSubmittableContent) {
       return false;
     }
 
@@ -1270,11 +1257,10 @@ export default function ChatInput({
               .filter((file) => !file.isImage && !file.error && !file.isLoading)
               .map((file) => file.path)
               .join(' ');
-        const submissionVersion = ++draftSequence;
+        const subVersion = ++draftSequence,
+          submittedRev = editRef.current;
         const submittedDraft = textAreaRef.current?.value ?? displayValue;
-        const subImages = pastedImages;
-        const subLocal = localDroppedFiles;
-        const subFiles = droppedFiles;
+        const [subImages, subLocal, subFiles] = [pastedImages, localDroppedFiles, droppedFiles];
         refusedDraftsRef.current = [];
         lastRestoredDraftRef.current = null;
 
@@ -1312,7 +1298,7 @@ export default function ChatInput({
             const text = draftRef?.current ?? submittedDraft;
             const kept = chunks.filter((chunk) => !draftRef || !containsDraft(text, chunk.text));
             pendingDrafts.set(key, [
-              addPendingText(kept, submissionVersion, text),
+              addPendingText(kept, subVersion, text),
               mergeById(images, subImages),
               mergeById(local, subLocal),
               mergeById(files, subFiles),
@@ -1322,19 +1308,20 @@ export default function ChatInput({
           }
           const current = textArea.value;
           const lastRestored = lastRestoredDraftRef.current;
-          const isOwnDraft = ['', submittedDraft, lastRestored].includes(current);
+          const userEdited = editRef.current !== submittedRev;
+          const isOwnDraft = !userEdited && ['', submittedDraft, lastRestored].includes(current);
           const draftText = isOwnDraft ? submittedDraft : mergeDraftText(submittedDraft, current);
-          const drafts = [
-            ...(current === lastRestored ? refusedDraftsRef.current : []),
-            { version: submissionVersion, text: draftText, userTyped: wasUserTyped || !isOwnDraft },
-          ]
-            .filter((draft) => draft.text)
-            .sort((a, b) => a.version - b.version);
-          const restoredText = drafts.map((draft) => draft.text).join('\n');
-          refusedDraftsRef.current = drafts;
+          const list = current === lastRestored ? [...refusedDraftsRef.current] : [];
+          const typed = wasUserTyped || !isOwnDraft;
+          const same = list.find((draft) => draft.text === draftText);
+          if (same) same.userTyped ||= typed;
+          else if (draftText) list.push({ version: subVersion, text: draftText, userTyped: typed });
+          list.sort((a, b) => a.version - b.version);
+          const restoredText = list.map((draft) => draft.text).join('\n');
+          refusedDraftsRef.current = list;
           lastRestoredDraftRef.current = restoredText;
-          applyInputValue(restoredText);
-          setHasUserTyped(drafts.some((draft) => draft.userTyped));
+          applyInputValue(restoredText, true);
+          setHasUserTyped(list.some((draft) => draft.userTyped));
           if (sessionId === null) {
             setHistoryIndex(wasHistory.index);
             setSavedInput(wasHistory.savedInput);
