@@ -39,6 +39,19 @@ describe('ACP MCP app helpers', () => {
     );
   });
 
+  it('times out when the apps list request never resolves', async () => {
+    vi.useFakeTimers();
+    try {
+      client.goose.appsList_unstable.mockReturnValue(new Promise(() => {}));
+      const result = listMcpApps();
+      const assertion = expect(result).rejects.toThrow('Listing apps timed out');
+      await vi.advanceTimersByTimeAsync(10_000);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('flattens ACP resource reads into the renderer resource shape', async () => {
     client.goose.resourcesRead_unstable.mockResolvedValue({
       result: {

@@ -46,6 +46,19 @@ describe('ACP session extensions', () => {
     );
   });
 
+  it('times out when the extensions list request never resolves', async () => {
+    vi.useFakeTimers();
+    try {
+      list.mockReturnValue(new Promise(() => {}));
+      const result = getSessionExtensions('session');
+      const assertion = expect(result).rejects.toThrow('Listing session extensions timed out');
+      await vi.advanceTimersByTimeAsync(10_000);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('removes by the backend identity', async () => {
     await removeSessionExtension('session', 'i_');
 

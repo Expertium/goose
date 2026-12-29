@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAcpClient } from '../acpConnection';
 import {
   acpEnableProvider,
+  acpGetCanonicalModelInfo,
   acpGetProviderDetails,
   acpListProviderDetails,
   acpListSettingsProviderDetails,
@@ -369,6 +370,26 @@ describe('ACP providers', () => {
 
     await expect(refresh).rejects.toMatchObject({ name: 'AbortError' });
     expect(client.goose.providersList_unstable).toHaveBeenCalledTimes(2);
+  });
+
+  it('times out when canonical model info never resolves', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = {
+        goose: {
+          providersCanonicalModelInfo_unstable: vi.fn().mockReturnValue(new Promise(() => {})),
+        },
+      };
+      vi.mocked(getAcpClient).mockResolvedValue(
+        client as unknown as Awaited<ReturnType<typeof getAcpClient>>
+      );
+      const result = acpGetCanonicalModelInfo('openai', 'gpt-5');
+      const assertion = expect(result).rejects.toThrow('Fetching canonical model info timed out');
+      await vi.advanceTimersByTimeAsync(10_000);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
