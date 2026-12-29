@@ -733,6 +733,10 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       return undefined;
     }
 
+    const restoreState = entry.promptCancellationRestoreState;
+    if (restoreState && entry.activeRunId === restoreState.activeRunId) {
+      entry.activeRunId = null;
+    }
     entry.pendingCancelPromptAttemptId = null;
     entry.promptCancellationRestoreState = null;
     entry.chatState = pendingRequestChatState(entry);

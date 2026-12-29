@@ -519,12 +519,6 @@ async function waitForPromptCancel(
   return raceCancelPhase(settled, 'timeout' as const);
 }
 
-function abandonPromptCancellation(sessionId: string, promptAttemptId: string): void {
-  if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
-    acpChatSessionActions.clearActivePromptAttempt(sessionId);
-  }
-}
-
 function stop(sessionId: string): void {
   const snapshot = acpChatSessionStore.getSnapshot(sessionId);
   const storedPromptAttemptId = snapshot?.activePromptAttemptId;
@@ -540,7 +534,7 @@ function stop(sessionId: string): void {
       acpCancelPrompt(sessionId)
     ).then((outcome) => {
       if (outcome !== 'settled') {
-        abandonPromptCancellation(sessionId, storedPromptAttemptId);
+        acpChatSessionActions.clearPromptCancellation(sessionId, storedPromptAttemptId);
       }
     });
     return;
@@ -626,7 +620,7 @@ async function updateMessage(
       acpCancelPrompt(sessionId)
     );
     if (outcome !== 'settled') {
-      abandonPromptCancellation(sessionId, pendingToolPermissionPromptAttemptId);
+      acpChatSessionActions.clearPromptCancellation(sessionId, pendingToolPermissionPromptAttemptId);
       throw new Error(
         outcome === 'timeout'
           ? 'Cannot update message because the active prompt did not stop in time'

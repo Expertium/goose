@@ -424,6 +424,26 @@ describe('acpChatSessionStore', () => {
     );
   });
 
+  it('preserves a newer active run when abandoning cancellation', () => {
+    const currentSessionId = sessionId('session-1');
+    acpChatSessionActions.startPromptAttempt(currentSessionId, 'attempt-1');
+    acpChatSessionActions.setSessionActiveRunId(currentSessionId, 'run-1');
+    acpChatSessionActions.startPromptCancellation(currentSessionId, 'attempt-1');
+    acpChatSessionActions.setSessionActiveRunId(currentSessionId, 'run-2');
+
+    const cleared = acpChatSessionActions.clearPromptCancellation(
+      currentSessionId,
+      'attempt-1'
+    );
+
+    expect(cleared).toMatchObject({
+      activePromptAttemptId: null,
+      activeRunId: 'run-2',
+      pendingCancelPromptAttemptId: null,
+      chatState: ChatState.Streaming,
+    });
+  });
+
   it('waits for prompt cancellation to clear', async () => {
     const currentSessionId = sessionId('session-1');
 

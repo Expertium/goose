@@ -734,7 +734,7 @@ describe('acpChatSessionController.stop', () => {
         SESSION_ID,
         'attempt-1'
       );
-      expect(acpChatSessionActions.clearActivePromptAttempt).toHaveBeenCalledWith(SESSION_ID);
+      expect(acpChatSessionActions.clearActivePromptAttempt).not.toHaveBeenCalled();
       expect(acpChatSessionActions.restorePromptCancellation).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
@@ -765,13 +765,13 @@ describe('acpChatSessionController.stop', () => {
         SESSION_ID,
         'attempt-1'
       );
-      expect(acpChatSessionActions.clearActivePromptAttempt).toHaveBeenCalledTimes(1);
+      expect(acpChatSessionActions.clearActivePromptAttempt).not.toHaveBeenCalled();
 
       rejectCancel(new Error('late cancel failure'));
       await Promise.resolve();
 
       expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledTimes(1);
-      expect(acpChatSessionActions.clearActivePromptAttempt).toHaveBeenCalledTimes(1);
+      expect(acpChatSessionActions.clearActivePromptAttempt).not.toHaveBeenCalled();
       expect(acpChatSessionActions.restorePromptCancellation).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
@@ -815,6 +815,48 @@ describe('acpChatSessionController.stop', () => {
       vi.useRealTimers();
     }
   });
+
+  it.each(['reject', 'timeout'] as const)(
+    'preserves a newer active run when cancellation ends by %s',
+    async (ending) => {
+      vi.useFakeTimers();
+      try {
+        const activeRunSnapshot = {
+          ...snapshotWithActivePrompt(null),
+          activeRunId: 'run-2',
+          chatState: ChatState.Streaming,
+        };
+        vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(
+          snapshotWithActivePrompt('attempt-1')
+        );
+        vi.mocked(acpChatSessionActions.clearPromptCancellation).mockReturnValue(
+          activeRunSnapshot
+        );
+        vi.mocked(acpCancelPrompt).mockReturnValue(
+          ending === 'reject'
+            ? Promise.reject(new Error('cancel failed'))
+            : new Promise(() => {})
+        );
+        vi.mocked(acpChatSessionActions.waitForPromptCancellation).mockReturnValue(
+          new Promise(() => {})
+        );
+
+        acpChatSessionController.stop(SESSION_ID);
+        if (ending === 'timeout') {
+          await vi.advanceTimersByTimeAsync(PROMPT_CANCEL_SETTLE_TIMEOUT_MS);
+        }
+        for (let i = 0; i < 4; i++) await Promise.resolve();
+
+        expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
+          SESSION_ID,
+          'attempt-1'
+        );
+        expect(acpChatSessionActions.clearActivePromptAttempt).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
 });
 
 describe('acpChatSessionController.submitMessage', () => {
@@ -1185,7 +1227,7 @@ describe('acpChatSessionController.updateMessage', () => {
         SESSION_ID,
         'attempt-1'
       );
-      expect(acpChatSessionActions.clearActivePromptAttempt).toHaveBeenCalledWith(SESSION_ID);
+      expect(acpChatSessionActions.clearActivePromptAttempt).not.toHaveBeenCalled();
       expect(acpChatSessionActions.restorePromptCancellation).not.toHaveBeenCalled();
       expect(acpTruncateSessionConversation).not.toHaveBeenCalled();
       expect(acpPromptSession).not.toHaveBeenCalled();
