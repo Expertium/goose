@@ -621,7 +621,9 @@ async function updateMessage(
     );
     const first = await Promise.race([
       cancelRequest,
-      cancelSettle.promise.then(() => 'timeout' as const),
+      cancelSettle.promise.then((didSettle) =>
+        didSettle ? ('settled' as const) : ('timeout' as const)
+      ),
     ]);
     if (first === 'failed') {
       cancelSettle.cancel();
@@ -631,7 +633,7 @@ async function updateMessage(
       );
       throw new Error('Cannot update message because the active prompt could not be cancelled');
     }
-    if (first === 'sent') {
+    if (first === 'sent' || first === 'settled') {
       cancelAcpPermissionRequestsForSession(sessionId);
       cancelAcpElicitationRequestsForSession(sessionId);
     }

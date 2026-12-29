@@ -1070,6 +1070,47 @@ describe('acpChatSessionController.updateMessage', () => {
     );
   });
 
+  it('cancels pending requests when the prompt settles before the cancel request resolves', async () => {
+    const existingMessage = userMessage();
+    const permissionMessage = pendingToolPermissionMessage();
+    const activeSnapshot: AcpChatSessionSnapshot = {
+      ...snapshotWithActivePrompt('attempt-1'),
+      chatState: ChatState.WaitingForUserInput,
+      messages: [existingMessage, permissionMessage],
+    };
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(activeSnapshot);
+    vi.mocked(acpChatSessionActions.startPromptCancellation).mockReturnValue({
+      ...activeSnapshot,
+      activePromptAttemptId: null,
+      pendingCancelPromptAttemptId: 'attempt-1',
+    });
+    vi.mocked(acpCancelPrompt).mockReturnValue(new Promise(() => {}));
+    let resolvePromptCancellation: () => void;
+    vi.mocked(acpChatSessionActions.waitForPromptCancellation).mockReturnValue(
+      new Promise<void>((resolve) => {
+        resolvePromptCancellation = resolve;
+      })
+    );
+
+    const updatePromise = acpChatSessionController.updateMessage(
+      SESSION_ID,
+      existingMessage.id,
+      'Updated',
+      'edit',
+      [],
+      { getCurrentSnapshot: () => activeSnapshot, onFinish: vi.fn() }
+    );
+    resolvePromptCancellation!();
+    await updatePromise;
+
+    expect(cancelAcpPermissionRequestsForSession).toHaveBeenCalledWith(SESSION_ID);
+    expect(cancelAcpElicitationRequestsForSession).toHaveBeenCalledWith(SESSION_ID);
+    expect(acpTruncateSessionConversation).toHaveBeenCalledWith(
+      SESSION_ID,
+      existingMessage.created
+    );
+  });
+
   it('aborts a pending tool permission edit when cancellation does not settle in time', async () => {
     vi.useFakeTimers();
     try {
