@@ -1,6 +1,7 @@
 import { methods } from '@agentclientprotocol/sdk/unstable';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAcpClient } from '../acpConnection';
+import { ACP_REQUEST_TIMEOUT_MS } from '../requestTimeout';
 import {
   acpEnableProvider,
   acpGetCanonicalModelInfo,
@@ -385,7 +386,7 @@ describe('ACP providers', () => {
       );
       const result = acpGetCanonicalModelInfo('openai', 'gpt-5');
       const assertion = expect(result).rejects.toThrow('Fetching canonical model info timed out');
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(ACP_REQUEST_TIMEOUT_MS);
       await assertion;
     } finally {
       vi.useRealTimers();
@@ -398,7 +399,7 @@ describe('ACP providers', () => {
       vi.mocked(getAcpClient).mockReturnValue(new Promise(() => {}));
       const result = acpGetCanonicalModelInfo('openai', 'gpt-5');
       const assertion = expect(result).rejects.toThrow('Fetching canonical model info timed out');
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(ACP_REQUEST_TIMEOUT_MS);
       await assertion;
     } finally {
       vi.useRealTimers();

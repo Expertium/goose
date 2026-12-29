@@ -98,6 +98,27 @@ export default function AppsView() {
   const chatContext = useChatContext();
   const sessionId = chatContext?.chat.sessionId;
   const requestVersionRef = useRef(0);
+  const appliedVersionRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(
+    () => () => {
+      mountedRef.current = false;
+    },
+    []
+  );
+
+  const applyIfCurrent = useCallback((version: number, apply: () => void) => {
+    if (!mountedRef.current || requestVersionRef.current !== version) return;
+    appliedVersionRef.current = version;
+    apply();
+  }, []);
+
+  const applyIfNewer = useCallback((version: number, apply: () => void) => {
+    if (!mountedRef.current || version < appliedVersionRef.current) return;
+    appliedVersionRef.current = version;
+    apply();
+  }, []);
 
   // Load cached apps immediately on mount
   useEffect(() => {
@@ -105,77 +126,97 @@ export default function AppsView() {
     const loadCachedApps = async () => {
       try {
         const cachedApps = await listMcpApps();
-        if (requestVersionRef.current !== version) return;
-        // Only show apps from the "apps" extension (vibe coded apps built by Goose)
-        setApps(cachedApps.filter((a) => a.mcpServers?.includes('apps')));
+        applyIfNewer(version, () => {
+          // Only show apps from the "apps" extension (vibe coded apps built by Goose)
+          setApps(cachedApps.filter((a) => a.mcpServers?.includes('apps')));
+          setError(null);
+          setLoading(false);
+        });
       } catch (err) {
-        if (requestVersionRef.current !== version) return;
-        console.warn('Failed to load cached apps:', err);
-        setError(errorMessage(err, 'Failed to load apps'));
-      } finally {
-        if (requestVersionRef.current === version) setLoading(false);
+        applyIfNewer(version, () => {
+          console.warn('Failed to load cached apps:', err);
+          setError(errorMessage(err, 'Failed to load apps'));
+          setLoading(false);
+        });
       }
     };
 
     loadCachedApps();
-  }, []);
+  }, [applyIfNewer]);
 
-  const refreshAppsExtensionList = useCallback(async (activeSessionId?: string) => {
-    const version = ++requestVersionRef.current;
-    const appsExtension = 'apps';
-    let cacheApps: GooseApp[] = [];
-    let cacheError: unknown;
+  const refreshAppsExtensionList = useCallback(
+    async (activeSessionId?: string) => {
+      const version = ++requestVersionRef.current;
+      const appsExtension = 'apps';
+      let cacheApps: GooseApp[] = [];
+      let cacheError: unknown;
 
-    try {
-      cacheApps = (await listMcpApps()).filter((a) => a.mcpServers?.includes(appsExtension));
-    } catch (err) {
-      cacheError = err;
-      console.warn('Failed to load cached apps:', err);
-    }
-    if (requestVersionRef.current !== version) return;
-
-    if (!activeSessionId) {
-      setApps(cacheApps);
-      setError(cacheError ? errorMessage(cacheError, 'Failed to load apps') : null);
-      setLoading(false);
-      return;
-    }
-
-    try {
-      const sessionApps = (await listMcpApps(activeSessionId)).filter((a) =>
-        a.mcpServers?.includes(appsExtension)
-      );
-      if (requestVersionRef.current !== version) return;
-      const merged = new Map<string, GooseApp>();
-      for (const app of cacheApps) {
-        merged.set(app.uri, app);
+      try {
+        cacheApps = (await listMcpApps()).filter((a) => a.mcpServers?.includes(appsExtension));
+      } catch (err) {
+        cacheError = err;
+        console.warn('Failed to load cached apps:', err);
       }
-      for (const app of sessionApps) {
-        merged.set(app.uri, app);
+      if (!mountedRef.current || requestVersionRef.current !== version) return;
+
+      if (!activeSessionId) {
+        applyIfCurrent(version, () => {
+          setApps(cacheApps);
+          setError(cacheError ? errorMessage(cacheError, 'Failed to load apps') : null);
+          setLoading(false);
+        });
+        return;
       }
-      setApps(Array.from(merged.values()));
-      setError(null);
-    } catch (err) {
-      if (requestVersionRef.current !== version) return;
-      console.warn('Failed to refresh apps from session:', err);
-      setApps(cacheApps);
-      if (cacheApps.length === 0) {
-        setError(errorMessage(cacheError ?? err, 'Failed to load apps'));
+
+      applyIfCurrent(version, () => {
+        setApps(cacheApps);
+        setError(cacheError ? errorMessage(cacheError, 'Failed to load apps') : null);
+        if (cacheApps.length > 0 || cacheError) setLoading(false);
+      });
+
+      try {
+        const sessionApps = (await listMcpApps(activeSessionId)).filter((a) =>
+          a.mcpServers?.includes(appsExtension)
+        );
+        applyIfCurrent(version, () => {
+          const merged = new Map<string, GooseApp>();
+          for (const app of cacheApps) {
+            merged.set(app.uri, app);
+          }
+          for (const app of sessionApps) {
+            merged.set(app.uri, app);
+          }
+          setApps(Array.from(merged.values()));
+          setError(null);
+          setLoading(false);
+        });
+      } catch (err) {
+        applyIfCurrent(version, () => {
+          console.warn('Failed to refresh apps from session:', err);
+          setApps(cacheApps);
+          setError(
+            cacheApps.length === 0 ? errorMessage(cacheError ?? err, 'Failed to load apps') : null
+          );
+          setLoading(false);
+        });
       }
-    } finally {
-      if (requestVersionRef.current === version) setLoading(false);
-    }
-  }, []);
+    },
+    [applyIfCurrent]
+  );
 
   useEffect(() => {
     if (!sessionId) return;
 
-    refreshAppsExtensionList(sessionId).catch((err) => {
-      console.warn('Failed to refresh apps:', err);
-      setError(errorMessage(err, 'Failed to load apps'));
-      setLoading(false);
+    const refresh = refreshAppsExtensionList(sessionId);
+    const version = requestVersionRef.current;
+    refresh.catch((err) => {
+      applyIfCurrent(version, () => {
+        console.warn('Failed to refresh apps:', err);
+        setError(errorMessage(err, 'Failed to load apps'));
+        setLoading(false);
+      });
     });
-  }, [sessionId, refreshAppsExtensionList]);
+  }, [sessionId, refreshAppsExtensionList, applyIfCurrent]);
 
   useEffect(() => {
     const handlePlatformEvent = (event: Event) => {

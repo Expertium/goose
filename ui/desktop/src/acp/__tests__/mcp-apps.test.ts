@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAcpClient } from '../acpConnection';
+import { ACP_REQUEST_TIMEOUT_MS } from '../requestTimeout';
 import {
   deleteMcpApp,
   callMcpAppTool,
@@ -45,7 +46,7 @@ describe('ACP MCP app helpers', () => {
       client.goose.appsList_unstable.mockReturnValue(new Promise(() => {}));
       const result = listMcpApps();
       const assertion = expect(result).rejects.toThrow('Listing apps timed out');
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(ACP_REQUEST_TIMEOUT_MS);
       await assertion;
     } finally {
       vi.useRealTimers();
@@ -58,7 +59,7 @@ describe('ACP MCP app helpers', () => {
       vi.mocked(getAcpClient).mockReturnValue(new Promise(() => {}));
       const result = listMcpApps();
       const assertion = expect(result).rejects.toThrow('Listing apps timed out');
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(ACP_REQUEST_TIMEOUT_MS);
       await assertion;
     } finally {
       vi.useRealTimers();
