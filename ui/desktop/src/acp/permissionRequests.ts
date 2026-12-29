@@ -9,7 +9,7 @@ import {
   acpPermissionUserInputRequestId,
 } from './chatSessionStore';
 import type { AcpPermissionRequest } from './permissionRequestTypes';
-import { promptRequestOwner, requestOwnedByPendingCancel } from './requestOwnership';
+import { isStalePromptRequest, promptRequestOwner } from './requestOwnership';
 
 interface PendingPermissionRequest {
   request: RequestPermissionRequest;
@@ -53,7 +53,7 @@ export function resolveAcpPermissionRequest(
   }
 
   const snapshot = acpChatSessionStore.getSnapshot(sessionId);
-  const cancelling = requestOwnedByPendingCancel(snapshot, pending.promptAttemptId);
+  const cancelling = isStalePromptRequest(snapshot, pending.promptAttemptId);
   pendingRequests.delete(key);
   if (cancelling) {
     acpChatSessionActions.cancelPermissionRequest(

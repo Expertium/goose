@@ -15,9 +15,13 @@ export function promptRequestOwner(
   return undefined;
 }
 
-export function requestOwnedByPendingCancel(
+export function isStalePromptRequest(
   snapshot: AcpChatSessionSnapshot | undefined,
   promptAttemptId: string | undefined
 ): boolean {
-  return promptAttemptId !== undefined && promptAttemptId === snapshot?.pendingCancelPromptAttemptId;
+  return (
+    promptAttemptId !== undefined &&
+    (promptAttemptId === snapshot?.pendingCancelPromptAttemptId ||
+      promptAttemptId !== snapshot?.activePromptAttemptId)
+  );
 }

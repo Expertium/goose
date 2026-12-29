@@ -228,6 +228,27 @@ describe('ACP elicitation requests', () => {
     }
   );
 
+  it('cancels an old tagged form after its cancellation marker is cleared', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      activePromptAttemptId: 'attempt-old',
+    } as ReturnType<typeof acpChatSessionStore.getSnapshot>);
+    const response = requestAcpElicitation(formRequest('session-1'));
+    const appliedRequest = vi.mocked(acpChatSessionActions.applyElicitationRequest).mock
+      .calls[0][0];
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      activePromptAttemptId: null,
+      pendingCancelPromptAttemptId: null,
+    } as ReturnType<typeof acpChatSessionStore.getSnapshot>);
+
+    expect(resolveAcpElicitationRequest('session-1', appliedRequest.id, { project: 'x' })).toBe(true);
+    await expect(response).resolves.toEqual({ action: 'cancel' });
+    expect(acpChatSessionActions.setElicitationStatus).toHaveBeenCalledWith(
+      'session-1',
+      appliedRequest.id,
+      'cancelled'
+    );
+  });
+
   it('cancels pending requests when they expire', async () => {
     vi.useFakeTimers();
     try {

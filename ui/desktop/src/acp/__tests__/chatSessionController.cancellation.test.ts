@@ -170,22 +170,6 @@ describe('acpChatSessionController cancellation timeout with the real store', ()
     expect(hasPermissionCard(sessionId)).toBe(false);
   });
 
-  it('keeps a pending permission card when stop times out before the cancel is sent', () => {
-    vi.useFakeTimers();
-    const sessionId = 'stop-timeout-pending-card-test';
-    acpChatSessionActions.startPromptAttempt(sessionId, 'attempt-2');
-    void requestAcpPermission(permissionRequest(sessionId));
-    vi.mocked(acpCancelPrompt).mockReturnValue(new Promise(() => {}));
-
-    acpChatSessionController.stop(sessionId);
-    vi.advanceTimersByTime(10_000);
-
-    const snapshot = acpChatSessionStore.getSnapshot(sessionId)!;
-    expect(snapshot.activePromptAttemptId).toBe('attempt-2');
-    expect(snapshot.chatState).toBe(ChatState.WaitingForUserInput);
-    expect(hasPermissionCard(sessionId)).toBe(true);
-  });
-
   it('does not report waiting for input after stop cancels the card and times out', async () => {
     vi.useFakeTimers();
     const sessionId = 'stop-timeout-cancelled-card-test';

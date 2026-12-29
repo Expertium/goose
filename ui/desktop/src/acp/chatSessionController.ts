@@ -499,7 +499,7 @@ function cancelSessionRequestsIfSafe(sessionId: string, promptAttemptId: string)
 
 function restorePromptCancellation(sessionId: string, promptAttemptId: string): void {
   const snapshot = acpChatSessionActions.restorePromptCancellation(sessionId, promptAttemptId);
-  if (snapshot && snapshot.activePromptAttemptId !== promptAttemptId) {
+  if (snapshot?.activePromptAttemptId !== promptAttemptId) {
     cancelAcpPermissionRequestsForSession(sessionId, promptAttemptId);
     cancelAcpElicitationRequestsForSession(sessionId, promptAttemptId);
   }

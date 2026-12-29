@@ -11,7 +11,7 @@ import {
   acpChatSessionStore,
   acpElicitationUserInputRequestId,
 } from './chatSessionStore';
-import { promptRequestOwner, requestOwnedByPendingCancel } from './requestOwnership';
+import { isStalePromptRequest, promptRequestOwner } from './requestOwnership';
 
 type SessionScopedFormElicitationRequest = CreateElicitationRequest & {
   mode: 'form';
@@ -94,7 +94,7 @@ export function resolveAcpElicitationRequest(
   }
 
   const snapshot = acpChatSessionStore.getSnapshot(sessionId);
-  const cancelling = requestOwnedByPendingCancel(snapshot, pending.promptAttemptId);
+  const cancelling = isStalePromptRequest(snapshot, pending.promptAttemptId);
   pendingRequests.delete(key);
   clearTimeout(pending.timeoutId);
   if (cancelling) {

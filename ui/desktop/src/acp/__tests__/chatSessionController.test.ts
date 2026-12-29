@@ -980,6 +980,7 @@ describe('acpChatSessionController.updateMessage', () => {
       pendingCancelPromptAttemptId: 'attempt-1',
     });
     vi.mocked(acpCancelPrompt).mockRejectedValueOnce(new Error('offline'));
+    vi.mocked(acpChatSessionActions.restorePromptCancellation).mockReturnValue(activeSnapshot);
 
     await expect(
       acpChatSessionController.updateMessage(

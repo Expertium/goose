@@ -205,6 +205,22 @@ describe('ACP permission requests', () => {
     }
   );
 
+  it('cancels an old tagged request after its cancellation marker is cleared', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      activePromptAttemptId: 'attempt-old',
+    } as ReturnType<typeof acpChatSessionStore.getSnapshot>);
+    const response = requestAcpPermission(permissionRequest('session-1', 'tool-1'));
+    const generation = appliedGeneration();
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      activePromptAttemptId: 'attempt-new',
+      pendingCancelPromptAttemptId: null,
+    } as ReturnType<typeof acpChatSessionStore.getSnapshot>);
+
+    expect(resolveAcpPermissionRequest('session-1', 'tool-1', generation, 'allow_once')).toBe(true);
+    await expect(response).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+    expect(acpChatSessionActions.resolveUserInputRequest).not.toHaveBeenCalled();
+  });
+
   it('keeps distinct tool call IDs independently resolvable', async () => {
     const firstResponse = requestAcpPermission(permissionRequest('session-1', 'tool-1'));
     const firstGeneration = appliedGeneration();
