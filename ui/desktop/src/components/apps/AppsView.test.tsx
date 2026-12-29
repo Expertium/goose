@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { IntlTestWrapper } from '../../i18n/test-utils';
@@ -32,6 +33,20 @@ describe('AppsView', () => {
     await waitFor(() => expect(screen.getByText('No apps available')).toBeInTheDocument());
     expect(screen.queryByText(/Error loading apps/)).not.toBeInTheDocument();
     expect(listMcpApps).toHaveBeenCalledTimes(2);
+  });
+
+  it('loads apps under React StrictMode', async () => {
+    vi.mocked(listMcpApps).mockResolvedValue([]);
+
+    render(
+      <StrictMode>
+        <AppsView />
+      </StrictMode>,
+      { wrapper: IntlTestWrapper }
+    );
+
+    expect(await screen.findByText('No apps available')).toBeInTheDocument();
+    expect(screen.queryByText('Loading apps...')).not.toBeInTheDocument();
   });
 
   it('shows cached apps while the session refresh is still pending', async () => {

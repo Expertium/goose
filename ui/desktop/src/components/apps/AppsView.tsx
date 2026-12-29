@@ -101,12 +101,12 @@ export default function AppsView() {
   const appliedVersionRef = useRef(0);
   const mountedRef = useRef(true);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
       mountedRef.current = false;
-    },
-    []
-  );
+    };
+  }, []);
 
   const applyIfCurrent = useCallback((version: number, apply: () => void) => {
     if (!mountedRef.current || requestVersionRef.current !== version) return;
