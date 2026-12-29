@@ -539,6 +539,19 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     };
     const idlessKey = (message: Message) =>
       `${message.role}\u0000${JSON.stringify(message.content)}`;
+    const idlessContentAgrees = (existingMessage: Message, replayedMessage: Message) => {
+      if (!existingMessage.content.every((part) => part.type === 'text')) return false;
+      if (!replayedMessage.content.every((part) => part.type === 'text')) return false;
+      const existingText = existingMessage.content.map((part) => (part.type === 'text' ? part.text : '')).join('');
+      const replayedText = replayedMessage.content
+        .map((part) => (part.type === 'text' ? part.text : ''))
+        .join('');
+      return (
+        existingText.length > 0 &&
+        replayedText.length > 0 &&
+        (existingText.startsWith(replayedText) || replayedText.startsWith(existingText))
+      );
+    };
     const existingIdlessIndexes = new Map<string, number[]>();
     const existingIdlessTimestamps = new Map<string, number[]>();
     const consumedIdless = new Set<number>();
@@ -658,7 +671,10 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
           const timestampKey = `${message.role}\u0000${replayedCreated}`;
           matched = existingIdlessTimestamps
             .get(timestampKey)
-            ?.find((index) => !consumedIdless.has(index));
+            ?.find(
+              (index) =>
+                !consumedIdless.has(index) && idlessContentAgrees(existing[index], message)
+            );
         }
         if (matched !== undefined) {
           consumedIdless.add(matched);

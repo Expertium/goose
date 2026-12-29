@@ -1565,6 +1565,30 @@ describe('acpChatSessionStore', () => {
       { type: 'text', text: 'Partial reply finalized' },
     ]);
   });
+  it('keeps distinct id-less messages with the same role and timestamp', () => {
+    const id = sessionId('session-replay-idless-distinct-content');
+    const s = session(id);
+    const idless = (text: string): SessionNotification =>
+      ({
+        sessionId: id,
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text },
+          _meta: { goose: { created: 100 } },
+        },
+      }) as SessionNotification;
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(idless('A'));
+    acpChatSessionActions.finishSessionLoad(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(idless('B'));
+    const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
+    expect(snapshot.messages.map((item) => item.content)).toEqual([
+      [{ type: 'text', text: 'A' }],
+      [{ type: 'text', text: 'B' }],
+    ]);
+  });
   it('keeps id-less messages with differing trusted timestamps', () => {
     const id = sessionId('session-replay-idless-trusted-mismatch');
     const s = session(id);
