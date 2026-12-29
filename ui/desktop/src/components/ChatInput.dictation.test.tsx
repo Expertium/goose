@@ -136,10 +136,13 @@ describe('ChatInput dictation', () => {
     ['old\nnew', 'new', 'old\nnew\nnew'],
     ['hello world', 'hello', 'hello world\nhello'],
     ['same', 'same', 'same'],
+    ['hello', '', 'hello'],
   ])('merges refused draft with newer text', async (draft, current, expected) => {
     let resolve!: (ok: boolean) => void;
     const { input } = renderComposer(draft, () => new Promise<boolean>((r) => (resolve = r)));
-    void (submitDraft(input), fireEvent.change(input, { target: { value: current } }));
+    void submitDraft(input);
+    if (!current) fireEvent.change(input, { target: { value: 'x' } });
+    fireEvent.change(input, { target: { value: current } });
     await act(async () => resolve(false));
     expect(input).toHaveValue(expected);
     localStorage.setItem('goose-chat-history', `[{"content":"older","timestamp":${Date.now()}}]`);

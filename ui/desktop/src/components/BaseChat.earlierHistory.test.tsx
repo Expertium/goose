@@ -153,8 +153,8 @@ describe('BaseChat earlier history loading', () => {
     renderBaseChat();
     expect(screen.getByRole('button', { name: 'Load full history' })).toBeDisabled();
   });
-  it('suppresses restored auto-submit with existing messages', () => {
-    renderBaseChat({ noAutoSubmit: true, initialMessage: { msg: 'Retry', images: [] } });
-    expect(vi.mocked(useAutoSubmit).mock.lastCall?.[0].canAutoSubmit).toBe(false);
+  it('allows auto-submit once a noAutoSubmit chat has messages', () => {
+    renderBaseChat({ noAutoSubmit: true });
+    expect(vi.mocked(useAutoSubmit).mock.lastCall?.[0].canAutoSubmit).toBe(true);
   });
 });

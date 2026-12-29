@@ -327,6 +327,8 @@ describe('App Component - Brand New State', () => {
     mockLocation.pathname = '/pair';
     rerender(<AppInner />);
     expect(layout()).toHaveTextContent('"noAutoSubmit":true');
+    act(() => fire(AppEvents.CLEAR_INITIAL_MESSAGE, { sessionId: 'restored' }));
+    await waitFor(() => expect(layout()).toHaveTextContent('"noAutoSubmit":false'));
   });
   it('shows the scoped-parameter incompatibility before returning home', async () => {
     mockAppConfig.get.mockImplementation((key: string): string | null => {

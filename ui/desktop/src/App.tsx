@@ -401,7 +401,7 @@ export function AppInner() {
       setActiveSessions((prev) => {
         return prev.map((session) => {
           if (session.sessionId === sessionId) {
-            return { ...session, initialMessage: undefined };
+            return { ...session, initialMessage: undefined, noAutoSubmit: false };
           }
           return session;
         });

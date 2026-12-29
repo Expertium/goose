@@ -166,6 +166,7 @@ const containsDraft = (current: string, draft: string) =>
   !!draft && `\n${current}\n`.includes(`\n${draft}\n`);
 const isSameDraft = (a: string, b: string) => !b || a === b || containsDraft(a, b);
 const mergeDraftText = (s: string, t: string, edited = false) => {
+  if (!t) return s;
   const [a, b] = [s, t].sort((x, y) => y.length - x.length);
   return isSameDraft(a, b) && !(edited && t !== s && t.length <= s.length) ? a : `${s}\n${t}`;
 };
