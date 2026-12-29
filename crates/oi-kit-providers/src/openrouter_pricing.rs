@@ -37,7 +37,7 @@ pub fn parse_endpoints(value: &Value) -> Vec<EndpointOption> {
         .unwrap_or_default()
 }
 
-pub const QUANTIZATION_EXCEPTION_TAGS: &[&str] = &["fireworks/spot/flex", "cloudflare"];
+pub const QUANTIZATION_EXCEPTION_TAGS: &[&str] = &["fireworks/spot/flex", "cloudflare", "baidu"];
 
 fn is_unknown_quantization(endpoint: &EndpointOption) -> bool {
     endpoint
@@ -411,7 +411,7 @@ mod tests {
     fn filter_includes_quantization_exception_tags_with_unknown_precision() {
         assert_eq!(
             QUANTIZATION_EXCEPTION_TAGS,
-            &["fireworks/spot/flex", "cloudflare"]
+            &["fireworks/spot/flex", "cloudflare", "baidu"]
         );
         let mut allowed = endpoint("allowed/fp8", "Allowed", 90.0e-9, 3.0e-9, 300.0e-9);
         allowed.quantization = Some("fp8".to_string());
@@ -425,6 +425,8 @@ mod tests {
         cloudflare.quantization = None;
         let mut cloudflare_fp16 = endpoint("cloudflare", "Cloudflare", 75.0e-9, 0.1e-9, 300.0e-9);
         cloudflare_fp16.quantization = Some("fp16".to_string());
+        let mut baidu = endpoint("baidu", "Baidu", 15.0e-9, 0.3e-9, 60.0e-9);
+        baidu.quantization = Some("unknown".to_string());
         let endpoints = vec![
             allowed,
             relace,
@@ -432,6 +434,7 @@ mod tests {
             spot_flex,
             cloudflare,
             cloudflare_fp16,
+            baidu,
         ];
         let allowed_quantizations = vec!["fp8".to_string()];
         let (filtered, use_quantization_filter) =
@@ -443,7 +446,7 @@ mod tests {
             .collect();
         assert_eq!(
             tags,
-            vec!["allowed/fp8", "fireworks/spot/flex", "cloudflare"]
+            vec!["allowed/fp8", "fireworks/spot/flex", "cloudflare", "baidu"]
         );
     }
 
