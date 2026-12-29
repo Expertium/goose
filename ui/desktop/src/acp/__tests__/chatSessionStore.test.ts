@@ -1306,7 +1306,7 @@ describe('acpChatSessionStore', () => {
     const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
     expect(snapshot.messages.map((item) => item.id)).toEqual(['replay-1', 'replay-2', 'tail-601']);
   });
-  it('orders unmatched replay messages without timestamps before the visible tail', () => {
+  it('keeps unmatched messages without timestamps after the visible tail', () => {
     const id = sessionId('session-failed-missing-timestamps');
     const s = session(id);
     acpChatSessionActions.setSessionMetadata(id, s);
@@ -1320,20 +1320,46 @@ describe('acpChatSessionStore', () => {
       sessionId: id,
       update: {
         sessionUpdate: 'agent_message_chunk',
-        messageId: 'replay-1',
-        content: { type: 'text', text: 'Replay 1' },
+        messageId: 'live-1',
+        content: { type: 'text', text: 'Live 1' },
       },
     } as SessionNotification);
     acpChatSessionActions.applyAcpSessionNotification({
       sessionId: id,
       update: {
         sessionUpdate: 'agent_message_chunk',
-        messageId: 'replay-2',
-        content: { type: 'text', text: 'Replay 2' },
+        messageId: 'live-2',
+        content: { type: 'text', text: 'Live 2' },
       },
     } as SessionNotification);
     const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
-    expect(snapshot.messages.map((item) => item.id)).toEqual(['replay-1', 'replay-2', 'tail-601']);
+    expect(snapshot.messages.map((item) => item.id)).toEqual(['tail-601', 'live-1', 'live-2']);
+  });
+  it('keeps a live fallback message after the tail while a full-history replay is anchored', () => {
+    const id = sessionId('session-live-fallback-full-history');
+    const s = session(id);
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-601', 'Tail 601', 601)
+    );
+    acpChatSessionActions.finishSessionLoad(id, s);
+    acpChatSessionActions.startSessionLoad(id, { fullHistory: true });
+    acpChatSessionActions.applyAcpSessionNotification({
+      sessionId: id,
+      update: {
+        sessionUpdate: 'user_message_chunk',
+        content: { type: 'text', text: 'Live' },
+      },
+    } as SessionNotification);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'tail-601', 'Tail 601', 601)
+    );
+    const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
+    expect(snapshot.messages.map((item) => item.content)).toEqual([
+      [{ type: 'text', text: 'Tail 601' }],
+      [{ type: 'text', text: 'Live' }],
+    ]);
   });
   it('keeps replay metadata consistent after a failed refresh so a later refresh merges history', () => {
     const id = sessionId('session-replay-failure-metadata');
@@ -1465,6 +1491,7 @@ describe('acpChatSessionStore', () => {
       outputTokens: 5,
       totalTokens: 15,
     });
+    expect(snapshot.messages[0].created).toBe(123);
   });
   it('deduplicates id-less replay messages already visible on a failed refresh', () => {
     const id = sessionId('session-replay-idless');
@@ -1487,6 +1514,36 @@ describe('acpChatSessionStore', () => {
     const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
     expect(snapshot.messages).toHaveLength(1);
     expect(snapshot.messages[0].content).toEqual([{ type: 'text', text: 'Hello' }]);
+  });
+  it('reconciles trusted created timestamps for id-less messages', () => {
+    const id = sessionId('session-replay-idless-trusted-created');
+    const s = session(id);
+    const liveIdless = (): SessionNotification =>
+      ({
+        sessionId: id,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Hello' },
+        },
+      }) as SessionNotification;
+    const trustedIdless = (): SessionNotification =>
+      ({
+        sessionId: id,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Hello' },
+          _meta: { goose: { created: 100 } },
+        },
+      }) as SessionNotification;
+    acpChatSessionActions.setSessionMetadata(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(liveIdless());
+    acpChatSessionActions.finishSessionLoad(id, s);
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.applyAcpSessionNotification(trustedIdless());
+    const snapshot = acpChatSessionActions.failSessionRefresh(id, 'refresh failed');
+    expect(snapshot.messages).toHaveLength(1);
+    expect(snapshot.messages[0].created).toBe(100);
   });
   it('keeps an external run busy when a session load fails', () => {
     const id = sessionId('session-failed-load-busy');

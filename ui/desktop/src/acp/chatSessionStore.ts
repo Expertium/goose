@@ -529,13 +529,13 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       }
       if (hasLocalSteer && !metadata.steer) metadata.steer = true;
       const merged = { ...chosen, metadata };
-      if (isCreatedFallback(chosen)) markCreatedFallback(merged);
+      const trustedCreated = orderKey(chosen) ?? orderKey(other);
+      if (trustedCreated !== undefined) merged.created = trustedCreated;
+      else if (isCreatedFallback(chosen)) markCreatedFallback(merged);
       return merged;
     };
-    const idlessKey = (message: Message) => {
-      const created = orderKey(message);
-      return `${message.role}\u0000${created ?? 'unknown'}\u0000${JSON.stringify(message.content)}`;
-    };
+    const idlessKey = (message: Message) =>
+      `${message.role}\u0000${JSON.stringify(message.content)}`;
     const existingIdlessIndexes = new Map<string, number[]>();
     existing.forEach((message, index) => {
       if (message.id) return;
@@ -565,7 +565,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       if (created !== undefined && anchorCreated !== undefined) {
         return fullHistory ? created <= anchorCreated : created < anchorCreated;
       }
-      if (created === undefined) return fullHistory;
+      if (created === undefined) return false;
       return message.created < anchor.created;
     };
     const flush = (nextAnchor?: number) => {
@@ -586,16 +586,13 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
         }
         if (newer.length) insert(existing.length, newer);
       } else {
-        // No message id is shared with the visible transcript (for example a full-history
-        // replay that failed before reaching the tail). Order by timestamp when it is
-        // trustworthy; ties and fallback timestamps are anchored before the visible tail for
-        // full-history loads and after it for ordinary refreshes so live messages stay last.
+        // No message id is shared with the visible transcript. Order trusted timestamps
+        // against the visible tail; fallback timestamps stay after it so live messages that
+        // arrive during a replay are never prepended as history.
         for (const message of pending) {
           const created = orderKey(message);
           let index = existing.length;
-          if (created === undefined) {
-            index = fullHistory ? 0 : existing.length;
-          } else {
+          if (created !== undefined) {
             const found = existing.findIndex((item) => {
               const itemCreated = orderKey(item);
               if (itemCreated === undefined) return fullHistory;
@@ -613,7 +610,16 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       let anchor = message.id ? existingIndexById.get(message.id) : undefined;
       if (anchor === undefined && !message.id) {
         const indexes = existingIdlessIndexes.get(idlessKey(message));
-        if (indexes?.length) anchor = indexes.shift();
+        if (indexes?.length) {
+          const replayedCreated = orderKey(message);
+          const matched =
+            replayedCreated === undefined
+              ? 0
+              : indexes.findIndex(
+                  (index) => orderKey(existing[index]) === replayedCreated
+                );
+          anchor = indexes.splice(matched >= 0 ? matched : 0, 1)[0];
+        }
       }
       if (anchor === undefined) pending.push(message);
       else {
