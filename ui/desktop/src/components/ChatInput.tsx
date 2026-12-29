@@ -691,10 +691,9 @@ export default function ChatInput({
   };
 
   useEffect(() => {
-    const key = draftRef ?? sessionId;
-    const pending = pendingDrafts.get(key);
+    const pending = pendingDrafts.get(draftRef ?? sessionId);
     if (!pending) return;
-    pendingDrafts.delete(key);
+    pendingDrafts.delete(draftRef ?? sessionId);
     const [text, images, localFiles, parentFiles] = pending;
     const restored = mergeDraftText(text, draftRef?.current ?? textAreaRef.current?.value ?? '');
     if (restored) applyInputValue(restored);

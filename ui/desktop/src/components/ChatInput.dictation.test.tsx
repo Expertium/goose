@@ -145,13 +145,8 @@ describe('ChatInput dictation', () => {
     expect(input).toHaveValue('b\nabc');
   });
   it('restores merged text, images and files after refused session submits while unmounted', async () => {
-    let resolveFirst!: (ok: boolean) => void;
-    let resolveSecond!: (ok: boolean) => void;
-    const results = [
-      new Promise<boolean>((r) => (resolveFirst = r)),
-      new Promise<boolean>((r) => (resolveSecond = r)),
-    ];
-    const pending = () => results.shift()!;
+    const resolvers: ((ok: boolean) => void)[] = [];
+    const pending = () => new Promise<boolean>((resolve) => resolvers.push(resolve));
     const parent: DroppedFile = { id: 'p', path: '/p', name: 'p', type: 't', isImage: false };
     const restored = vi.fn();
     const args = [undefined, undefined, undefined, restored] as const;
@@ -172,8 +167,8 @@ describe('ChatInput dictation', () => {
     fireEvent.change(input, { target: { value: 'second' } });
     fireEvent.submit(form);
     unmount();
-    await act(async () => resolveFirst(false));
-    await act(async () => resolveSecond(false));
+    await act(async () => resolvers[0](false));
+    await act(async () => resolvers[1](false));
     const next = renderComposer('', pending, [], ChatState.Idle, 's1', ...args);
     expect(next.input).toHaveValue('draft\nsecond');
     expect(restored).toHaveBeenCalledWith([parent]);
