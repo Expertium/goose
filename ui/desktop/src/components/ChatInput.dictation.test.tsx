@@ -31,12 +31,13 @@ vi.mock('./bottom_menu/BottomMenuExtensionSelection', () => ({
   BottomMenuExtensionSelection: () => null,
 }));
 
+let nextSessionId = 0;
 function renderComposer(
   draft: string,
   result?: () => boolean | void | Promise<boolean | void>,
   droppedFiles?: DroppedFile[],
   chatState = ChatState.Idle,
-  sessionId: string | null = 'test-session',
+  sessionId: string | null = `test-session-${++nextSessionId}`,
   restoredInput?: UserInput,
   steer?: (input: UserInput) => Promise<boolean>,
   draftRef?: { current: string },
@@ -199,12 +200,14 @@ describe('ChatInput dictation', () => {
     expect(handleSubmit).not.toHaveBeenCalled();
   });
 
-  it('consumes a restored input without clearing it', () => {
+  it('keeps a restored input after clearing initial message and remounting', () => {
     const dispatch = vi.spyOn(window, 'dispatchEvent');
     const restored = { msg: 'old', images: [] };
     const c = renderComposer('old', undefined, undefined, ChatState.Idle, 'r', restored);
     c.rerender(ChatState.Idle, undefined, '');
-    expect(c.input).toHaveValue('old');
+    c.unmount();
+    const next = renderComposer('', undefined, undefined, ChatState.Idle, 'r');
+    expect(next.input).toHaveValue('old');
     expect(dispatch).toHaveBeenCalled();
     dispatch.mockRestore();
   });

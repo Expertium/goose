@@ -705,6 +705,12 @@ export default function ChatInput({
     if (parentFiles.length) onFilesRestored?.(parentFiles);
   }, [applyInputValue, draftRef, onFilesRestored, sessionId, setLocalDroppedFiles, textAreaRef]);
   useEffect(() => {
+    const key = draftRef ?? sessionId;
+    if (displayValue || pastedImages.length || localDroppedFiles.length || droppedFiles.length)
+      pendingDrafts.set(key, [displayValue, pastedImages, localDroppedFiles, droppedFiles]);
+    else pendingDrafts.delete(key);
+  }, [displayValue, droppedFiles, draftRef, localDroppedFiles, pastedImages, sessionId]);
+  useEffect(() => {
     if (textAreaRef.current) {
       textAreaRef.current.focus();
     }

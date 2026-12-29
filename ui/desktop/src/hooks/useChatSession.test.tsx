@@ -121,7 +121,6 @@ describe('useChatSession handleSubmit', () => {
     const question = createUserMessage('Question');
     const { result } = renderChatSession([question], { chatState: ChatState.Streaming });
     let accepted: unknown;
-
     await act(async () => {
       accepted = await result.current.handleSubmit({ msg: 'Next', images: [] });
     });
@@ -137,11 +136,9 @@ describe('useChatSession handleSubmit', () => {
     mocks.submitMessage.mockReturnValueOnce(new Promise<boolean>((r) => (resolve = r)));
     const { result } = renderChatSession([question]);
     let pending!: Promise<boolean>;
-
     await act(async () => {
       pending = result.current.handleSubmit({ msg: 'Next', images: [] });
     });
-
     const optimistic = mocks.setMessages.mock.calls[0][1] as Message[];
     const streamed = createUserMessage('From phone');
     mocks.snapshot = { ...(mocks.snapshot as object), messages: [...optimistic, streamed] };
@@ -149,7 +146,6 @@ describe('useChatSession handleSubmit', () => {
       resolve(false);
       expect(await pending).toBe(false);
     });
-
     expect(mocks.setMessages).toHaveBeenLastCalledWith('sess-1', [question, streamed]);
   });
 
@@ -159,11 +155,9 @@ describe('useChatSession handleSubmit', () => {
     mocks.submitMessage.mockReturnValueOnce(new Promise<boolean>((r) => (resolve = r)));
     const { result } = renderChatSession([question]);
     let pending!: Promise<boolean>;
-
     await act(async () => {
       pending = result.current.handleSubmit({ msg: '/clear', images: [] });
     });
-
     expect(mocks.setMessages).toHaveBeenCalledWith('sess-1', []);
     const concurrent = createUserMessage('From phone');
     mocks.snapshot = { ...(mocks.snapshot as object), messages: [concurrent] };
@@ -171,7 +165,6 @@ describe('useChatSession handleSubmit', () => {
       resolve(false);
       expect(await pending).toBe(false);
     });
-
     expect(mocks.setMessages).toHaveBeenLastCalledWith('sess-1', [question, concurrent]);
   });
 
