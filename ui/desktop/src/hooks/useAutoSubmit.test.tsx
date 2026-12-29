@@ -175,7 +175,7 @@ describe('useAutoSubmit', () => {
   it('settles a refused auto-submit so it cannot fire again after Settings', async () => {
     const handleSubmit = vi.fn().mockResolvedValue(false);
     const dispatchEventSpy = vi.spyOn(window, 'dispatchEvent');
-    const props = {
+    const { router } = renderChatWithSettingsRoute({
       sessionId: 'sess-1',
       session: makeSession(),
       messages: [],
@@ -183,8 +183,7 @@ describe('useAutoSubmit', () => {
       initialMessage,
       canAutoSubmit: true,
       handleSubmit,
-    };
-    const { router } = renderChatWithSettingsRoute(props);
+    });
     await act(async () => {});
     expect(handleSubmit).toHaveBeenCalledTimes(1);
     const restoreEvent = dispatchEventSpy.mock.calls[0]?.[0] as CustomEvent;

@@ -164,26 +164,33 @@ const mergeById = <T extends { id: string }>(submitted: T[], current: T[]) =>
 const containsDraft = (current: string, draft: string) =>
   !!draft && `\n${current}\n`.includes(`\n${draft}\n`);
 const mergeDraftText = (submitted: string, current: string) =>
-  !current || !submitted || containsDraft(current, submitted)
-    ? current || submitted
-    : `${submitted}\n${current}`;
-const hashImageData = (data: string) => {
-  let hash = 2166136261;
-  for (const char of data) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
-  return (hash >>> 0).toString(36);
-};
-type PendingChunk = { version: number; text: string };
-type PendingDraft = [PendingChunk[], PastedImage[], DroppedFile[], DroppedFile[]];
-const pendingDrafts = new Map<unknown, PendingDraft>();
+  current && containsDraft(current, submitted)
+    ? current
+    : submitted && containsDraft(submitted, current)
+      ? submitted
+      : [submitted, current].filter(Boolean).join('\n');
+const hashImageData = (data: string) =>
+  [...data].reduce((h, c) => Math.imul(h ^ c.charCodeAt(0), 16777619), 2166136261) >>> 0;
+type Chunk = { version: number; text: string };
+const pendingDrafts = new Map<unknown, [Chunk[], PastedImage[], DroppedFile[], DroppedFile[]]>();
 const activeHistory = new Map<string, { pending: number; created: boolean; keep: boolean }>();
+const historyAction = (history: { id: string; created: boolean } | null, failed?: boolean) => {
+  if (!history) return history;
+  const item = activeHistory.get(history.id) ?? { pending: 0, created: false, keep: false };
+  if (failed === undefined) {
+    void (item.pending++, (item.created ||= history.created), activeHistory.set(history.id, item));
+  } else if (((item.keep ||= !failed), --item.pending === 0)) {
+    activeHistory.delete(history.id);
+    if (item.created && !item.keep) LocalMessageStorage.removeMessage(history.id);
+  }
+  return history;
+};
 let draftSequence = 0;
-const addPendingText = (chunks: PendingChunk[], version: number, text: string) => {
+const addPendingText = (chunks: Chunk[], version: number, text: string) => {
   if (!text || chunks.some((chunk) => containsDraft(chunk.text, text))) return chunks;
   const next = chunks.filter((chunk) => !containsDraft(text, chunk.text));
-  next.push({ version, text });
-  return next.sort((a, b) => a.version - b.version);
+  return [...next, { version, text }].sort((a, b) => a.version - b.version);
 };
-const composePendingText = (chunks: PendingChunk[]) => chunks.map((chunk) => chunk.text).join('\n');
 interface ChatInputProps {
   sessionId: string | null;
   handleSubmit: (input: UserInput) => void | boolean | Promise<boolean | void>;
@@ -344,11 +351,10 @@ export default function ChatInput({
   }, []);
 
   const clearInitialMessage = useCallback(() => {
-    if (sessionId !== null) {
+    if (sessionId !== null)
       window.dispatchEvent(
         new CustomEvent(AppEvents.CLEAR_INITIAL_MESSAGE, { detail: { sessionId } })
       );
-    }
   }, [sessionId]);
   const dropdownRef: React.RefObject<HTMLDivElement> = useRef<HTMLDivElement>(
     null
@@ -439,10 +445,10 @@ export default function ChatInput({
 
   const submitQueuedMessage = useCallback(
     (message: QueuedMessage) => {
-      const history = LocalMessageStorage.addMessage(message.content);
+      const history = historyAction(LocalMessageStorage.addMessage(message.content));
       const previousInterruption = lastInterruption;
       const requeue = () => {
-        if (history?.created) LocalMessageStorage.removeMessage(history.id);
+        historyAction(history, true);
         clearPendingSendAfterStop(message.id);
         requeuedMessageIdRef.current = message.id;
         setLastInterruption(previousInterruption);
@@ -453,7 +459,10 @@ export default function ChatInput({
       };
       void Promise.resolve()
         .then(() => handleSubmit({ msg: message.content, images: message.images }))
-        .then((accepted) => (accepted === false ? requeue() : clearInitialMessage()), requeue);
+        .then((accepted) => {
+          if (accepted === false) requeue();
+          else void (historyAction(history, false), clearInitialMessage());
+        }, requeue);
     },
     [
       handleSubmit,
@@ -711,7 +720,7 @@ export default function ChatInput({
       if (!pending) return;
       pendingDrafts.delete(key);
       const [chunks, images, localFiles, parentFiles] = pending;
-      const text = composePendingText(chunks);
+      const text = chunks.map((chunk) => chunk.text).join('\n');
       const current = draftRef?.current ?? textAreaRef.current?.value ?? '';
       const keep = text && (current === initialRef.current || containsDraft(text, current));
       const restored = keep ? text : mergeDraftText(text, current);
@@ -735,9 +744,10 @@ export default function ChatInput({
       droppedFiles.filter((i) => !i.isLoading),
     ];
     const draft = displayValue ? [{ version: ++draftSequence, text: displayValue }] : [];
-    if (draft.length || filtered.some((i) => i.length))
+    if (draft.length || filtered.some((i) => i.length)) {
       pendingDrafts.set(key, [draft, ...filtered]);
-    else pendingDrafts.delete(key);
+      if (pendingDrafts.size > 50) pendingDrafts.delete(pendingDrafts.keys().next().value!);
+    } else pendingDrafts.delete(key);
   }, [displayValue, droppedFiles, draftRef, localDroppedFiles, pastedImages, sessionId]);
   useEffect(() => {
     if (textAreaRef.current) {
@@ -1262,9 +1272,9 @@ export default function ChatInput({
               .join(' ');
         const submissionVersion = ++draftSequence;
         const submittedDraft = textAreaRef.current?.value ?? displayValue;
-        const submittedImages = pastedImages;
-        const submittedLocalFiles = localDroppedFiles;
-        const submittedFiles = droppedFiles;
+        const subImages = pastedImages;
+        const subLocal = localDroppedFiles;
+        const subFiles = droppedFiles;
         refusedDraftsRef.current = [];
         lastRestoredDraftRef.current = null;
 
@@ -1303,9 +1313,9 @@ export default function ChatInput({
             const kept = chunks.filter((chunk) => !draftRef || !containsDraft(text, chunk.text));
             pendingDrafts.set(key, [
               addPendingText(kept, submissionVersion, text),
-              mergeById(images, submittedImages),
-              mergeById(local, submittedLocalFiles),
-              mergeById(files, submittedFiles),
+              mergeById(images, subImages),
+              mergeById(local, subLocal),
+              mergeById(files, subFiles),
             ]);
             window.dispatchEvent(new CustomEvent('goose-pending-draft', { detail: key }));
             return;
@@ -1330,40 +1340,23 @@ export default function ChatInput({
             setSavedInput(wasHistory.savedInput);
             setIsInGlobalHistory(wasHistory.inGlobalHistory);
           }
-          if (submittedImages.length) setPastedImages((prev) => mergeById(submittedImages, prev));
-          if (submittedLocalFiles.length)
-            setLocalDroppedFiles((prev) => mergeById(submittedLocalFiles, prev));
-          if (submittedFiles.length)
-            onFilesRestored?.(mergeById(submittedFiles, droppedFilesRef.current));
+          if (subImages.length) setPastedImages((prev) => mergeById(subImages, prev));
+          if (subLocal.length) setLocalDroppedFiles((prev) => mergeById(subLocal, prev));
+          if (subFiles.length) onFilesRestored?.(mergeById(subFiles, droppedFilesRef.current));
         };
-        const history = historyText ? LocalMessageStorage.addMessage(historyText) : null;
-        if (history) {
-          const fresh = { pending: 0, created: false, keep: false };
-          const active = activeHistory.get(history.id) ?? fresh;
-          active.pending++;
-          active.created ||= history.created;
-          activeHistory.set(history.id, active);
-        }
-        const settleHistory = (failed: boolean) => {
-          const active = history && activeHistory.get(history.id);
-          if (!active) return;
-          if (!failed) active.keep = true;
-          if (--active.pending > 0) return;
-          activeHistory.delete(history.id);
-          if (active.created && !active.keep) LocalMessageStorage.removeMessage(history.id);
-        };
+        const history = historyAction(LocalMessageStorage.addMessage(historyText));
         void (async () => {
           try {
             const submitted = handleSubmit({ msg: textToSend, images: imageData });
             clearInputState();
             if ((await submitted) !== false) {
-              settleHistory(false);
+              historyAction(history, false);
               clearInitialMessage();
               return;
             }
-            settleHistory(true);
+            historyAction(history, true);
           } catch (error) {
-            settleHistory(true);
+            historyAction(history, true);
             toastError({ title: "Couldn't send message", msg: errorMessage(error) });
           }
           restoreDraft();

@@ -44,17 +44,18 @@ function renderComposer(
   sessionId: string | null = `test-session-${++nextSessionId}`,
   restoredInput?: UserInput,
   draftRef?: { current: string },
-  onFilesRestored?: (files: DroppedFile[]) => void
+  onFilesRestored?: (files: DroppedFile[]) => void,
+  chatState = ChatState.Idle
 ) {
   const handleSubmit = vi.fn((_input: UserInput) => result?.());
-  const renderWithState = (restored = restoredInput, value = draft) => (
+  const renderWithState = (restored = restoredInput, value = draft, state = chatState) => (
     <IntlTestWrapper>
       <TooltipProvider>
         <ChatInput
           sessionId={sessionId}
           handleSubmit={handleSubmit}
           hasActiveRun={false}
-          chatState={ChatState.Idle}
+          chatState={state}
           initialValue={value}
           restoredInput={restored}
           setView={vi.fn()}
@@ -78,8 +79,8 @@ function renderComposer(
     handleSubmit,
     transcribe,
     input: screen.getAllByRole('textbox').pop()!,
-    rerender: (restored = restoredInput, value = draft) =>
-      rerender(renderWithState(restored, value)),
+    rerender: (restored = restoredInput, value = draft, state = chatState) =>
+      rerender(renderWithState(restored, value, state)),
     unmount,
   };
 }
@@ -126,13 +127,16 @@ describe('ChatInput dictation', () => {
     expect(input).toHaveValue('Run more');
     await waitFor(() => expect(screen.getAllByAltText(/Pasted image/)).toHaveLength(2));
   });
-  it('merges a refused draft that is only a substring of newer text', async () => {
+  it.each([
+    ['b', 'abc', 'b\nabc'],
+    ['old\nnew', 'new', 'old\nnew'],
+  ])('merges refused draft with newer text', async (draft, current, expected) => {
     let resolve!: (ok: boolean) => void;
-    const { input } = renderComposer('b', () => new Promise<boolean>((r) => (resolve = r)));
+    const { input } = renderComposer(draft, () => new Promise<boolean>((r) => (resolve = r)));
     fireEvent.submit(input.closest('form')!);
-    fireEvent.change(input, { target: { value: 'abc' } });
+    fireEvent.change(input, { target: { value: current } });
     await act(async () => resolve(false));
-    expect(input).toHaveValue('b\nabc');
+    expect(input).toHaveValue(expected);
   });
   it('restores merged text, images and files after refused session submits while unmounted', async () => {
     const resolvers: ((ok: boolean) => void)[] = [];
@@ -148,12 +152,9 @@ describe('ChatInput dictation', () => {
     fireEvent.change(input, { target: { value: 'second' } });
     fireEvent.submit(input.closest('form')!);
     unmount();
-    await act(async () => resolvers[0](false));
-    await act(async () => resolvers[1](false));
+    await act(async () => (resolvers[0](false), resolvers[1](false)));
     localStorage.setItem('goose-chat-history', `[{"content":"x","timestamp":${Date.now()}}]`);
-    const legacy = LocalMessageStorage.addMessage('x');
-    expect(legacy).toEqual({ id: expect.any(String), created: false });
-    LocalMessageStorage.removeMessage(legacy!.id);
+    expect(LocalMessageStorage.addMessage('x')).toEqual({ id: expect.any(String), created: false });
     const first = LocalMessageStorage.addMessage('older');
     expect(LocalMessageStorage.addMessage('older')).toEqual({ id: first?.id, created: false });
     const next = renderComposer('', pending, [newer], 's1', ...args);
@@ -171,8 +172,7 @@ describe('ChatInput dictation', () => {
     fireEvent.submit(input.closest('form')!);
     fireEvent.change(input, { target: { value: 'third' } });
     unmount();
-    await act(async () => resolvers[0](false));
-    await act(async () => resolvers[1](false));
+    await act(async () => (resolvers[0](false), resolvers[1](false)));
     expect(renderComposer('', undefined, undefined, 's').input).toHaveValue('first\nsecond\nthird');
     let resolve!: (ok: boolean) => void;
     const wait = () => new Promise<boolean>((r) => (resolve = r));
@@ -187,13 +187,20 @@ describe('ChatInput dictation', () => {
   it('keeps shared history when one of two identical submits fails', async () => {
     const resolvers: ((ok: boolean) => void)[] = [];
     const pending = () => new Promise<boolean>((r) => resolvers.push(r));
-    const { input } = renderComposer('hello', pending);
+    const { input, rerender } = renderComposer('hello', pending);
     fireEvent.submit(input.closest('form')!);
     fireEvent.change(input, { target: { value: 'hello' } });
     fireEvent.submit(input.closest('form')!);
-    await act(async () => resolvers[0](false));
-    await act(async () => resolvers[1](true));
+    await act(async () => (resolvers[0](false), resolvers[1](true)));
     expect(LocalMessageStorage.getRecentMessages()).toContain('hello');
+    rerender(undefined, 'queued', ChatState.Streaming);
+    fireEvent.submit(input.closest('form')!);
+    rerender(undefined, '', ChatState.Idle);
+    await act(async () => {});
+    fireEvent.change(input, { target: { value: 'queued' } });
+    fireEvent.submit(input.closest('form')!);
+    await act(async () => (resolvers[2](false), resolvers[3](true)));
+    expect(LocalMessageStorage.getRecentMessages()).toContain('queued');
   });
   it.each([
     ['new', 'old\nnew'],
@@ -237,6 +244,8 @@ describe('ChatInput dictation', () => {
     expect(next.input).toHaveValue('old');
     fireEvent.submit(next.input.closest('form')!);
     expect(next.handleSubmit).toHaveBeenCalledWith({ msg: 'old', images: [] });
+    for (let i = 0; i <= 50; i++) renderComposer('draft', undefined, undefined, `b${i}`).unmount();
+    expect(renderComposer('', undefined, undefined, 'b0').input).toHaveValue('');
   });
   it('leaves an empty draft empty when asked to submit', () => {
     const { handleSubmit, transcribe, input } = renderComposer('');
