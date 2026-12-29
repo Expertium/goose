@@ -253,6 +253,7 @@ export function useChatSession({
   // come from one session-info lookup; the baseline is the message count of the
   // transcript this window actually replayed, not a high-water mark.
   useEffect(() => {
+    if (!isActive) return;
     let stopped = false;
     let timer: number | undefined;
 
@@ -273,27 +274,29 @@ export function useChatSession({
             return;
           }
           let latest = getCurrentSnapshot();
-          if (!canPoll(latest) || !latest?.session) {
-            return;
-          }
-          if (typeof mine.activeRunId !== 'undefined' && latest.activeRunId !== mine.activeRunId) {
-            latest = acpChatSessionActions.setSessionActiveRunId(sessionId, mine.activeRunId);
-          }
-          const idleForReload = Boolean(
-            latest?.session &&
-            !latest.replaying &&
-            !latest.activePromptAttemptId &&
-            !latest.pendingCancelPromptAttemptId &&
-            latest.activeRunId === null &&
-            latest.chatState === ChatState.Idle
-          );
-          if (
-            idleForReload &&
-            mine.messageCount !== latest?.session?.message_count &&
-            Date.now() - lastReloadAt.current >= FOCUS_RELOAD_MIN_INTERVAL_MS
-          ) {
-            lastReloadAt.current = Date.now();
-            void reloadSession();
+          if (canPoll(latest) && latest?.session) {
+            if (
+              typeof mine.activeRunId !== 'undefined' &&
+              latest.activeRunId !== mine.activeRunId
+            ) {
+              latest = acpChatSessionActions.setSessionActiveRunId(sessionId, mine.activeRunId);
+            }
+            const idleForReload = Boolean(
+              latest?.session &&
+              !latest.replaying &&
+              !latest.activePromptAttemptId &&
+              !latest.pendingCancelPromptAttemptId &&
+              latest.activeRunId === null &&
+              latest.chatState === ChatState.Idle
+            );
+            if (
+              idleForReload &&
+              mine.messageCount !== latest?.session?.message_count &&
+              Date.now() - lastReloadAt.current >= FOCUS_RELOAD_MIN_INTERVAL_MS
+            ) {
+              lastReloadAt.current = Date.now();
+              void reloadSession();
+            }
           }
         } catch {
           // A poll that fails is retried on the next tick.
@@ -311,7 +314,7 @@ export function useChatSession({
         window.clearTimeout(timer);
       }
     };
-  }, [getCurrentSnapshot, reloadSession, sessionId]);
+  }, [getCurrentSnapshot, isActive, reloadSession, sessionId]);
 
   const handleSubmit = useCallback(
     async (input: UserInput): Promise<boolean> => {

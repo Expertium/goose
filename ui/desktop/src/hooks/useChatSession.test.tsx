@@ -1,5 +1,5 @@
 import { act, renderHook } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   snapshot: undefined as unknown,
@@ -80,6 +80,9 @@ describe('useChatSession handleSubmit', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
   it('does not send the last assistant message as a new prompt on an empty submit', async () => {
     const { result } = renderChatSession([
@@ -144,5 +147,47 @@ describe('useChatSession handleSubmit', () => {
     window.dispatchEvent(new Event('focus'));
 
     expect(mocks.loadSession).not.toHaveBeenCalled();
+  });
+
+  it('does not poll a hidden chat', async () => {
+    vi.useFakeTimers();
+    renderChatSession([createUserMessage('Question')], {}, { isActive: false });
+    mocks.getSessionListItem.mockResolvedValue({ messageCount: 1 });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4500);
+    });
+
+    expect(mocks.getSessionListItem).not.toHaveBeenCalled();
+  });
+
+  it('keeps polling after a response arrives while the chat becomes replaying', async () => {
+    vi.useFakeTimers();
+    let resolveInfo!: (value: { messageCount: number }) => void;
+    mocks.getSessionListItem.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveInfo = resolve;
+      })
+    );
+    renderChatSession([createUserMessage('Question')], {}, { isActive: true });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(mocks.getSessionListItem).toHaveBeenCalledTimes(1);
+
+    const snapshot = mocks.snapshot as { replaying: boolean };
+    mocks.snapshot = { ...snapshot, replaying: true };
+    mocks.getSessionListItem.mockResolvedValue({ messageCount: 1 });
+    await act(async () => {
+      resolveInfo({ messageCount: 1 });
+      await Promise.resolve();
+    });
+    mocks.snapshot = { ...snapshot, replaying: false };
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(mocks.getSessionListItem).toHaveBeenCalledTimes(2);
   });
 });
