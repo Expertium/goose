@@ -14,6 +14,7 @@ import {
   type AcpChatSessionSnapshot,
 } from '../chatSessionStore';
 import { acpCancelPrompt, acpPromptSession, acpSteerSession } from '../prompt';
+import { requestAcpPermission } from '../permissionRequests';
 import {
   acpForkSession,
   acpGetSessionListItem,
@@ -56,6 +57,8 @@ vi.mock('../chatSessionStore', () => ({
     setSessionActiveRunId: vi.fn(),
     setSessionMetadata: vi.fn(),
     setSessionLoadError: vi.fn(),
+    applyPermissionRequest: vi.fn(),
+    cancelPermissionRequest: vi.fn(),
   },
 }));
 
@@ -1018,6 +1021,57 @@ describe('acpChatSessionController.updateMessage', () => {
       SESSION_ID,
       'attempt-1'
     );
+  });
+
+  it('cancels pending permission requests before waiting for prompt cancellation', async () => {
+    const existingMessage = userMessage();
+    const activeSnapshot: AcpChatSessionSnapshot = {
+      ...snapshotWithActivePrompt('attempt-1'),
+      chatState: ChatState.WaitingForUserInput,
+      messages: [existingMessage, pendingToolPermissionMessage()],
+    };
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(activeSnapshot);
+    vi.mocked(acpChatSessionActions.startPromptCancellation).mockReturnValue({
+      ...activeSnapshot,
+      activePromptAttemptId: null,
+      pendingCancelPromptAttemptId: 'attempt-1',
+    });
+    vi.mocked(acpCancelPrompt).mockResolvedValue(undefined);
+
+    let resolveSettled!: () => void;
+    vi.mocked(acpChatSessionActions.waitForPromptCancellation).mockReturnValue(
+      new Promise<void>((resolve) => {
+        resolveSettled = resolve;
+      })
+    );
+    vi.mocked(acpChatSessionActions.cancelPermissionRequest).mockImplementation(() => {
+      resolveSettled();
+      return undefined;
+    });
+    void requestAcpPermission({
+      sessionId: SESSION_ID,
+      toolCall: { toolCallId: 'tool-call-1' },
+      options: [],
+    } as never);
+
+    await acpChatSessionController.updateMessage(
+      SESSION_ID,
+      existingMessage.id,
+      'Updated',
+      'edit',
+      [],
+      {
+        getCurrentSnapshot: () => activeSnapshot,
+        onFinish: vi.fn(),
+      }
+    );
+
+    expect(acpChatSessionActions.cancelPermissionRequest).toHaveBeenCalledWith(
+      SESSION_ID,
+      'tool-call-1',
+      expect.any(String)
+    );
+    expect(acpTruncateSessionConversation).toHaveBeenCalled();
   });
 
   it('restores a live prompt and does not truncate when cancellation times out', async () => {

@@ -610,6 +610,9 @@ async function updateMessage(
       throw new Error('Cannot update message while prompt is active');
     }
 
+    cancelAcpPermissionRequestsForSession(sessionId);
+    cancelAcpElicitationRequestsForSession(sessionId);
+
     const outcome = await waitForPromptCancel(
       sessionId,
       pendingToolPermissionPromptAttemptId,
@@ -626,9 +629,6 @@ async function updateMessage(
           : 'Cannot update message because the active prompt could not be cancelled'
       );
     }
-
-    cancelAcpPermissionRequestsForSession(sessionId);
-    cancelAcpElicitationRequestsForSession(sessionId);
   }
 
   acpChatSessionActions.setChatState(sessionId, ChatState.Thinking);
