@@ -267,6 +267,27 @@ const customUrlTransform = (url: string): string => {
   return url;
 };
 
+type MarkdownProps = React.ComponentProps<typeof ReactMarkdown>;
+type MarkdownComponents = NonNullable<MarkdownProps['components']>;
+
+const REMARK_PLUGINS: NonNullable<MarkdownProps['remarkPlugins']> = [
+  remarkGfm,
+  remarkBreaks,
+  [remarkMath, { singleDollarTextMath: false }],
+];
+
+const REHYPE_PLUGINS: NonNullable<MarkdownProps['rehypePlugins']> = [
+  [
+    rehypeKatex,
+    {
+      throwOnError: false,
+      errorColor: '#cc0000',
+      strict: false,
+    },
+  ],
+  rehypePerBlockDirection,
+];
+
 const MarkdownContent = memo(function MarkdownContent({
   content,
   className = '',
@@ -298,6 +319,32 @@ const MarkdownContent = memo(function MarkdownContent({
     [intl]
   );
 
+  const handleOpenExternalRef = useRef(handleOpenExternal);
+  useEffect(() => {
+    handleOpenExternalRef.current = handleOpenExternal;
+  });
+
+  const components = useMemo<MarkdownComponents>(
+    () => ({
+      a: (props) => (
+        <a
+          {...props}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!props.href) return;
+
+            void handleOpenExternalRef.current(props.href);
+          }}
+        />
+      ),
+      code: MarkdownCode,
+    }),
+    []
+  );
+
   return (
     <div
       className={`w-full overflow-x-hidden prose prose-sm text-start text-text-primary dark:prose-invert max-w-full word-break font-sans
@@ -319,37 +366,9 @@ const MarkdownContent = memo(function MarkdownContent({
     >
       <ReactMarkdown
         urlTransform={customUrlTransform}
-        remarkPlugins={[remarkGfm, remarkBreaks, [remarkMath, { singleDollarTextMath: false }]]}
-        rehypePlugins={[
-          [
-            rehypeKatex,
-            {
-              throwOnError: false,
-              errorColor: '#cc0000',
-              strict: false,
-            },
-          ],
-          rehypePerBlockDirection,
-        ]}
-        components={{
-          a: (props) => {
-            return (
-              <a
-                {...props}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  if (!props.href) return;
-
-                  void handleOpenExternal(props.href);
-                }}
-              />
-            );
-          },
-          code: MarkdownCode,
-        }}
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
+        components={components}
       >
         {processedContent}
       </ReactMarkdown>
