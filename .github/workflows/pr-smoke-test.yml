@@ -56,6 +56,8 @@ jobs:
           ref: ${{ github.event.inputs.branch || github.ref }}
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
 
       - name: Install Dependencies
         run: |

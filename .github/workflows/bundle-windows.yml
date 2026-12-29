@@ -92,7 +92,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           key: windows-msvc-desktop-${{ inputs.windows_variant }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Disabled: legacy v0-rust caches pollute the 10 GB Actions quota and can evict the shared rust-ci cache.
+          save-if: false
 
       - name: Setup Rust
         shell: bash

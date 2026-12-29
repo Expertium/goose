@@ -353,7 +353,10 @@ jobs:
             [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/$id"
           done
       # Opt-in one-time cleanup (set repository variable PRUNE_LEGACY_RUST_CACHES=true).
-      # Automatic pruning would delete caches saved by the Swatinem jobs above.
+      # Lean/MSRV caches are pruned by prune-rust-lean-msrv, and no workflow saves
+      # v0-rust caches anymore (Swatinem save-if: false, setup-rust-toolchain
+      # cache: false), so this step only removes legacy v0-rust caches created
+      # before those changes.
       - name: Delete legacy Swatinem v0-rust caches
         if: vars.PRUNE_LEGACY_RUST_CACHES == 'true'
         env:

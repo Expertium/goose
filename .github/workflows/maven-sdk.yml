@@ -69,7 +69,8 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Disabled: legacy v0-rust caches pollute the 10 GB Actions quota and can evict the shared rust-ci cache.
+          save-if: false
 
       - name: Build native library
         shell: bash
@@ -138,7 +139,8 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Disabled: legacy v0-rust caches pollute the 10 GB Actions quota and can evict the shared rust-ci cache.
+          save-if: false
 
       - name: Build native library
         shell: bash
