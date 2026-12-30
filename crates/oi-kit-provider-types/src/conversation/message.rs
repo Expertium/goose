@@ -881,7 +881,7 @@ pub type OperationNotes =
 /// block, never ordinary user text: model prompt formats render it as an
 /// explicit peer-agent message, clients render it as a received message with
 /// its sender, and it cannot be confused with something the user typed.
-#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentMessageContent {
     pub from_session_id: String,

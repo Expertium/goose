@@ -200,6 +200,7 @@ agent-client-protocol = { workspace = true, features = [
 ] }
 agent-client-protocol-http = { workspace = true, features = ["server"], optional = true }
 unicode-normalization = { version = "0.1.22", default-features = false, features = ["std"] }
+pulldown-cmark = { version = "0.13", default-features = false }
 
 # For local Whisper transcription (optional, behind "local-inference" feature)
 candle-core = { workspace = true, optional = true }
