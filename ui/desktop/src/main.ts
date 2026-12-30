@@ -2060,7 +2060,7 @@ ipcMain.handle('open-notifications-settings', async () => {
       return true;
     } else if (process.platform === 'win32') {
       // Windows: Open notification settings in Settings app
-      spawn('ms-settings:notifications', { shell: true });
+      spawn('ms-settings:notifications', { shell: true, windowsHide: true });
       return true;
     } else if (process.platform === 'linux') {
       // Linux: Try different desktop environments
