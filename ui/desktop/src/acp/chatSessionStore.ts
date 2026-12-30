@@ -892,7 +892,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.pendingUserInputRequestIds.add(
       acpPermissionUserInputRequestId(request.request.toolCall.toolCallId)
     );
-    entry.chatState = ChatState.WaitingForUserInput;
+    entry.chatState = pendingRequestChatState(entry);
     return notify(request.request.sessionId, entry);
   };
 
@@ -932,7 +932,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     const changes = entry.adapter.applyElicitationRequest(request);
     applyChatStateChanges(entry, changes);
     entry.pendingUserInputRequestIds.add(acpElicitationUserInputRequestId(request.id));
-    entry.chatState = ChatState.WaitingForUserInput;
+    entry.chatState = pendingRequestChatState(entry);
     return notify(request.sessionId, entry);
   };
 

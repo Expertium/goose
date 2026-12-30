@@ -426,7 +426,7 @@ async function submitMessage(
 
   try {
     const outcome = await promptOrSteer(sessionId, userMessage);
-    if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
+    if (clearPromptCancellation(sessionId, promptAttemptId)) {
       return true;
     }
     if (outcome.kind === 'steered') {
@@ -456,7 +456,7 @@ async function submitMessage(
     }
     return true;
   } catch (error) {
-    if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
+    if (clearPromptCancellation(sessionId, promptAttemptId)) {
       return true;
     }
 
@@ -526,15 +526,22 @@ async function waitForPromptCancel(
   return raceCancelPhase(settled, 'timeout' as const);
 }
 
+function cancelPendingRequestsForAttempt(sessionId: string, promptAttemptId: string): void {
+  const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+  if (snapshot?.pendingCancelPromptAttemptId !== promptAttemptId) {
+    return;
+  }
+  cancelAcpPermissionRequestsForSession(sessionId);
+  cancelAcpElicitationRequestsForSession(sessionId);
+}
+
 function createRequestCanceller(sessionId: string, promptAttemptId: string): () => void {
-  return () => {
-    const snapshot = acpChatSessionStore.getSnapshot(sessionId);
-    if (snapshot?.pendingCancelPromptAttemptId !== promptAttemptId) {
-      return;
-    }
-    cancelAcpPermissionRequestsForSession(sessionId);
-    cancelAcpElicitationRequestsForSession(sessionId);
-  };
+  return () => cancelPendingRequestsForAttempt(sessionId, promptAttemptId);
+}
+
+function clearPromptCancellation(sessionId: string, promptAttemptId: string): boolean {
+  cancelPendingRequestsForAttempt(sessionId, promptAttemptId);
+  return Boolean(acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId));
 }
 
 function stop(sessionId: string): void {

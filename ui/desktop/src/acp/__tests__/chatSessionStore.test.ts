@@ -371,6 +371,28 @@ describe('acpChatSessionStore', () => {
     expect(clearedSnapshot?.pendingCancelPromptAttemptId).toBeNull();
   });
 
+  it('keeps the cancellation barrier state when user input arrives during cancellation', () => {
+    const currentSessionId = sessionId('session-1');
+
+    acpChatSessionActions.startPromptAttempt(currentSessionId, 'attempt-1');
+    acpChatSessionActions.startPromptCancellation(currentSessionId, 'attempt-1');
+
+    expect(
+      acpChatSessionActions.applyPermissionRequest(
+        permissionRequest(currentSessionId, 'tool-1')
+      )?.chatState
+    ).toBe(ChatState.Idle);
+    expect(
+      acpChatSessionActions.applyElicitationRequest(elicitationRequest(currentSessionId))?.chatState
+    ).toBe(ChatState.Idle);
+
+    const clearedSnapshot = acpChatSessionActions.clearPromptCancellation(
+      currentSessionId,
+      'attempt-1'
+    );
+    expect(clearedSnapshot?.chatState).toBe(ChatState.WaitingForUserInput);
+  });
+
   it('restores pending user input tracking when prompt cancellation is restored', () => {
     const currentSessionId = sessionId('session-1');
 

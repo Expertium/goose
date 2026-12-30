@@ -1103,6 +1103,79 @@ describe('acpChatSessionController.submitMessage', () => {
     );
   });
 
+  it.each([
+    { label: 'before cancel acceptance', cancelAccepted: false, toolCallId: 'tool-call-1' },
+    { label: 'after a late request', cancelAccepted: true, toolCallId: 'tool-call-late' },
+  ])('cancels pending requests on settlement $label', async ({ cancelAccepted, toolCallId }) => {
+    let attemptId = '';
+    let storedSnapshot = snapshotWithActivePrompt(null);
+    let resolvePrompt!: (value: { stopReason: string }) => void;
+    let resolveSettled!: () => void;
+    vi.mocked(acpPromptSession).mockReturnValueOnce(new Promise((r) => (resolvePrompt = r)) as never);
+    vi.mocked(acpChatSessionActions.startPromptAttempt).mockImplementation((_sid, id) => {
+      attemptId = id;
+      storedSnapshot = snapshotWithActivePrompt(id);
+      return storedSnapshot;
+    });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(() => storedSnapshot);
+    vi.mocked(acpChatSessionActions.startPromptCancellation).mockImplementation((_sid, id) => {
+      storedSnapshot = { ...snapshotWithActivePrompt(null), pendingCancelPromptAttemptId: id };
+      return storedSnapshot;
+    });
+    vi.mocked(acpChatSessionActions.waitForPromptCancellation).mockImplementation(
+      () => new Promise((resolve) => (resolveSettled = resolve))
+    );
+    vi.mocked(acpChatSessionActions.clearPromptCancellation).mockImplementation((_sid, id) => {
+      if (id !== attemptId) return undefined;
+      storedSnapshot = snapshotWithActivePrompt(null);
+      resolveSettled();
+      return storedSnapshot;
+    });
+    vi.mocked(acpCancelPrompt).mockReturnValue(
+      cancelAccepted ? Promise.resolve(undefined) : new Promise(() => {})
+    );
+
+    const createRequests = () => ({
+      permission: requestAcpPermission({
+        sessionId: SESSION_ID,
+        toolCall: { toolCallId },
+      } as never),
+      elicitation: requestAcpElicitation({
+        mode: 'form',
+        sessionId: SESSION_ID,
+        message: 'Choose',
+        requestedSchema: { type: 'object', properties: {} },
+      } as never),
+    });
+    const submitted = acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt(null),
+      onFinish: vi.fn(),
+    });
+    await Promise.resolve();
+    let requests = cancelAccepted ? undefined : createRequests();
+    acpChatSessionController.stop(SESSION_ID);
+    if (cancelAccepted) {
+      for (let tick = 0; tick < 8; tick++) await Promise.resolve();
+      requests = createRequests();
+    }
+    resolvePrompt({ stopReason: 'cancelled' });
+    const { permission, elicitation } = requests!;
+
+    await expect(submitted).resolves.toBe(true);
+    await expect(permission).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+    await expect(elicitation).resolves.toEqual({ action: 'cancel' });
+    expect(acpChatSessionActions.cancelPermissionRequest).toHaveBeenCalledWith(
+      SESSION_ID,
+      toolCallId,
+      expect.any(String)
+    );
+    expect(acpChatSessionActions.setElicitationStatus).toHaveBeenCalledWith(
+      SESSION_ID,
+      expect.stringMatching(/^acp_elicitation_/),
+      'cancelled'
+    );
+  });
+
   it('rejects while a cancellation barrier is pending', async () => {
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
       ...snapshotWithActivePrompt(null),
