@@ -147,14 +147,14 @@ describe('useChatSession handleSubmit', () => {
     });
     expect(mocks.setMessages).toHaveBeenLastCalledWith('sess-1', [question, streamed]);
   });
-  it('blocks submit while a prompt cancellation record is pending', async () => {
+  it('blocks submit and queue while a tracked-run cancellation is pending', async () => {
     vi.resetAllMocks();
     mocks.submitMessage.mockResolvedValue(true);
     const question = createUserMessage('Question');
     const { result } = renderChatSession([question], {
       pendingCancelPromptAttemptId: null,
       promptCancellation: {
-        attemptId: 'attempt-1',
+        attemptId: null,
         runId: 'run-1',
         phase: 'cancelling',
         requestId: 'request-1',

@@ -779,6 +779,27 @@ describe('acpChatSessionController.stop', () => {
     vi.mocked(pendingAcpElicitationRequestIds).mockReturnValue([]);
   });
 
+  it('cancels an active run when no prompt attempt is tracked', () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      activeRunId: 'run-1',
+      chatState: ChatState.Streaming,
+    });
+    vi.mocked(acpChatSessionActions.startActiveRunCancellation).mockReturnValue(
+      snapshotWithCancellation(cancellingState(null, 'request-1'))
+    );
+
+    acpChatSessionController.stop(SESSION_ID);
+
+    expect(acpChatSessionActions.startActiveRunCancellation).toHaveBeenCalledWith(
+      SESSION_ID,
+      'run-1',
+      expect.any(String)
+    );
+    expect(acpCancelPrompt).toHaveBeenCalledWith(SESSION_ID, 'run-1');
+    expect(acpChatSessionActions.startPromptCancellation).not.toHaveBeenCalled();
+  });
+
   it('retries an existing stalled cancellation with a fresh request id', () => {
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(
       snapshotWithCancellation({
