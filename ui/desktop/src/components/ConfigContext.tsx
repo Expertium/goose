@@ -63,6 +63,8 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
   const upsert = useCallback(
     async (key: string, value: unknown, isSecret: boolean = false) => {
       await acpUpsertConfig(key, value, isSecret);
+      // Config values (for example GOOSE_MODE) can change the agent's system prompt.
+      invalidateContextReportsForConfigChange();
       await reloadConfig();
     },
     [reloadConfig]
@@ -85,6 +87,7 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
   const remove = useCallback(
     async (key: string, is_secret: boolean) => {
       await acpRemoveConfig(key, is_secret);
+      invalidateContextReportsForConfigChange();
       await reloadConfig();
     },
     [reloadConfig]

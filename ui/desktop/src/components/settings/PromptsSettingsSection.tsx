@@ -11,6 +11,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '../ui/card';
 import { Button } from '../ui/button';
 import { AlertTriangle, RotateCcw, ArrowLeft } from 'lucide-react';
 import { toast } from 'react-toastify';
+import { invalidateContextReportsForConfigChange } from '../../acp/contextReport';
 import { defineMessages, useIntl } from '../../i18n';
 
 const i18n = defineMessages({
@@ -177,6 +178,7 @@ export default function PromptsSettingsSection() {
       const customizedPrompts = prompts.filter((p) => p.isCustomized);
       for (const prompt of customizedPrompts) {
         await acpResetPrompt(prompt.name);
+        invalidateContextReportsForConfigChange();
       }
       toast.success(intl.formatMessage(i18n.allPromptsReset));
       fetchPrompts();
@@ -190,6 +192,7 @@ export default function PromptsSettingsSection() {
     if (!selectedPrompt) return;
     try {
       await acpSavePrompt(selectedPrompt, content);
+      invalidateContextReportsForConfigChange();
       toast.success(intl.formatMessage(i18n.promptSaved));
       setPromptData((prev) => (prev ? { ...prev, content, isCustomized: true } : null));
       fetchPrompts();
@@ -207,6 +210,7 @@ export default function PromptsSettingsSection() {
 
     try {
       await acpResetPrompt(selectedPrompt);
+      invalidateContextReportsForConfigChange();
       if (promptData) {
         setContent(promptData.defaultContent);
         setPromptData({ ...promptData, content: promptData.defaultContent, isCustomized: false });

@@ -1,6 +1,6 @@
 import { act, render, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { acpReadAllConfig } from '../acp/config';
+import { acpReadAllConfig, acpRemoveConfig, acpUpsertConfig } from '../acp/config';
 import {
   addConfigExtension,
   getConfiguredExtensions,
@@ -86,6 +86,38 @@ describe('ConfigProvider context report invalidation', () => {
 
     await waitFor(() => expect(invalidateContextReportsForConfigChange).toHaveBeenCalledTimes(1));
     expect(setConfigExtensionEnabled).toHaveBeenCalledWith('developer', false);
+    expect(acpReadAllConfig).toHaveBeenCalledTimes(2);
+
+    reload.resolve({});
+    await act(async () => {
+      await pending;
+    });
+  });
+
+  it('invalidates context reports before follow-up config reads finish after upserting a config value', async () => {
+    const reload = deferred<Record<string, unknown>>();
+    vi.mocked(acpReadAllConfig).mockReturnValueOnce(reload.promise);
+
+    const pending = context!.upsert('GOOSE_MODE', 'auto', false);
+
+    await waitFor(() => expect(invalidateContextReportsForConfigChange).toHaveBeenCalledTimes(1));
+    expect(acpUpsertConfig).toHaveBeenCalledWith('GOOSE_MODE', 'auto', false);
+    expect(acpReadAllConfig).toHaveBeenCalledTimes(2);
+
+    reload.resolve({});
+    await act(async () => {
+      await pending;
+    });
+  });
+
+  it('invalidates context reports before follow-up config reads finish after removing a config value', async () => {
+    const reload = deferred<Record<string, unknown>>();
+    vi.mocked(acpReadAllConfig).mockReturnValueOnce(reload.promise);
+
+    const pending = context!.remove('GOOSE_MODE', false);
+
+    await waitFor(() => expect(invalidateContextReportsForConfigChange).toHaveBeenCalledTimes(1));
+    expect(acpRemoveConfig).toHaveBeenCalledWith('GOOSE_MODE', false);
     expect(acpReadAllConfig).toHaveBeenCalledTimes(2);
 
     reload.resolve({});
