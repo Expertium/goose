@@ -2,14 +2,18 @@ import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { IntlTestWrapper } from '../../i18n/test-utils';
 import { ContextXrayDialog } from './ContextXrayDialog';
-import type { ContextReport } from '../../acp/contextReport';
+import { clearContextReportCache, type ContextReport } from '../../acp/contextReport';
 import { ChatState, isTurnRunning } from '../../types/chatState';
 
 const getContextReport = vi.fn();
 
-vi.mock('../../acp/contextReport', () => ({
-  getContextReport: (...args: unknown[]) => getContextReport(...args),
-}));
+vi.mock('../../acp/contextReport', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../acp/contextReport')>();
+  return {
+    ...actual,
+    getContextReport: (...args: unknown[]) => getContextReport(...args),
+  };
+});
 
 const report: ContextReport = {
   model: { provider: 'anthropic', modelName: 'claude-opus-5', contextLimit: 200_000 },
@@ -65,12 +69,13 @@ function renderDialog() {
         <ContextXrayDialog {...props} {...next} />
       </IntlTestWrapper>
     );
-  return { props, rerender };
+  return { props, rerender, unmount: view.unmount };
 }
 
 describe('ContextXrayDialog', () => {
   beforeEach(() => {
     getContextReport.mockReset();
+    clearContextReportCache();
   });
 
   it('renders the report and compacts from it', async () => {
@@ -89,7 +94,7 @@ describe('ContextXrayDialog', () => {
     expect(props.onOpenChange).toHaveBeenCalledWith(false);
   });
 
-  it('replaces a loaded report with an error and retry when a refresh fails', async () => {
+  it('keeps the cached report visible when a refresh fails and recovers on retry', async () => {
     getContextReport
       .mockResolvedValueOnce(report)
       .mockRejectedValueOnce(new Error('boom'))
@@ -102,9 +107,37 @@ describe('ContextXrayDialog', () => {
     await waitFor(() =>
       expect(screen.getByText('Could not load the context report.')).toBeInTheDocument()
     );
-    expect(screen.queryByText('1.8k')).not.toBeInTheDocument();
+    expect(screen.getByText('1.8k')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() =>
+      expect(screen.queryByText('Could not load the context report.')).not.toBeInTheDocument()
+    );
+    expect(screen.getByText('1.8k')).toBeInTheDocument();
+  });
+
+  it('reopens instantly from the cached report without refetching', async () => {
+    getContextReport.mockResolvedValue(report);
+    const { unmount } = renderDialog();
     await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+    unmount();
+
+    renderDialog();
+
+    expect(screen.getByText('1.8k')).toBeInTheDocument();
+    expect(getContextReport).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the cached report while a changed token total refreshes in the background', async () => {
+    const updatedReport: ContextReport = { ...report, totalTokens: 2_000 };
+    getContextReport.mockResolvedValueOnce(report).mockResolvedValueOnce(updatedReport);
+    const { rerender } = renderDialog();
+    await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+
+    rerender({ totalTokens: 1_900 });
+
+    expect(screen.getByText('1.8k')).toBeInTheDocument();
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(screen.getByText('2k')).toBeInTheDocument());
   });
 
   it('drops the previous report when the session changes', async () => {

@@ -24,6 +24,7 @@ import { COST_TRACKING_ENABLED } from '../updates';
 import { CostTracker } from './bottom_menu/CostTracker';
 import { ContextWindowIndicator } from './bottom_menu/ContextWindowIndicator';
 import { ContextXrayDialog } from './context_xray/ContextXrayDialog';
+import { prefetchContextReport } from '../acp/contextReport';
 import { DroppedFile, useFileDrop } from '../hooks/useFileDrop';
 import { Recipe } from '../recipe';
 import { MessageQueue, QueuedMessage } from './MessageQueue';
@@ -422,6 +423,16 @@ export default function ChatInput({
   useEffect(() => {
     setWorkingDirOverride(null);
   }, [sessionId, workingDir]);
+
+  // Warm the context report cache while the session is idle so the dialog opens instantly.
+  const contextXrayTurnRunning = isTurnRunning(chatState);
+  const contextXrayTotalTokens = totalTokens || 0;
+  useEffect(() => {
+    if (!sessionId || contextXrayOpen || contextXrayTurnRunning || !contextXrayTotalTokens) {
+      return;
+    }
+    prefetchContextReport(sessionId, contextXrayTotalTokens);
+  }, [sessionId, contextXrayOpen, contextXrayTurnRunning, contextXrayTotalTokens]);
 
   // Save queue state (paused/interrupted) to storage
   useEffect(() => {

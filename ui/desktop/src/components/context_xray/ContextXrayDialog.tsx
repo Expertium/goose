@@ -2,7 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw, ScrollText } from 'lucide-react';
 import { defineMessages, useIntl } from '../../i18n';
 import { cn } from '../../utils';
-import { getContextReport, type ContextReport } from '../../acp/contextReport';
+import {
+  cacheContextReport,
+  getContextReport,
+  isContextReportFresh,
+  readCachedContextReport,
+  type ContextReport,
+} from '../../acp/contextReport';
 import { formatPercent, formatTokenCount } from '../../utils/usageFormatting';
 import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog';
@@ -95,7 +101,7 @@ export function ContextXrayDialog({
   compactDisabled,
 }: ContextXrayDialogProps) {
   const intl = useIntl();
-  const [report, setReport] = useState<ContextReport | null>(null);
+  const [report, setReport] = useState<ContextReport | null>(() => readCachedContextReport(sessionId));
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
   const requestIdRef = useRef(0);
@@ -106,23 +112,23 @@ export function ContextXrayDialog({
     try {
       const result = await getContextReport(sessionId);
       if (requestId !== requestIdRef.current) return;
+      cacheContextReport(sessionId, result, { isTurnRunning, totalTokens });
       setReport(result);
       setError(false);
     } catch (err) {
       if (requestId !== requestIdRef.current) return;
       console.error('Failed to load context report:', err);
-      setReport(null);
       setError(true);
     } finally {
       if (requestId === requestIdRef.current) setLoading(false);
     }
-  }, [sessionId]);
+  }, [isTurnRunning, sessionId, totalTokens]);
 
   const lastFetchRef = useRef<{ isTurnRunning: boolean; totalTokens: number } | null>(null);
   useEffect(() => {
     requestIdRef.current += 1;
     lastFetchRef.current = null;
-    setReport(null);
+    setReport(readCachedContextReport(sessionId));
     setError(false);
     setLoading(false);
   }, [sessionId]);
@@ -133,13 +139,15 @@ export function ContextXrayDialog({
       return;
     }
     const last = lastFetchRef.current;
+    const cachedFresh = isContextReportFresh(sessionId, { isTurnRunning, totalTokens });
     const shouldFetch =
-      !last ||
-      (last.isTurnRunning && !isTurnRunning) ||
-      (!isTurnRunning && last.totalTokens !== totalTokens);
+      !cachedFresh &&
+      (!last ||
+        (last.isTurnRunning && !isTurnRunning) ||
+        (!isTurnRunning && last.totalTokens !== totalTokens));
     lastFetchRef.current = { isTurnRunning, totalTokens };
     if (shouldFetch) void fetchReport();
-  }, [open, isTurnRunning, totalTokens, fetchReport]);
+  }, [open, isTurnRunning, totalTokens, sessionId, fetchReport]);
 
   const handleCompact = () => {
     onCompact();
