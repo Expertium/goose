@@ -397,21 +397,26 @@ describe('acpChatSessionStore', () => {
     );
     expect(timedOut?.promptCancellation).toMatchObject({
       phase: 'cancelStalled',
-      cancelInFlight: true,
+      cancelInFlight: false,
       promptSettled: false,
     });
     expect(
       acpChatSessionActions.settlePromptCancellation(currentSessionId, 'attempt-1')
-        ?.promptCancellation
     ).toMatchObject({
-      phase: 'cancelStalled',
-      promptSettled: true,
-      cancelInFlight: true,
+      promptCancellation: null,
+      pendingCancelPromptAttemptId: null,
+      chatState: ChatState.Idle,
     });
+
+    start();
+    acpChatSessionActions.settlePromptCancellation(currentSessionId, 'attempt-1');
     expect(
-      acpChatSessionActions.reportPromptCancelRequest(currentSessionId, 'request-1', 'sent')
-        ?.promptCancellation
-    ).toBeNull();
+      acpChatSessionActions.reportPromptCancelRequest(currentSessionId, 'request-1', 'stalled')
+    ).toMatchObject({
+      promptCancellation: null,
+      pendingCancelPromptAttemptId: null,
+      chatState: ChatState.Idle,
+    });
   });
 
   it('retries with a fresh cancel request, ignores stale callbacks, and preserves cancellation across replay resets', () => {
@@ -442,25 +447,26 @@ describe('acpChatSessionStore', () => {
     acpChatSessionActions.startPromptAttempt(currentSessionId, 'attempt-1');
     acpChatSessionActions.setSessionActiveRunId(currentSessionId, 'run_1');
     acpChatSessionActions.startPromptCancellation(currentSessionId, 'attempt-1', 'request-1');
-    acpChatSessionActions.reportPromptCancelRequest(currentSessionId, 'request-1', 'stalled');
     expect(acpChatSessionActions.confirmNoActiveRun(currentSessionId)).toBeUndefined();
     expect(
       acpChatSessionActions.settlePromptCancellation(currentSessionId, 'attempt-1')
         ?.promptCancellation
     ).toMatchObject({ promptSettled: true, cancelInFlight: true });
-    expect(acpChatSessionActions.confirmNoActiveRun(currentSessionId)).toBeUndefined();
-    expect(
-      acpChatSessionActions.reportPromptCancelRequest(currentSessionId, 'request-1', 'sent')
-        ?.promptCancellation
-    ).toBeNull();
+    expect(acpChatSessionActions.confirmNoActiveRun(currentSessionId)).toMatchObject({
+      promptCancellation: null,
+      pendingCancelPromptAttemptId: null,
+      chatState: ChatState.Idle,
+    });
 
     acpChatSessionActions.setSessionActiveRunId(currentSessionId, 'run_1');
     acpChatSessionActions.startActiveRunCancellation(currentSessionId, 'run_1', 'request-2');
-    expect(acpChatSessionStore.getSnapshot(currentSessionId)?.pendingCancelPromptAttemptId).toBe(
-      'run_1'
-    );
-    acpChatSessionActions.reportPromptCancelRequest(currentSessionId, 'request-2', 'sent');
-    expect(acpChatSessionActions.setSessionActiveRunId(currentSessionId, null)).toMatchObject({
+    expect(acpChatSessionStore.getSnapshot(currentSessionId)?.pendingCancelPromptAttemptId).toBeNull();
+    expect(
+      acpChatSessionActions.setSessionActiveRunId(currentSessionId, null)?.promptCancellation
+    ).toMatchObject({ promptSettled: true, cancelInFlight: true });
+    expect(
+      acpChatSessionActions.reportPromptCancelRequest(currentSessionId, 'request-2', 'sent')
+    ).toMatchObject({
       promptCancellation: null,
       activeRunId: null,
       chatState: ChatState.Idle,

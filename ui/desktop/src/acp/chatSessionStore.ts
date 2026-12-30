@@ -973,7 +973,6 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     }
 
     entry.promptCancellation = createPromptCancellation(null, runId, requestId);
-    entry.pendingCancelPromptAttemptId = runId;
     entry.progressMessage = undefined;
     return notify(sessionId, entry);
   };
@@ -1014,7 +1013,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
     const next: PromptCancellationState =
       outcome === 'stalled'
-        ? { ...cancellation, phase: 'cancelStalled' }
+        ? { ...cancellation, phase: 'cancelStalled', cancelInFlight: false }
         : {
             ...cancellation,
             cancelInFlight: false,
@@ -1053,10 +1052,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     if (!entry || !cancellation) {
       return undefined;
     }
-    if (
-      cancellation.attemptId !== null &&
-      (!cancellation.promptSettled || cancellation.cancelInFlight)
-    ) {
+    if (cancellation.attemptId !== null && !cancellation.promptSettled) {
       return undefined;
     }
 

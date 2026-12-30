@@ -873,6 +873,8 @@ describe('acpChatSessionController.submitMessage', () => {
     vi.mocked(acpPromptSession).mockResolvedValue({ stopReason: 'cancelled' } as never);
     vi.mocked(acpChatSessionActions.settlePromptCancellation).mockReturnValue(undefined);
     vi.mocked(acpChatSessionActions.finishPromptAttemptIfCurrent).mockReturnValue(true);
+    vi.mocked(pendingAcpPermissionRequestIds).mockReturnValue([]);
+    vi.mocked(pendingAcpElicitationRequestIds).mockReturnValue([]);
   });
 
   it('settles a cancelled prompt when the original prompt resolves', async () => {
@@ -1022,6 +1024,8 @@ describe('acpChatSessionController.updateMessage', () => {
     vi.mocked(acpPromptSession).mockResolvedValue({ stopReason: 'end_turn' } as never);
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(snapshotWithActivePrompt(null));
     vi.mocked(acpChatSessionStore.subscribe).mockReturnValue(vi.fn());
+    vi.mocked(pendingAcpPermissionRequestIds).mockReturnValue([]);
+    vi.mocked(pendingAcpElicitationRequestIds).mockReturnValue([]);
   });
 
   it('rejects edits before truncating while cancellation is pending', async () => {
