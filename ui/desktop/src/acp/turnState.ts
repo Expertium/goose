@@ -416,7 +416,12 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
       return state.phase === 'error' ? { ...state, phase: 'idle', error: null } : state;
 
     case 'queueAdd': {
-      if (state.queued.some((message) => message.id === event.message.id)) return state;
+      if (
+        state.queued.some((message) => message.id === event.message.id) ||
+        state.sendingQueueMessage?.id === event.message.id
+      ) {
+        return state;
+      }
       const wasEmpty = state.queued.length === 0;
       return {
         ...state,

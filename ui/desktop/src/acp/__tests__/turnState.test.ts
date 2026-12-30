@@ -515,6 +515,23 @@ describe('turnState queue and draft mechanics', () => {
     expect(getQueueDrainCandidate(reduce(accepted, { type: 'queuePause', paused: false }))?.id).toBe('m1');
   });
 
+  it('ignores duplicate queue additions while the same message id is sending', () => {
+    const ready = reduce(createInitialTurnState(), { type: 'queueAdd', message: queued('m1') });
+    const sending = reduce(ready, { type: 'queueDrain', id: 'm1' });
+    const duplicate = reduce(sending, { type: 'queueAdd', message: queued('m1') });
+    expect(duplicate).toBe(sending);
+    expect(duplicate.queued).toEqual([]);
+
+    const accepted = reduce(duplicate, { type: 'queueSendAccepted', id: 'm1' });
+    expect(accepted.sendingQueueMessage).toBeNull();
+    expect(accepted.queued).toEqual([]);
+
+    const refused = reduce(duplicate, { type: 'queueSendRefused', id: 'm1' });
+    expect(refused.sendingQueueMessage).toBeNull();
+    expect(refused.queued.map((message) => message.id)).toEqual(['m1']);
+    expect(refused.requeuedId).toBe('m1');
+  });
+
   it('keeps prompt acceptance busy while a drained queue message is sending', () => {
     const ready = reduce(createInitialTurnState(), { type: 'queueAdd', message: queued('m1') });
     const drained = reduce(ready, { type: 'queueDrain', id: 'm1' });
