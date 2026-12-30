@@ -158,6 +158,7 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
       }
       if (state.phase === 'cancelling' && state.cancellation?.submissionId === event.submissionId) {
         const cancellation = state.cancellation;
+        const requiresFreshRequest = !cancellation.cancelInFlight;
         return {
           ...state,
           fromSubmissionId: null,
@@ -166,6 +167,7 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
             ...cancellation,
             attemptId: cancellation.attemptId ?? event.attemptId,
             submissionId: null,
+            phase: requiresFreshRequest ? 'cancelStalled' : cancellation.phase,
           },
         };
       }

@@ -250,6 +250,36 @@ describe('turnState cancellation', () => {
     });
   });
 
+  it('requires a fresh stop request when a pending-submission ack precedes submitAccepted', () => {
+    const cancelling = reduce(submitting(), { type: 'cancelRequested', requestId: 'request-1' });
+    const acked = reduce(cancelling, { type: 'cancelAcknowledged', requestId: 'request-1' });
+    expect(acked.cancellation).toMatchObject({ cancelInFlight: false });
+    const accepted = reduce(acked, {
+      type: 'submitAccepted',
+      submissionId: 'sub-1',
+      attemptId: 'attempt-1',
+    });
+    expect(accepted.phase).toBe('cancelling');
+    expect(accepted.cancellation).toMatchObject({
+      attemptId: 'attempt-1',
+      submissionId: null,
+      phase: 'cancelStalled',
+      cancelInFlight: false,
+    });
+    expect(isPromptCancellationStalled(accepted)).toBe(true);
+    const retried = reduce(accepted, { type: 'cancelRetry', requestId: 'request-2' });
+    expect(retried.cancellation).toMatchObject({
+      requestId: 'request-2',
+      phase: 'cancelling',
+      cancelInFlight: true,
+    });
+    const retriedAck = reduce(retried, { type: 'cancelAcknowledged', requestId: 'request-2' });
+    expect(reduce(retriedAck, { type: 'promptSettled', attemptId: 'attempt-1' })).toMatchObject({
+      phase: 'idle',
+      cancellation: null,
+    });
+  });
+
   it('clears a stalled pending-submission cancellation on authoritative load and restores its draft', () => {
     const stalled = reduce(submitting(), { type: 'cancelRequested', requestId: 'request-1' }, { type: 'cancelTimedOut', requestId: 'request-1' });
     expect(reduce(stalled, { type: 'authoritativeNoActiveRun' })).toMatchObject({ phase: 'idle', cancellation: null, draftRestore: { submissionId: 'sub-1' } });
