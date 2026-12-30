@@ -1145,18 +1145,16 @@ fn build_list_sessions_matching_sql(
             .push("EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)".to_string());
     }
 
-    let last_timestamp_sql =
-        "CASE WHEN listed.last_seconds_raw IS NULL THEN listed.last_millis_raw / 1000 \
-         WHEN listed.last_millis_raw IS NULL THEN listed.last_seconds_raw \
-         ELSE MAX(listed.last_seconds_raw, listed.last_millis_raw / 1000) END";
-    let sort_timestamp_sql =
-        format!("COALESCE({last_timestamp_sql}, unixepoch(listed.updated_at))");
+    let last_timestamp_sql = "CASE WHEN b.last_seconds_raw IS NULL THEN b.last_millis_raw / 1000 \
+         WHEN b.last_millis_raw IS NULL THEN b.last_seconds_raw \
+         ELSE MAX(b.last_seconds_raw, b.last_millis_raw / 1000) END";
+    let sort_timestamp_sql = format!("COALESCE({last_timestamp_sql}, unixepoch(b.updated_at))");
     let cursor_clause = if let Some(cursor) = cursor {
         let sort_at = cursor.sort_at.timestamp();
         binds.push(SessionListBind::Int(sort_at));
         binds.push(SessionListBind::Int(sort_at));
         binds.push(SessionListBind::Text(cursor.session_id.clone()));
-        format!("WHERE ({sort_timestamp_sql} < ? OR ({sort_timestamp_sql} = ? AND listed.id < ?))")
+        format!("WHERE ({sort_timestamp_sql} < ? OR ({sort_timestamp_sql} = ? AND b.id < ?))")
     } else {
         String::new()
     };
@@ -1188,36 +1186,44 @@ fn build_list_sessions_matching_sql(
                    s.provider_name, s.model_config_json, s.goose_mode,
                    s.archived_at, s.project_id, s.parent_session_id,
                    s.system_prompt_override, s.system_prompt_extras_json, s.container_id";
-    let outer_columns = session_columns.replace("s.", "listed.");
     let sql = format!(
         r#"
         WITH base AS MATERIALIZED (
-            SELECT {},
+            SELECT s.id,
+                   s.updated_at,
                    {} AS message_count,
                    {} AS last_seconds_raw,
                    {} AS last_millis_raw
             FROM sessions s
             {}
+        ),
+        page AS MATERIALIZED (
+            SELECT b.id,
+                   b.message_count,
+                   {} AS last_message_timestamp,
+                   {} AS sort_timestamp
+            FROM base b
+            {}
+            ORDER BY sort_timestamp DESC, b.id DESC
+            {}
         )
         SELECT {},
-               listed.message_count,
-               {} AS last_message_timestamp,
-               {} AS sort_timestamp
-        FROM base listed
-        {}
-        ORDER BY sort_timestamp DESC, listed.id DESC
-        {}
+               page.message_count,
+               page.last_message_timestamp,
+               page.sort_timestamp
+        FROM page
+        JOIN sessions s ON s.id = page.id
+        ORDER BY page.sort_timestamp DESC, page.id DESC
         "#,
-        session_columns,
         message_count_sql,
         latest_message_seconds_raw_sql("s"),
         latest_message_millis_raw_sql("s"),
         where_clause,
-        outer_columns,
         last_timestamp_sql,
         sort_timestamp_sql,
         cursor_clause,
         limit_clause,
+        session_columns,
     );
 
     SessionListSql { sql, binds }
@@ -4524,6 +4530,20 @@ mod tests {
             -5,
             "list page last_message_at must preserve negative message timestamps"
         );
+    }
+
+    #[test]
+    fn test_list_sql_keeps_session_payloads_out_of_paged_cte() {
+        let types = [SessionType::User];
+        let filters = SessionListFilters {
+            types: Some(&types),
+            ..Default::default()
+        };
+        let built = build_list_sessions_matching_sql(&filters, None, Some(20));
+        let base_cte = built.sql.split("page AS MATERIALIZED").next().unwrap();
+        assert!(!base_cte.contains("extension_data"));
+        assert!(!base_cte.contains("recipe_json"));
+        assert!(!base_cte.contains("system_prompt_extras_json"));
     }
 
     #[tokio::test]
