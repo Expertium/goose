@@ -176,7 +176,9 @@ fn message_search_text(message: &crate::conversation::message::Message) -> Optio
     let mut agent = None;
     for block in &message.content {
         match block.user_visible_content() {
-            Some(MessageContent::AgentMessage(a)) if agent.is_none() => agent = Some(a.body),
+            Some(MessageContent::AgentMessage(a)) if agent.is_none() && !a.body.is_empty() => {
+                agent = Some(a.body)
+            }
             Some(MessageContent::Text(t)) if agent.is_none() => raw.push_str(&t.text),
             Some(MessageContent::Error(e)) if agent.is_none() => raw.push_str(&e.message),
             _ => {}
@@ -546,6 +548,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.total_matches, 1);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_text_blocks_when_agent_message_body_is_empty() {
+        let (_dir, manager) = manager_with_messages().await;
+        let empty_peer = Message::user()
+            .with_content(MessageContent::AgentMessage(Box::new(
+                AgentMessageContent {
+                    from_session_id: "other".to_string(),
+                    from_title: "Other".to_string(),
+                    body: String::new(),
+                },
+            )))
+            .with_text("visible fallbacktoken")
+            .with_id("m-empty-peer");
+        manager.add_message("s1", &empty_peer).await.unwrap();
+        let response = search_session_messages(&manager, request("fallbacktoken"))
+            .await
+            .unwrap();
+        assert_eq!(response.total_matches, 1);
+        assert_eq!(response.matches[0].message_id, "m-empty-peer");
     }
 
     #[tokio::test]
