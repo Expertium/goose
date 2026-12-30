@@ -23,6 +23,13 @@ pub(crate) enum StartRunError {
     LiveVoiceInteractionMissing,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CancelAgentRunResult {
+    Cancelled,
+    Stale { active_run_id: String },
+    Absent,
+}
+
 #[derive(Default)]
 pub struct ActiveRunRegistry {
     transition: Mutex<()>,
@@ -139,19 +146,40 @@ impl ActiveRunRegistry {
             .map(|run| run.run_id.clone())
     }
 
-    pub(crate) fn agent_cancel_token(&self, session_id: &str) -> Option<CancellationToken> {
-        self.runs_by_session
-            .lock()
-            .expect("active run lock poisoned")
-            .get(session_id)
-            .and_then(|state| state.agent_run.as_ref())
-            .map(|run| run.cancel_token.clone())
+    pub(crate) fn cancel_agent_run(&self, session_id: &str) {
+        let _ = self.cancel_agent_run_if_matches(session_id, None);
     }
 
-    pub(crate) fn cancel_agent_run(&self, session_id: &str) {
-        if let Some(cancel_token) = self.agent_cancel_token(session_id) {
-            cancel_token.cancel();
-        }
+    /// Cancels the active run only if its ID matches `expected_run_id` (or is
+    /// legacy `None`), checking and cloning the token under one lock so a stale
+    /// cancel can never cancel a newer run that replaced it.
+    pub(crate) fn cancel_agent_run_if_matches(
+        &self,
+        session_id: &str,
+        expected_run_id: Option<&str>,
+    ) -> CancelAgentRunResult {
+        let cancel_token = {
+            let runs = self
+                .runs_by_session
+                .lock()
+                .expect("active run lock poisoned");
+            let Some(run) = runs
+                .get(session_id)
+                .and_then(|state| state.agent_run.as_ref())
+            else {
+                return CancelAgentRunResult::Absent;
+            };
+            if let Some(expected_run_id) = expected_run_id {
+                if run.run_id != expected_run_id {
+                    return CancelAgentRunResult::Stale {
+                        active_run_id: run.run_id.clone(),
+                    };
+                }
+            }
+            run.cancel_token.clone()
+        };
+        cancel_token.cancel();
+        CancelAgentRunResult::Cancelled
     }
 
     pub(crate) fn remove_agent_run(&self, session_id: &str, run_id: &str) -> bool {
@@ -251,6 +279,52 @@ mod tests {
 
         registry.finish_live("one");
         assert!(registry.start_live("one"));
+    }
+
+    #[test]
+    fn cancel_agent_run_if_matches_targets_only_the_named_run() {
+        let registry = ActiveRunRegistry::default();
+        let first_token = CancellationToken::new();
+        registry
+            .start_prompt_run("session", "run-1".into(), first_token.clone())
+            .unwrap();
+
+        assert_eq!(
+            registry.cancel_agent_run_if_matches("session", Some("stale-run")),
+            CancelAgentRunResult::Stale {
+                active_run_id: "run-1".into()
+            }
+        );
+        assert!(!first_token.is_cancelled());
+        assert_eq!(
+            registry.cancel_agent_run_if_matches("session", Some("run-1")),
+            CancelAgentRunResult::Cancelled
+        );
+        assert!(first_token.is_cancelled());
+
+        registry.remove_agent_run("session", "run-1");
+        let second_token = CancellationToken::new();
+        registry
+            .start_prompt_run("session", "run-2".into(), second_token.clone())
+            .unwrap();
+        assert_eq!(
+            registry.cancel_agent_run_if_matches("session", Some("run-1")),
+            CancelAgentRunResult::Stale {
+                active_run_id: "run-2".into()
+            }
+        );
+        assert!(!second_token.is_cancelled());
+        assert_eq!(
+            registry.cancel_agent_run_if_matches("session", None),
+            CancelAgentRunResult::Cancelled
+        );
+        assert!(second_token.is_cancelled());
+
+        registry.remove_agent_run("session", "run-2");
+        assert_eq!(
+            registry.cancel_agent_run_if_matches("session", Some("run-2")),
+            CancelAgentRunResult::Absent
+        );
     }
 
     #[tokio::test]

@@ -865,6 +865,14 @@ impl AcpConnection {
             response = response.config_options(co);
         }
 
+        let is_subagent = session.session_type == SessionType::SubAgent;
+        let already_running = self.runs().agent_run_id(&session_id_str).is_some();
+        if awaiting_confirmation && !is_subagent && !already_running {
+            self.start_resumed_state_machine_turn(cx, &session_id_str, &pending_confirmations)
+                .await?;
+        }
+
+        let active_run_id = self.runs().agent_run_id(&session_id_str);
         let mut meta = session_response_meta(&session, &extension_results);
         meta.insert(
             "hasEarlier".to_string(),
@@ -876,14 +884,8 @@ impl AcpConnection {
                 serde_json::Value::String(cursor),
             );
         }
+        meta.extend(active_run_meta(active_run_id.as_deref()));
         response = response.meta(meta);
-
-        let is_subagent = session.session_type == SessionType::SubAgent;
-        let already_running = self.runs().agent_run_id(&session_id_str).is_some();
-        if awaiting_confirmation && !is_subagent && !already_running {
-            self.start_resumed_state_machine_turn(cx, &session_id_str, &pending_confirmations)
-                .await?;
-        }
 
         self.closed_session_ids.lock().await.remove(&session_id_str);
         Ok(response)

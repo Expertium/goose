@@ -4,8 +4,8 @@
 mod common_tests;
 
 use agent_client_protocol::schema::v1::{
-    CancelNotification, ContentBlock, McpServer, McpServerHttp, PromptRequest, PromptResponse,
-    SessionUpdate, StopReason, TextContent,
+    CancelNotification, ContentBlock, LoadSessionRequest, McpServer, McpServerHttp, PromptRequest,
+    PromptResponse, SessionUpdate, StopReason, TextContent,
 };
 use common_tests::fixtures::server::AcpServerConnection;
 use common_tests::fixtures::{
@@ -890,6 +890,120 @@ fn test_cancel_clears_the_active_run_from_session_info() {
         assert_eq!(response.stop_reason, StopReason::Cancelled);
 
         assert_active_run_cleared(&request_session_info(cx, &id).await);
+    });
+}
+
+#[test]
+#[serial]
+fn test_cancel_with_stale_active_run_meta_is_ignored() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        let openai = OpenAiFixture::with_response_delay(
+            vec![(
+                "start work".to_string(),
+                include_str!("acp_test_data/openai_steer_first.txt"),
+            )],
+            Arc::new(IgnoreSessionId),
+            DELAYED_REPLY,
+        )
+        .await;
+        let mut conn = AcpServerConnection::new(TestConnectionConfig::default(), openai).await;
+
+        let SessionData { session, .. } = conn.new_session().await.unwrap();
+        let session_id = session.session_id().clone();
+        let id = session_id.0.to_string();
+
+        let cx = conn.cx();
+        let mut prompt = Box::pin(
+            cx.send_request(PromptRequest::new(
+                session_id.clone(),
+                vec![ContentBlock::Text(TextContent::new("start work"))],
+            ))
+            .block_task(),
+        );
+        let run_id = wait_for_announced_run(&mut prompt, &session).await;
+        wait_for_session_info_run(cx, &id, &run_id).await;
+
+        let stale_meta = serde_json::json!({"goose": {"activeRunId": "stale-run-id"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        cx.send_notification(CancelNotification::new(session_id).meta(stale_meta))
+            .unwrap();
+
+        let response = prompt.await.unwrap();
+        assert_eq!(response.stop_reason, StopReason::EndTurn);
+        assert_active_run_cleared(&request_session_info(cx, &id).await);
+    });
+}
+
+#[test]
+#[serial]
+fn test_load_session_response_exposes_active_run_meta() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        let openai = OpenAiFixture::with_response_delay(
+            vec![(
+                "start work".to_string(),
+                include_str!("acp_test_data/openai_steer_first.txt"),
+            )],
+            Arc::new(IgnoreSessionId),
+            DELAYED_REPLY,
+        )
+        .await;
+        let mut conn = AcpServerConnection::new(TestConnectionConfig::default(), openai).await;
+
+        let SessionData { session, .. } = conn.new_session().await.unwrap();
+        let session_id = session.session_id().clone();
+        let id = session_id.0.to_string();
+        let idle_dir = tempfile::tempdir().unwrap();
+        let idle = conn
+            .cx()
+            .send_request(LoadSessionRequest::new(session_id.clone(), idle_dir.path()))
+            .block_task()
+            .await
+            .unwrap();
+        assert_eq!(
+            idle.meta
+                .as_ref()
+                .and_then(|meta| meta.get("goose"))
+                .and_then(|goose| goose.get("activeRunId")),
+            Some(&serde_json::Value::Null)
+        );
+
+        let cx = conn.cx();
+        let mut prompt = Box::pin(
+            cx.send_request(PromptRequest::new(
+                session_id.clone(),
+                vec![ContentBlock::Text(TextContent::new("start work"))],
+            ))
+            .block_task(),
+        );
+        let run_id = wait_for_announced_run(&mut prompt, &session).await;
+        wait_for_session_info_run(cx, &id, &run_id).await;
+
+        let running_dir = tempfile::tempdir().unwrap();
+        let running = cx
+            .send_request(LoadSessionRequest::new(
+                session_id.clone(),
+                running_dir.path(),
+            ))
+            .block_task()
+            .await
+            .unwrap();
+        assert_eq!(
+            running
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("goose"))
+                .and_then(|goose| goose.get("activeRunId")),
+            Some(&serde_json::json!(run_id))
+        );
+
+        cx.send_notification(CancelNotification::new(session_id))
+            .unwrap();
+        let response = prompt.await.unwrap();
+        assert_eq!(response.stop_reason, StopReason::Cancelled);
     });
 }
 
