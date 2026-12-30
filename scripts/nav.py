@@ -341,6 +341,9 @@ def start_jsx_tag(line: str, index: int, closing: bool) -> tuple[int, dict]:
 
 def strip_ts_line(line: str, state: dict) -> str:
     """Remove strings, regexes, comments and JSX text while preserving code braces."""
+    if not line.strip() and state["generic_angle"] and not (state["quote"] or state["block_comment"] or state["tpl_expr"]):
+        state["generic_lines"] += 1
+        return ""
     out: list[str] = []
     i, n = 0, len(line)
     while i < n:
@@ -369,12 +372,16 @@ def strip_ts_line(line: str, state: dict) -> str:
                 state["tpl_expr"].pop(); state["quote"] = "`"
             continue
         if state["generic_angle"]:
-            if not line.strip():
-                break
             if state["generic_lines"] < 20:
                 state["generic_lines"] += 1
                 i = scan_generic_angle(line, i, state, out); continue
-            state["generic_angle"] = 0; state["generic_braces"] = 0; state["generic_lines"] = 0
+            i = scan_generic_angle(line, i, state, out)
+            if state["generic_angle"]:
+                out.append("}" * state["generic_braces"])
+                state["generic_angle"] = 0; state["generic_braces"] = 0; state["generic_lines"] = 0
+            if i < n:
+                continue
+            break
         if state["jsx_expr"] > 0:
             i, state["jsx_expr"] = scan_js_expression(line, i, state, state["jsx_expr"])
             continue

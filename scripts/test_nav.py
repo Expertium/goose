@@ -112,7 +112,7 @@ class NavTests(unittest.TestCase):
         self.assertTrue({("class", "GenericTs"), ("method", "go"), ("method", "afterTs")} <= found)
         long_ts = ["class LongGeneric {", "  build() {", "    const f = <T extends {", "      a: string; // } >",
             "", '      b: "unbalanced', '      quote";', "      c: /* > { */ number;"]
-        long_ts += ["      p%d: number" % k for k in range(16)] + ["    }>(x: T) => x;", "  }",
+        long_ts += ["      p%d: number" % k for k in range(15)] + ["    }>(x: T) => x;", "  }",
             "  afterLong() {}", "}", "export class AfterLongGeneric {", "  runLong() {}", "}"]
         found = self.symbols("g.ts", long_ts)
         self.assertTrue({("class", "LongGeneric"), ("method", "build"), ("method", "afterLong"),
@@ -121,6 +121,11 @@ class NavTests(unittest.TestCase):
             "  runTmpl() {}", "}"]
         found = self.symbols("h.ts", ts6)
         self.assertTrue({("const", "f"), ("class", "AfterTemplate"), ("method", "runTmpl")} <= found)
+        cap = ["class BraceCap {", "  work() {", "    const f = <T extends {"] + [""] * 21 + [
+            "      p20: {", "  }", "  afterBrace() {}", "}", "export class AfterBraceCap {", "  runBrace() {}", "}"]
+        found = self.symbols("i.ts", cap)
+        self.assertTrue({("class", "BraceCap"), ("method", "afterBrace"), ("class", "AfterBraceCap"),
+            ("method", "runBrace")} <= found)
     def test_callers_and_dollar_identifiers(self) -> None:
         self.write("a.rs", "fn make() -> Target {\n    target()\n}\nfn target() { target(); }\n")
         self.write("b.ts", "const $foo = 1;\nconst foo = 2;\n")
