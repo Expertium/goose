@@ -385,7 +385,8 @@ def strip_ts_line(line: str, state: dict) -> str:
         if (state["jsx"] and ch == "<" and i + 1 < n and jsx_starts_after("".join(out), line[i + 1])):
             end = skip_angle_group(line, i)
             if end == -2 and TS_GENERIC_START.match(line, i):
-                i, state["generic_angle"] = scan_generic_angle(line, i, 1, out); continue
+                out.append("<")
+                i, state["generic_angle"] = scan_generic_angle(line, i + 1, 1, out); continue
             if end < 0 or not line[end:].lstrip().startswith(("(", "=>")):
                 i, state["tag"] = start_jsx_tag(line, i, False); continue
         if ch == "`":
