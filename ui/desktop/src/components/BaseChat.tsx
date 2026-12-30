@@ -62,17 +62,13 @@ const i18n = defineMessages({
     id: 'baseChat.reconnecting',
     defaultMessage: 'Connection lost. Reconnecting…',
   },
-  stopNotResponding: {
-    id: 'baseChat.stopNotResponding',
-    defaultMessage: 'Stop is not responding',
+  waitingForCancellation: {
+    id: 'chatInput.waitingForCancellation',
+    defaultMessage: 'Waiting for cancellation to finish',
   },
-  retryStop: {
-    id: 'baseChat.retryStop',
-    defaultMessage: 'Retry stop',
-  },
-  reloadSession: {
-    id: 'baseChat.reloadSession',
-    defaultMessage: 'Reload session',
+  reload: {
+    id: 'errorBoundary.reload',
+    defaultMessage: 'Reload',
   },
 });
 
@@ -621,13 +617,13 @@ export default function BaseChat({
             role="alert"
             className="mx-4 mb-2 flex items-center justify-between gap-2 rounded-md border border-border-primary bg-background-secondary px-3 py-2 text-sm text-text-primary"
           >
-            <span>{intl.formatMessage(i18n.stopNotResponding)}</span>
+            <span>{intl.formatMessage(i18n.waitingForCancellation)}</span>
             <div className="flex gap-2">
               <Button variant="outline" onClick={retryStopStreaming}>
-                {intl.formatMessage(i18n.retryStop)}
+                {intl.formatMessage(i18n.retry)}
               </Button>
               <Button variant="outline" onClick={() => void reloadSession()}>
-                {intl.formatMessage(i18n.reloadSession)}
+                {intl.formatMessage(i18n.reload)}
               </Button>
             </div>
           </div>

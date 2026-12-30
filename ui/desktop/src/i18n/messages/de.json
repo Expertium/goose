@@ -128,17 +128,8 @@
   "baseChat.reconnecting": {
     "defaultMessage": "Verbindung unterbrochen. Verbindung wird wiederhergestellt…"
   },
-  "baseChat.reloadSession": {
-    "defaultMessage": "Sitzung neu laden"
-  },
   "baseChat.retry": {
     "defaultMessage": "Wiederholen"
-  },
-  "baseChat.retryStop": {
-    "defaultMessage": "Stopp wiederholen"
-  },
-  "baseChat.stopNotResponding": {
-    "defaultMessage": "Stopp reagiert nicht"
   },
   "bottomMenuExtensionSelection.extensionUpdated": {
     "defaultMessage": "Erweiterung aktualisiert"
@@ -4630,9 +4621,6 @@
   },
   "userMessage.editButton": {
     "defaultMessage": "Bearbeiten"
-  },
-  "userMessage.editFailed": {
-    "defaultMessage": "Nachricht wurde nicht aktualisiert; deine Bearbeitung bleibt als Entwurf erhalten"
   },
   "userMessage.editImagesHeading": {
     "defaultMessage": "Angehängte Bilder:"

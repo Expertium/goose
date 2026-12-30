@@ -128,17 +128,8 @@
   "baseChat.reconnecting": {
     "defaultMessage": "连接已断开。正在重新连接…"
   },
-  "baseChat.reloadSession": {
-    "defaultMessage": "重新加载会话"
-  },
   "baseChat.retry": {
     "defaultMessage": "重试"
-  },
-  "baseChat.retryStop": {
-    "defaultMessage": "重试停止"
-  },
-  "baseChat.stopNotResponding": {
-    "defaultMessage": "停止无响应"
   },
   "bottomMenuExtensionSelection.extensionUpdated": {
     "defaultMessage": "扩展已更新"
@@ -4630,9 +4621,6 @@
   },
   "userMessage.editButton": {
     "defaultMessage": "编辑"
-  },
-  "userMessage.editFailed": {
-    "defaultMessage": "消息未更新；你的编辑已保留为草稿"
   },
   "userMessage.editImagesHeading": {
     "defaultMessage": "已附加的图片："

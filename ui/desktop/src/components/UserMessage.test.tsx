@@ -35,7 +35,7 @@ describe('UserMessage', () => {
 
     await waitFor(() => expect(onMessageUpdate).toHaveBeenCalledTimes(1));
     expect(await screen.findByLabelText('Edit message content')).toHaveValue('Updated prompt');
-    expect(screen.getByText(/your edit is kept as a draft/i)).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/failed to save/i);
   });
 
   it('hides editing when the message cannot be updated', () => {

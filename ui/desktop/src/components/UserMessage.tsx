@@ -85,9 +85,9 @@ const i18n = defineMessages({
     id: 'userMessage.editImagesHeading',
     defaultMessage: 'Attached images:',
   },
-  editFailed: {
-    id: 'userMessage.editFailed',
-    defaultMessage: 'Message was not updated; your edit is kept as a draft',
+  saveFailed: {
+    id: 'inlineEditText.failedToSave',
+    defaultMessage: 'Failed to save',
   },
 });
 
@@ -193,11 +193,11 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
         try {
           result = await onMessageUpdate(message.id, editContent, editType, retainedImages);
         } catch {
-          setError(intl.formatMessage(i18n.editFailed));
+          setError(intl.formatMessage(i18n.saveFailed));
           return;
         }
         if (result === false) {
-          setError(intl.formatMessage(i18n.editFailed));
+          setError(intl.formatMessage(i18n.saveFailed));
           return;
         }
       }

@@ -128,17 +128,8 @@
   "baseChat.reconnecting": {
     "defaultMessage": "連線已中斷。正在重新連線…"
   },
-  "baseChat.reloadSession": {
-    "defaultMessage": "重新載入工作階段"
-  },
   "baseChat.retry": {
     "defaultMessage": "重試"
-  },
-  "baseChat.retryStop": {
-    "defaultMessage": "重試停止"
-  },
-  "baseChat.stopNotResponding": {
-    "defaultMessage": "停止沒有回應"
   },
   "bottomMenuExtensionSelection.extensionUpdated": {
     "defaultMessage": "擴充功能已更新"
@@ -4630,9 +4621,6 @@
   },
   "userMessage.editButton": {
     "defaultMessage": "編輯"
-  },
-  "userMessage.editFailed": {
-    "defaultMessage": "訊息未更新；你的編輯已保留為草稿"
   },
   "userMessage.editImagesHeading": {
     "defaultMessage": "附加圖片："

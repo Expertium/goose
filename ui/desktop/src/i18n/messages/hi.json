@@ -128,17 +128,8 @@
   "baseChat.reconnecting": {
     "defaultMessage": "कनेक्शन टूट गया। फिर से कनेक्ट किया जा रहा है…"
   },
-  "baseChat.reloadSession": {
-    "defaultMessage": "सत्र पुनः लोड करें"
-  },
   "baseChat.retry": {
     "defaultMessage": "पुनः प्रयास करें"
-  },
-  "baseChat.retryStop": {
-    "defaultMessage": "स्टॉप पुनः प्रयास करें"
-  },
-  "baseChat.stopNotResponding": {
-    "defaultMessage": "स्टॉप जवाब नहीं दे रहा है"
   },
   "bottomMenuExtensionSelection.extensionUpdated": {
     "defaultMessage": "एक्सटेंशन अपडेट किया गया"
@@ -4630,9 +4621,6 @@
   },
   "userMessage.editButton": {
     "defaultMessage": "संपादित करें"
-  },
-  "userMessage.editFailed": {
-    "defaultMessage": "संदेश अपडेट नहीं हुआ; आपका संपादन ड्राफ़्ट के रूप में रखा गया है"
   },
   "userMessage.editImagesHeading": {
     "defaultMessage": "संलग्न छवियाँ:"

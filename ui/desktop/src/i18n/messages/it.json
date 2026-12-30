@@ -128,17 +128,8 @@
   "baseChat.reconnecting": {
     "defaultMessage": "Connessione persa. Riconnessione…"
   },
-  "baseChat.reloadSession": {
-    "defaultMessage": "Ricarica sessione"
-  },
   "baseChat.retry": {
     "defaultMessage": "Riprova"
-  },
-  "baseChat.retryStop": {
-    "defaultMessage": "Riprova interruzione"
-  },
-  "baseChat.stopNotResponding": {
-    "defaultMessage": "L'interruzione non risponde"
   },
   "bottomMenuExtensionSelection.extensionUpdated": {
     "defaultMessage": "Estensione aggiornata"
@@ -4630,9 +4621,6 @@
   },
   "userMessage.editButton": {
     "defaultMessage": "Modifica"
-  },
-  "userMessage.editFailed": {
-    "defaultMessage": "Il messaggio non è stato aggiornato; la tua modifica è conservata come bozza"
   },
   "userMessage.editImagesHeading": {
     "defaultMessage": "Immagini allegate:"
