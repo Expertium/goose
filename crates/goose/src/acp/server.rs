@@ -801,6 +801,32 @@ fn prompt_stop_reason(was_cancelled: bool, output_token_limit_reached: bool) -> 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelDisposition {
+    CancelCurrent,
+    IgnoreStale,
+    IgnoreInvalid,
+}
+
+fn cancel_disposition(meta: Option<&Meta>, active_run_id: Option<&str>) -> CancelDisposition {
+    let Some(requested) = meta
+        .and_then(|meta| meta.get("goose"))
+        .and_then(|goose| goose.get("activeRunId"))
+    else {
+        return CancelDisposition::CancelCurrent;
+    };
+    let Some(requested_id) = requested.as_str() else {
+        return CancelDisposition::IgnoreInvalid;
+    };
+    if requested_id.is_empty() {
+        return CancelDisposition::IgnoreInvalid;
+    }
+    match active_run_id {
+        Some(active_run_id) if active_run_id == requested_id => CancelDisposition::CancelCurrent,
+        _ => CancelDisposition::IgnoreStale,
+    }
+}
+
 #[derive(Clone)]
 struct SessionTarget {
     session_id: String,
@@ -2534,6 +2560,18 @@ impl AcpConnection {
         debug!(?args, "cancel request");
 
         let session_id = args.session_id.0.to_string();
+        let active_run_id = self.runs().agent_run_id(&session_id);
+        match cancel_disposition(args.meta.as_ref(), active_run_id.as_deref()) {
+            CancelDisposition::CancelCurrent => {}
+            CancelDisposition::IgnoreStale => {
+                warn!(session_id = %session_id, "ignoring cancel request for non-matching active run");
+                return Ok(());
+            }
+            CancelDisposition::IgnoreInvalid => {
+                warn!(session_id = %session_id, "ignoring cancel request with invalid active run id");
+                return Ok(());
+            }
+        }
         let token = self.runs().agent_cancel_token(&session_id);
 
         if let Some(token) = token {
@@ -4323,5 +4361,61 @@ print(\"hello, world\")
         )
         .await;
         wait_for(observer, sessions[1].id.clone(), serde_json::Value::Null).await;
+    }
+
+    #[test]
+    fn cancel_without_active_run_meta_keeps_legacy_behavior() {
+        assert_eq!(
+            cancel_disposition(None, Some("run-1")),
+            CancelDisposition::CancelCurrent
+        );
+        let mut unrelated = Meta::new();
+        unrelated.insert("goose".to_string(), serde_json::json!({"other": "x"}));
+        assert_eq!(
+            cancel_disposition(Some(&unrelated), Some("run-1")),
+            CancelDisposition::CancelCurrent
+        );
+        assert_eq!(
+            cancel_disposition(None, None),
+            CancelDisposition::CancelCurrent
+        );
+    }
+
+    #[test]
+    fn cancel_with_active_run_meta_cancels_only_on_match() {
+        let meta = serde_json::json!({"goose": {"activeRunId": "run-1"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            cancel_disposition(Some(&meta), Some("run-1")),
+            CancelDisposition::CancelCurrent
+        );
+        assert_eq!(
+            cancel_disposition(Some(&meta), Some("run-2")),
+            CancelDisposition::IgnoreStale
+        );
+        assert_eq!(
+            cancel_disposition(Some(&meta), None),
+            CancelDisposition::IgnoreStale
+        );
+    }
+
+    #[test]
+    fn cancel_with_invalid_active_run_meta_is_ignored() {
+        for active_run in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!(1),
+        ] {
+            let meta = serde_json::json!({"goose": {"activeRunId": active_run}})
+                .as_object()
+                .unwrap()
+                .clone();
+            assert_eq!(
+                cancel_disposition(Some(&meta), Some("run-1")),
+                CancelDisposition::IgnoreInvalid
+            );
+        }
     }
 }
