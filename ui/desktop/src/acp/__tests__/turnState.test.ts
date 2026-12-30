@@ -471,10 +471,11 @@ describe('turnState queue and draft mechanics', () => {
     });
     expect(reduce(cancelling, { type: 'queueAdd', message: queued('m2') })).toBe(cancelling);
 
-    const paused = reduce(
-      reduce(createInitialTurnState(), { type: 'queuePause', paused: true }),
-      { type: 'queueAdd', message: queued('m1') }
-    );
+    const pausedOnly = reduce(createInitialTurnState(), { type: 'queuePause', paused: true });
+    expect(reduce(pausedOnly, { type: 'queuePause', paused: true })).toBe(pausedOnly);
+    const fresh = createInitialTurnState();
+    expect(reduce(fresh, { type: 'queuePause', paused: false })).toBe(fresh);
+    const paused = reduce(pausedOnly, { type: 'queueAdd', message: queued('m1') });
     expect(paused.queuePaused).toBe(false);
   });
 
@@ -489,6 +490,7 @@ describe('turnState queue and draft mechanics', () => {
     expect(reduce(state, { type: 'queueDrain', id: 'm1' })).toBe(state);
 
     state = reduce(state, { type: 'sendAfterStopRequested', id: 'm2' });
+    expect(state.queuePaused).toBe(true);
     expect(getQueueDrainCandidate(state)?.id).toBe('m2');
     const drained = reduce(state, { type: 'queueDrain', id: 'm2' });
     expect(drained.queued.map((message) => message.id)).toEqual(['m1']);
@@ -499,20 +501,21 @@ describe('turnState queue and draft mechanics', () => {
     expect(refused.queued.map((message) => message.id)).toEqual(['m2', 'm1']);
     expect(refused.requeuedId).toBe('m2');
     expect(refused.sendingQueueMessage).toBeNull();
-    expect(refused.sendAfterStopId).toBe('m2');
+    expect(refused.sendAfterStopId).toBeNull();
     expect(getQueueDrainCandidate(refused)).toBeNull();
     expect(reduce(refused, { type: 'queueSendRefused', id: 'm2' })).toBe(refused);
 
     const requeueCleared = reduce(refused, { type: 'queueRequeueCleared' });
-    expect(getQueueDrainCandidate(requeueCleared)?.id).toBe('m2');
-    const accepted = reduce(reduce(requeueCleared, { type: 'queueDrain', id: 'm2' }), {
+    expect(getQueueDrainCandidate(requeueCleared)).toBeNull();
+    const resumed = reduce(requeueCleared, { type: 'queuePause', paused: false });
+    expect(getQueueDrainCandidate(resumed)?.id).toBe('m2');
+    const accepted = reduce(reduce(resumed, { type: 'queueDrain', id: 'm2' }), {
       type: 'queueSendAccepted',
       id: 'm2',
     });
     expect(accepted.sendingQueueMessage).toBeNull();
     expect(accepted.sendAfterStopId).toBeNull();
-    expect(getQueueDrainCandidate(accepted)).toBeNull();
-    expect(getQueueDrainCandidate(reduce(accepted, { type: 'queuePause', paused: false }))?.id).toBe('m1');
+    expect(getQueueDrainCandidate(accepted)?.id).toBe('m1');
   });
 
   it('ignores duplicate queue additions while the same message id is sending', () => {
@@ -561,6 +564,7 @@ describe('turnState queue and draft mechanics', () => {
       { type: 'queueAdd', message: queued('m2') },
       { type: 'sendAfterStopRequested', id: 'm1' }
     );
+    expect(base.queuePaused).toBe(true);
     expect(reduce(base, { type: 'queueReorder', ids: ['m2', 'm1'] }).queued.map((m) => m.id)).toEqual(['m2', 'm1']);
     expect(reduce(base, { type: 'queueReorder', ids: ['m2'] })).toBe(base);
     expect(reduce(base, { type: 'queueReorder', ids: ['m2', 'm2'] })).toBe(base);

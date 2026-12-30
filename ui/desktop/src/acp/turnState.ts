@@ -454,7 +454,9 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
     }
 
     case 'queuePause':
-      return { ...state, queuePaused: event.paused };
+      return state.queuePaused === event.paused
+        ? state
+        : { ...state, queuePaused: event.paused };
 
     case 'queueDrain': {
       const candidate = getQueueDrainCandidate(state);
@@ -489,6 +491,7 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
         queued: [message, ...state.queued.filter((item) => item.id !== message.id)],
         sendingQueueMessage: null,
         requeuedId: message.id,
+        sendAfterStopId: state.sendAfterStopId === message.id ? null : state.sendAfterStopId,
       };
     }
 
@@ -502,7 +505,7 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
       ) {
         return state;
       }
-      return { ...state, sendAfterStopId: event.id };
+      return { ...state, sendAfterStopId: event.id, queuePaused: true };
 
     case 'draftRestoreHandled':
       return state.draftRestore?.submissionId === event.submissionId
