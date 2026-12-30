@@ -1,7 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAcpClient } from '../acpConnection';
+import {
+  cacheContextReport,
+  clearContextReportCache,
+  readCachedContextReport,
+} from '../contextReport';
 import { ACP_REQUEST_TIMEOUT_MS } from '../requestTimeout';
-import { getSessionExtensions, removeSessionExtension } from '../session-extensions';
+import {
+  addSessionExtension,
+  getSessionExtensions,
+  removeSessionExtension,
+} from '../session-extensions';
+import type { ExtensionConfig } from '../../types/extensions';
 
 vi.mock('../acpConnection', () => ({
   getAcpClient: vi.fn(),
@@ -18,13 +28,16 @@ const extension = (name: string, extensionKey: string) => ({
 describe('ACP session extensions', () => {
   const list = vi.fn();
   const remove = vi.fn();
+  const add = vi.fn();
 
   beforeEach(() => {
     vi.clearAllMocks();
+    clearContextReportCache();
     vi.mocked(getAcpClient).mockResolvedValue({
       goose: {
         sessionExtensionsList_unstable: list,
         sessionExtensionsRemove_unstable: remove,
+        sessionExtensionsAdd_unstable: add,
       },
     } as unknown as Awaited<ReturnType<typeof getAcpClient>>);
   });
@@ -77,5 +90,29 @@ describe('ACP session extensions', () => {
     await removeSessionExtension('session', 'i_');
 
     expect(remove).toHaveBeenCalledWith({ sessionId: 'session', extensionKey: 'i_' });
+  });
+
+  it('invalidates the cached context report for the session after removing an extension', async () => {
+    cacheContextReport('session', { totalTokens: 10 } as never, {
+      isTurnRunning: false,
+      totalTokens: 10,
+    });
+
+    await removeSessionExtension('session', 'i_');
+
+    expect(readCachedContextReport('session')).toBeNull();
+  });
+
+  it('invalidates the cached context report for the session after adding an extension', async () => {
+    const config = { type: 'builtin', name: 'developer', enabled: true } as ExtensionConfig;
+    cacheContextReport('session', { totalTokens: 10 } as never, {
+      isTurnRunning: false,
+      totalTokens: 10,
+    });
+
+    await addSessionExtension('session', config);
+
+    expect(add).toHaveBeenCalledWith({ sessionId: 'session', extension: expect.anything() });
+    expect(readCachedContextReport('session')).toBeNull();
   });
 });

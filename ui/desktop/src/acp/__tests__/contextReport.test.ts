@@ -1,8 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAcpClient } from '../acpConnection';
 import {
+  beginContextReportRequest,
   cacheContextReport,
   clearContextReportCache,
+  CONTEXT_REPORT_CACHE_LIMIT,
+  deleteCachedContextReport,
   getContextReport,
   invalidateContextReportsForConfigChange,
   isContextReportFresh,
@@ -148,5 +151,97 @@ describe('context report cache', () => {
     expect(isContextReportFresh('session-1', { isTurnRunning: false, totalTokens: 1_500 })).toBe(
       false
     );
+  });
+
+  it('drops an in-flight prefetch that resolves after an extension config change', async () => {
+    let resolveReport: (value: ContextReport) => void = () => {};
+    contextReport.mockReturnValue(
+      new Promise<ContextReport>((resolve) => {
+        resolveReport = resolve;
+      })
+    );
+
+    prefetchContextReport('session-1', 1_500);
+    await vi.waitFor(() => expect(contextReport).toHaveBeenCalledTimes(1));
+
+    invalidateContextReportsForConfigChange();
+    resolveReport(report);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(readCachedContextReport('session-1')).toBeNull();
+  });
+
+  it('keeps a newer request cached when an earlier request resolves last', () => {
+    const earlier = beginContextReportRequest('session-1');
+    const later = beginContextReportRequest('session-1');
+    const newerReport = { ...report, totalTokens: 2_000 } as ContextReport;
+
+    cacheContextReport('session-1', newerReport, {
+      isTurnRunning: false,
+      totalTokens: 2_000,
+      request: later,
+    });
+    cacheContextReport('session-1', report, {
+      isTurnRunning: false,
+      totalTokens: 1_500,
+      request: earlier,
+    });
+
+    expect(readCachedContextReport('session-1')).toBe(newerReport);
+    expect(isContextReportFresh('session-1', { isTurnRunning: false, totalTokens: 2_000 })).toBe(
+      true
+    );
+  });
+
+  it('drops a session cache and in-flight responses when the session cache is deleted', async () => {
+    let resolveReport: (value: ContextReport) => void = () => {};
+    contextReport.mockReturnValue(
+      new Promise<ContextReport>((resolve) => {
+        resolveReport = resolve;
+      })
+    );
+
+    prefetchContextReport('session-1', 1_500);
+    await vi.waitFor(() => expect(contextReport).toHaveBeenCalledTimes(1));
+    deleteCachedContextReport('session-1');
+    resolveReport(report);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(readCachedContextReport('session-1')).toBeNull();
+  });
+
+  it('drops a response begun before the session cache was deleted and leaves other sessions alone', () => {
+    const request = beginContextReportRequest('session-1');
+    deleteCachedContextReport('session-1');
+    cacheContextReport('session-1', report, {
+      isTurnRunning: false,
+      totalTokens: 1_500,
+      request,
+    });
+    expect(readCachedContextReport('session-1')).toBeNull();
+
+    cacheContextReport('session-2', report, {
+      isTurnRunning: false,
+      totalTokens: 1_500,
+    });
+    expect(readCachedContextReport('session-2')).toBe(report);
+  });
+
+  it('evicts the least recently read report once the cache is full', () => {
+    for (let index = 0; index < CONTEXT_REPORT_CACHE_LIMIT; index += 1) {
+      cacheContextReport(`session-${index}`, report, {
+        isTurnRunning: false,
+        totalTokens: 1_500,
+      });
+    }
+    // Touch session-0 so session-1 becomes the least recently used entry.
+    readCachedContextReport('session-0');
+    cacheContextReport('session-extra', report, {
+      isTurnRunning: false,
+      totalTokens: 1_500,
+    });
+
+    expect(readCachedContextReport('session-0')).toBe(report);
+    expect(readCachedContextReport('session-1')).toBeNull();
   });
 });

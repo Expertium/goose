@@ -6,11 +6,20 @@ export type ContextSegment = ContextReport['segments'][number];
 export type ContextPart = NonNullable<ContextSegment['parts']>[number];
 export type ContextCategory = ContextSegment['category'];
 
+/** Token captured before a report request starts, so stale responses never win. */
+export interface ContextReportRequest {
+  generation: number;
+  sessionGeneration: number;
+  sequence: number;
+}
+
 export interface ContextReportCacheMeta {
   isTurnRunning: boolean;
   totalTokens: number;
   /** Context-affecting settings (model, provider, working directory) at fetch time. */
   signature?: string;
+  /** Request token from beginContextReportRequest; defaults to the current state. */
+  request?: ContextReportRequest;
 }
 
 interface ContextReportCacheEntry {
@@ -19,11 +28,30 @@ interface ContextReportCacheEntry {
   fetchedWhileIdle: boolean;
   signature: string;
   generation: number;
+  sessionGeneration: number;
+  requestSequence: number;
 }
+
+export const CONTEXT_REPORT_CACHE_LIMIT = 50;
 
 const reportCache = new Map<string, ContextReportCacheEntry>();
 const prefetchesInFlight = new Set<string>();
+const sessionGenerations = new Map<string, number>();
 let configGeneration = 0;
+let requestSequence = 0;
+
+function sessionGenerationOf(sessionId: string): number {
+  return sessionGenerations.get(sessionId) ?? 0;
+}
+
+export function beginContextReportRequest(sessionId: string): ContextReportRequest {
+  requestSequence += 1;
+  return {
+    generation: configGeneration,
+    sessionGeneration: sessionGenerationOf(sessionId),
+    sequence: requestSequence,
+  };
+}
 
 /**
  * Invalidate every cached report after a change that alters the model's prompt,
@@ -33,9 +61,15 @@ export function invalidateContextReportsForConfigChange(): void {
   configGeneration += 1;
 }
 
-// The report depends on settings that do not change the live token total on
-// their own (switching model/provider changes limits and system prompt; moving
-// the working directory changes workspace context).
+/**
+ * Drop one session's cached report (session extension change, session deletion)
+ * and any in-flight request started before this call.
+ */
+export function deleteCachedContextReport(sessionId: string): void {
+  sessionGenerations.set(sessionId, sessionGenerationOf(sessionId) + 1);
+  reportCache.delete(sessionId);
+}
+
 function signatureOf(meta: ContextReportCacheMeta): string {
   return meta.signature ?? '';
 }
@@ -46,7 +80,14 @@ export async function getContextReport(sessionId: string): Promise<ContextReport
 }
 
 export function readCachedContextReport(sessionId: string): ContextReport | null {
-  return reportCache.get(sessionId)?.report ?? null;
+  const entry = reportCache.get(sessionId);
+  if (!entry) {
+    return null;
+  }
+  // Refresh recency so the Lru cap evicts the least recently used report.
+  reportCache.delete(sessionId);
+  reportCache.set(sessionId, entry);
+  return entry.report;
 }
 
 export function cacheContextReport(
@@ -54,13 +95,32 @@ export function cacheContextReport(
   report: ContextReport,
   meta: ContextReportCacheMeta
 ): void {
+  const request = meta.request ?? beginContextReportRequest(sessionId);
+  if (
+    request.generation !== configGeneration ||
+    request.sessionGeneration !== sessionGenerationOf(sessionId)
+  ) {
+    return;
+  }
+  const existing = reportCache.get(sessionId);
+  if (existing && existing.requestSequence > request.sequence) {
+    return;
+  }
   reportCache.set(sessionId, {
     report,
     totalTokens: meta.totalTokens,
     fetchedWhileIdle: !meta.isTurnRunning,
     signature: signatureOf(meta),
-    generation: configGeneration,
+    generation: request.generation,
+    sessionGeneration: request.sessionGeneration,
+    requestSequence: request.sequence,
   });
+  if (reportCache.size > CONTEXT_REPORT_CACHE_LIMIT) {
+    const oldest = reportCache.keys().next().value;
+    if (oldest !== undefined) {
+      reportCache.delete(oldest);
+    }
+  }
 }
 
 export function isContextReportFresh(sessionId: string, meta: ContextReportCacheMeta): boolean {
@@ -73,7 +133,8 @@ export function isContextReportFresh(sessionId: string, meta: ContextReportCache
     entry.fetchedWhileIdle &&
     entry.totalTokens === meta.totalTokens &&
     entry.signature === signatureOf(meta) &&
-    entry.generation === configGeneration
+    entry.generation === configGeneration &&
+    entry.sessionGeneration === sessionGenerationOf(sessionId)
   );
 }
 
@@ -86,13 +147,14 @@ export function prefetchContextReport(
   if (!totalTokens || isContextReportFresh(sessionId, meta)) {
     return;
   }
-  const key = `${sessionId}:${totalTokens}:${signature}:${configGeneration}`;
+  const request = beginContextReportRequest(sessionId);
+  const key = `${sessionId}:${totalTokens}:${signature}:${request.generation}:${request.sessionGeneration}`;
   if (prefetchesInFlight.has(key)) {
     return;
   }
   prefetchesInFlight.add(key);
   void getContextReport(sessionId)
-    .then((report) => cacheContextReport(sessionId, report, meta))
+    .then((report) => cacheContextReport(sessionId, report, { ...meta, request }))
     .catch(() => undefined)
     .finally(() => prefetchesInFlight.delete(key));
 }
@@ -100,4 +162,7 @@ export function prefetchContextReport(
 export function clearContextReportCache(): void {
   reportCache.clear();
   prefetchesInFlight.clear();
+  sessionGenerations.clear();
+  configGeneration = 0;
+  requestSequence = 0;
 }

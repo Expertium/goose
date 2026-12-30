@@ -1,4 +1,4 @@
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, act } from '@testing-library/react';
 import type { ComponentProps } from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { IntlTestWrapper } from '../../i18n/test-utils';
@@ -7,6 +7,7 @@ import {
   cacheContextReport,
   clearContextReportCache,
   invalidateContextReportsForConfigChange,
+  readCachedContextReport,
   type ContextReport,
 } from '../../acp/contextReport';
 import { ChatState, isTurnRunning } from '../../types/chatState';
@@ -217,6 +218,24 @@ describe('ContextXrayDialog', () => {
     expect(screen.getByText('1.8k')).toBeInTheDocument();
     expect(getContextReport).toHaveBeenCalledTimes(2);
     await waitFor(() => expect(screen.getByText('2k')).toBeInTheDocument());
+  });
+
+  it('does not cache a report whose request started before a config change', async () => {
+    let resolveFetch!: (value: ContextReport) => void;
+    getContextReport.mockReturnValueOnce(
+      new Promise<ContextReport>((resolve) => {
+        resolveFetch = resolve;
+      })
+    );
+    renderDialog();
+    expect(getContextReport).toHaveBeenCalledTimes(1);
+
+    invalidateContextReportsForConfigChange();
+    await act(async () => {
+      resolveFetch(report);
+    });
+
+    expect(readCachedContextReport('session-1')).toBeNull();
   });
 
   it('clears a previous error when the dialog is reopened', async () => {

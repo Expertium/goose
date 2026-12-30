@@ -200,6 +200,8 @@ const addPendingText = (chunks: Chunk[], version: number, text: string) => {
 };
 interface ChatInputProps {
   sessionId: string | null;
+  /** Hidden sessions stay mounted; only the visible session warms the context report cache. */
+  isActiveSession?: boolean;
   handleSubmit: (input: UserInput) => void | boolean | Promise<boolean | void>;
   chatState: ChatState;
   hasActiveRun: boolean;
@@ -248,6 +250,7 @@ interface ChatInputProps {
 
 export default function ChatInput({
   sessionId,
+  isActiveSession = true,
   handleSubmit,
   chatState = ChatState.Idle,
   hasActiveRun,
@@ -429,11 +432,18 @@ export default function ChatInput({
   const contextXrayTotalTokens = totalTokens || 0;
   const contextXraySignature = `${effectiveModel ?? ''}|${effectiveProvider ?? ''}|${currentWorkingDir ?? ''}`;
   useEffect(() => {
-    if (!sessionId || contextXrayOpen || contextXrayTurnRunning || !contextXrayTotalTokens) {
+    if (
+      !isActiveSession ||
+      !sessionId ||
+      contextXrayOpen ||
+      contextXrayTurnRunning ||
+      !contextXrayTotalTokens
+    ) {
       return;
     }
     prefetchContextReport(sessionId, contextXrayTotalTokens, contextXraySignature);
   }, [
+    isActiveSession,
     sessionId,
     contextXrayOpen,
     contextXrayTurnRunning,

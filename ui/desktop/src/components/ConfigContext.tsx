@@ -100,10 +100,11 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
   const addExtension = useCallback(
     async (_name: string, config: ExtensionConfig, enabled: boolean) => {
       await addConfigExtension(config, enabled);
+      // Context reports change as soon as the extension config is stored.
+      invalidateContextReportsForConfigChange();
       await reloadConfig();
       // Refresh extensions list after successful addition
       await refreshExtensions();
-      invalidateContextReportsForConfigChange();
     },
     [reloadConfig, refreshExtensions]
   );
@@ -112,10 +113,10 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
     async (name: string) => {
       const entry = extensionsList.find((ext) => ext.name === name);
       await removeConfigExtension(entry?.configKey ?? nameToKey(name));
+      invalidateContextReportsForConfigChange();
       await reloadConfig();
       // Refresh extensions list after successful removal
       await refreshExtensions();
-      invalidateContextReportsForConfigChange();
     },
     [extensionsList, reloadConfig, refreshExtensions]
   );
@@ -133,9 +134,9 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
   const setExtensionEnabled = useCallback(
     async (configKey: string, enabled: boolean) => {
       await setConfigExtensionEnabled(configKey, enabled);
+      invalidateContextReportsForConfigChange();
       await reloadConfig();
       await refreshExtensions();
-      invalidateContextReportsForConfigChange();
     },
     [reloadConfig, refreshExtensions]
   );

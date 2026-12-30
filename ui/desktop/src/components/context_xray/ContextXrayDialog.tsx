@@ -3,6 +3,7 @@ import { RefreshCw, ScrollText } from 'lucide-react';
 import { defineMessages, useIntl } from '../../i18n';
 import { cn } from '../../utils';
 import {
+  beginContextReportRequest,
   cacheContextReport,
   getContextReport,
   isContextReportFresh,
@@ -111,11 +112,17 @@ export function ContextXrayDialog({
 
   const fetchReport = useCallback(async () => {
     const requestId = ++requestIdRef.current;
+    const request = beginContextReportRequest(sessionId);
     setLoading(true);
     try {
       const result = await getContextReport(sessionId);
       if (requestId !== requestIdRef.current) return;
-      cacheContextReport(sessionId, result, { isTurnRunning, totalTokens, signature: contextSignature });
+      cacheContextReport(sessionId, result, {
+        isTurnRunning,
+        totalTokens,
+        signature: contextSignature,
+        request,
+      });
       setReport(result);
       setError(false);
     } catch (err) {
