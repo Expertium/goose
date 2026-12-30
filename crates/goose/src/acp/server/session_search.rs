@@ -216,6 +216,7 @@ fn markdown_to_search_text(markdown: &str) -> String {
                 | TagEnd::Heading(_)
                 | TagEnd::Item
                 | TagEnd::BlockQuote(_)
+                | TagEnd::TableCell
                 | TagEnd::TableRow,
             ) if !text.is_empty() && !text.ends_with('\n') => {
                 text.push('\n');
@@ -298,6 +299,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn markdown_separates_table_cells() {
+        assert_eq!(
+            markdown_to_search_text("| alpha | beta |\n| --- | --- |\n| gamma | delta |"),
+            "alpha\nbeta\ngamma\ndelta"
+        );
+    }
+
     use super::*;
     use crate::config::GooseMode;
     use crate::conversation::message::{
@@ -372,7 +381,25 @@ mod tests {
             .with_text("CAFÉ")
             .with_id("m-upper-accent");
         manager.add_message("s1", &upper_accent).await.unwrap();
+        let table = crate::conversation::message::Message::user()
+            .with_text("| alpha | beta |\n| --- | --- |\n| gamma | delta |")
+            .with_id("m-table");
+        manager.add_message("s1", &table).await.unwrap();
         (dir, manager)
+    }
+
+    #[tokio::test]
+    async fn matches_individual_table_cells_without_concatenating_them() {
+        let (_dir, manager) = manager_with_messages().await;
+        let cell = search_session_messages(&manager, request("beta"))
+            .await
+            .unwrap();
+        assert_eq!(cell.matches.len(), 1);
+        assert_eq!(cell.matches[0].message_id, "m-table");
+        let joined = search_session_messages(&manager, request("alphabeta"))
+            .await
+            .unwrap();
+        assert_eq!(joined.total_matches, 0);
     }
 
     #[tokio::test]
