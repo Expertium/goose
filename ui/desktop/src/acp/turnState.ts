@@ -475,6 +475,7 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
         ...state,
         phase: state.phase === 'error' ? 'idle' : state.phase,
         error: null,
+        draftRestore: null,
         queued,
         sendingQueueMessage: candidate,
         requeuedId: state.requeuedId === event.id ? null : state.requeuedId,

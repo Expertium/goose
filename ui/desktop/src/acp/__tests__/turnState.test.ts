@@ -659,6 +659,27 @@ describe('turnState queue and draft mechanics', () => {
     expect(getQueueDrainCandidate(resumed)?.id).toBe('m1');
   });
 
+  it('clears a stale rejected draft when draining a queued turn', () => {
+    const ready = reduce(createInitialTurnState(), { type: 'queueAdd', message: queued('m1') });
+    const rejected = reduce(
+      reduce(ready, {
+        type: 'submitRequested',
+        submissionId: 'sub-1',
+        revision: 4,
+        draft: { text: 'unsent' },
+      }),
+      { type: 'submitRejected', submissionId: 'sub-1', reason: 'x', fatal: true }
+    );
+    expect(rejected).toMatchObject({ phase: 'error', draftRestore: { submissionId: 'sub-1' } });
+    const drained = reduce(rejected, { type: 'queueDrain', id: 'm1' });
+    expect(drained).toMatchObject({
+      phase: 'idle',
+      error: null,
+      draftRestore: null,
+      sendingQueueMessage: { id: 'm1' },
+    });
+  });
+
   it('resetSession clears turn, cancellation, queue, and pending draft restore', () => {
     const dirty = reduce(
       localCancelling(),
