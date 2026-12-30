@@ -5,6 +5,8 @@ const mocks = vi.hoisted(() => ({
   snapshot: undefined as unknown,
   submitMessage: vi.fn(),
   loadSession: vi.fn(),
+  restoreSession: vi.fn(),
+  retryStop: vi.fn(),
   getSessionListItem: vi.fn(),
   setMessages: vi.fn(),
   toastError: vi.fn(),
@@ -15,7 +17,8 @@ vi.mock('../acp/chatSessionController', () => ({
   acpChatSessionController: {
     submitMessage: mocks.submitMessage,
     loadSession: mocks.loadSession,
-    restoreSession: vi.fn(),
+    restoreSession: mocks.restoreSession,
+    retryStop: mocks.retryStop,
   },
 }));
 
@@ -140,6 +143,48 @@ describe('useChatSession handleSubmit', () => {
     });
     expect(mocks.setMessages).toHaveBeenLastCalledWith('sess-1', [question, streamed]);
   });
+  it('blocks submit while a prompt cancellation record is pending', async () => {
+    vi.resetAllMocks();
+    mocks.submitMessage.mockResolvedValue(true);
+    const question = createUserMessage('Question');
+    const { result } = renderChatSession([question], {
+      pendingCancelPromptAttemptId: null,
+      promptCancellation: {
+        attemptId: 'attempt-1',
+        runId: 'run-1',
+        phase: 'cancelling',
+        requestId: 'request-1',
+        cancelInFlight: true,
+        promptSettled: false,
+      },
+    });
+
+    const accepted = await act(() => result.current.handleSubmit({ msg: 'Next', images: [] }));
+
+    expect(accepted).toBe(false);
+    expect(mocks.submitMessage).not.toHaveBeenCalled();
+    expect(result.current.queueProcessingBlocked).toBe(true);
+    expect(result.current.promptCancellationPending).toBe(true);
+  });
+
+  it('exposes cancelStalled and retries stop for the active session', async () => {
+    vi.resetAllMocks();
+    const { result } = renderChatSession([createUserMessage('Question')], {
+      promptCancellation: {
+        attemptId: 'attempt-1',
+        runId: 'run-1',
+        phase: 'cancelStalled',
+        requestId: 'request-1',
+        cancelInFlight: false,
+        promptSettled: false,
+      },
+    });
+
+    expect(result.current.promptCancellationStalled).toBe(true);
+    act(() => result.current.retryStopStreaming());
+    expect(mocks.retryStop).toHaveBeenCalledWith('sess-1');
+  });
+
   it('does not reload a hidden chat when the window regains focus', async () => {
     renderChatSession([createUserMessage('Question')], {}, { isActive: false });
     mocks.loadSession.mockClear();

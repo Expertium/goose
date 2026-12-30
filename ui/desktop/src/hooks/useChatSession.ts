@@ -81,8 +81,10 @@ export function useChatSession({
   const earlierCursor = acpSnapshot?.earlierCursor;
   const earlierHistoryError = acpSnapshot?.earlierHistoryError;
   const tokenState = acpSnapshot?.tokenState ?? initialTokenState;
-  const queueProcessingBlocked =
-    !session || acpSnapshot?.replaying || acpSnapshot?.pendingCancelPromptAttemptId != null;
+  const hasPendingPromptCancellation =
+    acpSnapshot?.promptCancellation != null || acpSnapshot?.pendingCancelPromptAttemptId != null;
+  const promptCancellationStalled = acpSnapshot?.promptCancellation?.phase === 'cancelStalled';
+  const queueProcessingBlocked = !session || acpSnapshot?.replaying || hasPendingPromptCancellation;
   const hasActiveRun = acpSnapshot?.activeRunId != null;
 
   const snapshotRef = useRef(acpSnapshot);
@@ -231,7 +233,11 @@ export function useChatSession({
       if (snapshot.replaying || snapshot.chatState !== ChatState.Idle) {
         return;
       }
-      if (snapshot.activePromptAttemptId || snapshot.pendingCancelPromptAttemptId) {
+      if (
+        snapshot.activePromptAttemptId ||
+        snapshot.pendingCancelPromptAttemptId ||
+        snapshot.promptCancellation
+      ) {
         return;
       }
       if (snapshot.activeRunId) {
@@ -331,7 +337,8 @@ export function useChatSession({
         currentSnapshot.chatState === ChatState.Streaming ||
         currentSnapshot.chatState === ChatState.Thinking ||
         currentSnapshot.chatState === ChatState.Compacting ||
-        currentSnapshot.pendingCancelPromptAttemptId !== null
+        currentSnapshot.pendingCancelPromptAttemptId !== null ||
+        currentSnapshot.promptCancellation != null
       ) {
         const { chatState, replaying } = currentSnapshot ?? {};
         if (currentSnapshot?.session && !replaying && chatState !== ChatState.LoadingConversation)
@@ -465,13 +472,17 @@ export function useChatSession({
     acpChatSessionController.stop(sessionId);
   }, [sessionId]);
 
+  const retryStopStreaming = useCallback(() => {
+    acpChatSessionController.retryStop(sessionId);
+  }, [sessionId]);
+
   const onMessageUpdate = useCallback(
     async (
       messageId: string,
       newContent: string,
       editType: 'fork' | 'edit',
       retainedImages: ImageData[]
-    ) => {
+    ): Promise<boolean> => {
       try {
         await acpChatSessionController.updateMessage(
           sessionId,
@@ -484,6 +495,7 @@ export function useChatSession({
             onFinish,
           }
         );
+        return true;
       } catch (error) {
         const errorMsg = errorMessage(error);
         console.error('Failed to edit message:', error);
@@ -491,6 +503,7 @@ export function useChatSession({
           title: 'Failed to edit message',
           msg: errorMsg,
         });
+        return false;
       }
     },
     [getCurrentSnapshot, onFinish, sessionId]
@@ -529,8 +542,12 @@ export function useChatSession({
     onSteerQueuedMessage,
     submitElicitationResponse,
     stopStreaming,
+    retryStopStreaming,
+    promptCancellationPending: hasPendingPromptCancellation,
+    promptCancellationStalled,
     retrySessionLoad,
     refreshSession,
+    reloadSession,
     hasEarlier,
     earlierCursor,
     earlierHistoryError,

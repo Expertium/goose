@@ -62,6 +62,18 @@ const i18n = defineMessages({
     id: 'baseChat.reconnecting',
     defaultMessage: 'Connection lost. Reconnecting…',
   },
+  stopNotResponding: {
+    id: 'baseChat.stopNotResponding',
+    defaultMessage: 'Stop is not responding',
+  },
+  retryStop: {
+    id: 'baseChat.retryStop',
+    defaultMessage: 'Retry stop',
+  },
+  reloadSession: {
+    id: 'baseChat.reloadSession',
+    defaultMessage: 'Reload session',
+  },
 });
 
 const isUserMessage = (message: Message) => message.role === 'user';
@@ -157,8 +169,12 @@ export default function BaseChat({
     onSteerQueuedMessage,
     submitElicitationResponse,
     stopStreaming,
+    retryStopStreaming,
+    promptCancellationPending,
+    promptCancellationStalled,
     retrySessionLoad,
     refreshSession,
+    reloadSession,
     hasEarlier,
     earlierCursor,
     earlierHistoryError,
@@ -600,6 +616,23 @@ export default function BaseChat({
           </div>
         )}
 
+        {promptCancellationStalled && (
+          <div
+            role="alert"
+            className="mx-4 mb-2 flex items-center justify-between gap-2 rounded-md border border-border-primary bg-background-secondary px-3 py-2 text-sm text-text-primary"
+          >
+            <span>{intl.formatMessage(i18n.stopNotResponding)}</span>
+            <div className="flex gap-2">
+              <Button variant="outline" onClick={retryStopStreaming}>
+                {intl.formatMessage(i18n.retryStop)}
+              </Button>
+              <Button variant="outline" onClick={() => void reloadSession()}>
+                {intl.formatMessage(i18n.reloadSession)}
+              </Button>
+            </div>
+          </div>
+        )}
+
         {sessionRefreshError && (
           <div
             role="status"
@@ -651,6 +684,7 @@ export default function BaseChat({
               handleSubmit={chatInputSubmit}
               chatState={chatState}
               hasActiveRun={hasActiveRun}
+              cancellationPending={promptCancellationPending}
               onStop={stopStreaming}
               onSteerQueuedMessage={onSteerQueuedMessage}
               pauseQueueOnStop={pauseQueueOnStop}

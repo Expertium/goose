@@ -85,6 +85,10 @@ const i18n = defineMessages({
     id: 'userMessage.editImagesHeading',
     defaultMessage: 'Attached images:',
   },
+  editFailed: {
+    id: 'userMessage.editFailed',
+    defaultMessage: 'Message was not updated; your edit is kept as a draft',
+  },
 });
 
 interface UserMessageProps {
@@ -94,7 +98,7 @@ interface UserMessageProps {
     newContent: string,
     editType: 'fork' | 'edit',
     retainedImages: ImageData[]
-  ) => void;
+  ) => void | boolean | Promise<void | boolean>;
 }
 
 function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
@@ -167,7 +171,7 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
   }, []);
 
   const handleSave = useCallback(
-    (editType: 'fork' | 'edit') => {
+    async (editType: 'fork' | 'edit') => {
       const retainedImages = messageImages.filter((_, index) => !removedImageIndices.has(index));
 
       if (editContent.trim().length === 0 && retainedImages.length === 0) {
@@ -175,19 +179,29 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
         return;
       }
 
-      setIsEditing(false);
-
       if (
         editType === 'edit' &&
         editContent.trim() === textContent.trim() &&
         retainedImages.length === messageImages.length
       ) {
+        setIsEditing(false);
         return;
       }
 
       if (onMessageUpdate && message.id) {
-        onMessageUpdate(message.id, editContent, editType, retainedImages);
+        let result: void | boolean = undefined;
+        try {
+          result = await onMessageUpdate(message.id, editContent, editType, retainedImages);
+        } catch {
+          result = false;
+        }
+        if (result === false) {
+          setError(intl.formatMessage(i18n.editFailed));
+          return;
+        }
       }
+
+      setIsEditing(false);
     },
     [
       editContent,
@@ -219,7 +233,7 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
       } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
         window.electron.logInfo('Cmd+Enter detected, calling handleSave');
-        handleSave('fork');
+        void handleSave('fork');
       }
     },
     [handleCancel, handleSave]

@@ -5,7 +5,9 @@ import type {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ACP_ELICITATION_TIMEOUT_SECONDS,
+  cancelAcpElicitationRequests,
   cancelAcpElicitationRequestsForSession,
+  pendingAcpElicitationRequestIds,
   requestAcpElicitation,
   resolveAcpElicitationRequest,
 } from '../elicitationRequests';
@@ -67,6 +69,21 @@ describe('ACP elicitation requests', () => {
     for (const sessionId of TEST_SESSION_IDS) {
       cancelAcpElicitationRequestsForSession(sessionId);
     }
+  });
+
+  it('cancels only the snapshotted elicitation ids and leaves later requests pending', async () => {
+    vi.resetAllMocks();
+    const earlier = requestAcpElicitation(formRequest('session-1'));
+    const snapshotIds = pendingAcpElicitationRequestIds('session-1');
+    const later = requestAcpElicitation(formRequest('session-1'));
+
+    cancelAcpElicitationRequests('session-1', snapshotIds);
+
+    await expect(earlier).resolves.toEqual({ action: 'cancel' });
+    await expectStillPending(later);
+    expect(snapshotIds).toHaveLength(1);
+    expect(pendingAcpElicitationRequestIds('session-1')).toHaveLength(1);
+    expect(pendingAcpElicitationRequestIds('session-1')).not.toEqual(snapshotIds);
   });
 
   it('keeps form requests pending until explicit resolve', async () => {

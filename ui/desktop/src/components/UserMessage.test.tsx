@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { IntlTestWrapper } from '../i18n/test-utils';
 import type { Message } from '../types/message';
@@ -20,6 +20,22 @@ describe('UserMessage', () => {
     });
 
     expect(screen.getByRole('button', { name: /Edit message/ })).toBeInTheDocument();
+  });
+
+  it('keeps the edited draft when updating the message is refused', async () => {
+    const onMessageUpdate = vi.fn().mockResolvedValue(false);
+    render(<UserMessage message={message} onMessageUpdate={onMessageUpdate} />, {
+      wrapper: IntlTestWrapper,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Edit message:/ }));
+    const textarea = screen.getByLabelText('Edit message content');
+    fireEvent.change(textarea, { target: { value: 'Updated prompt' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Edit message in place' }));
+
+    await waitFor(() => expect(onMessageUpdate).toHaveBeenCalledTimes(1));
+    expect(await screen.findByLabelText('Edit message content')).toHaveValue('Updated prompt');
+    expect(screen.getByText(/your edit is kept as a draft/i)).toBeInTheDocument();
   });
 
   it('hides editing when the message cannot be updated', () => {

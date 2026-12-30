@@ -202,6 +202,7 @@ interface ChatInputProps {
   handleSubmit: (input: UserInput) => void | boolean | Promise<boolean | void>;
   chatState: ChatState;
   hasActiveRun: boolean;
+  cancellationPending?: boolean;
   onStop?: () => void;
   onSteerQueuedMessage?: (input: UserInput) => Promise<boolean>;
   pauseQueueOnStop?: boolean;
@@ -249,6 +250,7 @@ export default function ChatInput({
   handleSubmit,
   chatState = ChatState.Idle,
   hasActiveRun,
+  cancellationPending = false,
   onStop,
   onSteerQueuedMessage,
   pauseQueueOnStop = false,
@@ -309,7 +311,8 @@ export default function ChatInput({
   // Derived state - chatState != Idle means we're in some form of loading state
   const isLoading = chatState !== ChatState.Idle;
   const liveVoiceBlocksSubmission = liveVoice ? isLiveVoiceActive(liveVoice.phase) : false;
-  const isSubmissionBusy = isLoading || hasActiveRun || liveVoiceBlocksSubmission;
+  const isSubmissionBusy =
+    isLoading || hasActiveRun || liveVoiceBlocksSubmission || cancellationPending;
   const isSubmissionBusyRef = useRef(isSubmissionBusy);
   const composerDir = useMemo(() => getTextDirection(displayValue) ?? undefined, [displayValue]);
   const queueProcessingBlockedRef = useRef(queueProcessingBlocked);
