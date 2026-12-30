@@ -607,6 +607,41 @@ describe('turnState queue and draft mechanics', () => {
     });
   });
 
+  it('keeps requeue suppression scoped to the requeued message', () => {
+    const refused = reduce(
+      createInitialTurnState(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'queueAdd', message: queued('m2') },
+      { type: 'queueReorder', ids: ['m2', 'm1'] },
+      { type: 'queueDrain', id: 'm2' },
+      { type: 'queueSendRefused', id: 'm2' }
+    );
+    expect(getQueueDrainCandidate(refused)).toBeNull();
+    const reordered = reduce(refused, { type: 'queueReorder', ids: ['m1', 'm2'] });
+    expect(getQueueDrainCandidate(reordered)?.id).toBe('m1');
+    const drained = reduce(reordered, { type: 'queueDrain', id: 'm1' });
+    expect(drained.requeuedId).toBe('m2');
+    const accepted = reduce(drained, { type: 'queueSendAccepted', id: 'm1' });
+    expect(getQueueDrainCandidate(accepted)).toBeNull();
+    expect(getQueueDrainCandidate(reduce(accepted, { type: 'queueRequeueCleared' }))?.id).toBe('m2');
+  });
+
+  it('clears requeued suppression when send-after-stop or resume targets a refused message', () => {
+    const refused = reduce(
+      createInitialTurnState(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'queueDrain', id: 'm1' },
+      { type: 'queueSendRefused', id: 'm1' }
+    );
+    expect(getQueueDrainCandidate(refused)).toBeNull();
+    const afterStop = reduce(refused, { type: 'sendAfterStopRequested', id: 'm1' });
+    expect(afterStop.requeuedId).toBeNull();
+    expect(getQueueDrainCandidate(afterStop)?.id).toBe('m1');
+    const resumed = reduce(refused, { type: 'queuePause', paused: false });
+    expect(resumed.requeuedId).toBeNull();
+    expect(getQueueDrainCandidate(resumed)?.id).toBe('m1');
+  });
+
   it('resetSession clears turn, cancellation, queue, and pending draft restore', () => {
     const dirty = reduce(
       localCancelling(),
