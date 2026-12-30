@@ -2,8 +2,11 @@ use super::*;
 use crate::conversation::message::MessageContent;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 const DEFAULT_SEARCH_LIMIT: usize = 50;
 const MAX_SEARCH_LIMIT: usize = 200;
@@ -52,8 +55,18 @@ async fn search_session_messages(
         .as_deref()
         .map(|cursor| decode_search_cursor(cursor, &cursor_hash))
         .transpose()?;
-    let matcher = |message: &crate::conversation::message::Message| {
-        match_from_message(message, &query, case_sensitive).is_some()
+    let matched = Mutex::new(HashMap::new());
+    let matcher = |message: &crate::conversation::message::Message, cursor: (i64, i64)| {
+        let Some(found) = match_from_message(message, &query, case_sensitive) else {
+            return false;
+        };
+        if limit > 0 && scan_after.is_none_or(|after| cursor > after) {
+            let mut matched = matched.lock().expect("match cache lock");
+            if matched.len() < limit + 1 {
+                matched.insert(cursor, found);
+            }
+        }
+        true
     };
     let batch = session_manager
         .search_session_messages(
@@ -72,7 +85,10 @@ async fn search_session_messages(
     let matches = batch
         .hits
         .iter()
-        .filter_map(|hit| match_from_message(&hit.message, &query, case_sensitive))
+        .filter_map(|hit| {
+            let matched = matched.lock().expect("match cache lock");
+            matched.get(&hit.cursor).cloned()
+        })
         .collect();
     let next_cursor = if batch.has_more {
         batch.next_cursor.map(|cursor| {
@@ -143,19 +159,9 @@ fn match_from_message(
         Role::User => SessionMessageRole::User,
         Role::Assistant => SessionMessageRole::Assistant,
     };
-    let (snippet, match_start, match_len) = message.content.iter().find_map(|block| {
-        let text = match block.user_visible_content()? {
-            MessageContent::Text(text) => text.text,
-            MessageContent::AgentMessage(agent) => agent.body,
-            MessageContent::Error(error) => error.message,
-            _ => return None,
-        };
-        if text.is_empty() {
-            return None;
-        }
-        let (start, len) = find_match(&text, query, case_sensitive)?;
-        Some(build_snippet(&text, start, len))
-    })?;
+    let text = message_search_text(message)?;
+    let (start, len) = find_match(&text, query, case_sensitive)?;
+    let (snippet, match_start, match_len) = build_snippet(&text, start, len);
     Some(SessionMessageMatch {
         message_id,
         role,
@@ -165,14 +171,90 @@ fn match_from_message(
     })
 }
 
+fn message_search_text(message: &crate::conversation::message::Message) -> Option<String> {
+    let mut raw = String::new();
+    let mut agent = None;
+    for block in &message.content {
+        match block.user_visible_content() {
+            Some(MessageContent::AgentMessage(a)) if agent.is_none() => agent = Some(a.body),
+            Some(MessageContent::Text(t)) if agent.is_none() => raw.push_str(&t.text),
+            Some(MessageContent::Error(e)) if agent.is_none() => raw.push_str(&e.message),
+            _ => {}
+        }
+    }
+    let text = agent.unwrap_or(raw);
+    (!text.is_empty()).then(|| markdown_to_search_text(&text))
+}
+fn markdown_to_search_text(markdown: &str) -> String {
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH;
+    let mut text = String::new();
+    let mut image_depth = 0usize;
+    for event in Parser::new_ext(markdown, options) {
+        match event {
+            Event::Start(Tag::Image { .. }) => image_depth += 1,
+            Event::End(TagEnd::Image) => image_depth = image_depth.saturating_sub(1),
+            Event::Text(v) | Event::Code(v) | Event::Html(v) | Event::InlineHtml(v)
+                if image_depth == 0 =>
+            {
+                text.push_str(&v)
+            }
+            Event::InlineMath(v) | Event::DisplayMath(v) => text.push_str(&format!("${v}$")),
+            Event::SoftBreak | Event::HardBreak => text.push(' '),
+            Event::End(TagEnd::CodeBlock) => {
+                if text.ends_with('\n') {
+                    text.pop();
+                }
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+            }
+            Event::End(
+                TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::Item
+                | TagEnd::BlockQuote(_)
+                | TagEnd::TableRow,
+            ) if !text.is_empty() && !text.ends_with('\n') => {
+                text.push('\n');
+            }
+            _ => {}
+        }
+    }
+    while text.ends_with('\n') {
+        text.pop();
+    }
+    text
+}
+fn fold_char(ch: char) -> std::char::ToLowercase {
+    if ch == 'ς' { 'σ' } else { ch }.to_lowercase()
+}
 fn find_match(text: &str, query: &str, case_sensitive: bool) -> Option<(usize, usize)> {
     if case_sensitive {
-        text.find(query).map(|start| (start, query.len()))
-    } else {
-        text.to_ascii_lowercase()
-            .find(&query.to_ascii_lowercase())
-            .map(|start| (start, query.len()))
+        return text.find(query).map(|start| (start, query.len()));
     }
+    let (folded, starts, ends) = fold_with_offsets(text);
+    let query: String = query.chars().flat_map(fold_char).collect();
+    let start = folded.find(&query)?;
+    let last = start + query.len().checked_sub(1)?;
+    let original_start = starts[start];
+    let original_end = ends[last];
+    Some((original_start, original_end - original_start))
+}
+fn fold_with_offsets(text: &str) -> (String, Vec<usize>, Vec<usize>) {
+    let mut folded = String::new();
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    for (index, ch) in text.char_indices() {
+        let start = folded.len();
+        folded.extend(fold_char(ch));
+        let length = folded.len() - start;
+        starts.extend(std::iter::repeat_n(index, length));
+        ends.extend(std::iter::repeat_n(index + ch.len_utf8(), length));
+    }
+    (folded, starts, ends)
 }
 
 fn build_snippet(text: &str, match_start: usize, match_len: usize) -> (String, usize, usize) {
@@ -208,6 +290,14 @@ fn build_snippet(text: &str, match_start: usize, match_len: usize) -> (String, u
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn markdown_separates_code_blocks_from_following_text() {
+        assert_eq!(
+            markdown_to_search_text("```\nline1\n```\n\nafter"),
+            "line1\nafter"
+        );
+    }
+
     use super::*;
     use crate::config::GooseMode;
     use crate::conversation::message::{
@@ -256,6 +346,7 @@ mod tests {
                     body: "peer needle message".to_string(),
                 },
             )))
+            .with_text("$$zebra$$")
             .with_id("m-peer");
         manager.add_message("s1", &peer).await.unwrap();
         let mut hidden = crate::conversation::message::Message::user()
@@ -332,17 +423,14 @@ mod tests {
     #[tokio::test]
     async fn matches_inside_single_blocks_and_supports_zero_limit_and_ascii_folding() {
         let (_dir, manager) = manager_with_messages().await;
-        let single = search_session_messages(&manager, request("bar"))
-            .await
-            .unwrap();
+        let search = |query: &str| search_session_messages(&manager, request(query));
+        let single = search("bar").await.unwrap();
         assert_eq!(single.matches.len(), 1);
         assert_eq!(single.matches[0].message_id, "m-split");
-        assert_eq!(single.matches[0].snippet, "bar");
-        assert_eq!(single.matches[0].match_start, 0);
-        let joined = search_session_messages(&manager, request("foobar"))
-            .await
-            .unwrap();
-        assert_eq!(joined.total_matches, 0);
+        assert_eq!(single.matches[0].snippet, "foobar");
+        assert_eq!(single.matches[0].match_start, 3);
+        let joined = search("foobar").await.unwrap();
+        assert_eq!(joined.total_matches, 1);
 
         let mut zero_request = request("needle");
         zero_request.limit = Some(0);
@@ -357,8 +445,9 @@ mod tests {
         let accented = search_session_messages(&manager, request("café"))
             .await
             .unwrap();
-        assert_eq!(accented.matches.len(), 1);
-        assert_eq!(accented.matches[0].message_id, "m-accent");
+        assert_eq!(accented.matches.len(), 2);
+        assert_eq!(accented.total_matches, 2);
+        assert_eq!(search("zebra").await.unwrap().total_matches, 0);
     }
 
     #[tokio::test]
@@ -367,7 +456,7 @@ mod tests {
         let pool = manager.storage().pool().await.unwrap();
         let metadata = r#"{"userVisible":true,"agentVisible":true}"#;
         let tagged =
-            serde_json::to_string(&serde_json::json!([{"type":"text","text":"foo\u{E0041}bar"}]))
+            serde_json::to_string(&serde_json::json!([{"type":"text","text":"tag\u{E0041}ged"}]))
                 .unwrap();
         let legacy_content =
             serde_json::to_string(&serde_json::json!([{"type":"text","text":"unrelated"}]))
@@ -404,8 +493,8 @@ mod tests {
             .unwrap();
         }
         for (query, message_id, snippet) in [
-            ("foobar", "m-tag", "foobar"),
-            ("foo\u{E0041}bar", "m-tag", "foobar"),
+            ("tagged", "m-tag", "tagged"),
+            ("tag\u{E0041}ged", "m-tag", "tagged"),
             ("legacy needle", "m-legacy", "legacy needle body"),
             ("audience needle", "m-null-audience", "audience needle"),
             ("malformed needle", "m-malformed", "malformed needle"),
@@ -422,15 +511,59 @@ mod tests {
         let error = Message::assistant()
             .with_content(MessageContent::Error(ErrorContent {
                 kind: MessageErrorKind::Other,
-                message: "error needle".to_string(),
+                message: "wrapped*needle*".to_string(),
             }))
             .with_id("m-error");
         manager.add_message("s1", &error).await.unwrap();
-        let response = search_session_messages(&manager, request("error needle"))
+        let response = search_session_messages(&manager, request("wrappedneedle"))
             .await
             .unwrap();
-        assert_eq!(response.matches[0].message_id, "m-error");
-        assert_eq!(response.matches[0].snippet, "error needle");
+        assert_eq!(response.total_matches, 1);
+    }
+
+    #[tokio::test]
+    async fn search_handles_quoted_and_math_markup_terms() {
+        let (_dir, manager) = manager_with_messages().await;
+        let quoted = Message::user()
+            .with_text("say \"hello\"")
+            .with_id("m-quote");
+        manager.add_message("s1", &quoted).await.unwrap();
+        let math = Message::user()
+            .with_text("foo$$alpha$$bar")
+            .with_id("m-math");
+        manager.add_message("s1", &math).await.unwrap();
+        let quote_response = search_session_messages(&manager, request("\"hello\""))
+            .await
+            .unwrap();
+        assert_eq!(quote_response.total_matches, 1);
+        assert_eq!(quote_response.matches[0].message_id, "m-quote");
+        let math_response = search_session_messages(&manager, request("foo$alpha$bar"))
+            .await
+            .unwrap();
+        assert_eq!(math_response.total_matches, 1);
+        assert_eq!(math_response.matches[0].message_id, "m-math");
+        let escaped = Message::user()
+            .with_text("hello\\.world")
+            .with_id("m-escape");
+        manager.add_message("s1", &escaped).await.unwrap();
+        let escape_response = search_session_messages(&manager, request("hello.world"))
+            .await
+            .unwrap();
+        assert_eq!(escape_response.total_matches, 1);
+        assert_eq!(escape_response.matches[0].message_id, "m-escape");
+        let blocks = Message::user()
+            .with_text("hello\n\nworld")
+            .with_id("m-blocks");
+        manager.add_message("s1", &blocks).await.unwrap();
+        let joined_response = search_session_messages(&manager, request("helloworld"))
+            .await
+            .unwrap();
+        assert_eq!(joined_response.total_matches, 0);
+        let block_response = search_session_messages(&manager, request("hello\nworld"))
+            .await
+            .unwrap();
+        assert_eq!(block_response.total_matches, 1);
+        assert_eq!(block_response.matches[0].message_id, "m-blocks");
     }
 
     #[tokio::test]

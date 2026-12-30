@@ -4129,6 +4129,7 @@ dependencies = [
  "pastey",
  "pem",
  "pkcs8",
+ "pulldown-cmark",
  "rand 0.10.4",
  "rayon",
  "rcgen",

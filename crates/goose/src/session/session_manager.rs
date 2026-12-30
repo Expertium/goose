@@ -387,7 +387,6 @@ pub(crate) struct SessionListPage {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SessionMessageSearchHit {
-    pub(crate) message: Message,
     pub(crate) cursor: (i64, i64),
 }
 
@@ -563,7 +562,7 @@ impl SessionManager {
         case_sensitive: bool,
         limit: usize,
         after: Option<(i64, i64)>,
-        matches: &(dyn Fn(&Message) -> bool + Send + Sync),
+        matches: &(dyn Fn(&Message, (i64, i64)) -> bool + Send + Sync),
     ) -> Result<SessionMessageSearchBatch> {
         self.storage
             .search_session_messages(id, query, case_sensitive, limit, after, matches)
@@ -1237,25 +1236,31 @@ fn user_visible_message_sql(column: &str) -> String {
 
 const USER_VISIBLE_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_messages_session_user_visible ON messages(session_id) WHERE (CASE WHEN json_valid(metadata_json) THEN COALESCE(json_extract(metadata_json, '$.userVisible'), 1) ELSE 1 END) != 0";
 
-fn searchable_message_text_sql(field: &str, case_sensitive: bool) -> String {
-    let value = format!("json_extract(c.value, '$.{field}')");
-    let haystack = if case_sensitive {
-        value.clone()
-    } else {
-        format!("LOWER({value})")
-    };
-    format!("(instr({haystack}, ?) > 0 OR length(CAST({value} AS BLOB)) != length({value}))")
-}
-
-fn searchable_message_sql(case_sensitive: bool) -> String {
+fn searchable_message_sql(case_sensitive: bool) -> (String, String, String) {
     let audience_visible = "(json_type(c.value, '$.annotations.audience') IS NULL OR json_type(c.value, '$.annotations.audience') = 'null' OR EXISTS (SELECT 1 FROM json_each(c.value, '$.annotations.audience') AS audience WHERE audience.value = 'user'))";
-    let conditions = format!(
-        "(json_extract(c.value, '$.type') = 'text' AND {audience_visible} AND {}) OR (json_extract(c.value, '$.type') = 'agentMessage' AND {}) OR (json_extract(c.value, '$.type') = 'error' AND {})",
-        searchable_message_text_sql("text", case_sensitive),
-        searchable_message_text_sql("body", case_sensitive),
-        searchable_message_text_sql("message", case_sensitive)
+    let block_text = format!("CASE WHEN json_extract(c.value, '$.type') = 'text' AND {audience_visible} THEN json_extract(c.value, '$.text') WHEN json_extract(c.value, '$.type') = 'agentMessage' THEN json_extract(c.value, '$.body') WHEN json_extract(c.value, '$.type') = 'error' THEN json_extract(c.value, '$.message') END");
+    let haystack = format!(
+        "COALESCE((SELECT group_concat({block_text}, '') FROM json_each(m.content_json) AS c), '')"
     );
-    format!("json_valid(m.content_json) AND (CASE WHEN m.metadata_json IS NOT NULL AND json_valid(m.metadata_json) THEN json_type(m.metadata_json, '$.agentMessage') = 'object' ELSE 0 END OR EXISTS (SELECT 1 FROM json_each(m.content_json) AS c WHERE {conditions}))")
+    let search_text = if case_sensitive {
+        haystack
+    } else {
+        format!("LOWER({haystack})")
+    };
+    let legacy_agent = "CASE WHEN r.metadata_json IS NOT NULL AND json_valid(r.metadata_json) THEN json_type(r.metadata_json, '$.agentMessage') = 'object' ELSE 0 END";
+    let markdown = r"r.search_text GLOB '*[*_`[<&~|#>\+$\\]*'";
+    let markdown_json = r"(json_extract(m.content_json, '$[0].text') GLOB '*[*_`[<&~|#>\+$\\]*' OR json_extract(m.content_json, '$[0].body') GLOB '*[*_`[<&~|#>\+$\\]*' OR json_extract(m.content_json, '$[0].message') GLOB '*[*_`[<&~|#>\+$\\]*')";
+    let line_breaks =
+        " OR instr(r.search_text, char(10)) > 0 OR instr(r.search_text, char(13)) > 0";
+    let prefilter_line_breaks = " OR instr(m.content_json, char(10)) > 0 OR instr(m.content_json, char(13)) > 0 OR instr(m.content_json, '\\n') > 0 OR instr(m.content_json, '\\r') > 0";
+    let predicate = format!("json_valid(r.content_json) AND ({legacy_agent} OR {markdown} OR (SELECT count(*) FROM json_each(r.content_json)) > 1 OR instr(r.search_text, ?) > 0 OR length(CAST(r.content_json AS BLOB)) != length(r.content_json) OR instr(r.content_json, '\\u') > 0{line_breaks})");
+    let prefilter = format!(
+        "({} OR {} OR instr({}, ?) > 0 OR (SELECT count(*) FROM json_each(m.content_json)) > 1 OR length(CAST(m.content_json AS BLOB)) != length(m.content_json) OR instr(m.content_json, '\\u') > 0{prefilter_line_breaks})",
+        legacy_agent.replace("r.", "m."),
+        markdown_json,
+        if case_sensitive { "m.content_json" } else { "LOWER(m.content_json)" }
+    );
+    (search_text, predicate, prefilter)
 }
 
 fn session_sort_at(session: &Session) -> DateTime<Utc> {
@@ -2772,21 +2777,23 @@ impl SessionStorage {
         case_sensitive: bool,
         limit: usize,
         after: Option<(i64, i64)>,
-        matches: &(dyn Fn(&Message) -> bool + Send + Sync),
+        matches: &(dyn Fn(&Message, (i64, i64)) -> bool + Send + Sync),
     ) -> Result<SessionMessageSearchBatch> {
         let pool = self.pool().await?;
-        let predicate = searchable_message_sql(case_sensitive);
+        let (search_text, predicate, prefilter) = searchable_message_sql(case_sensitive);
         let metadata_filter = "CASE WHEN m.metadata_json IS NULL OR NOT json_valid(m.metadata_json) THEN 1 WHEN COALESCE(json_extract(m.metadata_json, '$.userVisible'), 1) != 0 AND COALESCE(json_extract(m.metadata_json, '$.turnContext'), 0) = 0 THEN 1 ELSE 0 END";
-        let bind_query = if case_sensitive {
+        let decoded_query = if case_sensitive {
             query.to_string()
         } else {
-            query.to_ascii_lowercase()
+            query.to_lowercase()
         };
+        let json_query = serde_json::to_string(&decoded_query).unwrap();
         let scan_sql = format!(
-            "SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM messages m WHERE m.session_id = ? AND m.role IN ('user', 'assistant') AND m.message_id IS NOT NULL AND {metadata_filter} AND {predicate} AND (? IS NULL OR m.created_timestamp > ? OR (m.created_timestamp = ? AND m.id > ?)) ORDER BY m.created_timestamp ASC, m.id ASC LIMIT ?"
+            "WITH searched AS MATERIALIZED (SELECT m.role AS role, m.content_json AS content_json, m.created_timestamp AS created_timestamp, m.metadata_json AS metadata_json, m.message_id AS message_id, m.id AS id, {search_text} AS search_text FROM messages m WHERE m.session_id = ? AND m.role IN ('user', 'assistant') AND m.message_id IS NOT NULL AND json_valid(m.content_json) AND {metadata_filter} AND {prefilter} AND (? IS NULL OR m.created_timestamp > ? OR (m.created_timestamp = ? AND m.id > ?))) SELECT role, content_json, created_timestamp, metadata_json, message_id, id FROM searched r WHERE {predicate} ORDER BY r.created_timestamp ASC, r.id ASC LIMIT ?"
         );
         let mut hits = Vec::new();
         let mut total_matches = 0usize;
+        let mut has_more = false;
         let mut scan_after: Option<(i64, i64)> = None;
         loop {
             let scan_ts = scan_after.map(|(timestamp, _)| timestamp);
@@ -2796,13 +2803,12 @@ impl SessionStorage {
                 (String, String, i64, Option<String>, Option<String>, i64),
             >(AssertSqlSafe(scan_sql.clone()))
             .bind(session_id)
-            .bind(&bind_query)
-            .bind(&bind_query)
-            .bind(&bind_query)
+            .bind(json_query.trim_matches('"'))
             .bind(scan_ts)
             .bind(scan_ts)
             .bind(scan_ts)
             .bind(scan_id)
+            .bind(&decoded_query)
             .bind(512_i64)
             .fetch_all(pool)
             .await?;
@@ -2820,18 +2826,20 @@ impl SessionStorage {
                 )) else {
                     continue;
                 };
-                if !matches(&message) {
+                if !matches(&message, cursor) {
                     continue;
                 }
                 total_matches += 1;
-                if limit > 0 && after.is_none_or(|after| cursor > after) && hits.len() <= limit {
-                    hits.push(SessionMessageSearchHit { message, cursor });
+                if limit > 0 && after.is_none_or(|after| cursor > after) {
+                    if hits.len() < limit {
+                        hits.push(SessionMessageSearchHit { cursor });
+                    } else {
+                        has_more = true;
+                    }
                 }
             }
             scan_after = Some(last);
         }
-        let has_more = hits.len() > limit;
-        hits.truncate(limit);
         let next_cursor = if has_more {
             hits.last().map(|hit| hit.cursor)
         } else {
