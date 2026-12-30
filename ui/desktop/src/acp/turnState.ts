@@ -458,6 +458,8 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
       const isSendAfterStop = state.sendAfterStopId === event.id;
       return {
         ...state,
+        phase: state.phase === 'error' ? 'idle' : state.phase,
+        error: null,
         queued,
         sendingQueueMessage: candidate,
         requeuedId: null,
@@ -544,7 +546,7 @@ export function isQueueProcessingBlocked(state: TurnState): boolean {
 
 export function getQueueDrainCandidate(state: TurnState): QueuedTurnMessage | null {
   if (
-    state.phase !== 'idle' ||
+    (state.phase !== 'idle' && state.phase !== 'error') ||
     state.cancellation !== null ||
     state.needsUserInput ||
     state.sendingQueueMessage !== null ||

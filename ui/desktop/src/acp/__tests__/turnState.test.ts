@@ -565,6 +565,27 @@ describe('turnState queue and draft mechanics', () => {
     expect(reduce(stale, { type: 'queueDrain', id: 'm1' }).sendingQueueMessage?.id).toBe('m1');
   });
 
+  it('drains queued messages while in error phase and clears the error', () => {
+    const errored = reduce(
+      reduce(createInitialTurnState(), { type: 'queueAdd', message: queued('m1') }),
+      { type: 'error', message: 'boom' }
+    );
+    expect(errored.phase).toBe('error');
+    expect(canAcceptPrompt(errored)).toBe(true);
+    expect(getQueueDrainCandidate(errored)?.id).toBe('m1');
+
+    const added = reduce(errored, { type: 'queueAdd', message: queued('m2') });
+    expect(added.queued.map((message) => message.id)).toEqual(['m1', 'm2']);
+    expect(getQueueDrainCandidate(added)?.id).toBe('m1');
+
+    const drained = reduce(errored, { type: 'queueDrain', id: 'm1' });
+    expect(drained).toMatchObject({
+      phase: 'idle',
+      error: null,
+      sendingQueueMessage: { id: 'm1' },
+    });
+  });
+
   it('resetSession clears turn, cancellation, queue, and pending draft restore', () => {
     const dirty = reduce(
       localCancelling(),
