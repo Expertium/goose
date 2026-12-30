@@ -526,13 +526,12 @@ async function waitForPromptCancel(
   return raceCancelPhase(settled, 'timeout' as const);
 }
 
-function createRequestCanceller(sessionId: string): () => void {
-  let cancelled = false;
+function createRequestCanceller(sessionId: string, promptAttemptId: string): () => void {
   return () => {
-    if (cancelled) {
+    const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+    if (snapshot?.pendingCancelPromptAttemptId !== promptAttemptId) {
       return;
     }
-    cancelled = true;
     cancelAcpPermissionRequestsForSession(sessionId);
     cancelAcpElicitationRequestsForSession(sessionId);
   };
@@ -545,7 +544,7 @@ function stop(sessionId: string): void {
 
   if (hasStoredAcpPrompt) {
     acpChatSessionActions.startPromptCancellation(sessionId, storedPromptAttemptId);
-    const cancelRequests = createRequestCanceller(sessionId);
+    const cancelRequests = createRequestCanceller(sessionId, storedPromptAttemptId);
     void waitForPromptCancel(
       sessionId,
       storedPromptAttemptId,
@@ -635,7 +634,10 @@ async function updateMessage(
       throw new Error('Cannot update message while prompt is active');
     }
 
-    const cancelRequests = createRequestCanceller(sessionId);
+    const cancelRequests = createRequestCanceller(
+      sessionId,
+      pendingToolPermissionPromptAttemptId
+    );
     const outcome = await waitForPromptCancel(
       sessionId,
       pendingToolPermissionPromptAttemptId,

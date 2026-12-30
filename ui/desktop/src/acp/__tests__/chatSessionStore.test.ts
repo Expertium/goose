@@ -429,6 +429,36 @@ describe('acpChatSessionStore', () => {
     });
   });
 
+  it('preserves a newer active run across repeated cancellations before the old attempt settles', () => {
+    const currentSessionId = sessionId('session-1');
+    acpChatSessionActions.startPromptAttempt(currentSessionId, 'attempt-1');
+    acpChatSessionActions.setSessionActiveRunId(currentSessionId, 'run-1');
+    acpChatSessionActions.startPromptCancellation(currentSessionId, 'attempt-1');
+    acpChatSessionActions.setSessionActiveRunId(currentSessionId, 'run-2');
+    acpChatSessionActions.restorePromptCancellation(currentSessionId, 'attempt-1');
+
+    acpChatSessionActions.startPromptCancellation(currentSessionId, 'attempt-1');
+    const restored = acpChatSessionActions.restorePromptCancellation(
+      currentSessionId,
+      'attempt-1'
+    );
+
+    expect(restored).toMatchObject({
+      activePromptAttemptId: 'attempt-1',
+      activeRunId: 'run-2',
+      pendingCancelPromptAttemptId: null,
+      chatState: ChatState.Streaming,
+    });
+    expect(acpChatSessionActions.finishPromptAttemptIfCurrent(currentSessionId, 'attempt-1')).toBe(
+      true
+    );
+    expect(acpChatSessionStore.getSnapshot(currentSessionId)).toMatchObject({
+      activePromptAttemptId: null,
+      activeRunId: 'run-2',
+      chatState: ChatState.Streaming,
+    });
+  });
+
   it('preserves a newer active run when abandoning cancellation', () => {
     const currentSessionId = sessionId('session-1');
     acpChatSessionActions.startPromptAttempt(currentSessionId, 'attempt-1');

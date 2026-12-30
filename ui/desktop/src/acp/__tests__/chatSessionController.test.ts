@@ -18,6 +18,7 @@ import {
   requestAcpPermission,
   resolveAcpPermissionRequest,
 } from '../permissionRequests';
+import { requestAcpElicitation } from '../elicitationRequests';
 import {
   acpForkSession,
   acpGetSessionListItem,
@@ -62,7 +63,12 @@ vi.mock('../chatSessionStore', () => ({
     setSessionLoadError: vi.fn(),
     applyPermissionRequest: vi.fn(),
     cancelPermissionRequest: vi.fn(),
+    applyElicitationRequest: vi.fn(),
+    setElicitationStatus: vi.fn(),
+    resolveUserInputRequest: vi.fn(),
   },
+  acpPermissionUserInputRequestId: (toolCallId: string) => `permission:${toolCallId}`,
+  acpElicitationUserInputRequestId: (elicitationId: string) => `elicitation:${elicitationId}`,
 }));
 
 vi.mock('../sessions', () => ({
@@ -754,6 +760,9 @@ describe('acpChatSessionController.stop', () => {
       vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(
         snapshotWithActivePrompt('attempt-1')
       );
+      vi.mocked(acpChatSessionActions.waitForPromptCancellation).mockReturnValue(
+        new Promise(() => {})
+      );
       vi.mocked(acpChatSessionActions.clearPromptCancellation).mockReturnValue(
         snapshotWithActivePrompt(null)
       );
@@ -780,6 +789,122 @@ describe('acpChatSessionController.stop', () => {
       expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledTimes(1);
       expect(acpChatSessionActions.clearActivePromptAttempt).not.toHaveBeenCalled();
       expect(acpChatSessionActions.restorePromptCancellation).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels late requests arriving after cancel acceptance when settlement times out', async () => {
+    vi.useFakeTimers();
+    try {
+      const sessionId = 'late-request-timeout-session';
+      const activeSnapshot = snapshotWithActivePrompt('attempt-1');
+      const pendingSnapshot: AcpChatSessionSnapshot = {
+        ...activeSnapshot,
+        activePromptAttemptId: null,
+        pendingCancelPromptAttemptId: 'attempt-1',
+      };
+      let snapshot = activeSnapshot;
+      vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(() => snapshot);
+      vi.mocked(acpChatSessionActions.startPromptCancellation).mockImplementation(() => {
+        snapshot = pendingSnapshot;
+        return pendingSnapshot;
+      });
+      vi.mocked(acpCancelPrompt).mockResolvedValue(undefined);
+      vi.mocked(acpChatSessionActions.waitForPromptCancellation).mockReturnValue(
+        new Promise(() => {})
+      );
+
+      acpChatSessionController.stop(sessionId);
+      for (let tick = 0; tick < 8; tick++) await Promise.resolve();
+      expect(acpChatSessionActions.cancelPermissionRequest).not.toHaveBeenCalled();
+
+      void requestAcpPermission({
+        sessionId,
+        toolCall: { toolCallId: 'tool-call-late' },
+        options: [],
+      } as never);
+      void requestAcpElicitation({
+        mode: 'form',
+        sessionId,
+        message: 'Choose a project',
+        requestedSchema: { type: 'object', properties: {} },
+      } as never);
+
+      await vi.advanceTimersByTimeAsync(PROMPT_CANCEL_SETTLE_TIMEOUT_MS);
+
+      expect(acpChatSessionActions.cancelPermissionRequest).toHaveBeenCalledWith(
+        sessionId,
+        'tool-call-late',
+        expect.any(String)
+      );
+      expect(acpChatSessionActions.setElicitationStatus).toHaveBeenCalledWith(
+        sessionId,
+        expect.stringMatching(/^acp_elicitation_/),
+        'cancelled'
+      );
+      expect(acpChatSessionActions.resolveUserInputRequest).toHaveBeenCalled();
+      expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
+        sessionId,
+        'attempt-1'
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores a late cancel acceptance after the cancellation barrier cleared', async () => {
+    vi.useFakeTimers();
+    try {
+      const sessionId = 'late-cancel-acceptance-session';
+      const activeSnapshot = snapshotWithActivePrompt('attempt-1');
+      const pendingSnapshot: AcpChatSessionSnapshot = {
+        ...activeSnapshot,
+        activePromptAttemptId: null,
+        pendingCancelPromptAttemptId: 'attempt-1',
+      };
+      const clearedSnapshot: AcpChatSessionSnapshot = {
+        ...activeSnapshot,
+        activePromptAttemptId: 'attempt-2',
+        chatState: ChatState.Idle,
+      };
+      let snapshot = activeSnapshot;
+      vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(() => snapshot);
+      vi.mocked(acpChatSessionActions.startPromptCancellation).mockImplementation(() => {
+        snapshot = pendingSnapshot;
+        return pendingSnapshot;
+      });
+      vi.mocked(acpChatSessionActions.clearPromptCancellation).mockImplementation(() => {
+        snapshot = clearedSnapshot;
+        return clearedSnapshot;
+      });
+      vi.mocked(acpChatSessionActions.waitForPromptCancellation).mockReturnValue(
+        new Promise(() => {})
+      );
+      let resolveCancel!: () => void;
+      vi.mocked(acpCancelPrompt).mockReturnValue(
+        new Promise((resolve) => {
+          resolveCancel = resolve;
+        })
+      );
+
+      acpChatSessionController.stop(sessionId);
+      await vi.advanceTimersByTimeAsync(PROMPT_CANCEL_SETTLE_TIMEOUT_MS);
+      expect(acpChatSessionActions.clearPromptCancellation).toHaveBeenCalledWith(
+        sessionId,
+        'attempt-1'
+      );
+
+      void requestAcpPermission({
+        sessionId,
+        toolCall: { toolCallId: 'tool-call-new' },
+        options: [],
+      } as never);
+      resolveCancel();
+      for (let tick = 0; tick < 8; tick++) await Promise.resolve();
+
+      expect(acpChatSessionActions.cancelPermissionRequest).not.toHaveBeenCalled();
+      expect(acpChatSessionActions.setElicitationStatus).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
@@ -1209,11 +1334,16 @@ describe('acpChatSessionController.updateMessage', () => {
       chatState: ChatState.WaitingForUserInput,
       messages: [existingMessage, pendingToolPermissionMessage()],
     };
-    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(activeSnapshot);
-    vi.mocked(acpChatSessionActions.startPromptCancellation).mockReturnValue({
+    const pendingSnapshot: AcpChatSessionSnapshot = {
       ...activeSnapshot,
       activePromptAttemptId: null,
       pendingCancelPromptAttemptId: 'attempt-1',
+    };
+    let storedSnapshot = activeSnapshot;
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(() => storedSnapshot);
+    vi.mocked(acpChatSessionActions.startPromptCancellation).mockImplementation(() => {
+      storedSnapshot = pendingSnapshot;
+      return pendingSnapshot;
     });
     vi.mocked(acpCancelPrompt).mockResolvedValue(undefined);
 
@@ -1224,6 +1354,11 @@ describe('acpChatSessionController.updateMessage', () => {
       })
     );
     vi.mocked(acpChatSessionActions.cancelPermissionRequest).mockImplementation(() => {
+      storedSnapshot = {
+        ...pendingSnapshot,
+        pendingCancelPromptAttemptId: null,
+        chatState: ChatState.Idle,
+      };
       resolveSettled();
       return undefined;
     });

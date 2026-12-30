@@ -44,6 +44,7 @@ interface StoreEntry extends AcpChatSessionSnapshot {
   promptCancellationRestoreState: {
     activeRunId: string | null;
     activeRunIdInvalidated: boolean;
+    activePromptRunOwned: boolean;
   } | null;
   pendingUserInputRequestIds: Set<string>;
   pendingLocalSteerMessages: Map<string, Message>;
@@ -718,6 +719,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.promptCancellationRestoreState = {
       activeRunId: entry.activeRunId,
       activeRunIdInvalidated: false,
+      activePromptRunOwned: entry.activePromptRunOwned,
     };
     entry.activePromptAttemptId = null;
     entry.activeRunId = null;
@@ -764,7 +766,10 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.activePromptAttemptId = promptAttemptId;
     const preservesNewerRun =
       entry.activeRunId !== null && entry.activeRunId !== restoreState.activeRunId;
-    entry.activePromptRunOwned = !preservesNewerRun;
+    entry.activePromptRunOwned =
+      restoreState.activePromptRunOwned &&
+      !preservesNewerRun &&
+      !restoreState.activeRunIdInvalidated;
     if (!preservesNewerRun) {
       entry.activeRunId = restoreState.activeRunIdInvalidated ? null : restoreState.activeRunId;
     }
