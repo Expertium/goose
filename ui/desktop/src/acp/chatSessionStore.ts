@@ -851,11 +851,16 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   const setMessages: AcpChatSessionActions['setMessages'] = (sessionId, messages) => {
     const entry = getOrCreateEntry(sessionId);
     entry.messages = cloneMessages(messages);
-    entry.hasLater = false;
-    entry.latestCursor = undefined;
     mergePendingLocalPromptMessages(entry);
     mergePendingLocalSteerMessages(entry);
-    entry.adapter = createAdapterForEntry(entry);
+    // While a replay is running the adapter accumulates server notifications that
+    // finishSessionLoad materializes; replacing it would discard them and duplicate
+    // or drop messages when the replay completes.
+    if (!entry.replaying) {
+      entry.hasLater = false;
+      entry.latestCursor = undefined;
+      entry.adapter = createAdapterForEntry(entry);
+    }
     return notify(sessionId, entry);
   };
 

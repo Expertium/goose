@@ -27,7 +27,12 @@ import {
   type AcpCreditsExhaustedError,
 } from './errors';
 import { cancelAcpPermissionRequests, pendingAcpPermissionRequestIds } from './permissionRequests';
-import { acpCancelPrompt, acpPromptSession, acpSteerSession } from './prompt';
+import {
+  acquireAcpPromptClient,
+  acpCancelPrompt,
+  acpPromptSession,
+  acpSteerSession,
+} from './prompt';
 import {
   acpForkSession,
   acpGetSessionListItem,
@@ -643,39 +648,55 @@ async function submitMessage(
   userMessage: Message,
   options: AcpSubmitMessageOptions
 ): Promise<boolean> {
-  // In case the replay waiting below finishes and replaces the transcript, the optimistic
-  // user message is kept in the store until the prompt is sent. Cleared right after the wait
-  // because once sent, the server transcript carries the message under its own id. Messages
-  // that are not in the transcript (a /clear submit) must not be registered at all.
-  const promptInTranscript = Boolean(userMessage.id) &&
-    acpChatSessionStore
-      .getSnapshot(sessionId)
-      ?.messages.some((message) => message.id === userMessage.id);
+  // While the transcript replay wait or client acquisition is pending the optimistic user
+  // message is kept in the store across replay completions. It is cleared right before the
+  // prompt request dispatches because after that the server transcript carries the message
+  // under its own id. Messages not in the transcript (a /clear submit) are never registered.
+  const promptInTranscript =
+    Boolean(userMessage.id) &&
+    Boolean(
+      acpChatSessionStore
+        .getSnapshot(sessionId)
+        ?.messages.some((message) => message.id === userMessage.id)
+    );
   if (promptInTranscript) {
     acpChatSessionActions.markPendingLocalPromptMessage(sessionId, userMessage);
   }
-  const replayWait = createReplayWaitHandle(sessionId);
-  try {
-    const replayed = await waitForSessionReplay(sessionId, replayWait);
-    if (!replayed) {
-      return false;
+  let pendingCleared = false;
+  const clearPendingPrompt = () => {
+    if (pendingCleared) {
+      return;
     }
-  } finally {
-    releaseReplayWaitHandle(sessionId, replayWait);
+    pendingCleared = true;
     acpChatSessionActions.clearPendingLocalPromptMessage(sessionId, userMessage.id ?? '');
-  }
-  assertNoPendingPromptCancellation(sessionId);
+  };
 
-  const snapshot = acpChatSessionStore.getSnapshot(sessionId);
-  if (snapshot?.activePromptAttemptId) {
+  const replayWait = createReplayWaitHandle(sessionId);
+  const replayed = await waitForSessionReplay(sessionId, replayWait).finally(() => {
+    releaseReplayWaitHandle(sessionId, replayWait);
+  });
+  if (!replayed) {
+    clearPendingPrompt();
     return false;
   }
 
-  const promptAttemptId = uuidv7();
-  acpChatSessionActions.startPromptAttempt(sessionId, promptAttemptId);
-
   try {
-    const outcome = await promptOrSteer(sessionId, userMessage);
+    assertNoPendingPromptCancellation(sessionId);
+
+    const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+    if (snapshot?.activePromptAttemptId) {
+      return false;
+    }
+
+    const promptAttemptId = uuidv7();
+    acpChatSessionActions.startPromptAttempt(sessionId, promptAttemptId);
+
+    try {
+      // The client can take a while to acquire and a recovery replay may complete during
+      // that wait; only clear the pending marker once the prompt can actually be dispatched.
+      await acquireAcpPromptClient();
+      clearPendingPrompt();
+      const outcome = await promptOrSteer(sessionId, userMessage);
     const settledCancellation = acpChatSessionActions.settlePromptCancellation(
       sessionId,
       promptAttemptId
@@ -742,6 +763,9 @@ async function submitMessage(
       void options.onFinish({ status: 'failed', message });
     }
     return !isAcpPromptRejectedError(error);
+  }
+  } finally {
+    clearPendingPrompt();
   }
 }
 

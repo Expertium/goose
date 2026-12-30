@@ -942,6 +942,28 @@ describe('acpChatSessionStore', () => {
     expect(replayed.messages.map((item) => item.id)).toEqual(['message-2']);
   });
 
+  it('keeps in-flight replay notifications when messages roll back during the replay', () => {
+    const currentSessionId = sessionId('session-1');
+    const question = message('question-1', 'Question');
+    const clearMessage = message('clear-1', '/clear');
+    acpChatSessionActions.setMessages(currentSessionId, [question, clearMessage]);
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-server', 'Answer')
+    );
+
+    // A deferred submit cancelled by Stop rolls back: /clear is removed, then the visible transcript is restored.
+    acpChatSessionActions.setMessages(currentSessionId, []);
+    const rolledBack = acpChatSessionActions.setMessages(currentSessionId, [question]);
+    expect(rolledBack.messages.map((item) => item.id)).toEqual(['question-1']);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'Follow up')
+    );
+
+    const replayed = acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(replayed.messages.map((item) => item.id)).toEqual(['message-server', 'message-2']);
+  });
+
   it('surfaces a background refresh failure without replacing the visible chat', () => {
     const currentSessionId = sessionId('session-1');
     acpChatSessionActions.setMessages(currentSessionId, [message('message-1', 'Hello')]);
