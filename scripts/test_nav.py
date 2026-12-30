@@ -90,11 +90,14 @@ class NavTests(unittest.TestCase):
         self.assertTrue({("class", "AfterGeneric"), ("const", "g1"), ("const", "g2")} <= found)
         tsx3 = ['const el = <div prop={"foo\\', 'bar"} />;', "export class AfterEscaped {", "  runEscaped() {}",
             "}", "const f = <T extends {", "  a: string", "}>(x: T) => x;", "/*", "export class Fake {}", "*/",
-            "export class AfterMultiline {", "  runMulti() {}", "}"]
+            "export class AfterMultiline {", "  runMulti() {}", "}",
+            "const bad = <T extends Foo", "a < b > c;", "/*", "export class Fake2 {}", "*/",
+            "export class Recovered {", "  runRecovered() {}", "}"]
         found = self.symbols("d.tsx", tsx3)
         self.assertTrue({("const", "el"), ("class", "AfterEscaped"), ("method", "runEscaped"), ("const", "f"),
-            ("class", "AfterMultiline"), ("method", "runMulti")} <= found)
-        self.assertNotIn(("class", "Fake"), found)
+            ("class", "AfterMultiline"), ("method", "runMulti"), ("class", "Recovered"),
+            ("method", "runRecovered")} <= found)
+        self.assertNotIn(("class", "Fake"), found); self.assertNotIn(("class", "Fake2"), found)
     def test_callers_and_dollar_identifiers(self) -> None:
         self.write("a.rs", "fn make() -> Target {\n    target()\n}\nfn target() { target(); }\n")
         self.write("b.ts", "const $foo = 1;\nconst foo = 2;\n")

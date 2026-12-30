@@ -204,7 +204,7 @@ def skip_regex_literal(line: str, start: int) -> int:
 
 def new_ts_state(jsx: bool = True) -> dict:
     return {"block_comment": False, "quote": None, "tpl_expr": [], "jsx_stack": [], "tag": None,
-            "jsx": jsx, "jsx_expr": 0, "generic_angle": 0}
+             "jsx": jsx, "jsx_expr": 0, "generic_angle": 0, "generic_braces": 0, "generic_lines": 0}
 
 def scan_js_expression(line: str, i: int, state: dict, depth: int) -> tuple[int, int]:
     """Scan a JS expression from inside its opening brace to the matching close."""
@@ -277,7 +277,8 @@ def jsx_starts_after(cleaned: str, next_ch: str) -> bool:
         return text[j:] in {"return", "yield", "await", "case", "else", "do"}
     return False
 
-def scan_generic_angle(line: str, i: int, depth: int, out: list[str]) -> tuple[int, int]:
+def scan_generic_angle(line: str, i: int, state: dict, out: list[str]) -> int:
+    depth, braces = state["generic_angle"], state["generic_braces"]
     while i < len(line) and depth > 0:
         if line.startswith("=>", i) or line.startswith("->", i):
             out.append(line[i:i + 2]); i += 2; continue
@@ -286,9 +287,16 @@ def scan_generic_angle(line: str, i: int, depth: int, out: list[str]) -> tuple[i
         elif ch == ">":
             depth -= 1
             if depth == 0:
-                out.append(ch); return i + 1, 0
+                out.append(ch); state["generic_angle"] = 0; state["generic_braces"] = 0
+                return i + 1
+        elif ch == "{": braces += 1
+        elif ch == "}": braces = max(0, braces - 1)
+        elif ch == ";" and braces == 0:
+            state["generic_angle"] = 0; state["generic_braces"] = 0
+            return i
         out.append(ch); i += 1
-    return i, depth
+    state["generic_angle"], state["generic_braces"] = depth, braces
+    return i
 
 def start_jsx_tag(line: str, index: int, closing: bool) -> tuple[int, dict]:
     start = index + (2 if closing else 1)
@@ -315,8 +323,10 @@ def strip_ts_line(line: str, state: dict) -> str:
                 i += 1
             continue
         if state["generic_angle"]:
-            i, state["generic_angle"] = scan_generic_angle(line, i, state["generic_angle"], out)
-            continue
+            if line.strip() and state["generic_lines"] < 20:
+                state["generic_lines"] += 1
+                i = scan_generic_angle(line, i, state, out); continue
+            state["generic_angle"] = 0; state["generic_braces"] = 0; state["generic_lines"] = 0
         tag = state["tag"]
         if state["tpl_expr"] and (state["jsx_expr"] > 0 or (tag is not None and tag["brace"] > 0)):
             i, state["tpl_expr"][-1] = scan_js_expression(line, i, state, state["tpl_expr"][-1])
@@ -385,8 +395,8 @@ def strip_ts_line(line: str, state: dict) -> str:
         if (state["jsx"] and ch == "<" and i + 1 < n and jsx_starts_after("".join(out), line[i + 1])):
             end = skip_angle_group(line, i)
             if end == -2 and TS_GENERIC_START.match(line, i):
-                out.append("<")
-                i, state["generic_angle"] = scan_generic_angle(line, i + 1, 1, out); continue
+                out.append("<"); state["generic_angle"] = 1; state["generic_braces"] = 0; state["generic_lines"] = 0
+                i = scan_generic_angle(line, i + 1, state, out); continue
             if end < 0 or not line[end:].lstrip().startswith(("(", "=>")):
                 i, state["tag"] = start_jsx_tag(line, i, False); continue
         if ch == "`":
