@@ -80,6 +80,11 @@ ui/desktop/   # Electron app
 ui/text/      # deprecated ACP TUI (see ui/text/README.md)
 ```
 
+## Navigation
+- `python scripts/nav.py outline <path>` — symbols and line numbers for a file or directory
+- `python scripts/nav.py symbol <name>` — symbol definitions across the repo
+- `python scripts/nav.py callers <name>` — references to a symbol
+
 Some workspace crates, including those that make up oi-kit, are published to crates.io and expose public APIs. The authoritative list of oi-kit crates is the `release = true`, `version_group = "oi-kit"` package set in `release-plz.toml`, which drives oi-kit release; run `python3 crates/oi-kit-bindings/scripts/oi-kit-release.py crates` to print it. Other crates, such as `goose` and `goose-cli`, do not provide stable public APIs; their `pub` items are internal implementation details and may change without notice.
 
 ## Development Loop
