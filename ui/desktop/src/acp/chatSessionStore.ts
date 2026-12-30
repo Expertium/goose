@@ -1052,7 +1052,11 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     if (!entry || !cancellation) {
       return undefined;
     }
-    if (cancellation.attemptId !== null && !cancellation.promptSettled) {
+    const stalledLocalCancellation =
+      cancellation.attemptId !== null &&
+      cancellation.phase === 'cancelStalled' &&
+      !cancellation.cancelInFlight;
+    if (cancellation.attemptId !== null && !cancellation.promptSettled && !stalledLocalCancellation) {
       return undefined;
     }
 

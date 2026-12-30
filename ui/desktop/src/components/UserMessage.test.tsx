@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { IntlTestWrapper } from '../i18n/test-utils';
 import type { Message } from '../types/message';
@@ -36,6 +36,41 @@ describe('UserMessage', () => {
     await waitFor(() => expect(onMessageUpdate).toHaveBeenCalledTimes(1));
     expect(await screen.findByLabelText('Edit message content')).toHaveValue('Updated prompt');
     expect(screen.getByRole('alert')).toHaveTextContent(/failed to save/i);
+  });
+
+  it('ignores a second save while the first update is pending', async () => {
+    let resolveUpdate: (value: boolean) => void = () => {};
+    const onMessageUpdate = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveUpdate = resolve;
+        })
+    );
+    render(<UserMessage message={message} onMessageUpdate={onMessageUpdate} />, {
+      wrapper: IntlTestWrapper,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Edit message:/ }));
+    const textarea = screen.getByLabelText('Edit message content');
+    fireEvent.change(textarea, { target: { value: 'Updated prompt' } });
+    const save = screen.getByRole('button', { name: 'Edit message in place' });
+    const fork = screen.getByRole('button', { name: 'Fork session with edited message' });
+    const cancel = screen.getByRole('button', { name: 'Cancel editing' });
+    fireEvent.click(save);
+    fireEvent.click(fork);
+    fireEvent.keyDown(textarea, { key: 'Enter', metaKey: true });
+
+    expect(onMessageUpdate).toHaveBeenCalledTimes(1);
+    expect(save).toBeDisabled();
+    expect(fork).toBeDisabled();
+    expect(cancel).toBeDisabled();
+
+    await act(async () => {
+      resolveUpdate(true);
+    });
+    await waitFor(() =>
+      expect(screen.queryByLabelText('Edit message content')).not.toBeInTheDocument()
+    );
   });
 
   it('hides editing when the message cannot be updated', () => {

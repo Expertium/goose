@@ -676,7 +676,7 @@ async function updateMessage(
   const message = currentMessages.find((m) => m.id === messageId);
 
   if (currentSnapshot?.replaying || storedSnapshot?.replaying) {
-    return;
+    throw new Error('Cannot update message while the transcript is replaying');
   }
 
   if (!message) {
@@ -699,7 +699,7 @@ async function updateMessage(
   const canEditInPlace = isIdle || pendingToolPermissionPromptAttemptId != null;
 
   if (!canEditInPlace) {
-    return;
+    throw new Error('Cannot update message while prompt is active');
   }
 
   if (pendingToolPermissionPromptAttemptId != null) {

@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   loadSession: vi.fn(),
   restoreSession: vi.fn(),
   retryStop: vi.fn(),
+  updateMessage: vi.fn(),
   getSessionListItem: vi.fn(),
   setMessages: vi.fn(),
   setSessionActiveRunId: vi.fn(),
@@ -20,6 +21,7 @@ vi.mock('../acp/chatSessionController', () => ({
     loadSession: mocks.loadSession,
     restoreSession: mocks.restoreSession,
     retryStop: mocks.retryStop,
+    updateMessage: mocks.updateMessage,
   },
 }));
 
@@ -82,6 +84,25 @@ function renderChatSession(
     { wrapper: IntlTestWrapper }
   );
 }
+
+describe('useChatSession onMessageUpdate', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('returns false and shows an error when the update is refused', async () => {
+    mocks.updateMessage.mockRejectedValue(new Error('Cannot update message while prompt is active'));
+    const { result } = renderChatSession([createUserMessage('Question')]);
+
+    let accepted = true;
+    await act(async () => {
+      accepted = await result.current.onMessageUpdate('msg-1', 'Updated', 'edit', []);
+    });
+
+    expect(accepted).toBe(false);
+    expect(mocks.toastError).toHaveBeenCalled();
+  });
+});
 
 describe('useChatSession handleSubmit', () => {
   beforeEach(() => {
