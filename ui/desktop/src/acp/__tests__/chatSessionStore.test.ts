@@ -901,6 +901,34 @@ describe('acpChatSessionStore', () => {
     expect(afterSecondReplay.messages.filter((item) => item.id === 'steer-1')).toHaveLength(1);
   });
 
+  it('keeps a pending local prompt message across a reload until cleared', () => {
+    const currentSessionId = sessionId('session-1');
+    const promptMessage = message('prompt-1', 'Hello');
+    acpChatSessionActions.setMessages(currentSessionId, [promptMessage]);
+    acpChatSessionActions.markPendingLocalPromptMessage(currentSessionId, promptMessage);
+
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'World')
+    );
+    const afterFirstReplay = acpChatSessionActions.finishSessionLoad(
+      currentSessionId,
+      session(currentSessionId)
+    );
+    expect(afterFirstReplay.messages.map((item) => item.id)).toEqual(['message-2', 'prompt-1']);
+
+    acpChatSessionActions.clearPendingLocalPromptMessage(currentSessionId, 'prompt-1');
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-server', 'Hello')
+    );
+    const afterSecondReplay = acpChatSessionActions.finishSessionLoad(
+      currentSessionId,
+      session(currentSessionId)
+    );
+    expect(afterSecondReplay.messages.map((item) => item.id)).toEqual(['message-server']);
+  });
+
   it('surfaces a background refresh failure without replacing the visible chat', () => {
     const currentSessionId = sessionId('session-1');
     acpChatSessionActions.setMessages(currentSessionId, [message('message-1', 'Hello')]);

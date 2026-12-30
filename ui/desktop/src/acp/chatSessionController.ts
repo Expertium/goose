@@ -238,22 +238,35 @@ async function createSession(
 }
 
 const sessionLoadQueues = new Map<string, Promise<void>>();
+// Only session loads that replay the transcript. Message window loads share the queue for
+// serialization but do not block a prompt.
+const replayLoadQueues = new Map<string, Promise<void>>();
 
 async function enqueueSessionLoad(
   sessionId: string,
   options: AcpLoadSessionOptions = {}
 ): Promise<void> {
-  await enqueueSessionTask(sessionId, () => loadSessionFromServer(sessionId, options));
+  await enqueueSessionTask(sessionId, () => loadSessionFromServer(sessionId, options), true);
 }
-async function enqueueSessionTask(sessionId: string, task: () => Promise<void>): Promise<void> {
+async function enqueueSessionTask(
+  sessionId: string,
+  task: () => Promise<void>,
+  replay = false
+): Promise<void> {
   const previous = sessionLoadQueues.get(sessionId) ?? Promise.resolve();
   const current = previous.catch(() => undefined).then(task);
   sessionLoadQueues.set(sessionId, current);
+  if (replay) {
+    replayLoadQueues.set(sessionId, current);
+  }
   try {
     await current;
   } finally {
     if (sessionLoadQueues.get(sessionId) === current) {
       sessionLoadQueues.delete(sessionId);
+    }
+    if (replay && replayLoadQueues.get(sessionId) === current) {
+      replayLoadQueues.delete(sessionId);
     }
   }
 }
@@ -555,9 +568,9 @@ function waitForSessionReplayFlagToClear(sessionId: string): Promise<void> {
 async function waitForSessionReplay(sessionId: string): Promise<void> {
   while (
     acpChatSessionStore.getSnapshot(sessionId)?.replaying ||
-    sessionLoadQueues.has(sessionId)
+    replayLoadQueues.has(sessionId)
   ) {
-    const pendingLoad = sessionLoadQueues.get(sessionId);
+    const pendingLoad = replayLoadQueues.get(sessionId);
     if (!pendingLoad) {
       await waitForSessionReplayFlagToClear(sessionId);
       continue;
@@ -571,7 +584,15 @@ async function submitMessage(
   userMessage: Message,
   options: AcpSubmitMessageOptions
 ): Promise<boolean> {
-  await waitForSessionReplay(sessionId);
+  // In case the replay waiting below finishes and replaces the transcript, the optimistic
+  // user message is kept in the store until the prompt is sent. Cleared right after the wait
+  // because once sent, the server transcript carries the message under its own id.
+  acpChatSessionActions.markPendingLocalPromptMessage(sessionId, userMessage);
+  try {
+    await waitForSessionReplay(sessionId);
+  } finally {
+    acpChatSessionActions.clearPendingLocalPromptMessage(sessionId, userMessage.id ?? '');
+  }
   assertNoPendingPromptCancellation(sessionId);
 
   const snapshot = acpChatSessionStore.getSnapshot(sessionId);
