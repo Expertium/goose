@@ -605,6 +605,23 @@ describe('turnState queue and draft mechanics', () => {
       error: null,
       sendingQueueMessage: { id: 'm1' },
     });
+    const ignoredError = reduce(drained, { type: 'error', message: 'late error' });
+    expect(ignoredError).toBe(drained);
+    const accepted = reduce(ignoredError, { type: 'queueSendAccepted', id: 'm1' });
+    expect(accepted).toMatchObject({ phase: 'idle', error: null, sendingQueueMessage: null });
+  });
+
+  it('clears requeued suppression when the refused message is removed', () => {
+    const refused = reduce(
+      createInitialTurnState(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'queueDrain', id: 'm1' },
+      { type: 'queueSendRefused', id: 'm1' }
+    );
+    const removed = reduce(refused, { type: 'queueRemove', id: 'm1' });
+    expect(removed.requeuedId).toBeNull();
+    const readded = reduce(removed, { type: 'queueAdd', message: queued('m1') });
+    expect(getQueueDrainCandidate(readded)?.id).toBe('m1');
   });
 
   it('keeps requeue suppression scoped to the requeued message', () => {

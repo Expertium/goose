@@ -409,7 +409,12 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
       return state;
 
     case 'error':
-      if (state.phase !== 'idle' && state.phase !== 'error') return state;
+      if (
+        (state.phase !== 'idle' && state.phase !== 'error') ||
+        state.sendingQueueMessage !== null
+      ) {
+        return state;
+      }
       return { ...state, phase: 'error', error: event.message };
 
     case 'errorDismissed':
@@ -438,6 +443,7 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
         queued,
         queuePaused: queued.length === 0 ? false : state.queuePaused,
         sendAfterStopId: state.sendAfterStopId === event.id ? null : state.sendAfterStopId,
+        requeuedId: state.requeuedId === event.id ? null : state.requeuedId,
       };
     }
 
