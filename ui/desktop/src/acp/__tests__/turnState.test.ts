@@ -1,0 +1,357 @@
+import { describe, expect, it } from 'vitest';
+import {
+  canAcceptPrompt,
+  createInitialTurnState,
+  isPromptCancellationStalled,
+  isQueueProcessingBlocked,
+  isSubmissionBusy,
+  turnStateReducer,
+  type TurnEvent,
+  type TurnState,
+} from '../turnState';
+
+const reduce = (state: TurnState, ...events: TurnEvent[]) =>
+  events.reduce(turnStateReducer, state);
+
+const submitting = (): TurnState =>
+  reduce(createInitialTurnState(), {
+    type: 'submitRequested',
+    submissionId: 'sub-1',
+    revision: 3,
+    draft: { text: 'hello' },
+  });
+
+const streaming = (): TurnState =>
+  reduce(submitting(), { type: 'submitAccepted', submissionId: 'sub-1', attemptId: 'attempt-1' });
+
+const running = (): TurnState => reduce(streaming(), { type: 'runStarted', runId: 'run-1' });
+
+const localCancelling = (requestId = 'request-1'): TurnState =>
+  reduce(running(), {
+    type: 'cancelRequested',
+    requestId,
+    attemptId: 'attempt-1',
+    runId: 'run-1',
+  });
+
+const trackedCancelling = (requestId = 'request-1'): TurnState =>
+  reduce(running(), { type: 'cancelRequested', requestId, attemptId: null, runId: 'run-1' });
+
+describe('turnState submit lifecycle', () => {
+  it('transitions idle -> submitting -> streaming -> idle', () => {
+    const pending = submitting();
+    expect(pending.phase).toBe('submitting');
+    expect(pending.inFlightSubmission?.draft).toEqual({ text: 'hello' });
+    expect(isSubmissionBusy(pending)).toBe(true);
+
+    const accepted = reduce(pending, {
+      type: 'submitAccepted',
+      submissionId: 'sub-1',
+      attemptId: 'attempt-1',
+    });
+    expect(accepted).toMatchObject({
+      phase: 'streaming',
+      attemptId: 'attempt-1',
+      runId: null,
+      inFlightSubmission: null,
+    });
+
+    const active = reduce(accepted, { type: 'runStarted', runId: 'run-1' }, { type: 'needsInput', needed: true });
+    expect(active).toMatchObject({ runId: 'run-1', needsUserInput: true });
+    expect(isSubmissionBusy(reduce(active, { type: 'needsInput', needed: false }))).toBe(true);
+
+    expect(reduce(active, { type: 'streamFinished', attemptId: 'attempt-stale' })).toBe(active);
+    const finished = reduce(active, { type: 'streamFinished', attemptId: 'attempt-1' });
+    expect(finished).toMatchObject({
+      phase: 'idle',
+      attemptId: null,
+      runId: null,
+      needsUserInput: false,
+    });
+    expect(isSubmissionBusy(finished)).toBe(false);
+  });
+
+  it('restores the rejected draft exactly once and records a fatal error', () => {
+    const refused = reduce(submitting(), {
+      type: 'submitRejected',
+      submissionId: 'sub-1',
+      reason: 'busy',
+    });
+    expect(refused).toMatchObject({
+      phase: 'idle',
+      draftRestore: { submissionId: 'sub-1', revision: 3, draft: { text: 'hello' } },
+      lastRefusal: { submissionId: 'sub-1', reason: 'busy' },
+    });
+    expect(
+      reduce(refused, { type: 'draftRestoreHandled', submissionId: 'sub-1' }).draftRestore
+    ).toBeNull();
+    expect(
+      reduce(refused, { type: 'draftRestoreHandled', submissionId: 'sub-2' }).draftRestore
+    ).not.toBeNull();
+
+    const failed = reduce(submitting(), {
+      type: 'submitRejected',
+      submissionId: 'sub-1',
+      reason: 'network',
+      fatal: true,
+    });
+    expect(failed).toMatchObject({ phase: 'error', error: 'network', draftRestore: { submissionId: 'sub-1' } });
+    expect(reduce(failed, { type: 'errorDismissed' })).toMatchObject({ phase: 'idle', error: null });
+    expect(reduce(failed, { type: 'draftRestoreHandled', submissionId: 'sub-1' })).toMatchObject({
+      phase: 'error',
+      draftRestore: null,
+    });
+  });
+
+  it('ignores stale acceptance and clears previous error on a new submit', () => {
+    expect(
+      reduce(submitting(), { type: 'submitAccepted', submissionId: 'sub-stale', attemptId: 'a' })
+    ).toEqual(submitting());
+    expect(
+      reduce(streaming(), { type: 'submitRejected', submissionId: 'sub-1', reason: 'late' })
+    ).toEqual(streaming());
+
+    const errored = reduce(createInitialTurnState(), { type: 'error', message: 'boom' });
+    expect(errored).toMatchObject({ phase: 'error', error: 'boom' });
+    expect(canAcceptPrompt(errored)).toBe(true);
+    expect(
+      reduce(errored, {
+        type: 'submitRequested',
+        submissionId: 'sub-2',
+        revision: 1,
+        draft: { text: 'retry' },
+      })
+    ).toMatchObject({ phase: 'submitting', error: null, lastRefusal: null });
+  });
+
+  it('records a busy refusal for a direct submit while streaming', () => {
+    const state = running();
+    const next = reduce(state, {
+      type: 'submitRequested',
+      submissionId: 'sub-2',
+      revision: 1,
+      draft: { text: 'queued separately by adapter' },
+    });
+    expect(next.phase).toBe('streaming');
+    expect(next.attemptId).toBe('attempt-1');
+    expect(next.runId).toBe('run-1');
+    expect(next.lastRefusal).toEqual({ submissionId: 'sub-2', reason: 'busy' });
+  });
+
+  it('ignores errors during submitting and streaming', () => {
+    const pending = submitting();
+    expect(reduce(pending, { type: 'error', message: 'submit failed' })).toBe(pending);
+    const active = running();
+    expect(reduce(active, { type: 'error', message: 'stream failed' })).toBe(active);
+  });
+});
+
+describe('turnState cancellation', () => {
+  it('tracks a local attempt cancellation fail-closed until prompt settles and cancel ends', () => {
+    const cancelling = localCancelling();
+    expect(cancelling).toMatchObject({
+      phase: 'cancelling',
+      attemptId: null,
+      runId: null,
+      cancellation: {
+        requestId: 'request-1',
+        attemptId: 'attempt-1',
+        runId: 'run-1',
+        phase: 'cancelling',
+        cancelInFlight: true,
+        promptSettled: false,
+      },
+    });
+    expect(isQueueProcessingBlocked(cancelling)).toBe(true);
+    expect(isPromptCancellationStalled(cancelling)).toBe(false);
+
+    const acked = reduce(cancelling, { type: 'cancelAcknowledged', requestId: 'request-1' });
+    expect(acked.cancellation).toMatchObject({ cancelInFlight: false, phase: 'cancelling' });
+
+    const settled = reduce(acked, { type: 'promptSettled', attemptId: 'attempt-1' });
+    expect(settled).toMatchObject({
+      phase: 'idle',
+      attemptId: null,
+      runId: null,
+      cancellation: null,
+    });
+
+    const settledFirst = reduce(cancelling, { type: 'promptSettled', attemptId: 'attempt-1' });
+    expect(settledFirst.cancellation).toMatchObject({
+      promptSettled: true,
+      cancelInFlight: true,
+    });
+    expect(settledFirst.phase).toBe('cancelling');
+    expect(
+      reduce(settledFirst, { type: 'cancelAcknowledged', requestId: 'request-1' }).cancellation
+    ).toBeNull();
+  });
+
+  it('uses the active prompt attempt when cancelRequested omits attemptId', () => {
+    const cancelling = reduce(streaming(), { type: 'cancelRequested', requestId: 'request-1' });
+    expect(cancelling).toMatchObject({
+      phase: 'cancelling',
+      attemptId: null,
+      runId: null,
+      cancellation: { attemptId: 'attempt-1', runId: null },
+    });
+    const settled = reduce(cancelling, { type: 'promptSettled', attemptId: 'attempt-1' });
+    expect(settled.cancellation).toMatchObject({ promptSettled: true, cancelInFlight: true });
+    expect(reduce(settled, { type: 'cancelAcknowledged', requestId: 'request-1' }).phase).toBe(
+      'idle'
+    );
+  });
+
+  it('cancels a pending submission and settles on accept or reject', () => {
+    const cancelling = reduce(submitting(), { type: 'cancelRequested', requestId: 'request-1' });
+    expect(cancelling.cancellation).toMatchObject({ attemptId: null, submissionId: 'sub-1', cancelInFlight: true });
+    expect(reduce(cancelling, { type: 'authoritativeNoActiveRun' })).toBe(cancelling);
+    const accepted = reduce(cancelling, { type: 'submitAccepted', submissionId: 'sub-1', attemptId: 'attempt-1' });
+    expect(accepted.cancellation).toMatchObject({ attemptId: 'attempt-1' });
+    const acked = reduce(accepted, { type: 'cancelAcknowledged', requestId: 'request-1' });
+    expect(acked.cancellation).toMatchObject({ cancelInFlight: false });
+    const settled = reduce(acked, { type: 'promptSettled', attemptId: 'attempt-1' });
+    expect(settled).toMatchObject({ phase: 'idle', cancellation: null });
+    const rejected = reduce(cancelling, {
+      type: 'submitRejected',
+      submissionId: 'sub-1',
+      reason: 'x',
+      fatal: true,
+    });
+    expect(rejected.cancellation).toMatchObject({ promptSettled: true, cancelInFlight: true });
+    expect(rejected.draftRestore).toMatchObject({ submissionId: 'sub-1' });
+    const rejectSettled = reduce(rejected, { type: 'cancelAcknowledged', requestId: 'request-1' });
+    expect(rejectSettled).toMatchObject({
+      phase: 'idle',
+      cancellation: null,
+      error: null,
+      draftRestore: { submissionId: 'sub-1' },
+    });
+  });
+
+  it('ignores promptSettled for a pending submission cancellation until an attempt is adopted', () => {
+    const cancelling = reduce(submitting(), { type: 'cancelRequested', requestId: 'request-1' });
+    expect(reduce(cancelling, { type: 'promptSettled', attemptId: 'attempt-1' })).toBe(cancelling);
+    const accepted = reduce(cancelling, {
+      type: 'submitAccepted',
+      submissionId: 'sub-1',
+      attemptId: 'attempt-1',
+    });
+    expect(reduce(accepted, { type: 'promptSettled', attemptId: 'stale' })).toBe(accepted);
+    const acked = reduce(accepted, { type: 'cancelAcknowledged', requestId: 'request-1' });
+    expect(acked.cancellation).toMatchObject({ cancelInFlight: false });
+    expect(reduce(acked, { type: 'promptSettled', attemptId: 'attempt-1' })).toMatchObject({
+      phase: 'idle',
+      cancellation: null,
+    });
+  });
+
+  it('clears a stalled pending-submission cancellation on authoritative load and restores its draft', () => {
+    const stalled = reduce(submitting(), { type: 'cancelRequested', requestId: 'request-1' }, { type: 'cancelTimedOut', requestId: 'request-1' });
+    expect(reduce(stalled, { type: 'authoritativeNoActiveRun' })).toMatchObject({ phase: 'idle', cancellation: null, draftRestore: { submissionId: 'sub-1' } });
+    const accepted = reduce(stalled, { type: 'submitAccepted', submissionId: 'sub-1', attemptId: 'attempt-1' });
+    expect(accepted.cancellation).toMatchObject({ attemptId: 'attempt-1', submissionId: null });
+    expect(reduce(accepted, { type: 'authoritativeNoActiveRun' })).toMatchObject({ phase: 'idle', cancellation: null });
+  });
+
+  it('stalls on timeout/failure, retries, and clears when prompt already settled', () => {
+    const cancelling = localCancelling();
+    const failed = reduce(cancelling, { type: 'cancelRequestFailed', requestId: 'request-1' });
+    expect(failed.cancellation).toMatchObject({
+      phase: 'cancelStalled',
+      cancelInFlight: false,
+    });
+    expect(isPromptCancellationStalled(failed)).toBe(true);
+    expect(failed.phase).toBe('cancelling');
+
+    const retried = reduce(failed, { type: 'cancelRetry', requestId: 'request-2' });
+    expect(retried.cancellation).toMatchObject({
+      requestId: 'request-2',
+      phase: 'cancelling',
+      cancelInFlight: true,
+    });
+    expect(
+      reduce(retried, { type: 'cancelAcknowledged', requestId: 'request-1' })
+    ).toBe(retried);
+
+    const timedOut = reduce(cancelling, { type: 'cancelTimedOut', requestId: 'request-1' });
+    expect(timedOut.cancellation).toMatchObject({ phase: 'cancelStalled', cancelInFlight: false });
+    expect(
+      reduce(timedOut, { type: 'promptSettled', attemptId: 'attempt-1' })
+    ).toMatchObject({ phase: 'idle', cancellation: null, attemptId: null, runId: null });
+
+    const settledThenTimedOut = reduce(
+      reduce(cancelling, { type: 'promptSettled', attemptId: 'attempt-1' }),
+      { type: 'cancelTimedOut', requestId: 'request-1' }
+    );
+    expect(settledThenTimedOut).toMatchObject({ phase: 'idle', cancellation: null });
+  });
+
+  it('clears a tracked-run cancellation on run end or authoritative load', () => {
+    const cancelling = trackedCancelling();
+    expect(cancelling).toMatchObject({ phase: 'cancelling', attemptId: null, runId: 'run-1', cancellation: { attemptId: null, runId: 'run-1' } });
+    expect(reduce(cancelling, { type: 'runEnded', runId: 'run-other' })).toBe(cancelling);
+
+    const ended = reduce(cancelling, { type: 'runEnded', runId: 'run-1' });
+    expect(ended).toMatchObject({
+      phase: 'cancelling',
+      cancellation: { promptSettled: true, cancelInFlight: true },
+    });
+    expect(
+      reduce(ended, { type: 'cancelAcknowledged', requestId: 'request-1' }).phase
+    ).toBe('idle');
+
+    expect(reduce(cancelling, { type: 'authoritativeNoActiveRun' })).toMatchObject({
+      phase: 'idle',
+      cancellation: null,
+      runId: null,
+    });
+  });
+
+  it('does not settle a local prompt cancellation on run end', () => {
+    const acked = reduce(localCancelling(), {
+      type: 'cancelAcknowledged',
+      requestId: 'request-1',
+    });
+    expect(acked.cancellation).toMatchObject({ attemptId: 'attempt-1', cancelInFlight: false });
+    expect(reduce(acked, { type: 'runEnded', runId: 'run-1' })).toBe(acked);
+    expect(reduce(acked, { type: 'promptSettled', attemptId: 'attempt-1' }).phase).toBe('idle');
+  });
+
+  it('guards in-flight local cancellations from reload but clears stalled local ones', () => {
+    const cancelling = localCancelling();
+    expect(reduce(cancelling, { type: 'authoritativeNoActiveRun' })).toBe(cancelling);
+    expect(reduce(cancelling, { type: 'cancelRejectedByLoad' })).toBe(cancelling);
+
+    const stalled = reduce(cancelling, { type: 'cancelTimedOut', requestId: 'request-1' });
+    expect(reduce(stalled, { type: 'cancelRejectedByLoad' })).toBe(stalled);
+    expect(reduce(stalled, { type: 'authoritativeNoActiveRun' })).toMatchObject({
+      phase: 'idle',
+      cancellation: null,
+      attemptId: null,
+      runId: null,
+    });
+  });
+
+  it('ignores errors while cancelling and finishes streaming on run end', () => {
+    const cancelling = localCancelling();
+    expect(reduce(cancelling, { type: 'error', message: 'late error' })).toBe(cancelling);
+
+    const active = running();
+    expect(reduce(active, { type: 'runEnded', runId: 'run-other' })).toBe(active);
+    expect(reduce(active, { type: 'runEnded', runId: 'run-1' })).toMatchObject({
+      phase: 'idle',
+      attemptId: null,
+      runId: null,
+    });
+  });
+
+  it('resetSession clears turn and pending draft restore', () => {
+    const withRestore = reduce(
+      reduce(submitting(), { type: 'submitRejected', submissionId: 'sub-1', reason: 'busy' }),
+      { type: 'error', message: 'boom' }
+    );
+    expect(withRestore.draftRestore).not.toBeNull();
+    expect(reduce(withRestore, { type: 'resetSession' })).toEqual(createInitialTurnState());
+  });
+});
