@@ -51,7 +51,7 @@ export interface TurnState {
   queuePaused: boolean;
   sendingQueueMessage: QueuedTurnMessage | null;
   sendAfterStopId: string | null;
-  requeuedId: string | null;
+  requeuedIds: readonly string[];
   fromSubmissionId: string | null;
   inFlightSubmission: InFlightSubmission | null;
   draftRestore: DraftRestore | null;
@@ -83,6 +83,7 @@ export type TurnEvent =
   | { type: 'queueDrain'; id: string }
   | { type: 'queueSendAccepted'; id: string }
   | { type: 'queueSendRefused'; id: string }
+  | { type: 'queueSendFailed'; id: string }
   | { type: 'queueRequeueCleared' }
   | { type: 'sendAfterStopRequested'; id: string }
   | { type: 'draftRestoreHandled'; submissionId: string }
@@ -100,12 +101,16 @@ export function createInitialTurnState(): TurnState {
     queuePaused: false,
     sendingQueueMessage: null,
     sendAfterStopId: null,
-    requeuedId: null,
+    requeuedIds: [],
     fromSubmissionId: null,
     inFlightSubmission: null,
     draftRestore: null,
     lastRefusal: null,
   };
+}
+
+function withoutRequeuedId(ids: readonly string[], id: string): readonly string[] {
+  return ids.includes(id) ? ids.filter((item) => item !== id) : ids;
 }
 
 function finishCancellation(state: TurnState): TurnState {
@@ -443,7 +448,7 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
         queued,
         queuePaused: queued.length === 0 ? false : state.queuePaused,
         sendAfterStopId: state.sendAfterStopId === event.id ? null : state.sendAfterStopId,
-        requeuedId: state.requeuedId === event.id ? null : state.requeuedId,
+        requeuedIds: withoutRequeuedId(state.requeuedIds, event.id),
       };
     }
 
@@ -463,8 +468,8 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
       if (event.paused) {
         return state.queuePaused ? state : { ...state, queuePaused: true };
       }
-      if (!state.queuePaused && state.requeuedId === null) return state;
-      return { ...state, queuePaused: false, requeuedId: null };
+      if (!state.queuePaused && state.requeuedIds.length === 0) return state;
+      return { ...state, queuePaused: false, requeuedIds: [] };
 
     case 'queueDrain': {
       const candidate = getQueueDrainCandidate(state);
@@ -475,10 +480,9 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
         ...state,
         phase: state.phase === 'error' ? 'idle' : state.phase,
         error: null,
-        draftRestore: null,
         queued,
         sendingQueueMessage: candidate,
-        requeuedId: state.requeuedId === event.id ? null : state.requeuedId,
+        requeuedIds: withoutRequeuedId(state.requeuedIds, event.id),
         queuePaused: queued.length === 0 ? false : isSendAfterStop ? true : state.queuePaused,
       };
     }
@@ -492,20 +496,23 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
       };
     }
 
-    case 'queueSendRefused': {
+    case 'queueSendRefused':
+    case 'queueSendFailed': {
       const message = state.sendingQueueMessage;
       if (!message || message.id !== event.id) return state;
       return {
         ...state,
         queued: [message, ...state.queued.filter((item) => item.id !== message.id)],
         sendingQueueMessage: null,
-        requeuedId: message.id,
+        requeuedIds: state.requeuedIds.includes(message.id)
+          ? state.requeuedIds
+          : [...state.requeuedIds, message.id],
         sendAfterStopId: state.sendAfterStopId === message.id ? null : state.sendAfterStopId,
       };
     }
 
     case 'queueRequeueCleared':
-      return state.requeuedId === null ? state : { ...state, requeuedId: null };
+      return state.requeuedIds.length === 0 ? state : { ...state, requeuedIds: [] };
 
     case 'sendAfterStopRequested':
       if (
@@ -518,7 +525,7 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
         ...state,
         sendAfterStopId: event.id,
         queuePaused: true,
-        requeuedId: state.requeuedId === event.id ? null : state.requeuedId,
+        requeuedIds: withoutRequeuedId(state.requeuedIds, event.id),
       };
 
     case 'draftRestoreHandled':
@@ -583,7 +590,7 @@ export function getQueueDrainCandidate(state: TurnState): QueuedTurnMessage | nu
       : null;
   const targetId = sendAfterStopId ?? state.queued[0].id;
   const isSendAfterStop = sendAfterStopId === targetId;
-  if (!isSendAfterStop && state.requeuedId === targetId) return null;
+  if (!isSendAfterStop && state.requeuedIds.includes(targetId)) return null;
   if (state.queuePaused && !isSendAfterStop) return null;
   return state.queued.find((message) => message.id === targetId) ?? null;
 }
