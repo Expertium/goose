@@ -93,7 +93,7 @@ export function useChatSession({
   snapshotRef.current = acpSnapshot;
 
   const getCurrentSnapshot = useCallback(
-    () => snapshotRef.current ?? acpChatSessionStore.getSnapshot(sessionId),
+    () => acpChatSessionStore.getSnapshot(sessionId) ?? snapshotRef.current,
     [sessionId]
   );
 

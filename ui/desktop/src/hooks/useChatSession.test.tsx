@@ -135,6 +135,18 @@ describe('useChatSession handleSubmit', () => {
     expect(mocks.submitMessage).toHaveBeenCalledWith('sess-1', question, expect.anything());
   });
 
+  it('refuses to submit when a session replay started after the last render', async () => {
+    const question = createUserMessage('Question');
+    const { result } = renderChatSession([question]);
+    mocks.snapshot = { ...(mocks.snapshot as object), replaying: true };
+
+    const accepted = await act(() => result.current.handleSubmit({ msg: 'Next', images: [] }));
+
+    expect(accepted).toBe(false);
+    expect(mocks.submitMessage).not.toHaveBeenCalled();
+    expect(mocks.setMessages).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['replaying', { replaying: true }, false],
     ['busy', { chatState: ChatState.Streaming }, true],

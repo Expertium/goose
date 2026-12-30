@@ -538,11 +538,22 @@ function waitForActiveRunEnd(sessionId: string, runId: string): Promise<void> {
   });
 }
 
+async function waitForSessionReplay(sessionId: string): Promise<void> {
+  while (acpChatSessionStore.getSnapshot(sessionId)?.replaying) {
+    const pendingLoad = sessionLoadQueues.get(sessionId);
+    if (!pendingLoad) {
+      return;
+    }
+    await pendingLoad.catch(() => undefined);
+  }
+}
+
 async function submitMessage(
   sessionId: string,
   userMessage: Message,
   options: AcpSubmitMessageOptions
 ): Promise<boolean> {
+  await waitForSessionReplay(sessionId);
   assertNoPendingPromptCancellation(sessionId);
 
   const snapshot = acpChatSessionStore.getSnapshot(sessionId);

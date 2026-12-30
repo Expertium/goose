@@ -777,6 +777,56 @@ describe('acpChatSessionStore', () => {
     expect(nextSnapshot.notifications).toEqual([]);
   });
 
+  it('shows live reasoning, tool calls, and text before the prompt finishes', () => {
+    const id = sessionId('session-live-streaming');
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.finishSessionLoad(id, session(id));
+    acpChatSessionActions.startPromptAttempt(id, 'attempt-1');
+    const listener = vi.fn();
+    const unsubscribe = acpChatSessionStore.subscribe(id, listener);
+
+    const withTool = acpChatSessionActions.applyAcpSessionNotification({
+      sessionId: id,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tool-1',
+        title: 'Read file',
+        kind: 'read',
+        status: 'pending',
+        rawInput: { path: 'README.md' },
+        _meta: { goose: { messageId: 'assistant-live' } },
+      },
+    } as SessionNotification);
+    expect(withTool.messages[0].content).toEqual([
+      expect.objectContaining({ type: 'toolRequest', id: 'tool-1' }),
+    ]);
+
+    const withThought = acpChatSessionActions.applyAcpSessionNotification({
+      sessionId: id,
+      update: {
+        sessionUpdate: 'agent_thought_chunk',
+        messageId: 'assistant-live',
+        content: { type: 'text', text: 'Checking the README' },
+      },
+    } as SessionNotification);
+    expect(withThought.messages[0].content).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'thinking', thinking: 'Checking the README' }),
+        expect.objectContaining({ type: 'toolRequest', id: 'tool-1' }),
+      ])
+    );
+
+    const final = acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'assistant-live', 'Done')
+    );
+    expect(final.messages[0].content).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: 'text', text: 'Done' })])
+    );
+    expect(listener).toHaveBeenCalledTimes(3);
+    expect(final.chatState).toBe(ChatState.Streaming);
+    unsubscribe();
+  });
+
   it('keeps the transcript on screen while a reload replays it', () => {
     const currentSessionId = sessionId('session-1');
     acpChatSessionActions.startSessionLoad(currentSessionId);
