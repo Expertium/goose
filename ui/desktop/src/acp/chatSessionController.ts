@@ -15,7 +15,10 @@ import {
   acpChatSessionStore,
   type AcpChatSessionSnapshot,
 } from './chatSessionStore';
-import { cancelAcpElicitationRequestsForSession } from './elicitationRequests';
+import {
+  cancelAcpElicitationRequests,
+  pendingAcpElicitationRequestIds,
+} from './elicitationRequests';
 import {
   acpErrorMessage,
   formatAcpError,
@@ -23,7 +26,7 @@ import {
   parseAcpCreditsExhaustedError,
   type AcpCreditsExhaustedError,
 } from './errors';
-import { cancelAcpPermissionRequestsForSession } from './permissionRequests';
+import { cancelAcpPermissionRequests, pendingAcpPermissionRequestIds } from './permissionRequests';
 import { acpCancelPrompt, acpPromptSession, acpSteerSession } from './prompt';
 import {
   acpForkSession,
@@ -72,6 +75,7 @@ export interface AcpChatSessionController {
     options: AcpSubmitMessageOptions
   ): Promise<boolean>;
   stop(sessionId: string): void;
+  retryStop(sessionId: string): void;
   updateMessage(
     sessionId: string,
     messageId: string,
@@ -99,11 +103,98 @@ function createAcpCreditsExhaustedMessage(error: AcpCreditsExhaustedError): Mess
   };
 }
 
+const PROMPT_CANCEL_TIMEOUT_MS = 10_000;
+const cancelRequestTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function hasPendingPromptCancellation(snapshot: AcpChatSessionSnapshot | undefined): boolean {
+  return snapshot?.promptCancellation != null || snapshot?.pendingCancelPromptAttemptId != null;
+}
+
 function assertNoPendingPromptCancellation(sessionId: string): void {
   const snapshot = acpChatSessionStore.getSnapshot(sessionId);
-  if (snapshot?.pendingCancelPromptAttemptId) {
+  if (hasPendingPromptCancellation(snapshot)) {
     throw new Error('Cannot submit while prompt cancellation is pending');
   }
+}
+
+function clearCancelRequestTimer(sessionId: string): void {
+  const timer = cancelRequestTimers.get(sessionId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    cancelRequestTimers.delete(sessionId);
+  }
+}
+
+function clearCancelRequestTimerIfFinished(
+  sessionId: string,
+  snapshot: AcpChatSessionSnapshot
+): void {
+  const cancellation = snapshot.promptCancellation;
+  if (cancellation && cancellation.phase !== 'cancelStalled') {
+    return;
+  }
+  clearCancelRequestTimer(sessionId);
+}
+
+function sendPromptCancelRequest(
+  sessionId: string,
+  requestId: string,
+  activeRunId: string | null
+): void {
+  clearCancelRequestTimer(sessionId);
+  const timer = setTimeout(() => {
+    if (cancelRequestTimers.get(sessionId) !== timer) {
+      return;
+    }
+    cancelRequestTimers.delete(sessionId);
+    acpChatSessionActions.reportPromptCancelRequest(sessionId, requestId, 'stalled');
+  }, PROMPT_CANCEL_TIMEOUT_MS);
+  cancelRequestTimers.set(sessionId, timer);
+
+  const finishRequest = (outcome: 'sent' | 'failed') => {
+    const result = acpChatSessionActions.reportPromptCancelRequest(sessionId, requestId, outcome);
+    if (
+      result &&
+      (!result.promptCancellation || result.promptCancellation.phase === 'cancelStalled')
+    ) {
+      clearCancelRequestTimer(sessionId);
+    }
+  };
+
+  acpCancelPrompt(sessionId, activeRunId).then(
+    () => finishRequest('sent'),
+    (error) => {
+      console.warn('Failed to cancel ACP prompt:', error);
+      finishRequest('failed');
+    }
+  );
+}
+
+function waitForPromptCancellationOutcome(
+  sessionId: string,
+  promptAttemptId: string
+): Promise<'settled' | 'stalled'> {
+  const check = (snapshot: AcpChatSessionSnapshot | undefined): 'settled' | 'stalled' | null => {
+    const cancellation = snapshot?.promptCancellation;
+    if (!cancellation || cancellation.attemptId !== promptAttemptId) {
+      return 'settled';
+    }
+    return cancellation.phase === 'cancelStalled' ? 'stalled' : null;
+  };
+  return new Promise((resolve) => {
+    const immediate = check(acpChatSessionStore.getSnapshot(sessionId));
+    if (immediate) {
+      resolve(immediate);
+      return;
+    }
+    const unsubscribe = acpChatSessionStore.subscribe(sessionId, (next) => {
+      const outcome = check(next);
+      if (outcome) {
+        unsubscribe();
+        resolve(outcome);
+      }
+    });
+  });
 }
 
 async function forkSessionWithEditedMessage(
@@ -270,6 +361,9 @@ async function loadSessionFromServer(
         fullHistory
       );
     }
+    if (meta.activeRunId === null) {
+      acpChatSessionActions.confirmNoActiveRun(sessionId);
+    }
     options.onSessionLoaded?.();
     void syncSessionActiveRun(sessionId);
   } catch (error) {
@@ -430,7 +524,12 @@ async function submitMessage(
 
   try {
     const outcome = await promptOrSteer(sessionId, userMessage);
-    if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
+    const settledCancellation = acpChatSessionActions.settlePromptCancellation(
+      sessionId,
+      promptAttemptId
+    );
+    if (settledCancellation) {
+      clearCancelRequestTimerIfFinished(sessionId, settledCancellation);
       return true;
     }
     if (outcome.kind === 'steered') {
@@ -460,7 +559,12 @@ async function submitMessage(
     }
     return true;
   } catch (error) {
-    if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
+    const settledCancellation = acpChatSessionActions.settlePromptCancellation(
+      sessionId,
+      promptAttemptId
+    );
+    if (settledCancellation) {
+      clearCancelRequestTimerIfFinished(sessionId, settledCancellation);
       return true;
     }
 
@@ -489,29 +593,61 @@ async function submitMessage(
   }
 }
 
+function cancelSnapshotPendingRequests(sessionId: string): void {
+  const permissionIds = pendingAcpPermissionRequestIds(sessionId);
+  const elicitationIds = pendingAcpElicitationRequestIds(sessionId);
+  cancelAcpPermissionRequests(sessionId, permissionIds);
+  cancelAcpElicitationRequests(sessionId, elicitationIds);
+}
+
+function beginCancellation(
+  sessionId: string,
+  requestId: string,
+  started: AcpChatSessionSnapshot | undefined
+): void {
+  if (!started?.promptCancellation) {
+    return;
+  }
+  cancelSnapshotPendingRequests(sessionId);
+  sendPromptCancelRequest(sessionId, requestId, started.promptCancellation.runId);
+}
+
+function retryStop(sessionId: string): void {
+  const requestId = uuidv7();
+  beginCancellation(
+    sessionId,
+    requestId,
+    acpChatSessionActions.retryPromptCancellation(sessionId, requestId)
+  );
+}
+
 function stop(sessionId: string): void {
   const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+  if (snapshot?.promptCancellation) {
+    retryStop(sessionId);
+    return;
+  }
   const storedPromptAttemptId = snapshot?.activePromptAttemptId;
-  const hasStoredAcpPrompt = storedPromptAttemptId !== null && storedPromptAttemptId !== undefined;
+  const requestId = uuidv7();
 
-  if (hasStoredAcpPrompt) {
-    acpChatSessionActions.startPromptCancellation(sessionId, storedPromptAttemptId);
-    cancelAcpPermissionRequestsForSession(sessionId);
-    cancelAcpElicitationRequestsForSession(sessionId);
-    acpCancelPrompt(sessionId).catch((error) => {
-      console.warn('Failed to cancel ACP prompt:', error);
-    });
+  if (storedPromptAttemptId != null) {
+    const started = acpChatSessionActions.startPromptCancellation(
+      sessionId,
+      storedPromptAttemptId,
+      requestId
+    );
+    beginCancellation(sessionId, requestId, started);
     return;
   }
 
-  // A tracked steer has no local prompt request; cancel its external run and
-  // let the poll observer clear the active run when the server confirms it stopped.
+  // A tracked steer has no local prompt request; cancel its external run under
+  // the same barrier and let run status updates settle it.
   if (snapshot?.activeRunId) {
-    cancelAcpPermissionRequestsForSession(sessionId);
-    cancelAcpElicitationRequestsForSession(sessionId);
-    acpCancelPrompt(sessionId).catch((error) => {
-      console.warn('Failed to cancel ACP run:', error);
-    });
+    beginCancellation(
+      sessionId,
+      requestId,
+      acpChatSessionActions.startActiveRunCancellation(sessionId, snapshot.activeRunId, requestId)
+    );
     return;
   }
 
@@ -567,32 +703,27 @@ async function updateMessage(
   }
 
   if (pendingToolPermissionPromptAttemptId != null) {
+    const requestId = uuidv7();
     const cancellation = acpChatSessionActions.startPromptCancellation(
       sessionId,
-      pendingToolPermissionPromptAttemptId
+      pendingToolPermissionPromptAttemptId,
+      requestId
     );
-    if (!cancellation) {
+    if (!cancellation?.promptCancellation) {
       throw new Error('Cannot update message while prompt is active');
     }
 
-    const promptCancellationSettled = acpChatSessionActions.waitForPromptCancellation(
+    const outcome = waitForPromptCancellationOutcome(
       sessionId,
       pendingToolPermissionPromptAttemptId
     );
-
-    try {
-      await acpCancelPrompt(sessionId);
-    } catch {
-      acpChatSessionActions.restorePromptCancellation(
-        sessionId,
-        pendingToolPermissionPromptAttemptId
-      );
+    cancelSnapshotPendingRequests(sessionId);
+    sendPromptCancelRequest(sessionId, requestId, cancellation.promptCancellation.runId);
+    const cancellationOutcome = await outcome;
+    clearCancelRequestTimer(sessionId);
+    if (cancellationOutcome === 'stalled') {
       throw new Error('Cannot update message because the active prompt could not be cancelled');
     }
-
-    cancelAcpPermissionRequestsForSession(sessionId);
-    cancelAcpElicitationRequestsForSession(sessionId);
-    await promptCancellationSettled;
   }
 
   acpChatSessionActions.setChatState(sessionId, ChatState.Thinking);
@@ -620,5 +751,6 @@ export const acpChatSessionController: AcpChatSessionController = {
   loadEarlierMessages,
   submitMessage,
   stop,
+  retryStop,
   updateMessage,
 };

@@ -95,19 +95,39 @@ export function resolveAcpElicitationRequest(
   return true;
 }
 
-export function cancelAcpElicitationRequestsForSession(sessionId: string): void {
-  for (const [key, pending] of pendingRequests) {
+export function pendingAcpElicitationRequestIds(sessionId: string): string[] {
+  const elicitationIds: string[] = [];
+  for (const pending of pendingRequests.values()) {
     if (pending.request.sessionId === sessionId) {
-      pendingRequests.delete(key);
-      clearTimeout(pending.timeoutId);
-      acpChatSessionActions.setElicitationStatus(sessionId, pending.request.id, 'cancelled');
-      acpChatSessionActions.resolveUserInputRequest(
-        sessionId,
-        acpElicitationUserInputRequestId(pending.request.id)
-      );
-      pending.resolve(cancelledElicitationResponse());
+      elicitationIds.push(pending.request.id);
     }
   }
+  return elicitationIds;
+}
+
+export function cancelAcpElicitationRequests(
+  sessionId: string,
+  elicitationIds: readonly string[]
+): void {
+  for (const elicitationId of elicitationIds) {
+    const key = elicitationRequestKey(sessionId, elicitationId);
+    const pending = pendingRequests.get(key);
+    if (!pending) {
+      continue;
+    }
+    pendingRequests.delete(key);
+    clearTimeout(pending.timeoutId);
+    acpChatSessionActions.setElicitationStatus(sessionId, elicitationId, 'cancelled');
+    acpChatSessionActions.resolveUserInputRequest(
+      sessionId,
+      acpElicitationUserInputRequestId(elicitationId)
+    );
+    pending.resolve(cancelledElicitationResponse());
+  }
+}
+
+export function cancelAcpElicitationRequestsForSession(sessionId: string): void {
+  cancelAcpElicitationRequests(sessionId, pendingAcpElicitationRequestIds(sessionId));
 }
 
 function isSessionScopedFormElicitation(

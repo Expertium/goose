@@ -54,18 +54,34 @@ export function resolveAcpPermissionRequest(
   return true;
 }
 
-export function cancelAcpPermissionRequestsForSession(sessionId: string): void {
-  for (const [key, pending] of pendingRequests) {
+export function pendingAcpPermissionRequestIds(sessionId: string): string[] {
+  const toolCallIds: string[] = [];
+  for (const pending of pendingRequests.values()) {
     if (pending.request.sessionId === sessionId) {
-      pendingRequests.delete(key);
-      acpChatSessionActions.cancelPermissionRequest(
-        sessionId,
-        pending.request.toolCall.toolCallId,
-        pending.generation
-      );
-      pending.resolve(cancelledPermissionResponse());
+      toolCallIds.push(pending.request.toolCall.toolCallId);
     }
   }
+  return toolCallIds;
+}
+
+export function cancelAcpPermissionRequests(
+  sessionId: string,
+  toolCallIds: readonly string[]
+): void {
+  for (const toolCallId of toolCallIds) {
+    const key = permissionRequestKey(sessionId, toolCallId);
+    const pending = pendingRequests.get(key);
+    if (!pending) {
+      continue;
+    }
+    pendingRequests.delete(key);
+    acpChatSessionActions.cancelPermissionRequest(sessionId, toolCallId, pending.generation);
+    pending.resolve(cancelledPermissionResponse());
+  }
+}
+
+export function cancelAcpPermissionRequestsForSession(sessionId: string): void {
+  cancelAcpPermissionRequests(sessionId, pendingAcpPermissionRequestIds(sessionId));
 }
 
 function permissionResponseForAction(

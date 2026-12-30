@@ -61,6 +61,7 @@ export interface LoadSessionMeta {
   workingDir?: string;
   hasEarlier?: boolean;
   earliestCursor?: string;
+  activeRunId?: string | null;
 }
 
 export const SESSION_LOAD_REPLAY_TAIL = 400;
@@ -92,7 +93,17 @@ function parseSessionResponseMeta(rawMeta: unknown): LoadSessionMeta {
     workingDir: typeof meta.workingDir === 'string' ? meta.workingDir : undefined,
     hasEarlier,
     earliestCursor: typeof meta.earliestCursor === 'string' ? meta.earliestCursor : undefined,
+    activeRunId: metaActiveRunId(meta),
   };
+}
+
+function metaActiveRunId(meta: LoadSessionMeta): string | null | undefined {
+  const goose = (meta as Record<string, unknown>).goose;
+  if (!goose || typeof goose !== 'object' || !('activeRunId' in goose)) {
+    return undefined;
+  }
+  const activeRunId = (goose as { activeRunId?: unknown }).activeRunId;
+  return typeof activeRunId === 'string' || activeRunId === null ? activeRunId : undefined;
 }
 
 export function parseLoadMeta(response: LoadSessionResponse): LoadSessionMeta {
