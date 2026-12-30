@@ -35,7 +35,11 @@ const localCancelling = (requestId = 'request-1'): TurnState =>
   });
 
 const trackedCancelling = (requestId = 'request-1'): TurnState =>
-  reduce(running(), { type: 'cancelRequested', requestId, attemptId: null, runId: 'run-1' });
+  reduce({ ...running(), attemptId: null }, {
+    type: 'cancelRequested',
+    requestId,
+    runId: 'run-1',
+  });
 
 describe('turnState submit lifecycle', () => {
   it('transitions idle -> submitting -> streaming -> idle', () => {
@@ -338,6 +342,37 @@ describe('turnState cancellation', () => {
       phase: 'cancelling',
       cancellation: { attemptId: 'attempt-1', runId: 'run-1' },
     });
+  });
+
+  it('rejects explicit null attemptId while a local attempt is active', () => {
+    const active = running();
+    expect(
+      reduce(active, {
+        type: 'cancelRequested',
+        requestId: 'request-1',
+        attemptId: null,
+        runId: 'run-1',
+      })
+    ).toBe(active);
+    const noRun = streaming();
+    expect(
+      reduce(noRun, { type: 'cancelRequested', requestId: 'request-1', attemptId: null })
+    ).toBe(noRun);
+    expect(reduce(noRun, { type: 'cancelRequested', requestId: 'request-1' })).toMatchObject({
+      phase: 'cancelling',
+      cancellation: { attemptId: 'attempt-1', runId: null },
+    });
+  });
+
+  it('rejects cancelRequested when there is no usable cancellation target', () => {
+    const noTarget = { ...streaming(), attemptId: null, runId: null };
+    expect(
+      reduce(noTarget, { type: 'cancelRequested', requestId: 'request-1', attemptId: null })
+    ).toBe(noTarget);
+    const orphanSubmission = { ...submitting(), fromSubmissionId: null, inFlightSubmission: null };
+    expect(reduce(orphanSubmission, { type: 'cancelRequested', requestId: 'request-1' })).toBe(
+      orphanSubmission
+    );
   });
 
   it('keeps a pending-submission cancellation awaiting its submission outcome', () => {

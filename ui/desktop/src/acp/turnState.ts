@@ -231,15 +231,18 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
       if ((state.phase !== 'streaming' && state.phase !== 'submitting') || state.cancellation) {
         return state;
       }
+      if (state.attemptId !== null && event.attemptId === null) return state;
       if (event.attemptId != null && event.attemptId !== state.attemptId) return state;
       if (event.runId != null && event.runId !== state.runId) return state;
       const attemptId = event.attemptId !== undefined ? event.attemptId : state.attemptId;
       const runId = event.runId ?? state.runId;
+      const submissionId = state.phase === 'submitting' ? state.fromSubmissionId : null;
+      if (attemptId === null && runId === null && submissionId === null) return state;
       const cancellation: TurnCancellation = {
         requestId: event.requestId,
         attemptId,
         runId,
-        submissionId: state.phase === 'submitting' ? state.fromSubmissionId : null,
+        submissionId,
         phase: 'cancelling',
         cancelInFlight: true,
         promptSettled: false,
