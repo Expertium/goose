@@ -1,6 +1,13 @@
 export type TurnPhase = 'idle' | 'submitting' | 'streaming' | 'cancelling' | 'error';
 export type CancellationPhase = 'cancelling' | 'cancelStalled';
 
+export interface QueuedTurnMessage {
+  id: string;
+  content: string;
+  timestamp: number;
+  images?: readonly unknown[];
+}
+
 export interface TurnDraftSnapshot {
   text: string;
   images?: readonly unknown[];
@@ -27,6 +34,12 @@ export interface TurnRefusal {
   reason: string;
 }
 
+export interface InFlightSubmission {
+  submissionId: string;
+  revision: number;
+  draft: TurnDraftSnapshot;
+}
+
 export interface TurnState {
   phase: TurnPhase;
   attemptId: string | null;
@@ -34,8 +47,13 @@ export interface TurnState {
   cancellation: TurnCancellation | null;
   needsUserInput: boolean;
   error: string | null;
+  queued: readonly QueuedTurnMessage[];
+  queuePaused: boolean;
+  sendingQueueMessage: QueuedTurnMessage | null;
+  sendAfterStopId: string | null;
+  requeuedId: string | null;
   fromSubmissionId: string | null;
-  inFlightSubmission: { submissionId: string; revision: number; draft: TurnDraftSnapshot } | null;
+  inFlightSubmission: InFlightSubmission | null;
   draftRestore: DraftRestore | null;
   lastRefusal: TurnRefusal | null;
 }
@@ -58,6 +76,15 @@ export type TurnEvent =
   | { type: 'cancelRejectedByLoad' }
   | { type: 'error'; message: string }
   | { type: 'errorDismissed' }
+  | { type: 'queueAdd'; message: QueuedTurnMessage }
+  | { type: 'queueRemove'; id: string }
+  | { type: 'queueReorder'; ids: readonly string[] }
+  | { type: 'queuePause'; paused: boolean }
+  | { type: 'queueDrain'; id: string }
+  | { type: 'queueSendAccepted'; id: string }
+  | { type: 'queueSendRefused'; id: string }
+  | { type: 'queueRequeueCleared' }
+  | { type: 'sendAfterStopRequested'; id: string }
   | { type: 'draftRestoreHandled'; submissionId: string }
   | { type: 'resetSession' };
 
@@ -69,6 +96,11 @@ export function createInitialTurnState(): TurnState {
     cancellation: null,
     needsUserInput: false,
     error: null,
+    queued: [],
+    queuePaused: false,
+    sendingQueueMessage: null,
+    sendAfterStopId: null,
+    requeuedId: null,
     fromSubmissionId: null,
     inFlightSubmission: null,
     draftRestore: null,
@@ -105,7 +137,11 @@ function finishStreaming(state: TurnState): TurnState {
 }
 
 function isIdleForPrompt(state: TurnState): boolean {
-  return (state.phase === 'idle' || state.phase === 'error') && state.cancellation === null;
+  return (
+    (state.phase === 'idle' || state.phase === 'error') &&
+    state.cancellation === null &&
+    state.sendingQueueMessage === null
+  );
 }
 
 function settleCancellation(
@@ -200,7 +236,7 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
       if (state.phase !== 'submitting') {
         return state;
       }
-      return {
+      const base: TurnState = {
         ...state,
         phase: event.fatal ? 'error' : 'idle',
         attemptId: null,
@@ -216,6 +252,7 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
         },
         lastRefusal: { submissionId: event.submissionId, reason: event.reason },
       };
+      return base;
     }
 
     case 'runStarted':
@@ -378,6 +415,88 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
     case 'errorDismissed':
       return state.phase === 'error' ? { ...state, phase: 'idle', error: null } : state;
 
+    case 'queueAdd': {
+      if (state.queued.some((message) => message.id === event.message.id)) return state;
+      const wasEmpty = state.queued.length === 0;
+      return {
+        ...state,
+        queued: [...state.queued, event.message],
+        queuePaused: wasEmpty ? false : state.queuePaused,
+      };
+    }
+
+    case 'queueRemove': {
+      if (!state.queued.some((message) => message.id === event.id)) return state;
+      const queued = state.queued.filter((message) => message.id !== event.id);
+      return {
+        ...state,
+        queued,
+        queuePaused: queued.length === 0 ? false : state.queuePaused,
+        sendAfterStopId: state.sendAfterStopId === event.id ? null : state.sendAfterStopId,
+      };
+    }
+
+    case 'queueReorder': {
+      if (event.ids.length !== state.queued.length) return state;
+      const byId = new Map(state.queued.map((message) => [message.id, message]));
+      const queued: QueuedTurnMessage[] = [];
+      for (const id of event.ids) {
+        const message = byId.get(id);
+        if (!message || queued.includes(message)) return state;
+        queued.push(message);
+      }
+      return { ...state, queued };
+    }
+
+    case 'queuePause':
+      return { ...state, queuePaused: event.paused };
+
+    case 'queueDrain': {
+      const candidate = getQueueDrainCandidate(state);
+      if (!candidate || candidate.id !== event.id) return state;
+      const queued = state.queued.filter((message) => message.id !== event.id);
+      const isSendAfterStop = state.sendAfterStopId === event.id;
+      return {
+        ...state,
+        queued,
+        sendingQueueMessage: candidate,
+        requeuedId: null,
+        queuePaused: queued.length === 0 ? false : isSendAfterStop ? true : state.queuePaused,
+      };
+    }
+
+    case 'queueSendAccepted': {
+      if (state.sendingQueueMessage?.id !== event.id) return state;
+      return {
+        ...state,
+        sendingQueueMessage: null,
+        sendAfterStopId: state.sendAfterStopId === event.id ? null : state.sendAfterStopId,
+      };
+    }
+
+    case 'queueSendRefused': {
+      const message = state.sendingQueueMessage;
+      if (!message || message.id !== event.id) return state;
+      return {
+        ...state,
+        queued: [message, ...state.queued.filter((item) => item.id !== message.id)],
+        sendingQueueMessage: null,
+        requeuedId: message.id,
+      };
+    }
+
+    case 'queueRequeueCleared':
+      return state.requeuedId === null ? state : { ...state, requeuedId: null };
+
+    case 'sendAfterStopRequested':
+      if (
+        state.sendAfterStopId === event.id ||
+        !state.queued.some((message) => message.id === event.id)
+      ) {
+        return state;
+      }
+      return { ...state, sendAfterStopId: event.id };
+
     case 'draftRestoreHandled':
       return state.draftRestore?.submissionId === event.submissionId
         ? { ...state, draftRestore: null }
@@ -398,12 +517,17 @@ export function isSubmissionBusy(state: TurnState): boolean {
     state.phase === 'submitting' ||
     state.phase === 'streaming' ||
     state.phase === 'cancelling' ||
+    state.sendingQueueMessage !== null ||
     state.needsUserInput
   );
 }
 
 export function canAcceptPrompt(state: TurnState): boolean {
-  return (state.phase === 'idle' || state.phase === 'error') && state.cancellation === null;
+  return (
+    (state.phase === 'idle' || state.phase === 'error') &&
+    state.cancellation === null &&
+    state.sendingQueueMessage === null
+  );
 }
 
 export function isPromptCancellationPending(state: TurnState): boolean {
@@ -416,4 +540,26 @@ export function isPromptCancellationStalled(state: TurnState): boolean {
 
 export function isQueueProcessingBlocked(state: TurnState): boolean {
   return state.phase === 'cancelling' || state.cancellation !== null;
+}
+
+export function getQueueDrainCandidate(state: TurnState): QueuedTurnMessage | null {
+  if (
+    state.phase !== 'idle' ||
+    state.cancellation !== null ||
+    state.needsUserInput ||
+    state.sendingQueueMessage !== null ||
+    state.queued.length === 0
+  ) {
+    return null;
+  }
+  const sendAfterStopId =
+    state.sendAfterStopId !== null &&
+    state.queued.some((message) => message.id === state.sendAfterStopId)
+      ? state.sendAfterStopId
+      : null;
+  const targetId = sendAfterStopId ?? state.queued[0].id;
+  if (state.requeuedId === targetId) return null;
+  const isSendAfterStop = sendAfterStopId === targetId;
+  if (state.queuePaused && !isSendAfterStop) return null;
+  return state.queued.find((message) => message.id === targetId) ?? null;
 }

@@ -2,16 +2,24 @@ import { describe, expect, it } from 'vitest';
 import {
   canAcceptPrompt,
   createInitialTurnState,
+  getQueueDrainCandidate,
   isPromptCancellationStalled,
   isQueueProcessingBlocked,
   isSubmissionBusy,
   turnStateReducer,
+  type QueuedTurnMessage,
   type TurnEvent,
   type TurnState,
 } from '../turnState';
 
 const reduce = (state: TurnState, ...events: TurnEvent[]) =>
   events.reduce(turnStateReducer, state);
+
+const queued = (id: string): QueuedTurnMessage => ({
+  id,
+  content: `content-${id}`,
+  timestamp: 1,
+});
 
 const submitting = (): TurnState =>
   reduce(createInitialTurnState(), {
@@ -139,6 +147,7 @@ describe('turnState submit lifecycle', () => {
     expect(next.phase).toBe('streaming');
     expect(next.attemptId).toBe('attempt-1');
     expect(next.runId).toBe('run-1');
+    expect(next.queued).toEqual([]);
     expect(next.lastRefusal).toEqual({ submissionId: 'sub-2', reason: 'busy' });
   });
 
@@ -448,13 +457,126 @@ describe('turnState cancellation', () => {
       runId: null,
     });
   });
+});
 
-  it('resetSession clears turn and pending draft restore', () => {
+describe('turnState queue and draft mechanics', () => {
+  it('allows queue additions during streaming and cancelling without changing phase', () => {
+    const busy = reduce(running(), { type: 'queueAdd', message: queued('m1') });
+    expect(busy).toMatchObject({ phase: 'streaming', queued: [{ id: 'm1' }] });
+    const cancelling = reduce(localCancelling(), { type: 'queueAdd', message: queued('m2') });
+    expect(cancelling).toMatchObject({
+      phase: 'cancelling',
+      cancellation: { requestId: 'request-1' },
+      queued: [{ id: 'm2' }],
+    });
+    expect(reduce(cancelling, { type: 'queueAdd', message: queued('m2') })).toBe(cancelling);
+
+    const paused = reduce(
+      reduce(createInitialTurnState(), { type: 'queuePause', paused: true }),
+      { type: 'queueAdd', message: queued('m1') }
+    );
+    expect(paused.queuePaused).toBe(false);
+  });
+
+  it('drains one message once, prioritizes send-after-stop, and requeues refusals at the front', () => {
+    let state = reduce(
+      createInitialTurnState(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'queueAdd', message: queued('m2') },
+      { type: 'queuePause', paused: true }
+    );
+    expect(getQueueDrainCandidate(state)).toBeNull();
+    expect(reduce(state, { type: 'queueDrain', id: 'm1' })).toBe(state);
+
+    state = reduce(state, { type: 'sendAfterStopRequested', id: 'm2' });
+    expect(getQueueDrainCandidate(state)?.id).toBe('m2');
+    const drained = reduce(state, { type: 'queueDrain', id: 'm2' });
+    expect(drained.queued.map((message) => message.id)).toEqual(['m1']);
+    expect(drained.sendingQueueMessage?.id).toBe('m2');
+    expect(drained.queuePaused).toBe(true);
+
+    const refused = reduce(drained, { type: 'queueSendRefused', id: 'm2' });
+    expect(refused.queued.map((message) => message.id)).toEqual(['m2', 'm1']);
+    expect(refused.requeuedId).toBe('m2');
+    expect(refused.sendingQueueMessage).toBeNull();
+    expect(refused.sendAfterStopId).toBe('m2');
+    expect(getQueueDrainCandidate(refused)).toBeNull();
+    expect(reduce(refused, { type: 'queueSendRefused', id: 'm2' })).toBe(refused);
+
+    const requeueCleared = reduce(refused, { type: 'queueRequeueCleared' });
+    expect(getQueueDrainCandidate(requeueCleared)?.id).toBe('m2');
+    const accepted = reduce(reduce(requeueCleared, { type: 'queueDrain', id: 'm2' }), {
+      type: 'queueSendAccepted',
+      id: 'm2',
+    });
+    expect(accepted.sendingQueueMessage).toBeNull();
+    expect(accepted.sendAfterStopId).toBeNull();
+    expect(getQueueDrainCandidate(accepted)).toBeNull();
+    expect(getQueueDrainCandidate(reduce(accepted, { type: 'queuePause', paused: false }))?.id).toBe('m1');
+  });
+
+  it('keeps prompt acceptance busy while a drained queue message is sending', () => {
+    const ready = reduce(createInitialTurnState(), { type: 'queueAdd', message: queued('m1') });
+    const drained = reduce(ready, { type: 'queueDrain', id: 'm1' });
+    expect(drained.phase).toBe('idle');
+    expect(drained.sendingQueueMessage?.id).toBe('m1');
+    expect(canAcceptPrompt(drained)).toBe(false);
+    expect(isSubmissionBusy(drained)).toBe(true);
+    const refused = reduce(drained, {
+      type: 'submitRequested',
+      submissionId: 'sub-2',
+      revision: 1,
+      draft: { text: 'other' },
+    });
+    expect(refused).toMatchObject({
+      phase: 'idle',
+      lastRefusal: { submissionId: 'sub-2', reason: 'busy' },
+    });
+    const accepted = reduce(drained, { type: 'queueSendAccepted', id: 'm1' });
+    expect(canAcceptPrompt(accepted)).toBe(true);
+    expect(isSubmissionBusy(accepted)).toBe(false);
+  });
+
+  it('removes, reorders, and clears send-after-stop state', () => {
+    const base = reduce(
+      createInitialTurnState(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'queueAdd', message: queued('m2') },
+      { type: 'sendAfterStopRequested', id: 'm1' }
+    );
+    expect(reduce(base, { type: 'queueReorder', ids: ['m2', 'm1'] }).queued.map((m) => m.id)).toEqual(['m2', 'm1']);
+    expect(reduce(base, { type: 'queueReorder', ids: ['m2'] })).toBe(base);
+    expect(reduce(base, { type: 'queueReorder', ids: ['m2', 'm2'] })).toBe(base);
+    expect(reduce(base, { type: 'queueRemove', id: 'm2' }).queued.map((m) => m.id)).toEqual(['m1']);
+    const removed = reduce(base, { type: 'queueRemove', id: 'm1' });
+    expect(removed).toMatchObject({ queued: [{ id: 'm2' }], sendAfterStopId: null });
+  });
+
+  it('ignores stale send-after-stop ids and falls back to the queue head', () => {
+    const base = reduce(
+      createInitialTurnState(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'queueAdd', message: queued('m2') }
+    );
+    expect(reduce(base, { type: 'sendAfterStopRequested', id: 'missing' })).toBe(base);
+    expect(getQueueDrainCandidate(base)?.id).toBe('m1');
+    const stale = { ...base, sendAfterStopId: 'missing' };
+    expect(getQueueDrainCandidate(stale)?.id).toBe('m1');
+    expect(reduce(stale, { type: 'queueDrain', id: 'm1' }).sendingQueueMessage?.id).toBe('m1');
+  });
+
+  it('resetSession clears turn, cancellation, queue, and pending draft restore', () => {
+    const dirty = reduce(
+      localCancelling(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'sendAfterStopRequested', id: 'm1' },
+      { type: 'error', message: 'ignored while cancelling' }
+    );
     const withRestore = reduce(
       reduce(submitting(), { type: 'submitRejected', submissionId: 'sub-1', reason: 'busy' }),
-      { type: 'error', message: 'boom' }
+      { type: 'queueAdd', message: queued('m2') }
     );
-    expect(withRestore.draftRestore).not.toBeNull();
+    expect(reduce(dirty, { type: 'resetSession' })).toEqual(createInitialTurnState());
     expect(reduce(withRestore, { type: 'resetSession' })).toEqual(createInitialTurnState());
   });
 });
