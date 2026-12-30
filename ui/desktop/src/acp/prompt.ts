@@ -20,9 +20,15 @@ export async function acpPromptSession(
   });
 }
 
-export async function acpCancelPrompt(sessionId: string): Promise<void> {
+export async function acpCancelPrompt(
+  sessionId: string,
+  activeRunId?: string | null
+): Promise<void> {
   const client = await getAcpClient();
-  await client.connection.agent.notify(methods.agent.session.cancel, { sessionId });
+  await client.connection.agent.notify(methods.agent.session.cancel, {
+    sessionId,
+    ...(activeRunId ? { _meta: { goose: { activeRunId } } } : {}),
+  });
 }
 
 export async function acpSteerSession(

@@ -356,88 +356,107 @@ describe('acpChatSessionStore', () => {
     expect(snapshot.chatState).toBe(ChatState.Streaming);
   });
 
-  it('tracks prompt cancellation separately from visible prompt activity', () => {
+  it('keeps cancellation fail-closed across settle, stall, and timeout transitions', () => {
     const currentSessionId = sessionId('session-1');
+    const start = () => {
+      acpChatSessionActions.startPromptAttempt(currentSessionId, 'attempt-1');
+      return acpChatSessionActions.startPromptCancellation(
+        currentSessionId,
+        'attempt-1',
+        'request-1'
+      );
+    };
 
-    acpChatSessionActions.startPromptAttempt(currentSessionId, 'attempt-1');
-    const cancellationSnapshot = acpChatSessionActions.startPromptCancellation(
-      currentSessionId,
-      'attempt-1'
-    );
+    expect(start()?.promptCancellation).toMatchObject({
+      attemptId: 'attempt-1',
+      phase: 'cancelling',
+      cancelInFlight: true,
+    });
 
-    expect(cancellationSnapshot).toMatchObject({
-      activePromptAttemptId: null,
-      pendingCancelPromptAttemptId: 'attempt-1',
+    const settled = acpChatSessionActions.settlePromptCancellation(currentSessionId, 'attempt-1');
+    expect(settled?.promptCancellation?.promptSettled).toBe(true);
+    expect(settled?.pendingCancelPromptAttemptId).toBe('attempt-1');
+    expect(
+      acpChatSessionActions.reportPromptCancelRequest(currentSessionId, 'request-1', 'sent')
+    ).toMatchObject({
+      promptCancellation: null,
+      pendingCancelPromptAttemptId: null,
       chatState: ChatState.Idle,
     });
 
-    const staleClearSnapshot = acpChatSessionActions.clearPromptCancellation(
+    start();
+    expect(
+      acpChatSessionActions.reportPromptCancelRequest(currentSessionId, 'request-1', 'failed')
+        ?.promptCancellation
+    ).toMatchObject({ phase: 'cancelStalled', cancelInFlight: false });
+    start();
+    const timedOut = acpChatSessionActions.reportPromptCancelRequest(
       currentSessionId,
-      'attempt-2'
+      'request-1',
+      'stalled'
     );
-    expect(staleClearSnapshot).toBeUndefined();
-    expect(acpChatSessionStore.getSnapshot(currentSessionId)?.pendingCancelPromptAttemptId).toBe(
-      'attempt-1'
-    );
-
-    const clearedSnapshot = acpChatSessionActions.clearPromptCancellation(
-      currentSessionId,
-      'attempt-1'
-    );
-
-    expect(clearedSnapshot?.pendingCancelPromptAttemptId).toBeNull();
+    expect(timedOut?.promptCancellation).toMatchObject({
+      phase: 'cancelStalled',
+      cancelInFlight: true,
+      promptSettled: false,
+    });
+    expect(
+      acpChatSessionActions.settlePromptCancellation(currentSessionId, 'attempt-1')
+        ?.promptCancellation
+    ).toMatchObject({
+      phase: 'cancelStalled',
+      promptSettled: true,
+      cancelInFlight: true,
+    });
+    expect(
+      acpChatSessionActions.reportPromptCancelRequest(currentSessionId, 'request-1', 'sent')
+        ?.promptCancellation
+    ).toBeNull();
   });
 
-  it('restores pending user input tracking when prompt cancellation is restored', () => {
+  it('retries with a fresh cancel request, ignores stale callbacks, and preserves cancellation across replay resets', () => {
     const currentSessionId = sessionId('session-1');
-
     acpChatSessionActions.startPromptAttempt(currentSessionId, 'attempt-1');
-    acpChatSessionActions.applyPermissionRequest(permissionRequest(currentSessionId, 'tool-1'));
-    acpChatSessionActions.applyElicitationRequest(elicitationRequest(currentSessionId));
-    acpChatSessionActions.startPromptCancellation(currentSessionId, 'attempt-1');
+    acpChatSessionActions.startPromptCancellation(currentSessionId, 'attempt-1', 'request-1');
+    acpChatSessionActions.reportPromptCancelRequest(currentSessionId, 'request-1', 'stalled');
 
-    const restoredSnapshot = acpChatSessionActions.restorePromptCancellation(
-      currentSessionId,
-      'attempt-1'
-    );
-
-    expect(restoredSnapshot?.chatState).toBe(ChatState.WaitingForUserInput);
-
-    const afterPermission = acpChatSessionActions.resolveUserInputRequest(
-      currentSessionId,
-      acpPermissionUserInputRequestId('tool-1')
-    );
-
-    expect(afterPermission?.chatState).toBe(ChatState.WaitingForUserInput);
-
-    const afterElicitation = acpChatSessionActions.resolveUserInputRequest(
-      currentSessionId,
-      acpElicitationUserInputRequestId('acp_elicitation_1')
-    );
-
-    expect(afterElicitation?.chatState).toBe(ChatState.Streaming);
+    expect(
+      acpChatSessionActions.retryPromptCancellation(currentSessionId, 'request-2')
+        ?.promptCancellation
+    ).toMatchObject({
+      phase: 'cancelling',
+      requestId: 'request-2',
+      cancelInFlight: true,
+    });
+    expect(
+      acpChatSessionActions.reportPromptCancelRequest(currentSessionId, 'request-1', 'failed')
+    ).toBeUndefined();
+    expect(acpChatSessionActions.startSessionLoad(currentSessionId)).toMatchObject({
+      promptCancellation: { attemptId: 'attempt-1', requestId: 'request-2' },
+      pendingCancelPromptAttemptId: 'attempt-1',
+    });
   });
 
-  it('waits for prompt cancellation to clear', async () => {
+  it('exits cancellation on an authoritative no-active-run load and when a tracked run ends', () => {
     const currentSessionId = sessionId('session-1');
-
     acpChatSessionActions.startPromptAttempt(currentSessionId, 'attempt-1');
-    acpChatSessionActions.startPromptCancellation(currentSessionId, 'attempt-1');
+    acpChatSessionActions.setSessionActiveRunId(currentSessionId, 'run_1');
+    acpChatSessionActions.startPromptCancellation(currentSessionId, 'attempt-1', 'request-1');
+    acpChatSessionActions.reportPromptCancelRequest(currentSessionId, 'request-1', 'stalled');
+    expect(acpChatSessionActions.confirmNoActiveRun(currentSessionId)).toMatchObject({
+      promptCancellation: null,
+      pendingCancelPromptAttemptId: null,
+      chatState: ChatState.Idle,
+    });
 
-    let didResolve = false;
-    const waitPromise = acpChatSessionActions
-      .waitForPromptCancellation(currentSessionId, 'attempt-1')
-      .then(() => {
-        didResolve = true;
-      });
-
-    await Promise.resolve();
-    expect(didResolve).toBe(false);
-
-    acpChatSessionActions.clearPromptCancellation(currentSessionId, 'attempt-1');
-
-    await waitPromise;
-    expect(didResolve).toBe(true);
+    acpChatSessionActions.setSessionActiveRunId(currentSessionId, 'run_1');
+    acpChatSessionActions.startActiveRunCancellation(currentSessionId, 'run_1', 'request-2');
+    acpChatSessionActions.reportPromptCancelRequest(currentSessionId, 'request-2', 'sent');
+    expect(acpChatSessionActions.setSessionActiveRunId(currentSessionId, null)).toMatchObject({
+      promptCancellation: null,
+      activeRunId: null,
+      chatState: ChatState.Idle,
+    });
   });
 
   it('removes pending local steer messages when cancellation starts', () => {
@@ -454,7 +473,8 @@ describe('acpChatSessionStore', () => {
 
     const cancellationSnapshot = acpChatSessionActions.startPromptCancellation(
       currentSessionId,
-      'attempt-1'
+      'attempt-1',
+      'request-1'
     );
 
     expect(cancellationSnapshot?.messages).toEqual([]);
@@ -475,7 +495,8 @@ describe('acpChatSessionStore', () => {
 
     const cancellationSnapshot = acpChatSessionActions.startPromptCancellation(
       currentSessionId,
-      'attempt-1'
+      'attempt-1',
+      'request-1'
     );
 
     expect(cancellationSnapshot?.messages).toHaveLength(1);
@@ -529,7 +550,8 @@ describe('acpChatSessionStore', () => {
 
     const cancellationSnapshot = acpChatSessionActions.startPromptCancellation(
       currentSessionId,
-      'attempt-1'
+      'attempt-1',
+      'request-1'
     );
     expect(cancellationSnapshot?.messages).toHaveLength(0);
   });
@@ -1479,7 +1501,10 @@ describe('acpChatSessionStore', () => {
     );
     const refreshed = acpChatSessionActions.finishSessionLoad(id, s, true, false, 'cursor-600');
     expect(refreshed.messages.map((item) => item.id)).toEqual([
-      'replay-1', 'tail-601', 'tail-1000', 'tail-1001',
+      'replay-1',
+      'tail-601',
+      'tail-1000',
+      'tail-1001',
     ]);
     expect(refreshed.hasEarlier).toBe(true);
   });

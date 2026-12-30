@@ -16,6 +16,15 @@ import type { AcpElicitationRequest } from './elicitationRequests';
 import type { AcpPermissionRequest } from './permissionRequestTypes';
 import type { AcpReplayNotification } from './sessions';
 
+export interface PromptCancellationState {
+  attemptId: string | null;
+  runId: string | null;
+  phase: 'cancelling' | 'cancelStalled';
+  requestId: string;
+  cancelInFlight: boolean;
+  promptSettled: boolean;
+}
+
 export interface AcpChatSessionSnapshot {
   session: Session | undefined;
   messages: Message[];
@@ -33,6 +42,7 @@ export interface AcpChatSessionSnapshot {
   activePromptAttemptId: string | null;
   activeRunId: string | null;
   pendingCancelPromptAttemptId: string | null;
+  promptCancellation?: PromptCancellationState | null;
   stateVersion?: number;
 }
 
@@ -40,11 +50,7 @@ type SnapshotListener = (snapshot: AcpChatSessionSnapshot) => void;
 
 interface StoreEntry extends AcpChatSessionSnapshot {
   adapter: AcpSessionNotificationAdapter;
-  promptCancellationRestoreState: {
-    activeRunId: string | null;
-    chatState: ChatState;
-    pendingUserInputRequestIds: Set<string>;
-  } | null;
+  promptCancellation: PromptCancellationState | null;
   pendingUserInputRequestIds: Set<string>;
   pendingLocalSteerMessages: Map<string, Message>;
   replayFallback: {
@@ -153,17 +159,25 @@ export interface AcpChatSessionActions {
   finishTrackedSteer(sessionId: string, runId: string): AcpChatSessionSnapshot;
   startPromptCancellation(
     sessionId: string,
-    promptAttemptId: string
+    promptAttemptId: string,
+    requestId: string
   ): AcpChatSessionSnapshot | undefined;
-  clearPromptCancellation(
+  startActiveRunCancellation(
+    sessionId: string,
+    runId: string,
+    requestId: string
+  ): AcpChatSessionSnapshot | undefined;
+  retryPromptCancellation(sessionId: string, requestId: string): AcpChatSessionSnapshot | undefined;
+  reportPromptCancelRequest(
+    sessionId: string,
+    requestId: string,
+    outcome: 'sent' | 'failed' | 'stalled'
+  ): AcpChatSessionSnapshot | undefined;
+  settlePromptCancellation(
     sessionId: string,
     promptAttemptId: string
   ): AcpChatSessionSnapshot | undefined;
-  restorePromptCancellation(
-    sessionId: string,
-    promptAttemptId: string
-  ): AcpChatSessionSnapshot | undefined;
-  waitForPromptCancellation(sessionId: string, promptAttemptId: string): Promise<void>;
+  confirmNoActiveRun(sessionId: string): AcpChatSessionSnapshot | undefined;
   finishPromptAttemptIfCurrent(sessionId: string, promptAttemptId: string): boolean;
   clearActivePromptAttempt(sessionId: string): AcpChatSessionSnapshot | undefined;
   isCurrentPromptAttempt(sessionId: string, promptAttemptId: string): boolean;
@@ -272,7 +286,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       activePromptAttemptId: null,
       activeRunId: null,
       pendingCancelPromptAttemptId: null,
-      promptCancellationRestoreState: null,
+      promptCancellation: null,
       pendingUserInputRequestIds: new Set(),
       pendingLocalSteerMessages: new Map(),
       replayFallback: null,
@@ -544,9 +558,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       if (!existingMessage.content.every((part) => part.type === 'text')) return false;
       if (!replayedMessage.content.every((part) => part.type === 'text')) return false;
       const existingText = existingMessage.content.map((part) => (part.type === 'text' ? part.text : '')).join('');
-      const replayedText = replayedMessage.content
-        .map((part) => (part.type === 'text' ? part.text : ''))
-        .join('');
+      const replayedText = replayedMessage.content.map((part) => (part.type === 'text' ? part.text : '')).join('');
       return (
         existingText.length > 0 &&
         replayedText.length > 0 &&
@@ -562,12 +574,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       const contentKey = idlessKey(message);
       const candidates = existing
         .map((candidate, index) => ({ candidate, index }))
-        .filter(
-          ({ candidate, index }) =>
-            !consumedExisting.has(index) &&
-            candidate.role === message.role &&
-            accepts(candidate)
-        );
+        .filter(({ candidate, index }) => !consumedExisting.has(index) && candidate.role === message.role && accepts(candidate));
       const exact = candidates.filter(({ candidate }) => idlessKey(candidate) === contentKey);
       const preferTrusted = (items: typeof candidates) =>
         replayedCreated === undefined
@@ -795,6 +802,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   ) => {
     const entry = getOrCreateEntry(sessionId);
     const activeRunChanged = entry.activeRunId !== activeRunId;
+    settleTrackedRunCancellation(entry, entry.activeRunId, activeRunId);
     entry.activeRunId = activeRunId;
     let chatStateChanged = false;
     if (!entry.activePromptAttemptId) {
@@ -858,7 +866,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.activePromptAttemptId = promptAttemptId;
     entry.activeRunId = null;
     entry.pendingCancelPromptAttemptId = null;
-    entry.promptCancellationRestoreState = null;
+    entry.promptCancellation = null;
     entry.pendingUserInputRequestIds.clear();
     entry.chatState = ChatState.Streaming;
     entry.sessionLoadError = undefined;
@@ -895,7 +903,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     }
     entry.activePromptAttemptId = null;
     entry.pendingCancelPromptAttemptId = null;
-    entry.promptCancellationRestoreState = null;
+    entry.promptCancellation = null;
     entry.pendingUserInputRequestIds.clear();
     entry.progressMessage = undefined;
     entry.activeRunId = runId;
@@ -907,6 +915,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   const finishTrackedSteer: AcpChatSessionActions['finishTrackedSteer'] = (sessionId, runId) => {
     const entry = getOrCreateEntry(sessionId);
     if (entry.activeRunId === runId) {
+      settleTrackedRunCancellation(entry, entry.activeRunId, null);
       entry.activeRunId = null;
     }
     if (!entry.activePromptAttemptId) {
@@ -923,18 +932,19 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
   const startPromptCancellation: AcpChatSessionActions['startPromptCancellation'] = (
     sessionId,
-    promptAttemptId
+    promptAttemptId,
+    requestId
   ) => {
     const entry = sessionsById.get(sessionId);
     if (!entry || entry.activePromptAttemptId !== promptAttemptId) {
       return undefined;
     }
 
-    entry.promptCancellationRestoreState = {
-      activeRunId: entry.activeRunId,
-      chatState: entry.chatState,
-      pendingUserInputRequestIds: new Set(entry.pendingUserInputRequestIds),
-    };
+    entry.promptCancellation = createPromptCancellation(
+      promptAttemptId,
+      entry.activeRunId,
+      requestId
+    );
     entry.activePromptAttemptId = null;
     entry.activeRunId = null;
     entry.pendingCancelPromptAttemptId = promptAttemptId;
@@ -945,60 +955,99 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     return notify(sessionId, entry);
   };
 
-  const clearPromptCancellation: AcpChatSessionActions['clearPromptCancellation'] = (
+  const startActiveRunCancellation: AcpChatSessionActions['startActiveRunCancellation'] = (
     sessionId,
-    promptAttemptId
+    runId,
+    requestId
   ) => {
     const entry = sessionsById.get(sessionId);
-    if (!entry || entry.pendingCancelPromptAttemptId !== promptAttemptId) {
+    if (!entry || entry.activePromptAttemptId || entry.activeRunId !== runId) {
       return undefined;
     }
 
-    entry.pendingCancelPromptAttemptId = null;
-    entry.promptCancellationRestoreState = null;
+    entry.promptCancellation = createPromptCancellation(null, runId, requestId);
+    entry.progressMessage = undefined;
     return notify(sessionId, entry);
   };
 
-  const restorePromptCancellation: AcpChatSessionActions['restorePromptCancellation'] = (
+  const retryPromptCancellation: AcpChatSessionActions['retryPromptCancellation'] = (
     sessionId,
-    promptAttemptId
+    requestId
   ) => {
     const entry = sessionsById.get(sessionId);
+    if (!entry?.promptCancellation) {
+      return undefined;
+    }
+
+    entry.promptCancellation = {
+      ...entry.promptCancellation,
+      phase: 'cancelling',
+      requestId,
+      cancelInFlight: true,
+    };
+    return notify(sessionId, entry);
+  };
+
+  const reportPromptCancelRequest: AcpChatSessionActions['reportPromptCancelRequest'] = (
+    sessionId,
+    requestId,
+    outcome
+  ) => {
+    const entry = sessionsById.get(sessionId);
+    const cancellation = entry?.promptCancellation;
     if (
       !entry ||
-      entry.pendingCancelPromptAttemptId !== promptAttemptId ||
-      !entry.promptCancellationRestoreState
+      !cancellation ||
+      cancellation.requestId !== requestId ||
+      (outcome === 'stalled' && cancellation.phase === 'cancelStalled')
     ) {
       return undefined;
     }
 
-    const restoreState = entry.promptCancellationRestoreState;
-    entry.activePromptAttemptId = promptAttemptId;
-    entry.activeRunId = restoreState.activeRunId;
-    entry.pendingCancelPromptAttemptId = null;
-    entry.promptCancellationRestoreState = null;
-    entry.pendingUserInputRequestIds = new Set(restoreState.pendingUserInputRequestIds);
-    entry.chatState = restoreState.chatState;
+    const next: PromptCancellationState =
+      outcome === 'stalled'
+        ? { ...cancellation, phase: 'cancelStalled' }
+        : {
+            ...cancellation,
+            cancelInFlight: false,
+            phase:
+              outcome === 'failed' && !cancellation.promptSettled
+                ? 'cancelStalled'
+                : cancellation.phase,
+          };
+    entry.promptCancellation = next;
+    if (next.promptSettled && !next.cancelInFlight) {
+      clearFinishedPromptCancellation(entry);
+    }
     return notify(sessionId, entry);
   };
 
-  const waitForPromptCancellation: AcpChatSessionActions['waitForPromptCancellation'] = (
+  const settlePromptCancellation: AcpChatSessionActions['settlePromptCancellation'] = (
     sessionId,
     promptAttemptId
   ) => {
     const entry = sessionsById.get(sessionId);
-    if (!entry || entry.pendingCancelPromptAttemptId !== promptAttemptId) {
-      return Promise.resolve();
+    const cancellation = entry?.promptCancellation;
+    if (!entry || !cancellation || cancellation.attemptId !== promptAttemptId) {
+      return undefined;
     }
 
-    return new Promise((resolve) => {
-      const unsubscribe = subscribe(sessionId, (snapshot) => {
-        if (snapshot.pendingCancelPromptAttemptId !== promptAttemptId) {
-          unsubscribe();
-          resolve();
-        }
-      });
-    });
+    entry.promptCancellation = { ...cancellation, promptSettled: true };
+    if (!entry.promptCancellation.cancelInFlight) {
+      clearFinishedPromptCancellation(entry);
+    }
+    return notify(sessionId, entry);
+  };
+
+  const confirmNoActiveRun: AcpChatSessionActions['confirmNoActiveRun'] = (sessionId) => {
+    const entry = sessionsById.get(sessionId);
+    if (!entry?.promptCancellation) {
+      return undefined;
+    }
+
+    entry.activeRunId = null;
+    clearFinishedPromptCancellation(entry);
+    return notify(sessionId, entry);
   };
 
   const finishPromptAttemptIfCurrent: AcpChatSessionActions['finishPromptAttemptIfCurrent'] = (
@@ -1013,7 +1062,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.activePromptAttemptId = null;
     entry.activeRunId = null;
     entry.pendingCancelPromptAttemptId = null;
-    entry.promptCancellationRestoreState = null;
+    entry.promptCancellation = null;
     entry.pendingUserInputRequestIds.clear();
     discardPendingLocalSteerMessages(entry);
     entry.progressMessage = undefined;
@@ -1181,9 +1230,11 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     acceptSteeredPromptAttempt,
     finishTrackedSteer,
     startPromptCancellation,
-    clearPromptCancellation,
-    restorePromptCancellation,
-    waitForPromptCancellation,
+    startActiveRunCancellation,
+    retryPromptCancellation,
+    reportPromptCancelRequest,
+    settlePromptCancellation,
+    confirmNoActiveRun,
     finishPromptAttemptIfCurrent,
     clearActivePromptAttempt,
     isCurrentPromptAttempt,
@@ -1268,9 +1319,11 @@ function actionsFromStore(store: AcpChatSessionStoreInternal): AcpChatSessionAct
     acceptSteeredPromptAttempt: store.acceptSteeredPromptAttempt,
     finishTrackedSteer: store.finishTrackedSteer,
     startPromptCancellation: store.startPromptCancellation,
-    clearPromptCancellation: store.clearPromptCancellation,
-    restorePromptCancellation: store.restorePromptCancellation,
-    waitForPromptCancellation: store.waitForPromptCancellation,
+    startActiveRunCancellation: store.startActiveRunCancellation,
+    retryPromptCancellation: store.retryPromptCancellation,
+    reportPromptCancelRequest: store.reportPromptCancelRequest,
+    settlePromptCancellation: store.settlePromptCancellation,
+    confirmNoActiveRun: store.confirmNoActiveRun,
     finishPromptAttemptIfCurrent: store.finishPromptAttemptIfCurrent,
     clearActivePromptAttempt: store.clearActivePromptAttempt,
     isCurrentPromptAttempt: store.isCurrentPromptAttempt,
@@ -1297,6 +1350,7 @@ function applyChatStateChanges(entry: StoreEntry, changes: AcpChatStateChange[])
           entry.session = { ...entry.session, name: change.name };
         }
         if (change.activeRunId !== undefined) {
+          settleTrackedRunCancellation(entry, entry.activeRunId, change.activeRunId);
           entry.activeRunId = change.activeRunId;
           if (!entry.replaying && !entry.activePromptAttemptId) {
             if (
@@ -1339,6 +1393,55 @@ function shouldClearProgressMessage(notification: SessionNotification): boolean 
   }
 }
 
+function createPromptCancellation(
+  attemptId: string | null,
+  runId: string | null,
+  requestId: string
+): PromptCancellationState {
+  return {
+    attemptId,
+    runId,
+    phase: 'cancelling',
+    requestId,
+    cancelInFlight: true,
+    promptSettled: false,
+  };
+}
+
+function clearFinishedPromptCancellation(entry: StoreEntry): void {
+  entry.promptCancellation = null;
+  entry.pendingCancelPromptAttemptId = null;
+  if (
+    !entry.activePromptAttemptId &&
+    !entry.activeRunId &&
+    entry.pendingUserInputRequestIds.size === 0
+  ) {
+    entry.chatState = ChatState.Idle;
+    entry.progressMessage = undefined;
+  }
+}
+
+function settleTrackedRunCancellation(
+  entry: StoreEntry,
+  previousActiveRunId: string | null,
+  nextActiveRunId: string | null
+): void {
+  const cancellation = entry.promptCancellation;
+  if (
+    !cancellation ||
+    cancellation.attemptId !== null ||
+    cancellation.runId === null ||
+    previousActiveRunId !== cancellation.runId ||
+    nextActiveRunId === cancellation.runId
+  ) {
+    return;
+  }
+  entry.promptCancellation = { ...cancellation, promptSettled: true };
+  if (!entry.promptCancellation.cancelInFlight) {
+    clearFinishedPromptCancellation(entry);
+  }
+}
+
 function resetReplayState(entry: StoreEntry): void {
   entry.messages = [];
   entry.tokenState = { ...initialTokenState };
@@ -1346,8 +1449,7 @@ function resetReplayState(entry: StoreEntry): void {
   entry.progressMessage = undefined;
   entry.activeRunId = null;
   entry.pendingEarlierPages = [];
-  entry.pendingCancelPromptAttemptId = null;
-  entry.promptCancellationRestoreState = null;
+  // Prompt cancellation state survives replays; only an authoritative load confirms the run ended.
   entry.adapter = createAcpSessionNotificationAdapter();
 }
 
@@ -1454,6 +1556,7 @@ function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
     activePromptAttemptId: entry.activePromptAttemptId,
     activeRunId: entry.activeRunId,
     pendingCancelPromptAttemptId: entry.pendingCancelPromptAttemptId,
+    promptCancellation: entry.promptCancellation,
     stateVersion: entry.stateVersion ?? 0,
   };
 }
