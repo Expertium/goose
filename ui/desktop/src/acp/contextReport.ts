@@ -37,11 +37,32 @@ export const CONTEXT_REPORT_CACHE_LIMIT = 50;
 const reportCache = new Map<string, ContextReportCacheEntry>();
 const prefetchesInFlight = new Set<string>();
 const sessionGenerations = new Map<string, number>();
+const cacheListeners = new Set<() => void>();
 let configGeneration = 0;
 let requestSequence = 0;
+let cacheVersion = 0;
 
 function sessionGenerationOf(sessionId: string): number {
   return sessionGenerations.get(sessionId) ?? 0;
+}
+
+function bumpCacheVersion(): void {
+  cacheVersion += 1;
+  for (const listener of cacheListeners) {
+    listener();
+  }
+}
+
+/** Subscribe to cache invalidations so mounted consumers can re-run prefetch. */
+export function subscribeContextReportCache(listener: () => void): () => void {
+  cacheListeners.add(listener);
+  return () => {
+    cacheListeners.delete(listener);
+  };
+}
+
+export function getContextReportCacheVersion(): number {
+  return cacheVersion;
 }
 
 export function beginContextReportRequest(sessionId: string): ContextReportRequest {
@@ -59,6 +80,7 @@ export function beginContextReportRequest(sessionId: string): ContextReportReque
  */
 export function invalidateContextReportsForConfigChange(): void {
   configGeneration += 1;
+  bumpCacheVersion();
 }
 
 /**
@@ -68,6 +90,7 @@ export function invalidateContextReportsForConfigChange(): void {
 export function deleteCachedContextReport(sessionId: string): void {
   sessionGenerations.set(sessionId, sessionGenerationOf(sessionId) + 1);
   reportCache.delete(sessionId);
+  bumpCacheVersion();
 }
 
 function signatureOf(meta: ContextReportCacheMeta): string {
@@ -90,21 +113,22 @@ export function readCachedContextReport(sessionId: string): ContextReport | null
   return entry.report;
 }
 
+/** Returns false when the report belongs to a superseded request and was not cached. */
 export function cacheContextReport(
   sessionId: string,
   report: ContextReport,
   meta: ContextReportCacheMeta
-): void {
+): boolean {
   const request = meta.request ?? beginContextReportRequest(sessionId);
   if (
     request.generation !== configGeneration ||
     request.sessionGeneration !== sessionGenerationOf(sessionId)
   ) {
-    return;
+    return false;
   }
   const existing = reportCache.get(sessionId);
   if (existing && existing.requestSequence > request.sequence) {
-    return;
+    return false;
   }
   reportCache.set(sessionId, {
     report,
@@ -121,6 +145,7 @@ export function cacheContextReport(
       reportCache.delete(oldest);
     }
   }
+  return true;
 }
 
 export function isContextReportFresh(sessionId: string, meta: ContextReportCacheMeta): boolean {
@@ -165,4 +190,5 @@ export function clearContextReportCache(): void {
   sessionGenerations.clear();
   configGeneration = 0;
   requestSequence = 0;
+  bumpCacheVersion();
 }

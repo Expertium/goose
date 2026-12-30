@@ -7,7 +7,7 @@ import { ChatState } from '../types/chatState';
 import type { UserInput } from '../types/message';
 import { LocalMessageStorage } from '../utils/localMessageStorage';
 import ChatInput from './ChatInput';
-import { prefetchContextReport } from '../acp/contextReport';
+import { invalidateContextReportsForConfigChange, prefetchContextReport } from '../acp/contextReport';
 import { TooltipProvider } from './ui/Tooltip';
 
 vi.mock('../hooks/useAudioRecorder', () => ({
@@ -138,6 +138,11 @@ describe('ChatInput dictation', () => {
 
     rerender(renderWithActive(true));
     expect(prefetchContextReport).toHaveBeenCalledWith('session-1', 1500, expect.any(String));
+
+    act(() => {
+      invalidateContextReportsForConfigChange();
+    });
+    expect(prefetchContextReport).toHaveBeenCalledTimes(2);
     unmount();
   });
 

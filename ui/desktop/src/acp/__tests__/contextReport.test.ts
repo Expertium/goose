@@ -7,10 +7,12 @@ import {
   CONTEXT_REPORT_CACHE_LIMIT,
   deleteCachedContextReport,
   getContextReport,
+  getContextReportCacheVersion,
   invalidateContextReportsForConfigChange,
   isContextReportFresh,
   prefetchContextReport,
   readCachedContextReport,
+  subscribeContextReportCache,
   type ContextReport,
 } from '../contextReport';
 
@@ -176,16 +178,20 @@ describe('context report cache', () => {
     const later = beginContextReportRequest('session-1');
     const newerReport = { ...report, totalTokens: 2_000 } as ContextReport;
 
-    cacheContextReport('session-1', newerReport, {
-      isTurnRunning: false,
-      totalTokens: 2_000,
-      request: later,
-    });
-    cacheContextReport('session-1', report, {
-      isTurnRunning: false,
-      totalTokens: 1_500,
-      request: earlier,
-    });
+    expect(
+      cacheContextReport('session-1', newerReport, {
+        isTurnRunning: false,
+        totalTokens: 2_000,
+        request: later,
+      })
+    ).toBe(true);
+    expect(
+      cacheContextReport('session-1', report, {
+        isTurnRunning: false,
+        totalTokens: 1_500,
+        request: earlier,
+      })
+    ).toBe(false);
 
     expect(readCachedContextReport('session-1')).toBe(newerReport);
     expect(isContextReportFresh('session-1', { isTurnRunning: false, totalTokens: 2_000 })).toBe(
@@ -243,5 +249,22 @@ describe('context report cache', () => {
 
     expect(readCachedContextReport('session-0')).toBe(report);
     expect(readCachedContextReport('session-1')).toBeNull();
+  });
+
+  it('notifies cache-version subscribers on invalidations', () => {
+    const listener = vi.fn();
+    const unsubscribe = subscribeContextReportCache(listener);
+    const initialVersion = getContextReportCacheVersion();
+
+    invalidateContextReportsForConfigChange();
+    expect(getContextReportCacheVersion()).toBe(initialVersion + 1);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    deleteCachedContextReport('session-1');
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    unsubscribe();
+    invalidateContextReportsForConfigChange();
+    expect(listener).toHaveBeenCalledTimes(2);
   });
 });

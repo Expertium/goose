@@ -220,22 +220,27 @@ describe('ContextXrayDialog', () => {
     await waitFor(() => expect(screen.getByText('2k')).toBeInTheDocument());
   });
 
-  it('does not cache a report whose request started before a config change', async () => {
-    let resolveFetch!: (value: ContextReport) => void;
-    getContextReport.mockReturnValueOnce(
-      new Promise<ContextReport>((resolve) => {
-        resolveFetch = resolve;
-      })
-    );
+  it('discards a report from before a config change and refetches', async () => {
+    let resolveStale!: (value: ContextReport) => void;
+    const freshReport: ContextReport = { ...report, totalTokens: 2_000 };
+    getContextReport
+      .mockReturnValueOnce(
+        new Promise<ContextReport>((resolve) => {
+          resolveStale = resolve;
+        })
+      )
+      .mockResolvedValueOnce(freshReport);
     renderDialog();
     expect(getContextReport).toHaveBeenCalledTimes(1);
 
     invalidateContextReportsForConfigChange();
     await act(async () => {
-      resolveFetch(report);
+      resolveStale(report);
     });
 
-    expect(readCachedContextReport('session-1')).toBeNull();
+    await waitFor(() => expect(screen.getByText('2k')).toBeInTheDocument());
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+    expect(readCachedContextReport('session-1')?.totalTokens).toBe(2_000);
   });
 
   it('clears a previous error when the dialog is reopened', async () => {
@@ -251,6 +256,48 @@ describe('ContextXrayDialog', () => {
     rerender({ open: true });
 
     expect(screen.queryByText('Could not load the context report.')).not.toBeInTheDocument();
+  });
+
+  it('refreshes when a turn finishes even if the token total did not change', async () => {
+    const updatedReport: ContextReport = { ...report, totalTokens: 2_000 };
+    getContextReport.mockResolvedValueOnce(report).mockResolvedValueOnce(updatedReport);
+    const { rerender } = renderDialog();
+    await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+
+    rerender({ isTurnRunning: true });
+    expect(getContextReport).toHaveBeenCalledTimes(1);
+
+    rerender({ isTurnRunning: false });
+    await waitFor(() => expect(screen.getByText('2k')).toBeInTheDocument());
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+  });
+
+  it('refreshes on reopen after a turn finished while the dialog was closed', async () => {
+    const updatedReport: ContextReport = { ...report, totalTokens: 2_000 };
+    getContextReport.mockResolvedValueOnce(report).mockResolvedValueOnce(updatedReport);
+    const { rerender } = renderDialog();
+    await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+
+    rerender({ isTurnRunning: true });
+    expect(getContextReport).toHaveBeenCalledTimes(1);
+    rerender({ open: false, isTurnRunning: true });
+    rerender({ open: true, isTurnRunning: false });
+
+    await waitFor(() => expect(screen.getByText('2k')).toBeInTheDocument());
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a failed-load error across token updates while the turn is running', async () => {
+    getContextReport.mockRejectedValueOnce(new Error('boom'));
+    const { rerender } = renderDialog();
+    await waitFor(() =>
+      expect(screen.getByText('Could not load the context report.')).toBeInTheDocument()
+    );
+
+    rerender({ totalTokens: 1_760, isTurnRunning: true });
+
+    expect(screen.getByText('Could not load the context report.')).toBeInTheDocument();
+    expect(getContextReport).toHaveBeenCalledTimes(1);
   });
 
   it('treats waiting for user input as not running a turn', () => {

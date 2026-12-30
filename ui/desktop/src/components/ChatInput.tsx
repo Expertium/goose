@@ -1,4 +1,4 @@
-import React, { useRef, useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useRef, useState, useEffect, useMemo, useCallback, useSyncExternalStore } from 'react';
 import { ArrowUp, Bug } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/Tooltip';
 import { Button } from './ui/button';
@@ -24,7 +24,11 @@ import { COST_TRACKING_ENABLED } from '../updates';
 import { CostTracker } from './bottom_menu/CostTracker';
 import { ContextWindowIndicator } from './bottom_menu/ContextWindowIndicator';
 import { ContextXrayDialog } from './context_xray/ContextXrayDialog';
-import { prefetchContextReport } from '../acp/contextReport';
+import {
+  getContextReportCacheVersion,
+  prefetchContextReport,
+  subscribeContextReportCache,
+} from '../acp/contextReport';
 import { DroppedFile, useFileDrop } from '../hooks/useFileDrop';
 import { Recipe } from '../recipe';
 import { MessageQueue, QueuedMessage } from './MessageQueue';
@@ -431,6 +435,11 @@ export default function ChatInput({
   const contextXrayTurnRunning = isTurnRunning(chatState);
   const contextXrayTotalTokens = totalTokens || 0;
   const contextXraySignature = `${effectiveModel ?? ''}|${effectiveProvider ?? ''}|${currentWorkingDir ?? ''}`;
+  const contextReportCacheVersion = useSyncExternalStore(
+    subscribeContextReportCache,
+    getContextReportCacheVersion,
+    getContextReportCacheVersion
+  );
   useEffect(() => {
     if (
       !isActiveSession ||
@@ -449,6 +458,7 @@ export default function ChatInput({
     contextXrayTurnRunning,
     contextXrayTotalTokens,
     contextXraySignature,
+    contextReportCacheVersion,
   ]);
 
   // Save queue state (paused/interrupted) to storage

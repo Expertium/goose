@@ -109,30 +109,41 @@ export function ContextXrayDialog({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
   const requestIdRef = useRef(0);
+  const wasOpenRef = useRef(false);
 
-  const fetchReport = useCallback(async () => {
-    const requestId = ++requestIdRef.current;
-    const request = beginContextReportRequest(sessionId);
-    setLoading(true);
-    try {
-      const result = await getContextReport(sessionId);
-      if (requestId !== requestIdRef.current) return;
-      cacheContextReport(sessionId, result, {
-        isTurnRunning,
-        totalTokens,
-        signature: contextSignature,
-        request,
-      });
-      setReport(result);
+  const fetchReport = useCallback(
+    async (retryAfterStale = false) => {
+      const requestId = ++requestIdRef.current;
+      const request = beginContextReportRequest(sessionId);
+      setLoading(true);
       setError(false);
-    } catch (err) {
-      if (requestId !== requestIdRef.current) return;
-      console.error('Failed to load context report:', err);
-      setError(true);
-    } finally {
-      if (requestId === requestIdRef.current) setLoading(false);
-    }
-  }, [contextSignature, isTurnRunning, sessionId, totalTokens]);
+      try {
+        const result = await getContextReport(sessionId);
+        if (requestId !== requestIdRef.current) return;
+        const cached = cacheContextReport(sessionId, result, {
+          isTurnRunning,
+          totalTokens,
+          signature: contextSignature,
+          request,
+        });
+        if (!cached) {
+          // The config or session changed while this request was in flight; discard
+          // the superseded report and retry once so the dialog never shows stale data.
+          if (!retryAfterStale) void fetchReport(true);
+          return;
+        }
+        setReport(result);
+        setError(false);
+      } catch (err) {
+        if (requestId !== requestIdRef.current) return;
+        console.error('Failed to load context report:', err);
+        setError(true);
+      } finally {
+        if (requestId === requestIdRef.current) setLoading(false);
+      }
+    },
+    [contextSignature, isTurnRunning, sessionId, totalTokens]
+  );
 
   const lastFetchRef = useRef<{
     isTurnRunning: boolean;
@@ -148,27 +159,26 @@ export function ContextXrayDialog({
   }, [sessionId]);
 
   useEffect(() => {
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
     if (!open) {
-      lastFetchRef.current = null;
       return;
     }
     const cachedReport = readCachedContextReport(sessionId);
     if (cachedReport) {
       setReport(cachedReport);
     }
-    setError(false);
+    if (justOpened) {
+      setError(false);
+    }
     const last = lastFetchRef.current;
     const cachedFresh = isContextReportFresh(sessionId, {
       isTurnRunning,
       totalTokens,
       signature: contextSignature,
     });
-    const shouldFetch =
-      !cachedFresh &&
-      (!last ||
-        (last.isTurnRunning && !isTurnRunning) ||
-        (!isTurnRunning &&
-          (last.totalTokens !== totalTokens || last.signature !== contextSignature)));
+    const turnJustFinished = Boolean(last?.isTurnRunning) && !isTurnRunning;
+    const shouldFetch = turnJustFinished || (!cachedFresh && (!last || !isTurnRunning));
     lastFetchRef.current = { isTurnRunning, totalTokens, signature: contextSignature };
     if (shouldFetch) void fetchReport();
   }, [contextSignature, open, isTurnRunning, totalTokens, sessionId, fetchReport]);
