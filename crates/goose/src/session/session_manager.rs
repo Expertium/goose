@@ -1252,7 +1252,7 @@ fn searchable_message_sql(case_sensitive: bool) -> (String, String, String) {
     let markdown_json = r"(json_extract(m.content_json, '$[0].text') GLOB '*[*_`[<&~|#>\+$\\]*' OR json_extract(m.content_json, '$[0].body') GLOB '*[*_`[<&~|#>\+$\\]*' OR json_extract(m.content_json, '$[0].message') GLOB '*[*_`[<&~|#>\+$\\]*')";
     let line_breaks =
         " OR instr(r.search_text, char(10)) > 0 OR instr(r.search_text, char(13)) > 0";
-    let prefilter_line_breaks = " OR instr(m.content_json, char(10)) > 0 OR instr(m.content_json, char(13)) > 0 OR instr(m.content_json, '\\n') > 0 OR instr(m.content_json, '\\r') > 0";
+    let prefilter_line_breaks = " OR instr(m.content_json, char(10)) > 0 OR instr(m.content_json, char(13)) > 0 OR instr(m.content_json, '\\n') > 0 OR instr(m.content_json, '\\r') > 0 OR instr(m.content_json, '\\t') > 0 OR instr(m.content_json, '\\b') > 0 OR instr(m.content_json, '\\f') > 0";
     let predicate = format!("json_valid(r.content_json) AND ({legacy_agent} OR {markdown} OR (SELECT count(*) FROM json_each(r.content_json)) > 1 OR instr(r.search_text, ?) > 0 OR length(CAST(r.content_json AS BLOB)) != length(r.content_json) OR instr(r.content_json, '\\u') > 0{line_breaks})");
     let prefilter = format!(
         "({} OR {} OR instr({}, ?) > 0 OR (SELECT count(*) FROM json_each(m.content_json)) > 1 OR length(CAST(m.content_json AS BLOB)) != length(m.content_json) OR instr(m.content_json, '\\u') > 0{prefilter_line_breaks})",

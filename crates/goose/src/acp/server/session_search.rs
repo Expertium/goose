@@ -591,6 +591,17 @@ mod tests {
             .unwrap();
         assert_eq!(block_response.total_matches, 1);
         assert_eq!(block_response.matches[0].message_id, "m-blocks");
+        let controls = Message::user()
+            .with_text("tab\tum back\u{8}space form\u{c}feed")
+            .with_id("m-controls");
+        manager.add_message("s1", &controls).await.unwrap();
+        for query in ["tab\tum", "back\u{8}space", "form\u{c}feed"] {
+            let response = search_session_messages(&manager, request(query))
+                .await
+                .unwrap();
+            assert_eq!(response.total_matches, 1, "{query:?}");
+            assert_eq!(response.matches[0].message_id, "m-controls", "{query:?}");
+        }
     }
 
     #[tokio::test]
