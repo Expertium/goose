@@ -614,10 +614,11 @@ function beginCancellation(
 
 function retryStop(sessionId: string): void {
   const requestId = uuidv7();
-  const started = acpChatSessionActions.retryPromptCancellation(sessionId, requestId);
-  if (started?.promptCancellation) {
-    sendPromptCancelRequest(sessionId, requestId, started.promptCancellation.runId);
-  }
+  beginCancellation(
+    sessionId,
+    requestId,
+    acpChatSessionActions.retryPromptCancellation(sessionId, requestId)
+  );
 }
 
 function stop(sessionId: string): void {

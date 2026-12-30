@@ -557,8 +557,12 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     const idlessContentAgrees = (existingMessage: Message, replayedMessage: Message) => {
       if (!existingMessage.content.every((part) => part.type === 'text')) return false;
       if (!replayedMessage.content.every((part) => part.type === 'text')) return false;
-      const existingText = existingMessage.content.map((part) => (part.type === 'text' ? part.text : '')).join('');
-      const replayedText = replayedMessage.content.map((part) => (part.type === 'text' ? part.text : '')).join('');
+      const existingText = existingMessage.content
+        .map((part) => (part.type === 'text' ? part.text : ''))
+        .join('');
+      const replayedText = replayedMessage.content
+        .map((part) => (part.type === 'text' ? part.text : ''))
+        .join('');
       return (
         existingText.length > 0 &&
         replayedText.length > 0 &&
@@ -574,7 +578,10 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       const contentKey = idlessKey(message);
       const candidates = existing
         .map((candidate, index) => ({ candidate, index }))
-        .filter(({ candidate, index }) => !consumedExisting.has(index) && candidate.role === message.role && accepts(candidate));
+        .filter(
+          ({ candidate, index }) =>
+            !consumedExisting.has(index) && candidate.role === message.role && accepts(candidate)
+        );
       const exact = candidates.filter(({ candidate }) => idlessKey(candidate) === contentKey);
       const preferTrusted = (items: typeof candidates) =>
         replayedCreated === undefined
@@ -966,6 +973,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     }
 
     entry.promptCancellation = createPromptCancellation(null, runId, requestId);
+    entry.pendingCancelPromptAttemptId = runId;
     entry.progressMessage = undefined;
     return notify(sessionId, entry);
   };
@@ -1041,7 +1049,14 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
   const confirmNoActiveRun: AcpChatSessionActions['confirmNoActiveRun'] = (sessionId) => {
     const entry = sessionsById.get(sessionId);
-    if (!entry?.promptCancellation) {
+    const cancellation = entry?.promptCancellation;
+    if (!entry || !cancellation) {
+      return undefined;
+    }
+    if (
+      cancellation.attemptId !== null &&
+      (!cancellation.promptSettled || cancellation.cancelInFlight)
+    ) {
       return undefined;
     }
 

@@ -350,6 +350,13 @@ describe('ACP sessions', () => {
     expect(
       parseLoadMeta({ meta: { hasEarlier: true, earliestCursor: 'msg-2' } } as never).earliestCursor
     ).toBe('msg-2');
+    expect(parseLoadMeta({ meta: { goose: { activeRunId: 'run_1' } } } as never).activeRunId).toBe(
+      'run_1'
+    );
+    expect(
+      parseLoadMeta({ meta: { goose: { activeRunId: null } } } as never).activeRunId
+    ).toBeNull();
+    expect(parseLoadMeta({ meta: {} } as never).activeRunId).toBeUndefined();
   });
 
   it('requests an earlier page before the cursor', async () => {

@@ -10,6 +10,8 @@ import {
   type AcpChatSessionSnapshot,
 } from '../chatSessionStore';
 import { acpCancelPrompt, acpPromptSession, acpSteerSession } from '../prompt';
+import { cancelAcpPermissionRequests, pendingAcpPermissionRequestIds } from '../permissionRequests';
+import { pendingAcpElicitationRequestIds } from '../elicitationRequests';
 import {
   acpForkSession,
   acpGetSessionListItem,
@@ -71,6 +73,16 @@ vi.mock('../prompt', () => ({
   acpCancelPrompt: vi.fn(),
   acpPromptSession: vi.fn(),
   acpSteerSession: vi.fn(),
+}));
+
+vi.mock('../permissionRequests', () => ({
+  pendingAcpPermissionRequestIds: vi.fn(() => []),
+  cancelAcpPermissionRequests: vi.fn(),
+}));
+
+vi.mock('../elicitationRequests', () => ({
+  pendingAcpElicitationRequestIds: vi.fn(() => []),
+  cancelAcpElicitationRequests: vi.fn(),
 }));
 
 const SESSION_ID = 'session-1';
@@ -161,7 +173,10 @@ function snapshotWithCancellation(
   };
 }
 
-function mockPendingToolPermissionCancellation(existingMessage: Message, permissionMessage: Message) {
+function mockPendingToolPermissionCancellation(
+  existingMessage: Message,
+  permissionMessage: Message
+) {
   const state = {
     snapshot: {
       ...snapshotWithActivePrompt('attempt-1'),
@@ -760,6 +775,8 @@ describe('acpChatSessionController.stop', () => {
     vi.mocked(acpChatSessionActions.retryPromptCancellation).mockImplementation((_sid, req) =>
       snapshotWithCancellation(cancellingState('attempt-1', req))
     );
+    vi.mocked(pendingAcpPermissionRequestIds).mockReturnValue([]);
+    vi.mocked(pendingAcpElicitationRequestIds).mockReturnValue([]);
   });
 
   it('retries an existing stalled cancellation with a fresh request id', () => {
@@ -770,6 +787,7 @@ describe('acpChatSessionController.stop', () => {
         cancelInFlight: false,
       })
     );
+    vi.mocked(pendingAcpPermissionRequestIds).mockReturnValue(['tool-1']);
 
     acpChatSessionController.stop(SESSION_ID);
 
@@ -778,6 +796,7 @@ describe('acpChatSessionController.stop', () => {
       expect.any(String)
     );
     expect(acpCancelPrompt).toHaveBeenCalledWith(SESSION_ID, 'run-1');
+    expect(cancelAcpPermissionRequests).toHaveBeenCalledWith(SESSION_ID, ['tool-1']);
     expect(acpChatSessionActions.startPromptCancellation).not.toHaveBeenCalled();
   });
 
