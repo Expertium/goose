@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   retryStop: vi.fn(),
   getSessionListItem: vi.fn(),
   setMessages: vi.fn(),
+  setSessionActiveRunId: vi.fn(),
   toastError: vi.fn(),
 }));
 vi.mock('../toasts', () => ({ toastError: mocks.toastError }));
@@ -25,7 +26,10 @@ vi.mock('../acp/chatSessionController', () => ({
 vi.mock('../acp/chatSessionStore', () => ({
   useAcpChatSessionSnapshot: () => mocks.snapshot,
   acpChatSessionStore: { getSnapshot: () => mocks.snapshot },
-  acpChatSessionActions: { setMessages: mocks.setMessages, setSessionActiveRunId: vi.fn() },
+  acpChatSessionActions: {
+    setMessages: mocks.setMessages,
+    setSessionActiveRunId: mocks.setSessionActiveRunId,
+  },
 }));
 
 vi.mock('../acp/sessions', () => ({
@@ -204,6 +208,35 @@ describe('useChatSession handleSubmit', () => {
     });
 
     expect(mocks.getSessionListItem).not.toHaveBeenCalled();
+  });
+
+  it('keeps polling a tracked-run cancellation and syncs the ended run', async () => {
+    vi.useFakeTimers();
+    vi.resetAllMocks();
+    mocks.getSessionListItem.mockResolvedValue({ activeRunId: null, messageCount: 1 });
+    renderChatSession(
+      [createUserMessage('Question')],
+      {
+        chatState: ChatState.Streaming,
+        activeRunId: 'run-1',
+        promptCancellation: {
+          attemptId: null,
+          runId: 'run-1',
+          phase: 'cancelling',
+          requestId: 'request-1',
+          cancelInFlight: true,
+          promptSettled: false,
+        },
+      },
+      { isActive: true }
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+
+    expect(mocks.getSessionListItem).toHaveBeenCalled();
+    expect(mocks.setSessionActiveRunId).toHaveBeenCalledWith('sess-1', null);
   });
 
   it('keeps polling after a response arrives while the chat becomes replaying', async () => {
