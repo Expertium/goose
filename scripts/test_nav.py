@@ -98,6 +98,12 @@ class NavTests(unittest.TestCase):
             ("class", "AfterMultiline"), ("method", "runMulti"), ("class", "Recovered"),
             ("method", "runRecovered")} <= found)
         self.assertNotIn(("class", "Fake"), found); self.assertNotIn(("class", "Fake2"), found)
+        tsx4 = ["class GenericBody {", "  render() {", "    const f = <T extends {", '      note: ">"; // a > b',
+            "      b: `{ > }`", "      /* } > */ c: string", "    }>(x: T) => x;", "  }", "  afterBody() {}", "}",
+            "export class AfterGenericBody {", "  runBody() {}", "}"]
+        found = self.symbols("e.tsx", tsx4)
+        self.assertTrue({("class", "GenericBody"), ("method", "render"), ("method", "afterBody"),
+            ("class", "AfterGenericBody"), ("method", "runBody")} <= found)
     def test_callers_and_dollar_identifiers(self) -> None:
         self.write("a.rs", "fn make() -> Target {\n    target()\n}\nfn target() { target(); }\n")
         self.write("b.ts", "const $foo = 1;\nconst foo = 2;\n")

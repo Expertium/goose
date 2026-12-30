@@ -279,20 +279,35 @@ def jsx_starts_after(cleaned: str, next_ch: str) -> bool:
 
 def scan_generic_angle(line: str, i: int, state: dict, out: list[str]) -> int:
     depth, braces = state["generic_angle"], state["generic_braces"]
-    while i < len(line) and depth > 0:
+    n = len(line)
+    while i < n and depth > 0:
+        if line.startswith("//", i):
+            out.append(" "); state["generic_angle"], state["generic_braces"] = depth, braces; return n
+        if line.startswith("/*", i):
+            end = line.find("*/", i + 2)
+            if end < 0:
+                state["block_comment"] = True; out.append(" ")
+                state["generic_angle"], state["generic_braces"] = depth, braces; return n
+            i = end + 2; out.append(" "); continue
         if line.startswith("=>", i) or line.startswith("->", i):
             out.append(line[i:i + 2]); i += 2; continue
         ch = line[i]
-        if ch == "<": depth += 1
-        elif ch == ">":
+        if ch == "`" or ch in "'\"":
+            end = template_end_on_line(line, i + 1) if ch == "`" else closing_quote_on_line(line, i + 1, ch)
+            if end is None:
+                state["quote"] = ch; out.append(" ")
+                state["generic_angle"], state["generic_braces"] = depth, braces; return n
+            i = end + 1; out.append(" "); continue
+        if ch == "<" and braces == 0: depth += 1
+        elif ch == ">" and braces == 0:
             depth -= 1
             if depth == 0:
-                out.append(ch); state["generic_angle"] = 0; state["generic_braces"] = 0
+                out.append(ch); state["generic_angle"] = 0; state["generic_braces"] = 0; state["generic_lines"] = 0
                 return i + 1
         elif ch == "{": braces += 1
         elif ch == "}": braces = max(0, braces - 1)
         elif ch == ";" and braces == 0:
-            state["generic_angle"] = 0; state["generic_braces"] = 0
+            state["generic_angle"] = 0; state["generic_braces"] = 0; state["generic_lines"] = 0
             return i
         out.append(ch); i += 1
     state["generic_angle"], state["generic_braces"] = depth, braces
@@ -322,6 +337,12 @@ def strip_ts_line(line: str, state: dict) -> str:
                     state["quote"] = None; out.append(" ")
                 i += 1
             continue
+        if state["block_comment"]:
+            if line.startswith("*/", i):
+                state["block_comment"] = False; out.append(" "); i += 2
+            else:
+                i += 1
+            continue
         if state["generic_angle"]:
             if line.strip() and state["generic_lines"] < 20:
                 state["generic_lines"] += 1
@@ -335,12 +356,6 @@ def strip_ts_line(line: str, state: dict) -> str:
             continue
         if state["jsx_expr"] > 0:
             i, state["jsx_expr"] = scan_js_expression(line, i, state, state["jsx_expr"])
-            continue
-        if state["block_comment"]:
-            if line.startswith("*/", i):
-                state["block_comment"] = False; out.append(" "); i += 2
-            else:
-                i += 1
             continue
         if tag is not None:
             if tag["quote"]:
