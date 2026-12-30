@@ -779,6 +779,27 @@ describe('acpChatSessionController.stop', () => {
     vi.mocked(pendingAcpElicitationRequestIds).mockReturnValue([]);
   });
 
+  it('cancels an active run when no prompt attempt is tracked', () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      activeRunId: 'run-1',
+      chatState: ChatState.Streaming,
+    });
+    vi.mocked(acpChatSessionActions.startActiveRunCancellation).mockReturnValue(
+      snapshotWithCancellation(cancellingState(null, 'request-1'))
+    );
+
+    acpChatSessionController.stop(SESSION_ID);
+
+    expect(acpChatSessionActions.startActiveRunCancellation).toHaveBeenCalledWith(
+      SESSION_ID,
+      'run-1',
+      expect.any(String)
+    );
+    expect(acpCancelPrompt).toHaveBeenCalledWith(SESSION_ID, 'run-1');
+    expect(acpChatSessionActions.startPromptCancellation).not.toHaveBeenCalled();
+  });
+
   it('retries an existing stalled cancellation with a fresh request id', () => {
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(
       snapshotWithCancellation({
@@ -1068,7 +1089,7 @@ describe('acpChatSessionController.updateMessage', () => {
     expect(acpPromptSession).not.toHaveBeenCalled();
   });
 
-  it('ignores edits before truncating while a prompt is active', async () => {
+  it('refuses edits before truncating while a prompt is active', async () => {
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(
       snapshotWithActivePrompt('attempt-1')
     );
@@ -1090,7 +1111,7 @@ describe('acpChatSessionController.updateMessage', () => {
           onFinish: vi.fn(),
         }
       )
-    ).resolves.toBeUndefined();
+    ).rejects.toThrow('Cannot update message while prompt is active');
 
     expect(acpChatSessionActions.setChatState).not.toHaveBeenCalledWith(
       SESSION_ID,
@@ -1178,7 +1199,7 @@ describe('acpChatSessionController.updateMessage', () => {
     expect(acpPromptSession).not.toHaveBeenCalled();
   });
 
-  it('ignores edits while the transcript is replaying', async () => {
+  it('refuses edits while the transcript is replaying', async () => {
     const existingMessage = userMessage();
     const replayingSnapshot: AcpChatSessionSnapshot = {
       ...snapshotWithActivePrompt(null),
@@ -1196,7 +1217,7 @@ describe('acpChatSessionController.updateMessage', () => {
         [],
         { getCurrentSnapshot: () => replayingSnapshot, onFinish: vi.fn() }
       )
-    ).resolves.toBeUndefined();
+    ).rejects.toThrow('Cannot update message while the transcript is replaying');
 
     await expect(
       acpChatSessionController.updateMessage(
@@ -1207,7 +1228,7 @@ describe('acpChatSessionController.updateMessage', () => {
         [],
         { getCurrentSnapshot: () => replayingSnapshot, onFinish: vi.fn() }
       )
-    ).resolves.toBeUndefined();
+    ).rejects.toThrow('Cannot update message while the transcript is replaying');
 
     expect(acpTruncateSessionConversation).not.toHaveBeenCalled();
     expect(acpPromptSession).not.toHaveBeenCalled();

@@ -4,7 +4,9 @@ import type {
 } from '@agentclientprotocol/sdk/unstable';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  cancelAcpPermissionRequests,
   cancelAcpPermissionRequestsForSession,
+  pendingAcpPermissionRequestIds,
   requestAcpPermission,
   resolveAcpPermissionRequest,
 } from '../permissionRequests';
@@ -75,6 +77,24 @@ describe('ACP permission requests', () => {
     for (const sessionId of TEST_SESSION_IDS) {
       cancelAcpPermissionRequestsForSession(sessionId);
     }
+  });
+
+  it('cancels only the snapshotted tool call ids and leaves later requests pending', async () => {
+    vi.resetAllMocks();
+    const earlier = requestAcpPermission(permissionRequest('session-1', 'tool-1'));
+    const snapshotIds = pendingAcpPermissionRequestIds('session-1');
+    const later = requestAcpPermission(permissionRequest('session-1', 'tool-2'));
+
+    cancelAcpPermissionRequests('session-1', snapshotIds);
+
+    await expect(earlier).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+    await expectStillPending(later);
+    expect(acpChatSessionActions.cancelPermissionRequest).toHaveBeenCalledWith(
+      'session-1',
+      'tool-1',
+      expect.any(String)
+    );
+    expect(pendingAcpPermissionRequestIds('session-1')).toEqual(['tool-2']);
   });
 
   it('keeps permission requests pending until explicit resolve', async () => {

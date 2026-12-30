@@ -85,6 +85,10 @@ const i18n = defineMessages({
     id: 'userMessage.editImagesHeading',
     defaultMessage: 'Attached images:',
   },
+  saveFailed: {
+    id: 'inlineEditText.failedToSave',
+    defaultMessage: 'Failed to save',
+  },
 });
 
 interface UserMessageProps {
@@ -94,14 +98,16 @@ interface UserMessageProps {
     newContent: string,
     editType: 'fork' | 'edit',
     retainedImages: ImageData[]
-  ) => void;
+  ) => void | boolean | Promise<void | boolean>;
 }
 
 function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
   const intl = useIntl();
   const contentRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const savingRef = useRef(false);
   const [isEditing, setIsEditing] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [editContent, setEditContent] = useState('');
   const [error, setError] = useState<string | null>(null);
 
@@ -167,7 +173,10 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
   }, []);
 
   const handleSave = useCallback(
-    (editType: 'fork' | 'edit') => {
+    async (editType: 'fork' | 'edit') => {
+      if (savingRef.current) {
+        return;
+      }
       const retainedImages = messageImages.filter((_, index) => !removedImageIndices.has(index));
 
       if (editContent.trim().length === 0 && retainedImages.length === 0) {
@@ -175,19 +184,35 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
         return;
       }
 
-      setIsEditing(false);
-
       if (
         editType === 'edit' &&
         editContent.trim() === textContent.trim() &&
         retainedImages.length === messageImages.length
       ) {
+        setIsEditing(false);
         return;
       }
 
       if (onMessageUpdate && message.id) {
-        onMessageUpdate(message.id, editContent, editType, retainedImages);
+        savingRef.current = true;
+        setIsSaving(true);
+        let result: void | boolean;
+        try {
+          result = await onMessageUpdate(message.id, editContent, editType, retainedImages);
+        } catch {
+          setError(intl.formatMessage(i18n.saveFailed));
+          return;
+        } finally {
+          savingRef.current = false;
+          setIsSaving(false);
+        }
+        if (result === false) {
+          setError(intl.formatMessage(i18n.saveFailed));
+          return;
+        }
       }
+
+      setIsEditing(false);
     },
     [
       editContent,
@@ -201,6 +226,9 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
   );
 
   const handleCancel = useCallback(() => {
+    if (savingRef.current) {
+      return;
+    }
     window.electron.logInfo('Cancel clicked - reverting to original content');
     setIsEditing(false);
     setEditContent(textContent);
@@ -219,7 +247,7 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
       } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
         window.electron.logInfo('Cmd+Enter detected, calling handleSave');
-        handleSave('fork');
+        void handleSave('fork');
       }
     },
     [handleCancel, handleSave]
@@ -330,6 +358,7 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
               <div className="flex gap-3">
                 <Button
                   onClick={handleCancel}
+                  disabled={isSaving}
                   variant="ghost"
                   aria-label={intl.formatMessage(i18n.cancelAriaLabel)}
                 >
@@ -337,6 +366,7 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
                 </Button>
                 <Button
                   onClick={() => handleSave('edit')}
+                  disabled={isSaving}
                   variant="secondary"
                   aria-label={intl.formatMessage(i18n.editInPlaceAriaLabel)}
                   title={intl.formatMessage(i18n.editInPlaceTitle)}
@@ -345,6 +375,7 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
                 </Button>
                 <Button
                   onClick={() => handleSave('fork')}
+                  disabled={isSaving}
                   aria-label={intl.formatMessage(i18n.forkSessionAriaLabel)}
                   title={intl.formatMessage(i18n.forkSessionTitle)}
                 >

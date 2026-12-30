@@ -473,6 +473,19 @@ describe('acpChatSessionStore', () => {
     });
   });
 
+  it('clears a stalled local cancellation on authoritative load', () => {
+    const currentSessionId = sessionId('session-1');
+    acpChatSessionActions.startPromptAttempt(currentSessionId, 'attempt-1');
+    acpChatSessionActions.startPromptCancellation(currentSessionId, 'attempt-1', 'request-1');
+    expect(acpChatSessionActions.confirmNoActiveRun(currentSessionId)).toBeUndefined();
+    acpChatSessionActions.reportPromptCancelRequest(currentSessionId, 'request-1', 'stalled');
+    expect(acpChatSessionActions.confirmNoActiveRun(currentSessionId)).toMatchObject({
+      promptCancellation: null,
+      pendingCancelPromptAttemptId: null,
+      chatState: ChatState.Idle,
+    });
+  });
+
   it('removes pending local steer messages when cancellation starts', () => {
     const currentSessionId = sessionId('session-1');
     const localSteerMessage = {

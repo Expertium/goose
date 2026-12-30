@@ -23,8 +23,12 @@ export interface UseChatSessionResult {
     userData: Record<string, unknown>
   ) => Promise<boolean>;
   stopStreaming: () => void;
+  retryStopStreaming: () => void;
+  promptCancellationPending: boolean;
+  promptCancellationStalled: boolean;
   retrySessionLoad: () => Promise<void>;
   refreshSession: () => Promise<void>;
+  reloadSession: () => Promise<void>;
   hasEarlier: boolean;
   earlierCursor?: string;
   earlierHistoryError?: string;
@@ -42,5 +46,5 @@ export interface UseChatSessionResult {
     newContent: string,
     editType: 'fork' | 'edit',
     retainedImages: ImageData[]
-  ) => Promise<void>;
+  ) => Promise<boolean>;
 }

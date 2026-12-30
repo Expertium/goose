@@ -62,6 +62,14 @@ const i18n = defineMessages({
     id: 'baseChat.reconnecting',
     defaultMessage: 'Connection lost. Reconnecting…',
   },
+  waitingForCancellation: {
+    id: 'chatInput.waitingForCancellation',
+    defaultMessage: 'Waiting for cancellation to finish',
+  },
+  reload: {
+    id: 'errorBoundary.reload',
+    defaultMessage: 'Reload',
+  },
 });
 
 const isUserMessage = (message: Message) => message.role === 'user';
@@ -157,8 +165,12 @@ export default function BaseChat({
     onSteerQueuedMessage,
     submitElicitationResponse,
     stopStreaming,
+    retryStopStreaming,
+    promptCancellationPending,
+    promptCancellationStalled,
     retrySessionLoad,
     refreshSession,
+    reloadSession,
     hasEarlier,
     earlierCursor,
     earlierHistoryError,
@@ -600,6 +612,23 @@ export default function BaseChat({
           </div>
         )}
 
+        {promptCancellationStalled && (
+          <div
+            role="alert"
+            className="mx-4 mb-2 flex items-center justify-between gap-2 rounded-md border border-border-primary bg-background-secondary px-3 py-2 text-sm text-text-primary"
+          >
+            <span>{intl.formatMessage(i18n.waitingForCancellation)}</span>
+            <div className="flex gap-2">
+              <Button variant="outline" onClick={retryStopStreaming}>
+                {intl.formatMessage(i18n.retry)}
+              </Button>
+              <Button variant="outline" onClick={() => void reloadSession()}>
+                {intl.formatMessage(i18n.reload)}
+              </Button>
+            </div>
+          </div>
+        )}
+
         {sessionRefreshError && (
           <div
             role="status"
@@ -651,6 +680,7 @@ export default function BaseChat({
               handleSubmit={chatInputSubmit}
               chatState={chatState}
               hasActiveRun={hasActiveRun}
+              cancellationPending={promptCancellationPending}
               onStop={stopStreaming}
               onSteerQueuedMessage={onSteerQueuedMessage}
               pauseQueueOnStop={pauseQueueOnStop}
