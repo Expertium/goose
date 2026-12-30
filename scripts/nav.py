@@ -307,8 +307,8 @@ def scan_generic_angle(line: str, i: int, state: dict, out: list[str]) -> int:
         elif ch == "{": braces += 1
         elif ch == "}": braces = max(0, braces - 1)
         elif ch == ";" and braces == 0:
-            state["generic_angle"] = 0; state["generic_braces"] = 0; state["generic_lines"] = 0
-            return i
+            out.append(ch); state["generic_angle"] = 0; state["generic_braces"] = 0; state["generic_lines"] = 0
+            return i + 1
         out.append(ch); i += 1
     state["generic_angle"], state["generic_braces"] = depth, braces
     return i
@@ -344,10 +344,13 @@ def strip_ts_line(line: str, state: dict) -> str:
                 i += 1
             continue
         if state["generic_angle"]:
-            if line.strip() and state["generic_lines"] < 20:
+            if not line.strip():
+                break
+            if state["generic_lines"] < 20:
                 state["generic_lines"] += 1
                 i = scan_generic_angle(line, i, state, out); continue
             state["generic_angle"] = 0; state["generic_braces"] = 0; state["generic_lines"] = 0
+            break
         tag = state["tag"]
         if state["tpl_expr"] and (state["jsx_expr"] > 0 or (tag is not None and tag["brace"] > 0)):
             i, state["tpl_expr"][-1] = scan_js_expression(line, i, state, state["tpl_expr"][-1])
@@ -407,12 +410,12 @@ def strip_ts_line(line: str, state: dict) -> str:
             state["block_comment"] = True; out.append(" "); i += 2; continue
         if ch == "/" and can_start_regex("".join(out)):
             i = skip_regex_literal(line, i + 1); out.append(" "); continue
-        if (state["jsx"] and ch == "<" and i + 1 < n and jsx_starts_after("".join(out), line[i + 1])):
+        if ch == "<" and i + 1 < n and jsx_starts_after("".join(out), line[i + 1]):
             end = skip_angle_group(line, i)
             if end == -2 and TS_GENERIC_START.match(line, i):
                 out.append("<"); state["generic_angle"] = 1; state["generic_braces"] = 0; state["generic_lines"] = 0
                 i = scan_generic_angle(line, i + 1, state, out); continue
-            if end < 0 or not line[end:].lstrip().startswith(("(", "=>")):
+            if state["jsx"] and (end < 0 or not line[end:].lstrip().startswith(("(", "=>"))):
                 i, state["tag"] = start_jsx_tag(line, i, False); continue
         if ch == "`":
             state["quote"] = ch; out.append(" "); i += 1; continue

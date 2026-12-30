@@ -104,6 +104,18 @@ class NavTests(unittest.TestCase):
         found = self.symbols("e.tsx", tsx4)
         self.assertTrue({("class", "GenericBody"), ("method", "render"), ("method", "afterBody"),
             ("class", "AfterGenericBody"), ("method", "runBody")} <= found)
+        ts5 = ["class GenericTs {", "  go() {", "    const f = <T extends {", '      note: ">"; // }',
+            "      a: string", "    }>(x: T) => x;", "  }", "  afterTs() {}", "}"]
+        found = self.symbols("f.ts", ts5)
+        self.assertTrue({("class", "GenericTs"), ("method", "go"), ("method", "afterTs")} <= found)
+        long_ts = ["class LongGeneric {", "  build() {", "    const f = <T extends {", "      a: string; // } >",
+            "", '      b: "unbalanced', '      quote";']
+        long_ts += ["      p%d: number" % k for k in range(17)] + ['      p17: string; /* "',
+            "    }>(x: T) => x;", "  }", "  afterLong() {}", "}", "export class AfterLongGeneric {", "  runLong() {}",
+            "}"]
+        found = self.symbols("g.ts", long_ts)
+        self.assertTrue({("class", "LongGeneric"), ("method", "build"), ("method", "afterLong"),
+            ("class", "AfterLongGeneric"), ("method", "runLong")} <= found)
     def test_callers_and_dollar_identifiers(self) -> None:
         self.write("a.rs", "fn make() -> Target {\n    target()\n}\nfn target() { target(); }\n")
         self.write("b.ts", "const $foo = 1;\nconst foo = 2;\n")
