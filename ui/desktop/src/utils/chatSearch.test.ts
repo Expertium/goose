@@ -45,9 +45,8 @@ describe('chat search index', () => {
     ]);
     const normalized = buildChatSearchIndex([doc]).texts[0];
     expect(normalized).toBe(
-      'alpha beta\ngamma\n\ndelta\n\n\nzeta\n\netathetaiotakappa\n mu and **keep**'
+      'alpha beta\ngamma\n\ndelta\n\n\nzeta\n\netathetaiotakappa\n$lambda$ mu and **keep**'
     );
-    expect(normalized).not.toContain('lambda');
     const extra = message('extra', [
       text(
         '\\*not italic\\* &amp; [ref][id]\n\n[id]: https://hidden.example\n\n```\nline1\nline2\n```'
@@ -74,17 +73,17 @@ describe('chat search index', () => {
   });
   it('counts matches per message and resolves ordinals across messages', () => {
     const first = message('first', [text('alpha ALPHA alpha')]);
-    const second = message('second', [text('nothing here')]);
+    const second = message('second', [text('nothing\nhere ΟΣΟΣ')]);
     const third = message('third', [text('Alpha and alpha')]);
     const index = buildChatSearchIndex([first, second, third]);
     const insensitive = searchChatIndex(index, 'alpha', false);
-    expect(insensitive.total).toBe(5);
+    expect(insensitive.total).toBe(2);
     expect(resolveChatMatch(insensitive, 0)).toEqual({ messageIndex: 0, localIndex: 0 });
-    expect(resolveChatMatch(insensitive, 2)).toEqual({ messageIndex: 0, localIndex: 2 });
-    expect(resolveChatMatch(insensitive, 3)).toEqual({ messageIndex: 2, localIndex: 0 });
-    expect(resolveChatMatch(insensitive, 4)).toEqual({ messageIndex: 2, localIndex: 1 });
-    expect(resolveChatMatch(insensitive, 5)).toBeNull();
+    expect(resolveChatMatch(insensitive, 1)).toEqual({ messageIndex: 2, localIndex: 0 });
+    expect(resolveChatMatch(insensitive, 2)).toBeNull();
     const sensitive = searchChatIndex(index, 'Alpha', true);
     expect(resolveChatMatch(sensitive, 0)).toEqual({ messageIndex: 2, localIndex: 0 });
+    expect(searchChatIndex(index, 'οσος', false).total).toBe(1);
+    expect(searchChatIndex(index, 'nothing here', false).total).toBe(1);
   });
 });

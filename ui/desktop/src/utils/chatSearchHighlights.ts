@@ -92,7 +92,7 @@ export interface ChatSearchHighlightOptions {
   term: string;
   caseSensitive: boolean;
   currentMessageIndex: number;
-  currentLocalIndex: number;
+  currentLocalIndex: number | null;
   hasMatchesForMessage?: (messageIndex: number) => boolean;
 }
 
@@ -115,16 +115,31 @@ export function applyChatSearchHighlights(
     if (!Number.isInteger(messageIndex) || hasMatches) continue;
     const isCurrentMessage = messageIndex === options.currentMessageIndex;
     let occurrence = 0;
+    let firstNode: Text | null = null;
+    let lastNode: Text | null = null;
     for (const scope of getSearchScopes(messageElement)) {
-      for (const range of findScopeRanges(collectTextPieces(scope), regex)) {
+      const pieces = collectTextPieces(scope);
+      if (isCurrentMessage)
+        for (const piece of pieces)
+          if (piece.node) {
+            firstNode ??= piece.node;
+            lastNode = piece.node;
+          }
+      for (const range of findScopeRanges(pieces, regex)) {
         if (isCurrentMessage && occurrence === options.currentLocalIndex) {
           currentRange = range;
         } else {
-          if (isCurrentMessage && !fallbackCurrentRange) fallbackCurrentRange = range;
+          if (isCurrentMessage && options.currentLocalIndex !== null && !fallbackCurrentRange)
+            fallbackCurrentRange = range;
           if (matchRanges.length < MAX_HIGHLIGHT_RANGES) matchRanges.push(range);
         }
         occurrence += 1;
       }
+    }
+    if (isCurrentMessage && !currentRange && !fallbackCurrentRange && firstNode && lastNode) {
+      fallbackCurrentRange = document.createRange();
+      fallbackCurrentRange.setStart(firstNode, 0);
+      fallbackCurrentRange.setEnd(lastNode, lastNode.textContent?.length ?? 0);
     }
   }
 

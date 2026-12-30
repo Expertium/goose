@@ -36,30 +36,37 @@ interface HastNode {
 const TABLE_ELEMENTS = new Set(['table', 'tbody', 'thead', 'tfoot', 'tr']);
 const markdownTextCache = new Map<string, string>();
 
-// Mirrors MarkdownContent DOM text: no math, code drops a trailing newline, tables drop layout space.
-function hastText(node: HastNode): string {
+// Mirrors MarkdownContent DOM text with $ math delimiters; code drops a trailing newline, tables drop layout space.
+function hastText(node: HastNode, breaksAsSpaces = false): string {
   if (node.type === 'text' || node.type === 'raw') return node.value ?? '';
   const classes = node.properties?.className;
-  if (Array.isArray(classes) && classes.includes('language-math')) return '';
-  let children = (node.children ?? []).map(hastText);
-  if (node.tagName && TABLE_ELEMENTS.has(node.tagName)) {
-    children = children.filter((child) => child.trim() !== '');
+  if (Array.isArray(classes) && classes.includes('language-math')) {
+    return `$${(node.children ?? []).map((child) => hastText(child, breaksAsSpaces)).join('')}$`;
   }
-  const text = children.join('');
+  if (node.tagName === 'br') return breaksAsSpaces ? ' ' : '';
+  const children = (node.children ?? []).filter(
+    (child, i, all) => !breaksAsSpaces || child.value !== '\n' || all[i - 1]?.tagName !== 'br'
+  );
+  let parts = children.map((child) => hastText(child, breaksAsSpaces));
+  if (node.tagName && TABLE_ELEMENTS.has(node.tagName)) {
+    parts = parts.filter((part) => part.trim() !== '');
+  }
+  const text = parts.join('');
   return node.tagName === 'pre' ? text.replace(/\n$/, '') : text;
 }
 
-function markdownToSearchText(markdown: string): string {
-  const cached = markdownTextCache.get(markdown);
+function markdownToSearchText(markdown: string, breaksAsSpaces = false): string {
+  const key = `${breaksAsSpaces ? '1' : '0'}:${markdown}`;
+  const cached = markdownTextCache.get(key);
   if (cached !== undefined) return cached;
   const tree = markdownProcessor.runSync(markdownProcessor.parse(wrapHTMLInCodeBlock(markdown)));
-  const text = hastText(tree as HastNode);
+  const text = hastText(tree as HastNode, breaksAsSpaces);
   if (markdownTextCache.size >= 2000) markdownTextCache.clear();
-  markdownTextCache.set(markdown, text);
+  markdownTextCache.set(key, text);
   return text;
 }
 
-export function getChatSearchText(message: Message): string {
+export function getChatSearchText(message: Message, breaksAsSpaces = false): string {
   if (!message.metadata?.userVisible) return '';
   const notification =
     message.content.find(
@@ -71,22 +78,13 @@ export function getChatSearchText(message: Message): string {
   if (notification?.type === 'systemNotification') return notification.msg;
   if (message.metadata.outputTokenLimitReached && message.metadata.fallbackContent) return '';
   const text = getTextAndImageContent(message).textContent;
-  return markdownToSearchText(message.metadata.agentMessage?.body ?? text);
+  return markdownToSearchText(message.metadata.agentMessage?.body ?? text, breaksAsSpaces);
 }
 
+export const foldSearchText = (value: string) => value.toLowerCase().replace(/ς/g, 'σ');
 export function buildChatSearchIndex(messages: readonly Message[]): ChatSearchIndex {
-  const texts = messages.map(getChatSearchText);
-  return { texts, lowerTexts: texts.map((text) => text.toLowerCase()) };
-}
-
-function countOccurrences(text: string, term: string): number {
-  let count = 0;
-  let position = text.indexOf(term);
-  while (position !== -1) {
-    count += 1;
-    position = text.indexOf(term, position + term.length);
-  }
-  return count;
+  const texts = messages.map((message) => getChatSearchText(message, true));
+  return { texts, lowerTexts: texts.map(foldSearchText) };
 }
 
 export function searchChatIndex(
@@ -96,10 +94,10 @@ export function searchChatIndex(
 ): ChatSearchResults {
   const prefix = new Uint32Array(index.texts.length + 1);
   if (term) {
-    const searchTerm = caseSensitive ? term : term.toLowerCase();
+    const searchTerm = caseSensitive ? term : foldSearchText(term);
     const sources = caseSensitive ? index.texts : index.lowerTexts;
     for (let i = 0; i < sources.length; i += 1) {
-      prefix[i + 1] = prefix[i] + countOccurrences(sources[i], searchTerm);
+      prefix[i + 1] = prefix[i] + (sources[i].includes(searchTerm) ? 1 : 0);
     }
   }
   return { index, term, caseSensitive, prefix, total: prefix[prefix.length - 1] };
@@ -124,5 +122,5 @@ export function resolveChatMatch(
     if (results.prefix[mid] <= ordinal) low = mid;
     else high = mid - 1;
   }
-  return { messageIndex: low, localIndex: ordinal - results.prefix[low] };
+  return { messageIndex: low, localIndex: 0 };
 }

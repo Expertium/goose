@@ -257,6 +257,36 @@ export async function acpLoadEarlierMessages(
   };
 }
 
+export interface AcpMessageMatch {
+  messageId: string;
+  role: 'user' | 'assistant';
+  snippet: string;
+  matchStart: number;
+  matchLength: number;
+}
+export async function acpSearchSessionMessages(
+  sessionId: string,
+  query: string,
+  options: { caseSensitive?: boolean; limit?: number; cursor?: string } = {}
+) {
+  const goose = (await getAcpClient()).goose;
+  const response = await goose.sessionMessagesSearch_unstable({ sessionId, query, ...options });
+  return { ...response, nextCursor: response.nextCursor ?? undefined };
+}
+export async function acpLoadMessagesAround(
+  sessionId: string,
+  anchorMessageId: string,
+  options: { before?: number; after?: number } = {}
+) {
+  const request = { sessionId, anchorMessageId, ...options };
+  const res = await (await getAcpClient()).goose.sessionMessagesLoadAround_unstable(request);
+  return {
+    ...res,
+    notifications: res.notifications as unknown as AcpReplayNotification[],
+    earliestCursor: res.earliestCursor ?? undefined,
+    latestCursor: res.latestCursor ?? undefined,
+  };
+}
 export async function acpLoadSession(
   sessionId: string,
   options: AcpLoadSessionOptions = {}

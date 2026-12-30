@@ -30,8 +30,11 @@ export interface UseChatSessionResult {
   refreshSession: () => Promise<void>;
   reloadSession: () => Promise<void>;
   hasEarlier: boolean;
+  hasLater: boolean;
+  windowed: boolean;
   earlierCursor?: string;
   earlierHistoryError?: string;
+  jumpToLatest: () => Promise<void>;
   loadFullHistory: () => Promise<void>;
   loadEarlierMessages: () => Promise<void>;
   sessionLoadError?: string;

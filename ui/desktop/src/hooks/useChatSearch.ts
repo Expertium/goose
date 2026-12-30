@@ -1,10 +1,17 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect } from 'react';
 import type { Message } from '../types/message';
 import * as chatSearch from '../utils/chatSearch';
 import * as highlights from '../utils/chatSearchHighlights';
+import { acpSearchSessionMessages, type AcpMessageMatch } from '../acp/sessions';
+import { acpChatSessionController } from '../acp/chatSessionController';
+import { toastError } from '../toasts';
 
 type Focus = { sessionId: string; messageIndex: number | null; messageId: string | null };
-
+const REMOTE_SEARCH_LIMIT = 200;
+const blank = { matches: [] as AcpMessageMatch[], total: 0, hasMore: false, loadingMore: false };
+type RemoteStatus = 'loading' | 'ready' | 'error';
+type RemoteSearchState = typeof blank & { key: string; status: RemoteStatus; nextCursor?: string };
 export interface ChatSearchViewProps {
   onSearch: (term: string, caseSensitive: boolean) => void;
   onNavigate: (direction: 'next' | 'prev') => void;
@@ -17,22 +24,29 @@ export function useChatSearch({
   sessionId,
   containerRef,
   isActiveSession,
+  hasHiddenHistory = false,
+  windowed = false,
 }: {
   messages: Message[];
   sessionId: string;
   containerRef: RefObject<HTMLElement | null>;
   isActiveSession: boolean;
+  hasHiddenHistory?: boolean;
+  windowed?: boolean;
 }): {
   searchViewProps: ChatSearchViewProps;
   focusMessageIndex: number | null;
   refreshHighlights: () => void;
 } {
   const [term, setTerm] = useState('');
+  const [retryNonce, setRetryNonce] = useState(0);
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [currentOrdinal, setCurrentOrdinal] = useState(0);
+  const [navigationNonce, setNavigationNonce] = useState(0);
   const [searchRenderVersion, setSearchRenderVersion] = useState(0);
   const refreshHighlights = useCallback(() => setSearchRenderVersion((version) => version + 1), []);
   const [deferredMessages, setDeferredMessages] = useState(messages);
+  const [remote, setRemote] = useState<RemoteSearchState | null>(null);
   const scrolledKeyRef = useRef('');
   const previousSessionRef = useRef(sessionId);
   const debounceRef = useRef<number | null>(null);
@@ -41,9 +55,20 @@ export function useChatSearch({
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
   const deferredSessionRef = useRef(sessionId);
+  const remoteRequestRef = useRef(0);
+  const windowRequestRef = useRef(0);
+  const previousWindowedRef = useRef(windowed);
+  const suppressedAnchorRef = useRef(false);
+  const invalidateWindowRequest = useCallback(() => void (windowRequestRef.current += 1), []);
   const owner = useMemo(() => Symbol('chat-search'), []);
 
   const active = term.length > 0;
+  const remoteKey =
+    active && isActiveSession && hasHiddenHistory
+      ? `${sessionId}\u0000${term}\u0000${caseSensitive ? '1' : '0'}\u0000${retryNonce}`
+      : '';
+  const remoteFailed = remoteKey !== '' && remote?.key === remoteKey && remote.status === 'error';
+  const useRemote = remoteKey !== '' && !remoteFailed;
   const deferredMatchesSession = deferredSessionRef.current === sessionId;
   const indexMessages = active && deferredMatchesSession ? deferredMessages : messages;
   const lastFocus = useRef<Focus>({ sessionId, messageIndex: null, messageId: null });
@@ -65,45 +90,163 @@ export function useChatSearch({
       setDeferredMessages(messagesRef.current);
     }, 120);
   }, [active, deferredMatchesSession, deferredMessages, messages]);
+  useEffect(() => {
+    if (!remoteKey) {
+      void (remoteRequestRef.current++, (windowRequestRef.current += 1), setRemote(null));
+      return;
+    }
+    const requestId = ((windowRequestRef.current += 1), ++remoteRequestRef.current);
+    setRemote({ ...blank, key: remoteKey, status: 'loading' });
+    acpSearchSessionMessages(sessionId, term, { caseSensitive, limit: REMOTE_SEARCH_LIMIT })
+      .then((page) => {
+        if (requestId !== remoteRequestRef.current) return;
+        setRemote({ ...blank, ...page, key: remoteKey, status: 'ready', total: page.totalMatches });
+      })
+      .catch(() => {
+        if (requestId !== remoteRequestRef.current) return;
+        setRemote({ ...blank, key: remoteKey, status: 'error' });
+        toastError({ title: "Couldn't search full history", msg: 'Showing loaded messages only.' });
+      });
+    return () => {
+      if (remoteRequestRef.current === requestId) remoteRequestRef.current += 1;
+    };
+  }, [remoteKey, sessionId, term, caseSensitive]);
   const index = useMemo(
-    () => (active ? chatSearch.buildChatSearchIndex(indexMessages) : null),
-    [active, indexMessages]
+    () => (active && !useRemote ? chatSearch.buildChatSearchIndex(indexMessages) : null),
+    [active, useRemote, indexMessages]
   );
   const results = useMemo(
     () => (index ? chatSearch.searchChatIndex(index, term, caseSensitive) : null),
     [index, term, caseSensitive]
   );
-
-  const total = results?.total ?? 0;
-  const effectiveOrdinal = total > 0 ? Math.min(currentOrdinal, total - 1) : 0;
-  const currentMatch = useMemo(
-    () => (results ? chatSearch.resolveChatMatch(results, effectiveOrdinal) : null),
-    [results, effectiveOrdinal]
+  const remoteReady = useRemote && remote?.key === remoteKey && remote.status === 'ready';
+  const remoteTotal = remoteReady && remote ? remote.total : 0;
+  const remoteEffectiveOrdinal =
+    remoteTotal > 0 ? ((currentOrdinal % remoteTotal) + remoteTotal) % remoteTotal : 0;
+  const remoteMatch = remoteTotal > 0 ? remote?.matches[remoteEffectiveOrdinal] : undefined;
+  useEffect(() => {
+    if (!remoteReady || !remote) return;
+    const needsPage = remoteEffectiveOrdinal >= remote.matches.length && remote.hasMore;
+    if (!needsPage || remote.loadingMore || !remote.nextCursor) return;
+    const requestId = remoteRequestRef.current;
+    setRemote({ ...remote, loadingMore: true });
+    acpSearchSessionMessages(sessionId, term, {
+      caseSensitive,
+      limit: REMOTE_SEARCH_LIMIT,
+      cursor: remote.nextCursor,
+    })
+      .then((page) => {
+        if (requestId !== remoteRequestRef.current) return;
+        setRemote((current) =>
+          current?.key === remoteKey
+            ? {
+                ...current,
+                ...page,
+                matches: [...current.matches, ...page.matches],
+                loadingMore: false,
+              }
+            : current
+        );
+      })
+      .catch(() => {
+        if (requestId !== remoteRequestRef.current) return;
+        setRemote((current) =>
+          current?.key === remoteKey
+            ? { ...current, total: current.matches.length, loadingMore: false, hasMore: false }
+            : current
+        );
+        setCurrentOrdinal((value) => Math.min(value, Math.max(remote.matches.length - 1, 0)));
+        toastError({ title: "Couldn't load more results", msg: 'Search again to retry.' });
+      });
+  }, [remoteReady, remote, remoteEffectiveOrdinal, remoteKey, sessionId, term, caseSensitive]);
+  const localTotal = results?.total ?? 0;
+  const total = useRemote ? remoteTotal : localTotal;
+  const loadedTotal =
+    useRemote && remote?.hasMore ? Math.min(remoteTotal, remote.matches.length) : total;
+  const effectiveOrdinal = useRemote
+    ? remoteEffectiveOrdinal
+    : Math.min(currentOrdinal, Math.max(localTotal - 1, 0));
+  const localMatch = useMemo(
+    () => (!useRemote && results ? chatSearch.resolveChatMatch(results, effectiveOrdinal) : null),
+    [useRemote, results, effectiveOrdinal]
   );
-  const currentMessageIndex = currentMatch?.messageIndex ?? null;
-  const currentLocalIndex = currentMatch?.localIndex ?? null;
+  const remoteAnchorId = useRemote ? remoteMatch?.messageId : undefined;
+  const remoteAnchorIndex = remoteAnchorId
+    ? messages.findIndex((message) => message.id === remoteAnchorId)
+    : -1;
+  useEffect(() => {
+    invalidateWindowRequest();
+    const leavingWindow = previousWindowedRef.current && !windowed;
+    previousWindowedRef.current = windowed;
+    if (leavingWindow) suppressedAnchorRef.current = true;
+    else if (remoteAnchorIndex !== -1) suppressedAnchorRef.current = false;
+    if (!isActiveSession || !useRemote || !remoteAnchorId || remoteAnchorIndex !== -1)
+      return invalidateWindowRequest;
+    if (suppressedAnchorRef.current) return invalidateWindowRequest;
+    const requestId = windowRequestRef.current;
+    Promise.resolve()
+      .then(() =>
+        acpChatSessionController.loadMessageAround(
+          sessionId,
+          remoteAnchorId,
+          () => requestId === windowRequestRef.current && sessionIdRef.current === sessionId
+        )
+      )
+      .catch((error) => {
+        if (requestId === windowRequestRef.current && sessionIdRef.current === sessionId)
+          toastError({ title: "Couldn't load messages", msg: String(error) });
+      });
+    return invalidateWindowRequest;
+  }, [
+    invalidateWindowRequest,
+    isActiveSession,
+    useRemote,
+    remoteAnchorId,
+    remoteAnchorIndex,
+    sessionId,
+    windowed,
+    navigationNonce,
+  ]);
+  const remoteIndex = remoteAnchorIndex === -1 ? null : remoteAnchorIndex;
+  const currentMessageIndex = useRemote ? remoteIndex : (localMatch?.messageIndex ?? null);
+  const currentLocalIndex = useRemote
+    ? remoteIndex === null
+      ? null
+      : 0
+    : (localMatch?.localIndex ?? null);
+  const searchable = results !== null || useRemote;
+  const highlightTarget = currentMessageIndex != null && currentLocalIndex != null;
 
   const handleSearch = useCallback((nextTerm: string, nextCaseSensitive: boolean) => {
+    suppressedAnchorRef.current = false;
     deferredSessionRef.current = sessionIdRef.current;
     setDeferredMessages(messagesRef.current);
-    setTerm(nextTerm);
+    setTerm(nextTerm.trim());
+    setRetryNonce((value) => value + 1);
     setCaseSensitive(nextCaseSensitive);
     setCurrentOrdinal(0);
+    setNavigationNonce((value) => value + 1);
   }, []);
 
   const handleNavigate = useCallback(
     (direction: 'next' | 'prev') => {
-      if (total > 0)
-        setCurrentOrdinal(
-          (previous) => (previous + (direction === 'next' ? 1 : total - 1)) % total
-        );
+      if (total <= 0) return;
+      suppressedAnchorRef.current = false;
+      const modulo = loadedTotal > 0 ? loadedTotal : total;
+      setCurrentOrdinal((previous) => {
+        const canLoadNext = useRemote && remoteReady && remote?.hasMore;
+        if (canLoadNext && direction === 'next' && previous + 1 >= loadedTotal) return loadedTotal;
+        const delta = direction === 'next' ? 1 : modulo - 1;
+        return (previous + delta) % modulo;
+      });
+      setNavigationNonce((value) => value + 1);
     },
-    [total]
+    [total, useRemote, remoteReady, remote, loadedTotal]
   );
 
   const scrollKey =
-    active && currentMessageIndex != null && currentLocalIndex != null
-      ? `${sessionId}:${term}:${caseSensitive}:${currentMessageIndex}:${currentLocalIndex}:${searchRenderVersion}`
+    active && highlightTarget
+      ? `${sessionId}:${term}:${caseSensitive}:${currentMessageIndex}:${currentLocalIndex ?? 'any'}:${searchRenderVersion}`
       : '';
 
   useLayoutEffect(() => {
@@ -131,11 +274,11 @@ export function useChatSearch({
       }
       return;
     }
-    if (!active || !results || currentMessageIndex == null || currentLocalIndex == null) {
+    if (!active || !searchable || !highlightTarget) {
       reset();
       return;
     }
-    if (indexMessages !== messages) {
+    if (results !== null && indexMessages !== messages) {
       reset();
       return;
     }
@@ -147,7 +290,7 @@ export function useChatSearch({
       currentMessageIndex,
       currentLocalIndex,
       hasMatchesForMessage: (messageIndex) =>
-        chatSearch.messageHasChatMatches(results, messageIndex),
+        !results || chatSearch.messageHasChatMatches(results, messageIndex),
     });
     if (scrolledKeyRef.current !== scrollKey) {
       scrolledKeyRef.current = scrollKey;
@@ -157,10 +300,12 @@ export function useChatSearch({
     containerRef,
     active,
     results,
+    searchable,
     term,
     caseSensitive,
     currentMessageIndex,
     currentLocalIndex,
+    highlightTarget,
     indexMessages,
     messages,
     scrollKey,
@@ -178,17 +323,19 @@ export function useChatSearch({
     [owner]
   );
 
+  const resultOf = (show: boolean, count: number, ordinal: number) =>
+    show ? { count, currentIndex: count ? ordinal + 1 : 0 } : undefined;
+  const searchResults = useRemote
+    ? resultOf(remoteReady, remoteTotal, remoteEffectiveOrdinal)
+    : resultOf(active && !!results, localTotal, effectiveOrdinal);
   const searchViewProps = useMemo<ChatSearchViewProps>(
     () => ({
       onSearch: handleSearch,
       onNavigate: handleNavigate,
       highlightMatches: false,
-      searchResults:
-        active && results
-          ? { count: total, currentIndex: total > 0 ? effectiveOrdinal + 1 : 0 }
-          : undefined,
+      searchResults,
     }),
-    [active, results, total, effectiveOrdinal, handleSearch, handleNavigate]
+    [searchResults, handleSearch, handleNavigate]
   );
 
   if (active && currentMessageIndex == null) {
@@ -196,7 +343,7 @@ export function useChatSearch({
     return { searchViewProps, focusMessageIndex: null, refreshHighlights };
   }
   if (currentMessageIndex != null) {
-    const messageId = indexMessages[currentMessageIndex]?.id ?? null;
+    const messageId = (useRemote ? messages : indexMessages)[currentMessageIndex]?.id ?? null;
     if (lastFocus.current.messageId !== messageId) {
       lastFocus.current = { sessionId, messageIndex: currentMessageIndex, messageId };
     }

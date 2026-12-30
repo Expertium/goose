@@ -1,9 +1,18 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useRef } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import type { Message } from '../types/message';
 import { useChatSearch } from './useChatSearch';
-const { applySpy } = vi.hoisted(() => ({ applySpy: vi.fn() }));
+const { applySpy, searchSpy, loadSpy } = vi.hoisted(() => ({
+  applySpy: vi.fn(),
+  searchSpy: vi.fn(),
+  loadSpy: vi.fn(),
+}));
+vi.mock('../acp/sessions', () => ({ acpSearchSessionMessages: searchSpy }));
+vi.mock('../toasts', () => ({ toastError: vi.fn() }));
+vi.mock('../acp/chatSessionController', () => ({
+  acpChatSessionController: { loadMessageAround: loadSpy },
+}));
 vi.mock('../utils/chatSearchHighlights', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../utils/chatSearchHighlights')>();
   return {
@@ -35,10 +44,14 @@ function Harness({
   items = messages,
   sessionId = 'session-1',
   isActiveSession = true,
+  hasHiddenHistory = false,
+  windowed = false,
 }: {
   items?: Message[];
   sessionId?: string;
   isActiveSession?: boolean;
+  hasHiddenHistory?: boolean;
+  windowed?: boolean;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const { searchViewProps, focusMessageIndex, refreshHighlights } = useChatSearch({
@@ -46,6 +59,8 @@ function Harness({
     sessionId,
     isActiveSession,
     containerRef,
+    hasHiddenHistory,
+    windowed,
   });
   latestProps = searchViewProps;
   return (
@@ -79,15 +94,13 @@ describe('useChatSearch', () => {
     render(<Harness />);
     expect(results()).toBe('none');
     fireEvent.click(screen.getByText('search'));
-    expect(state()).toBe('1/3|0');
+    expect(state()).toBe('1/2|0');
     fireEvent.click(screen.getByText('next'));
-    expect(state()).toBe('2/3|0');
+    expect(state()).toBe('2/2|2');
     fireEvent.click(screen.getByText('next'));
-    expect(state()).toBe('3/3|2');
-    fireEvent.click(screen.getByText('next'));
-    expect(state()).toBe('1/3|0');
+    expect(state()).toBe('1/2|0');
     fireEvent.click(screen.getByText('prev'));
-    expect(state()).toBe('3/3|2');
+    expect(state()).toBe('2/2|2');
   });
   it('honors case sensitivity, retains focus and remaps it after a prepend', () => {
     const { rerender } = render(<Harness />);
@@ -114,7 +127,7 @@ describe('useChatSearch', () => {
     const { rerender } = render(<Harness />);
     fireEvent.click(screen.getByText('search'));
     rerender(<Harness isActiveSession={false} />);
-    expect(results()).toBe('1/3');
+    expect(results()).toBe('1/2');
   });
   it('throttles message updates and reapplies highlights once indices catch up', () => {
     vi.useFakeTimers();
@@ -126,12 +139,12 @@ describe('useChatSearch', () => {
       const updated = [...messages, message('m3', 'assistant', 'alpha', 4)];
       updated.unshift(message('pre', 'user', '', 0));
       rerender(<Harness items={updated} />);
-      expect(state()).toBe('1/3|1');
+      expect(state()).toBe('1/2|1');
       expect(applySpy).not.toHaveBeenCalled();
       act(() => vi.advanceTimersByTime(80));
       rerender(<Harness items={[...updated, message('m4', 'assistant', 'alpha', 5)]} />);
       act(() => vi.advanceTimersByTime(50));
-      expect(state()).toBe('1/5|1');
+      expect(state()).toBe('1/4|1');
       expect(latestProps.onSearch).toBe(onSearch);
       expect(applySpy).toHaveBeenCalled();
     } finally {
@@ -144,5 +157,66 @@ describe('useChatSearch', () => {
     applySpy.mockClear();
     fireEvent.click(screen.getByText('refresh'));
     expect(applySpy).toHaveBeenCalledTimes(1);
+  });
+});
+describe('useChatSearch full-history search', () => {
+  const one = (snippet = 'alpha', matchStart = 0) => ({
+    matches: [{ messageId: 'm1', snippet, matchStart, matchLength: 5 }],
+    totalMatches: 1,
+    hasMore: false,
+  });
+  it('wraps within the loaded page and keeps the full total while paging', async () => {
+    searchSpy
+      .mockResolvedValueOnce({
+        matches: ['m1', 'm2', 'm3'].map((messageId) => ({ messageId })),
+        totalMatches: 6,
+        hasMore: true,
+        nextCursor: 'cursor-1',
+      })
+      .mockResolvedValueOnce({ matches: [{ messageId: 'm4' }], totalMatches: 3 });
+    render(<Harness items={[message('tail', 'assistant', 'nothing', 10)]} hasHiddenHistory />);
+    fireEvent.click(screen.getByText('search'));
+    await waitFor(() => expect(results()).toBe('1/6'));
+    fireEvent.click(screen.getByText('prev'));
+    await waitFor(() => expect(results()).toBe('3/6'));
+    fireEvent.click(screen.getByText('next'));
+    await waitFor(() => expect(results()).toBe('4/6'));
+    act(() => latestProps.onSearch('  ', false));
+    expect(searchSpy).toHaveBeenCalledTimes(2);
+  });
+  it('retries trimmed searches and maps repeated trailing matches', async () => {
+    searchSpy
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(one('…alpha xx…', 1));
+    render(<Harness items={[message('m1', 'user', 'yy alpha xx alpha xx', 1)]} hasHiddenHistory />);
+    act(() => latestProps.onSearch(' alpha ', false));
+    expect(searchSpy.mock.calls[0][1]).toBe('alpha');
+    fireEvent.click(screen.getByText('search'));
+    await waitFor(() => expect(results()).toBe('1/1'));
+    expect(searchSpy).toHaveBeenCalledTimes(2);
+    expect(applySpy.mock.calls.at(-1)?.[1]).toMatchObject({ currentLocalIndex: 0 });
+  });
+  it('loads around a hidden remote match and suppresses stale window reloads', async () => {
+    loadSpy.mockReturnValueOnce(new Promise(() => {}));
+    searchSpy.mockResolvedValueOnce({
+      matches: [{ messageId: 'remote', snippet: 'alpha', matchStart: 0, matchLength: 5 }],
+      totalMatches: 1,
+      hasMore: false,
+    });
+    const tail = [message('tail', 'assistant', 'nothing', 10)];
+    const { rerender } = render(<Harness items={tail} hasHiddenHistory windowed />);
+    fireEvent.click(screen.getByText('search'));
+    await waitFor(() =>
+      expect(loadSpy).toHaveBeenCalledWith('session-1', 'remote', expect.any(Function))
+    );
+    const isCurrent = loadSpy.mock.calls.at(-1)![2] as () => boolean;
+    expect(isCurrent()).toBe(true);
+    rerender(<Harness items={tail} hasHiddenHistory windowed={false} />);
+    expect(isCurrent()).toBe(false);
+    rerender(
+      <Harness items={[message('remote', 'assistant', 'alpha', 5)]} hasHiddenHistory windowed={false} />
+    );
+    expect(focus()).toBe('0');
+    expect(applySpy.mock.calls.at(-1)?.[1]).toMatchObject({ currentMessageIndex: 0 });
   });
 });

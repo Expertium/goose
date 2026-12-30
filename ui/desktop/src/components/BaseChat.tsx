@@ -172,10 +172,13 @@ export default function BaseChat({
     refreshSession,
     reloadSession,
     hasEarlier,
+    hasLater,
     earlierCursor,
     earlierHistoryError,
     loadFullHistory,
     loadEarlierMessages,
+    jumpToLatest,
+    windowed,
     sessionLoadError,
     sessionRefreshError,
     tokenState,
@@ -194,7 +197,14 @@ export default function BaseChat({
     sessionId,
     containerRef: conversationRef,
     isActiveSession,
+    hasHiddenHistory: hasEarlier || hasLater,
+    windowed,
   });
+  const [returningToLatest, setReturningToLatest] = useState(false);
+  const handleJumpToLatest = () => {
+    setReturningToLatest(true);
+    void jumpToLatest().finally(() => setReturningToLatest(false));
+  };
   const appendToChat = useCallback(
     (text: string) => handleSubmit({ msg: text, images: [] }),
     [handleSubmit]
@@ -559,6 +569,21 @@ export default function BaseChat({
               </div>
             )}
 
+            {hasLater && (
+              <div
+                role="status"
+                className="mb-4 flex items-center justify-between gap-2 rounded-md border border-border-primary bg-background-secondary px-3 py-2 text-sm text-text-secondary"
+              >
+                <span>You are viewing older messages.</span>
+                <Button
+                  variant="outline"
+                  disabled={returningToLatest || chatState !== ChatState.Idle}
+                  onClick={handleJumpToLatest}
+                >
+                  {returningToLatest ? 'Loading…' : 'Jump to latest messages'}
+                </Button>
+              </div>
+            )}
             {recipe?.title && (
               <div className="sticky top-0 z-10 bg-background-primary px-0 -mx-6 mb-6 pt-6">
                 <RecipeHeader title={recipe.title} />
