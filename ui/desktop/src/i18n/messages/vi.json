@@ -128,8 +128,17 @@
   "baseChat.reconnecting": {
     "defaultMessage": "Mất kết nối. Đang kết nối lại…"
   },
+  "baseChat.reloadSession": {
+    "defaultMessage": "Tải lại phiên"
+  },
   "baseChat.retry": {
     "defaultMessage": "Thử lại"
+  },
+  "baseChat.retryStop": {
+    "defaultMessage": "Thử dừng lại"
+  },
+  "baseChat.stopNotResponding": {
+    "defaultMessage": "Dừng không phản hồi"
   },
   "bottomMenuExtensionSelection.extensionUpdated": {
     "defaultMessage": "Đã cập nhật tiện ích mở rộng"
@@ -4621,6 +4630,9 @@
   },
   "userMessage.editButton": {
     "defaultMessage": "Chỉnh sửa"
+  },
+  "userMessage.editFailed": {
+    "defaultMessage": "Tin nhắn chưa được cập nhật; bản chỉnh sửa của bạn được giữ làm bản nháp"
   },
   "userMessage.editImagesHeading": {
     "defaultMessage": "Hình ảnh đính kèm:"

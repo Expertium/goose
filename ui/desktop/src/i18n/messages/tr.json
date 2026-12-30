@@ -128,8 +128,17 @@
   "baseChat.reconnecting": {
     "defaultMessage": "Bağlantı kesildi. Yeniden bağlanılıyor…"
   },
+  "baseChat.reloadSession": {
+    "defaultMessage": "Oturumu yeniden yükle"
+  },
   "baseChat.retry": {
     "defaultMessage": "Yeniden dene"
+  },
+  "baseChat.retryStop": {
+    "defaultMessage": "Durdurmayı yeniden dene"
+  },
+  "baseChat.stopNotResponding": {
+    "defaultMessage": "Durdurma yanıt vermiyor"
   },
   "bottomMenuExtensionSelection.extensionUpdated": {
     "defaultMessage": "Uzantı Güncellendi"
@@ -4621,6 +4630,9 @@
   },
   "userMessage.editButton": {
     "defaultMessage": "Düzenle"
+  },
+  "userMessage.editFailed": {
+    "defaultMessage": "Mesaj güncellenmedi; düzenlemeniz taslak olarak korundu"
   },
   "userMessage.editImagesHeading": {
     "defaultMessage": "Ekli görseller:"

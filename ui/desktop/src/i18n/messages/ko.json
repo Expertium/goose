@@ -128,8 +128,17 @@
   "baseChat.reconnecting": {
     "defaultMessage": "연결이 끊어졌습니다. 다시 연결하는 중…"
   },
+  "baseChat.reloadSession": {
+    "defaultMessage": "세션 다시 로드"
+  },
   "baseChat.retry": {
     "defaultMessage": "다시 시도"
+  },
+  "baseChat.retryStop": {
+    "defaultMessage": "중지 다시 시도"
+  },
+  "baseChat.stopNotResponding": {
+    "defaultMessage": "중지가 응답하지 않습니다"
   },
   "bottomMenuExtensionSelection.extensionUpdated": {
     "defaultMessage": "익스텐션이 업데이트되었습니다."
@@ -4621,6 +4630,9 @@
   },
   "userMessage.editButton": {
     "defaultMessage": "편집"
+  },
+  "userMessage.editFailed": {
+    "defaultMessage": "메시지가 업데이트되지 않았습니다. 편집 내용은 초안으로 유지됩니다"
   },
   "userMessage.editImagesHeading": {
     "defaultMessage": "첨부된 이미지:"

@@ -128,8 +128,17 @@
   "baseChat.reconnecting": {
     "defaultMessage": "Соединение потеряно. Повторное подключение…"
   },
+  "baseChat.reloadSession": {
+    "defaultMessage": "Перезагрузить сеанс"
+  },
   "baseChat.retry": {
     "defaultMessage": "Повторить"
+  },
+  "baseChat.retryStop": {
+    "defaultMessage": "Повторить остановку"
+  },
+  "baseChat.stopNotResponding": {
+    "defaultMessage": "Остановка не отвечает"
   },
   "bottomMenuExtensionSelection.extensionUpdated": {
     "defaultMessage": "Расширение обновлено"
@@ -4621,6 +4630,9 @@
   },
   "userMessage.editButton": {
     "defaultMessage": "Изменить"
+  },
+  "userMessage.editFailed": {
+    "defaultMessage": "Сообщение не обновлено; ваша правка сохранена как черновик"
   },
   "userMessage.editImagesHeading": {
     "defaultMessage": "Прикрепленные изображения:"

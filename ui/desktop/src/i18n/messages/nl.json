@@ -149,8 +149,17 @@
   "baseChat.reconnecting": {
     "defaultMessage": "Verbinding verbroken. Opnieuw verbinden…"
   },
+  "baseChat.reloadSession": {
+    "defaultMessage": "Sessie opnieuw laden"
+  },
   "baseChat.retry": {
     "defaultMessage": "Opnieuw proberen"
+  },
+  "baseChat.retryStop": {
+    "defaultMessage": "Stoppen opnieuw proberen"
+  },
+  "baseChat.stopNotResponding": {
+    "defaultMessage": "Stoppen reageert niet"
   },
   "bottomMenuExtensionSelection.extensionUpdated": {
     "defaultMessage": "Extensie bijgewerkt"
@@ -4816,6 +4825,9 @@
   },
   "userMessage.editButton": {
     "defaultMessage": "Bewerken"
+  },
+  "userMessage.editFailed": {
+    "defaultMessage": "Bericht is niet bijgewerkt; je bewerking wordt als concept bewaard"
   },
   "userMessage.editImagesHeading": {
     "defaultMessage": "Bijgevoegde afbeeldingen:"

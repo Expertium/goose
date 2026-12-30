@@ -128,8 +128,17 @@
   "baseChat.reconnecting": {
     "defaultMessage": "Sambungan terputus. Menyambung semula…"
   },
+  "baseChat.reloadSession": {
+    "defaultMessage": "Muat semula sesi"
+  },
   "baseChat.retry": {
     "defaultMessage": "Cuba semula"
+  },
+  "baseChat.retryStop": {
+    "defaultMessage": "Cuba hentikan semula"
+  },
+  "baseChat.stopNotResponding": {
+    "defaultMessage": "Hentikan tidak bertindak balas"
   },
   "bottomMenuExtensionSelection.extensionUpdated": {
     "defaultMessage": "Sambungan Dikemas Kini"
@@ -4621,6 +4630,9 @@
   },
   "userMessage.editButton": {
     "defaultMessage": "Sunting"
+  },
+  "userMessage.editFailed": {
+    "defaultMessage": "Mesej tidak dikemas kini; suntingan anda disimpan sebagai draf"
   },
   "userMessage.editImagesHeading": {
     "defaultMessage": "Imej dilampirkan:"

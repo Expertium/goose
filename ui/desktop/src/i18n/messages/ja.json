@@ -128,8 +128,17 @@
   "baseChat.reconnecting": {
     "defaultMessage": "接続が失われました。再接続しています…"
   },
+  "baseChat.reloadSession": {
+    "defaultMessage": "セッションを再読み込み"
+  },
   "baseChat.retry": {
     "defaultMessage": "再試行"
+  },
+  "baseChat.retryStop": {
+    "defaultMessage": "停止を再試行"
+  },
+  "baseChat.stopNotResponding": {
+    "defaultMessage": "停止が応答しません"
   },
   "bottomMenuExtensionSelection.extensionUpdated": {
     "defaultMessage": "拡張機能を更新しました"
@@ -4621,6 +4630,9 @@
   },
   "userMessage.editButton": {
     "defaultMessage": "編集"
+  },
+  "userMessage.editFailed": {
+    "defaultMessage": "メッセージは更新されませんでした。編集内容は下書きとして保持されます"
   },
   "userMessage.editImagesHeading": {
     "defaultMessage": "添付画像:"

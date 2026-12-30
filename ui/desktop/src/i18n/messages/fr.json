@@ -128,8 +128,17 @@
   "baseChat.reconnecting": {
     "defaultMessage": "Connexion perdue. Reconnexion…"
   },
+  "baseChat.reloadSession": {
+    "defaultMessage": "Recharger la session"
+  },
   "baseChat.retry": {
     "defaultMessage": "Réessayer"
+  },
+  "baseChat.retryStop": {
+    "defaultMessage": "Réessayer l'arrêt"
+  },
+  "baseChat.stopNotResponding": {
+    "defaultMessage": "L'arrêt ne répond pas"
   },
   "bottomMenuExtensionSelection.extensionUpdated": {
     "defaultMessage": "Extension mise à jour"
@@ -4621,6 +4630,9 @@
   },
   "userMessage.editButton": {
     "defaultMessage": "Modifier"
+  },
+  "userMessage.editFailed": {
+    "defaultMessage": "Le message n'a pas été mis à jour ; votre modification est conservée comme brouillon"
   },
   "userMessage.editImagesHeading": {
     "defaultMessage": "Images jointes :"

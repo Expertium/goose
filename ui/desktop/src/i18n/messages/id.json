@@ -128,8 +128,17 @@
   "baseChat.reconnecting": {
     "defaultMessage": "Koneksi terputus. Menghubungkan kembali…"
   },
+  "baseChat.reloadSession": {
+    "defaultMessage": "Muat ulang sesi"
+  },
   "baseChat.retry": {
     "defaultMessage": "Coba lagi"
+  },
+  "baseChat.retryStop": {
+    "defaultMessage": "Coba hentikan lagi"
+  },
+  "baseChat.stopNotResponding": {
+    "defaultMessage": "Hentikan tidak merespons"
   },
   "bottomMenuExtensionSelection.extensionUpdated": {
     "defaultMessage": "Ekstensi Diperbarui"
@@ -4621,6 +4630,9 @@
   },
   "userMessage.editButton": {
     "defaultMessage": "Edit"
+  },
+  "userMessage.editFailed": {
+    "defaultMessage": "Pesan tidak diperbarui; suntingan Anda disimpan sebagai draf"
   },
   "userMessage.editImagesHeading": {
     "defaultMessage": "Gambar terlampir:"
