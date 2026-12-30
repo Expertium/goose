@@ -2023,26 +2023,6 @@ pub async fn handle_openrouter_auth() -> anyhow::Result<()> {
                 Ok(_) => {
                     println!("✓ Configuration test passed!");
 
-                    // Enable the developer extension by default if not already enabled
-                    let entries = get_all_extensions();
-                    let has_developer = entries
-                        .iter()
-                        .any(|e| e.config.name() == "developer" && e.enabled);
-
-                    if !has_developer {
-                        set_extension(ExtensionEntry {
-                            enabled: true,
-                            config: ExtensionConfig::Platform {
-                                name: "developer".to_string(),
-                                description: "Developer extension".to_string(),
-                                display_name: Some(goose::config::DEFAULT_DISPLAY_NAME.to_string()),
-                                bundled: Some(true),
-                                available_tools: Vec::new(),
-                            },
-                        });
-                        println!("✓ Developer extension enabled");
-                    }
-
                     cliclack::outro("OpenRouter setup complete! You can now use goose.")?;
                 }
                 Err(e) => {
@@ -2092,25 +2072,6 @@ pub async fn handle_tetrate_auth() -> anyhow::Result<()> {
             match test_result {
                 Ok(_) => {
                     println!("✓ Configuration test passed!");
-
-                    let entries = get_all_extensions();
-                    let has_developer = entries
-                        .iter()
-                        .any(|e| e.config.name() == "developer" && e.enabled);
-
-                    if !has_developer {
-                        set_extension(ExtensionEntry {
-                            enabled: true,
-                            config: ExtensionConfig::Platform {
-                                name: "developer".to_string(),
-                                description: "Developer extension".to_string(),
-                                display_name: Some(goose::config::DEFAULT_DISPLAY_NAME.to_string()),
-                                bundled: Some(true),
-                                available_tools: Vec::new(),
-                            },
-                        });
-                        println!("✓ Developer extension enabled");
-                    }
 
                     cliclack::outro(
                         "Tetrate Agent Router Service setup complete! You can now use goose.",

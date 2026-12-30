@@ -31,7 +31,7 @@ use tree::{TreeParams, TreeTool};
 
 pub static EXTENSION_NAME: &str = "developer";
 
-fn visible_text(text: impl Into<String>) -> ContentBlock {
+pub(crate) fn visible_text(text: impl Into<String>) -> ContentBlock {
     ContentBlock::Text(
         TextContent::new(text).with_annotations(Annotations::default().with_priority(0.0)),
     )
@@ -196,7 +196,8 @@ impl DeveloperClient {
                      (set GOOSE_SHELL to override) - write command strings in that shell's \
                      syntax.{newline_note} Returns an object with stdout and stderr as separate \
                      fields. The output of each stream is limited to up to 2000 lines, and \
-                     longer outputs will be saved to a temporary file.",
+                     longer outputs will be saved to a temporary file. timeout_secs defaults \
+                     to 300 seconds and is clamped to 1..=3600 seconds.",
                 );
                 Tool::new("shell".to_string(), description, Self::schema::<ShellParams>())
             }
@@ -225,7 +226,7 @@ impl DeveloperClient {
             )),
             Tool::new(
                 "read_image".to_string(),
-                "Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. Reports the image width and height and clamps out-of-bounds crops to the image bounds. To read text files, use read_file.".to_string(),
+                "Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. Reports the image width and height and clamps out-of-bounds crops to the image bounds. To read text files, use shell.".to_string(),
                 Self::schema::<ImageReadParams>(),
             )
             .annotate(ToolAnnotations::from_raw(
@@ -407,7 +408,7 @@ mod tests {
 
         assert_eq!(
             read_image.description.as_deref(),
-            Some("Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. Reports the image width and height and clamps out-of-bounds crops to the image bounds. To read text files, use read_file.")
+            Some("Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. Reports the image width and height and clamps out-of-bounds crops to the image bounds. To read text files, use shell.")
         );
     }
 

@@ -22,6 +22,9 @@ pub struct ExtensionEntry {
 pub use oi_kit_agent::extension::name_to_key;
 
 pub(crate) fn is_extension_available(config: &ExtensionConfig) -> bool {
+    if crate::agents::platform_extensions::is_legacy_removed_extension(&config.name()) {
+        return false;
+    }
     match config {
         ExtensionConfig::Platform { name, .. } => {
             crate::agents::extension::PLATFORM_EXTENSIONS.contains_key(name_to_key(name).as_str())
@@ -438,6 +441,14 @@ mod tests {
         };
 
         let builtin = ExtensionConfig::Builtin {
+            name: "fixture".to_string(),
+            description: "".to_string(),
+            display_name: Some("Fixture".to_string()),
+            timeout: None,
+            bundled: None,
+            available_tools: Vec::new(),
+        };
+        let removed_developer = ExtensionConfig::Builtin {
             name: "developer".to_string(),
             description: "".to_string(),
             display_name: Some("Developer".to_string()),
@@ -448,6 +459,7 @@ mod tests {
 
         assert!(!is_extension_available(&unknown_platform));
         assert!(is_extension_available(&builtin));
+        assert!(!is_extension_available(&removed_developer));
     }
 
     #[test]
@@ -866,18 +878,18 @@ extensions:
     fn test_default_on_extension_enabled_when_config_empty() {
         let (config, _config_file, _secrets_file) = test_config("");
 
-        assert_eq!(configured_enabled_state(&config, "developer"), Some(true));
+        assert_eq!(configured_enabled_state(&config, "summon"), Some(true));
     }
 
     #[test]
     fn test_configured_enabled_state_tracks_changes() {
         let (config, _config_file, _secrets_file) = test_config("");
-        set_extension_with_config(&config, builtin_entry("developer", false));
+        set_extension_with_config(&config, builtin_entry("summon", false));
 
-        assert_eq!(configured_enabled_state(&config, "developer"), Some(false));
+        assert_eq!(configured_enabled_state(&config, "summon"), Some(false));
 
-        set_extension_enabled_with_config(&config, "developer", true);
-        assert_eq!(configured_enabled_state(&config, "developer"), Some(true));
+        set_extension_enabled_with_config(&config, "summon", true);
+        assert_eq!(configured_enabled_state(&config, "summon"), Some(true));
     }
 
     #[cfg(feature = "chat-recall")]

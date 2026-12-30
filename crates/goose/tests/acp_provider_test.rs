@@ -5,13 +5,11 @@
 mod common_tests;
 use common_tests::fixtures::provider::AcpProviderConnection;
 use common_tests::fixtures::run_test;
-#[cfg(feature = "code-mode")]
-use common_tests::run_prompt_codemode;
 use common_tests::{
     run_close_session, run_config_mcp, run_delete_session, run_load_mode, run_load_model,
     run_load_session_error, run_load_session_mcp, run_model_list, run_permission_persistence,
     run_prompt_basic, run_prompt_error, run_prompt_image, run_prompt_image_attachment,
-    run_prompt_mcp, run_prompt_model_mismatch, run_prompt_skill, run_shell, run_write_file,
+    run_prompt_mcp, run_prompt_model_mismatch, run_prompt_skill, run_shell,
 };
 
 #[test]
@@ -28,11 +26,6 @@ fn test_close_session() {
 #[ignore = "delete is a server-side custom method not routed through the provider"]
 fn test_delete_session() {
     run_test(async { run_delete_session::<AcpProviderConnection>().await });
-}
-
-#[test]
-fn test_write_file() {
-    run_test(async { run_write_file::<AcpProviderConnection>().await });
 }
 
 #[test]
@@ -72,12 +65,6 @@ fn test_permission_persistence() {
 #[test]
 fn test_prompt_basic() {
     run_test(async { run_prompt_basic::<AcpProviderConnection>().await });
-}
-
-#[test]
-#[cfg(feature = "code-mode")]
-fn test_prompt_codemode() {
-    run_test(async { run_prompt_codemode::<AcpProviderConnection>().await });
 }
 
 #[test]

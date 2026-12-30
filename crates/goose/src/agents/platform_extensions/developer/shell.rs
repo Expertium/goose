@@ -104,13 +104,19 @@ fn unix_shell_command_args(command_line: &str) -> [&str; 2] {
 /// Resolve the shell used to run Developer extension commands on Windows,
 /// respecting `GOOSE_SHELL`.
 ///
-/// Defaults to `cmd` when `GOOSE_SHELL` is unset. The invocation flags are
-/// chosen automatically from the executable name in `build_shell_command`,
-/// so callers only ever provide a bare executable path or name — see that
-/// function for the flag mapping.
+/// Defaults to `pwsh` when it is on `PATH`, otherwise `powershell.exe`. The
+/// invocation flags are chosen automatically from the executable name in
+/// `build_shell_command`, so callers only ever provide a bare executable path
+/// or name — see that function for the flag mapping.
 #[cfg(windows)]
 fn windows_shell() -> String {
-    std::env::var("GOOSE_SHELL").unwrap_or_else(|_| "cmd".to_string())
+    std::env::var("GOOSE_SHELL").unwrap_or_else(|_| {
+        if which::which("pwsh").is_ok() {
+            "pwsh".to_string()
+        } else {
+            "powershell.exe".to_string()
+        }
+    })
 }
 
 /// Short, human-readable name of a shell path (the file stem), used both to
@@ -211,7 +217,7 @@ struct TruncationInfo {
 pub struct ShellParams {
     pub command: String,
     /// Maximum time in seconds to allow the command to run before it is killed.
-    /// If omitted, defaults to DEFAULT_EXTENSION_TIMEOUT.
+    /// Defaults to 300 seconds; values outside 1..=3600 are clamped to that range.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
@@ -532,12 +538,14 @@ fn max_segment_bytes(capture_limit: usize) -> usize {
         .clamp(1, MAX_SEGMENT_BYTES)
 }
 
-fn resolve_shell_timeout(timeout_secs: Option<u64>) -> u64 {
-    timeout_secs.unwrap_or_else(|| {
-        crate::config::Config::global()
-            .get_goose_default_extension_timeout()
-            .unwrap_or(crate::config::DEFAULT_EXTENSION_TIMEOUT)
-    })
+pub const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 300;
+pub const MIN_SHELL_TIMEOUT_SECS: u64 = 1;
+pub const MAX_SHELL_TIMEOUT_SECS: u64 = 3600;
+
+pub(crate) fn resolve_shell_timeout(timeout_secs: Option<u64>) -> u64 {
+    timeout_secs
+        .unwrap_or(DEFAULT_SHELL_TIMEOUT_SECS)
+        .clamp(MIN_SHELL_TIMEOUT_SECS, MAX_SHELL_TIMEOUT_SECS)
 }
 
 async fn run_command(
@@ -549,9 +557,9 @@ async fn run_command(
     cancellation_token: CancellationToken,
 ) -> Result<ExecutionOutput, String> {
     let capture_limit = capture_limit_bytes();
-    let deadline = Some(resolve_shell_timeout(timeout_secs))
-        .filter(|secs| *secs > 0)
-        .map(|secs| tokio::time::Instant::now() + Duration::from_secs(secs));
+    let deadline = Some(
+        tokio::time::Instant::now() + Duration::from_secs(resolve_shell_timeout(timeout_secs)),
+    );
     let not_started = |timed_out| ExecutionOutput {
         records: Vec::new(),
         head_record_count: 0,
@@ -1817,8 +1825,21 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn windows_shell_defaults_to_pwsh_then_windows_powershell() {
+        let _env = env_lock::lock_env([("GOOSE_SHELL", None::<&str>)]);
+        let expected = if which::which("pwsh").is_ok() {
+            "pwsh"
+        } else {
+            "powershell.exe"
+        };
+        assert_eq!(windows_shell(), expected);
+    }
+
+    #[cfg(windows)]
     #[tokio::test]
     async fn cmd_rejects_newline_in_command() {
+        let _env = env_lock::lock_env([("GOOSE_SHELL", Some("cmd"))]);
         for command in ["echo a\necho b", "echo a\r\necho b", "echo a\recho b"] {
             let tool = ShellTool::new();
             let result = tool
@@ -1844,6 +1865,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn cmd_runs_multiline_python_and_powershell_commands() {
+        let _env = env_lock::lock_env([("GOOSE_SHELL", Some("cmd"))]);
         if which::which("python").is_ok() {
             let tool = ShellTool::new();
             let result = tool
@@ -1885,6 +1907,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn cmd_failure_adds_helpful_hint() {
+        let _env = env_lock::lock_env([("GOOSE_SHELL", Some("cmd"))]);
         let tool = ShellTool::new();
         let result = tool
             .shell(ShellParams {
@@ -1967,10 +1990,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_shell_timeout_falls_back_to_a_bound_when_absent() {
-        // The key behavioral guarantee: an omitted timeout no longer means
-        // "run forever" — it resolves to the default extension timeout.
-        assert!(resolve_shell_timeout(None) > 0);
+    fn resolve_shell_timeout_defaults_and_clamps() {
+        assert_eq!(resolve_shell_timeout(None), 300);
+        assert_eq!(resolve_shell_timeout(Some(0)), 1);
+        assert_eq!(resolve_shell_timeout(Some(99_999)), 3600);
     }
 
     #[cfg(not(windows))]

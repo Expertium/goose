@@ -340,9 +340,9 @@ fn looks_like_text(bytes: &[u8]) -> bool {
 
 fn unsupported_format_error(bytes: &[u8]) -> String {
     if looks_like_text(bytes) {
-        "this is a text file, not an image. Use read_file(path, start_line, end_line) to read it. read_image only supports png, jpeg, gif, and webp.".to_string()
+        "this is a text file, not an image. Use the shell tool to read it. read_image only supports png, jpeg, gif, and webp.".to_string()
     } else {
-        "unsupported image format; read_image only supports png, jpeg, gif, and webp. The file is not a recognized image header; for text files use read_file.".to_string()
+        "unsupported image format; read_image only supports png, jpeg, gif, and webp. The file is not a recognized image header; for text files use the shell tool.".to_string()
     }
 }
 
@@ -369,7 +369,7 @@ fn mime_type(format: image::ImageFormat) -> Result<&'static str, String> {
         image::ImageFormat::Gif => Ok("image/gif"),
         image::ImageFormat::WebP => Ok("image/webp"),
         _ => Err(
-            "unsupported image format; read_image only supports png, jpeg, gif, and webp. To read text files, use read_file.".to_string(),
+            "unsupported image format; read_image only supports png, jpeg, gif, and webp. To read text files, use the shell tool.".to_string(),
         ),
     }
 }
@@ -462,7 +462,7 @@ mod local_file_tests {
 
         assert_eq!(
             error,
-            "this is a text file, not an image. Use read_file(path, start_line, end_line) to read it. read_image only supports png, jpeg, gif, and webp."
+            "this is a text file, not an image. Use the shell tool to read it. read_image only supports png, jpeg, gif, and webp."
         );
     }
 
@@ -483,7 +483,7 @@ mod local_file_tests {
         .unwrap_err();
 
         assert!(error.starts_with("unsupported image format"), "{error}");
-        assert!(error.contains("read_file"), "{error}");
+        assert!(error.contains("shell tool"), "{error}");
     }
 
     #[tokio::test]

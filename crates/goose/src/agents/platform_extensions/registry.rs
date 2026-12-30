@@ -1,18 +1,26 @@
-use super::{PlatformExtension, PlatformExtensionContext, PLATFORM_EXTENSIONS};
+use super::{native_tools, PlatformExtension, PlatformExtensionContext, PLATFORM_EXTENSIONS};
 use crate::agents::extension::ExtensionConfig;
 use crate::agents::tool_snapshot::{PlatformEntry, PlatformTools};
 use crate::config::extensions::name_to_key;
+use once_cell::sync::Lazy;
 use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
 
 pub(crate) type PlatformClients =
     std::collections::HashMap<(String, String), Arc<dyn PlatformExtension>>;
 
+static NATIVE_CLIENT: Lazy<Arc<dyn PlatformExtension>> =
+    Lazy::new(|| Arc::new(native_tools::NativeToolsClient::new().expect("native tools client")));
+
 pub(crate) fn is_platform(config: &ExtensionConfig) -> bool {
-    matches!(
+    if !matches!(
         config,
         ExtensionConfig::Builtin { .. } | ExtensionConfig::Platform { .. }
-    ) && PLATFORM_EXTENSIONS.contains_key(name_to_key(&config.name()).as_str())
+    ) {
+        return false;
+    }
+    let key = name_to_key(&config.name());
+    PLATFORM_EXTENSIONS.contains_key(key.as_str()) || super::is_legacy_removed_extension(&key)
 }
 
 #[derive(Default)]
@@ -35,30 +43,37 @@ impl PlatformExtensions {
             .collect();
         let mut clients = self.clients.lock().expect("platform clients unavailable");
         clients.retain(|(session, key), _| session != scope || selected.contains(key));
-        let entries = configs
-            .iter()
-            .filter(|config| is_platform(config))
-            .filter_map(|config| {
-                let key = name_to_key(&config.name());
-                let definition = PLATFORM_EXTENSIONS.get(key.as_str())?;
-                let cache_key = (scope.to_string(), key.clone());
-                let client = match clients.get(&cache_key) {
-                    Some(client) => Arc::clone(client),
-                    None => {
-                        let client: Arc<dyn PlatformExtension> =
-                            Arc::from((definition.client_factory)(context.clone())?);
-                        clients.insert(cache_key, Arc::clone(&client));
-                        client
-                    }
-                };
-                Some(PlatformEntry {
-                    key,
-                    config: config.clone(),
-                    client,
-                    unprefixed: definition.unprefixed_tools,
-                })
-            })
-            .collect();
+        let mut entries = vec![PlatformEntry {
+            key: native_tools::EXTENSION_NAME.to_string(),
+            config: None,
+            client: Arc::clone(Lazy::force(&NATIVE_CLIENT)),
+            unprefixed: true,
+        }];
+        entries.extend(
+            configs
+                .iter()
+                .filter(|config| is_platform(config))
+                .filter_map(|config| {
+                    let key = name_to_key(&config.name());
+                    let definition = PLATFORM_EXTENSIONS.get(key.as_str())?;
+                    let cache_key = (scope.to_string(), key.clone());
+                    let client = match clients.get(&cache_key) {
+                        Some(client) => Arc::clone(client),
+                        None => {
+                            let client: Arc<dyn PlatformExtension> =
+                                Arc::from((definition.client_factory)(context.clone())?);
+                            clients.insert(cache_key, Arc::clone(&client));
+                            client
+                        }
+                    };
+                    Some(PlatformEntry {
+                        key,
+                        config: Some(config.clone()),
+                        client,
+                        unprefixed: definition.unprefixed_tools,
+                    })
+                }),
+        );
         drop(clients);
         Arc::new(PlatformTools {
             entries,

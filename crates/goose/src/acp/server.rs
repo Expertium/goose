@@ -275,16 +275,9 @@ pub struct AcpBuiltinSelection {
 
 impl AcpBuiltinSelection {
     pub fn from_requested(builtins: Vec<String>) -> Self {
-        if builtins.is_empty() {
-            Self {
-                defaults: vec!["developer".to_string()],
-                explicit: Vec::new(),
-            }
-        } else {
-            Self {
-                defaults: Vec::new(),
-                explicit: builtins,
-            }
+        Self {
+            defaults: Vec::new(),
+            explicit: builtins,
         }
     }
 }
@@ -3109,9 +3102,9 @@ mod tests {
     }
 
     #[test]
-    fn requested_builtins_default_to_developer() {
+    fn requested_builtins_start_with_no_default_selection() {
         let selected = AcpBuiltinSelection::from_requested(Vec::new());
-        assert_eq!(selected.defaults, vec!["developer"]);
+        assert!(selected.defaults.is_empty());
         assert!(selected.explicit.is_empty());
     }
 

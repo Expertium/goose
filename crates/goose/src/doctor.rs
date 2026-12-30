@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use crate::agents::platform_extensions::developer;
 use crate::agents::ExtensionConfig;
 use crate::config::Config;
 use crate::conversation::message::Message;
@@ -13,17 +12,7 @@ use crate::session::{
 };
 use oi_kit_providers::errors::ProviderError;
 
-pub(crate) const DEVELOPER_EXTENSION_REQUIRED_MESSAGE: &str = "**Goose Doctor**\n\n\
-`/doctor` requires the Developer extension, but it is disabled for this session.\n\n\
-Enable it for this session and run `/doctor` again:\n\
-- CLI: `/builtin developer`\n\
-- Desktop: select **Developer** in the session extension selector.";
-
 pub async fn run(session_manager: &SessionManager, session: &Session) -> anyhow::Result<Message> {
-    if let Some(message) = require_developer_extension(session) {
-        return Ok(message);
-    }
-
     if let Some(msg) = ensure_working_provider(session_manager, &session.id).await? {
         return Ok(msg);
     }
@@ -71,21 +60,6 @@ pub async fn run(session_manager: &SessionManager, session: &Session) -> anyhow:
 
 fn session_extensions(session: &Session) -> Vec<ExtensionConfig> {
     EnabledExtensionsState::extensions_or_default(Some(&session.extension_data), Config::global())
-}
-
-fn require_developer_extension(session: &Session) -> Option<Message> {
-    let has_developer = session_extensions(session)
-        .iter()
-        .any(is_developer_platform_config);
-
-    (!has_developer).then(|| Message::assistant().with_text(DEVELOPER_EXTENSION_REQUIRED_MESSAGE))
-}
-
-fn is_developer_platform_config(config: &ExtensionConfig) -> bool {
-    matches!(
-        config,
-        ExtensionConfig::Builtin { .. } | ExtensionConfig::Platform { .. }
-    ) && config.key() == developer::EXTENSION_NAME
 }
 
 async fn ensure_working_provider(
@@ -285,43 +259,5 @@ fn describe_error(e: &ProviderError) -> String {
             "Provider server error — the service may be temporarily down.".to_string()
         }
         other => format!("{}", other),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::session::extension_data::ExtensionState;
-
-    #[test]
-    fn developer_requirement_reads_session_extensions() {
-        let mut session = Session::default();
-        EnabledExtensionsState::new(Vec::new())
-            .to_extension_data(&mut session.extension_data)
-            .unwrap();
-        assert!(require_developer_extension(&session).is_some());
-
-        EnabledExtensionsState::new(vec![ExtensionConfig::Platform {
-            name: developer::EXTENSION_NAME.to_string(),
-            description: "Developer tools".to_string(),
-            display_name: Some("Developer".to_string()),
-            bundled: None,
-            available_tools: vec![],
-        }])
-        .to_extension_data(&mut session.extension_data)
-        .unwrap();
-        assert!(require_developer_extension(&session).is_none());
-    }
-
-    #[test]
-    fn custom_extension_named_developer_does_not_satisfy_requirement() {
-        let config = ExtensionConfig::stdio(
-            developer::EXTENSION_NAME,
-            "custom-developer",
-            "Unrelated custom extension",
-            30_u64,
-        );
-
-        assert!(!is_developer_platform_config(&config));
     }
 }

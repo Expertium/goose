@@ -16,8 +16,6 @@ use common_tests::fixtures::{
     assert_notifications, run_test, spawn_acp_server_in_process, Connection, Notification,
     OpenAiFixture, PermissionDecision, Session, SessionData, TestConnectionConfig,
 };
-#[cfg(feature = "code-mode")]
-use common_tests::run_prompt_codemode;
 use common_tests::{
     run_close_session, run_config_mcp, run_config_option_mode_set, run_config_option_model_set,
     run_delete_session, run_initialize_doesnt_hit_provider, run_list_sessions, run_load_mode,
@@ -27,7 +25,7 @@ use common_tests::{
     run_new_session_uses_current_config_mode, run_permission_persistence, run_prompt_basic,
     run_prompt_error, run_prompt_image, run_prompt_image_attachment, run_prompt_mcp,
     run_prompt_model_mismatch, run_prompt_skill, run_session_name_update_notification, run_shell,
-    run_write_file, GENERATED_SESSION_TITLE, OPENAI_SESSION_NAME_RESPONSE, TURN_CONTEXT_OPEN,
+    GENERATED_SESSION_TITLE, OPENAI_SESSION_NAME_RESPONSE, TURN_CONTEXT_OPEN,
 };
 use goose::config::GooseMode;
 use goose::conversation::message::{Message, MessageMetadata};
@@ -790,11 +788,6 @@ fn test_delete_session() {
 }
 
 #[test]
-fn test_write_file() {
-    run_test(async { run_write_file::<AcpServerConnection>().await });
-}
-
-#[test]
 fn test_initialize_doesnt_hit_provider() {
     run_test(async { run_initialize_doesnt_hit_provider::<AcpServerConnection>().await });
 }
@@ -1477,12 +1470,6 @@ fn test_permission_persistence() {
 #[test]
 fn test_prompt_basic() {
     run_test(async { run_prompt_basic::<AcpServerConnection>().await });
-}
-
-#[test]
-#[cfg(feature = "code-mode")]
-fn test_prompt_codemode() {
-    run_test(async { run_prompt_codemode::<AcpServerConnection>().await });
 }
 
 #[test]
