@@ -519,7 +519,9 @@ export const startGooseServe = async ({
       try {
         if (process.platform === 'win32') {
           if (gooseProcess.pid) {
-            spawn('taskkill', ['/pid', gooseProcess.pid.toString(), '/f', '/t']);
+            spawn('taskkill', ['/pid', gooseProcess.pid.toString(), '/f', '/t'], {
+              windowsHide: true,
+            });
           }
         } else {
           gooseProcess.kill('SIGTERM');
