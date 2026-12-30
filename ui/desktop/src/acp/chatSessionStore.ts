@@ -879,7 +879,9 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     message
   ) => {
     const entry = getOrCreateEntry(sessionId);
-    if (!message.id) {
+    // Only preserve messages the transcript actually shows: a /clear submit stores no
+    // message, so merging it back during a replay would resurrect the command bubble.
+    if (!message.id || !entry.messages.some((existing) => existing.id === message.id)) {
       return snapshotFromEntry(entry);
     }
     entry.pendingLocalPromptMessages.set(message.id, cloneMessage(message));

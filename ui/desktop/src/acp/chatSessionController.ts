@@ -565,18 +565,77 @@ function waitForSessionReplayFlagToClear(sessionId: string): Promise<void> {
   });
 }
 
-async function waitForSessionReplay(sessionId: string): Promise<void> {
+interface ReplayWaitHandle {
+  cancelled: boolean;
+  cancelPromise: Promise<void>;
+  cancel: () => void;
+}
+
+const replayWaitHandles = new Map<string, Set<ReplayWaitHandle>>();
+
+function createReplayWaitHandle(sessionId: string): ReplayWaitHandle {
+  let resolveCancel!: () => void;
+  const cancelPromise = new Promise<void>((resolve) => {
+    resolveCancel = resolve;
+  });
+  const handle: ReplayWaitHandle = {
+    cancelled: false,
+    cancelPromise,
+    cancel: () => {
+      if (handle.cancelled) {
+        return;
+      }
+      handle.cancelled = true;
+      resolveCancel();
+    },
+  };
+  let handles = replayWaitHandles.get(sessionId);
+  if (!handles) {
+    handles = new Set();
+    replayWaitHandles.set(sessionId, handles);
+  }
+  handles.add(handle);
+  return handle;
+}
+
+function releaseReplayWaitHandle(sessionId: string, handle: ReplayWaitHandle): void {
+  const handles = replayWaitHandles.get(sessionId);
+  if (!handles) {
+    return;
+  }
+  handles.delete(handle);
+  if (handles.size === 0) {
+    replayWaitHandles.delete(sessionId);
+  }
+}
+
+function cancelReplayWaits(sessionId: string): void {
+  const handles = replayWaitHandles.get(sessionId);
+  if (!handles) {
+    return;
+  }
+  for (const handle of handles) {
+    handle.cancel();
+  }
+}
+
+async function waitForSessionReplay(
+  sessionId: string,
+  handle: ReplayWaitHandle
+): Promise<boolean> {
   while (
-    acpChatSessionStore.getSnapshot(sessionId)?.replaying ||
-    replayLoadQueues.has(sessionId)
+    !handle.cancelled &&
+    (acpChatSessionStore.getSnapshot(sessionId)?.replaying ||
+      replayLoadQueues.has(sessionId))
   ) {
     const pendingLoad = replayLoadQueues.get(sessionId);
     if (!pendingLoad) {
-      await waitForSessionReplayFlagToClear(sessionId);
+      await Promise.race([waitForSessionReplayFlagToClear(sessionId), handle.cancelPromise]);
       continue;
     }
-    await pendingLoad.catch(() => undefined);
+    await Promise.race([pendingLoad.catch(() => undefined), handle.cancelPromise]);
   }
+  return !handle.cancelled;
 }
 
 async function submitMessage(
@@ -586,11 +645,23 @@ async function submitMessage(
 ): Promise<boolean> {
   // In case the replay waiting below finishes and replaces the transcript, the optimistic
   // user message is kept in the store until the prompt is sent. Cleared right after the wait
-  // because once sent, the server transcript carries the message under its own id.
-  acpChatSessionActions.markPendingLocalPromptMessage(sessionId, userMessage);
+  // because once sent, the server transcript carries the message under its own id. Messages
+  // that are not in the transcript (a /clear submit) must not be registered at all.
+  const promptInTranscript = Boolean(userMessage.id) &&
+    acpChatSessionStore
+      .getSnapshot(sessionId)
+      ?.messages.some((message) => message.id === userMessage.id);
+  if (promptInTranscript) {
+    acpChatSessionActions.markPendingLocalPromptMessage(sessionId, userMessage);
+  }
+  const replayWait = createReplayWaitHandle(sessionId);
   try {
-    await waitForSessionReplay(sessionId);
+    const replayed = await waitForSessionReplay(sessionId, replayWait);
+    if (!replayed) {
+      return false;
+    }
   } finally {
+    releaseReplayWaitHandle(sessionId, replayWait);
     acpChatSessionActions.clearPendingLocalPromptMessage(sessionId, userMessage.id ?? '');
   }
   assertNoPendingPromptCancellation(sessionId);
@@ -708,6 +779,9 @@ function stop(sessionId: string): void {
     retryStop(sessionId);
     return;
   }
+  // A prompt still waiting for the transcript replay has no server request yet; abort the
+  // wait so a deferred submit does not fire after the user pressed Stop.
+  cancelReplayWaits(sessionId);
   const storedPromptAttemptId = snapshot?.activePromptAttemptId;
   const requestId = uuidv7();
 

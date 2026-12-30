@@ -929,6 +929,19 @@ describe('acpChatSessionStore', () => {
     expect(afterSecondReplay.messages.map((item) => item.id)).toEqual(['message-server']);
   });
 
+  it('does not keep a pending prompt message that is not in the transcript', () => {
+    const currentSessionId = sessionId('session-1');
+    const clearMessage = message('clear-1', '/clear');
+    acpChatSessionActions.markPendingLocalPromptMessage(currentSessionId, clearMessage);
+
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'World')
+    );
+    const replayed = acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(replayed.messages.map((item) => item.id)).toEqual(['message-2']);
+  });
+
   it('surfaces a background refresh failure without replacing the visible chat', () => {
     const currentSessionId = sessionId('session-1');
     acpChatSessionActions.setMessages(currentSessionId, [message('message-1', 'Hello')]);
