@@ -38,6 +38,7 @@ TS_KEYWORDS = {
     "await", "super", "import", "export", "else", "do", "try", "throw", "case",
     "default", "delete", "void", "yield",
 }
+TS_GENERIC_START = re.compile(r"<[A-Za-z_$][\w$]*\s*(?:,|extends(?![=\w]))")
 REGEX_PREFIX_CHARS = set("([{:;,=!?&|+-*%^~<>")
 REGEX_PREFIX_WORDS = {
     "return", "case", "throw", "typeof", "instanceof", "in", "of", "yield",
@@ -203,7 +204,7 @@ def skip_regex_literal(line: str, start: int) -> int:
 
 def new_ts_state(jsx: bool = True) -> dict:
     return {"block_comment": False, "quote": None, "tpl_expr": [], "jsx_stack": [], "tag": None,
-            "jsx": jsx, "jsx_expr": 0}
+            "jsx": jsx, "jsx_expr": 0, "generic_angle": 0}
 
 def scan_js_expression(line: str, i: int, state: dict, depth: int) -> tuple[int, int]:
     """Scan a JS expression from inside its opening brace to the matching close."""
@@ -226,7 +227,10 @@ def scan_js_expression(line: str, i: int, state: dict, depth: int) -> tuple[int,
             i = end + 1; code.append(" "); continue
         if ch in "'\"":
             end = closing_quote_on_line(line, i + 1, ch)
-            i = n if end is None else end + 1; code.append(" "); continue
+            if end is None:
+                state["quote"] = ch
+                return n, depth
+            i = end + 1; code.append(" "); continue
         if ch == "/" and can_start_regex("".join(code)):
             i = skip_regex_literal(line, i + 1); code.append(" "); continue
         if ch == "{": depth += 1
@@ -273,12 +277,18 @@ def jsx_starts_after(cleaned: str, next_ch: str) -> bool:
         return text[j:] in {"return", "yield", "await", "case", "else", "do"}
     return False
 
-def is_generic_arrow(text: str, start: int) -> bool:
-    end = skip_angle_group(text, start)
-    if end < 0:
-        return False
-    rest = text[end:].lstrip()
-    return rest.startswith("(") or rest.startswith("=>")
+def scan_generic_angle(line: str, i: int, depth: int, out: list[str]) -> tuple[int, int]:
+    while i < len(line) and depth > 0:
+        if line.startswith("=>", i) or line.startswith("->", i):
+            out.append(line[i:i + 2]); i += 2; continue
+        ch = line[i]
+        if ch == "<": depth += 1
+        elif ch == ">":
+            depth -= 1
+            if depth == 0:
+                out.append(ch); return i + 1, 0
+        out.append(ch); i += 1
+    return i, depth
 
 def start_jsx_tag(line: str, index: int, closing: bool) -> tuple[int, dict]:
     start = index + (2 if closing else 1)
@@ -303,6 +313,9 @@ def strip_ts_line(line: str, state: dict) -> str:
                 if ch == quote:
                     state["quote"] = None; out.append(" ")
                 i += 1
+            continue
+        if state["generic_angle"]:
+            i, state["generic_angle"] = scan_generic_angle(line, i, state["generic_angle"], out)
             continue
         tag = state["tag"]
         if state["tpl_expr"] and (state["jsx_expr"] > 0 or (tag is not None and tag["brace"] > 0)):
@@ -369,9 +382,12 @@ def strip_ts_line(line: str, state: dict) -> str:
             state["block_comment"] = True; out.append(" "); i += 2; continue
         if ch == "/" and can_start_regex("".join(out)):
             i = skip_regex_literal(line, i + 1); out.append(" "); continue
-        if (state["jsx"] and ch == "<" and i + 1 < n and not is_generic_arrow(line, i)
-                and jsx_starts_after("".join(out), line[i + 1])):
-            i, state["tag"] = start_jsx_tag(line, i, False); continue
+        if (state["jsx"] and ch == "<" and i + 1 < n and jsx_starts_after("".join(out), line[i + 1])):
+            end = skip_angle_group(line, i)
+            if end == -2 and TS_GENERIC_START.match(line, i):
+                i, state["generic_angle"] = scan_generic_angle(line, i, 1, out); continue
+            if end < 0 or not line[end:].lstrip().startswith(("(", "=>")):
+                i, state["tag"] = start_jsx_tag(line, i, False); continue
         if ch == "`":
             state["quote"] = ch; out.append(" "); i += 1; continue
         if ch in "'\"":
@@ -446,6 +462,9 @@ def clean_impl_target(target: str) -> str:
         if target.startswith("mut "):
             target = target[4:].strip()
     return target.strip()
+
+def rust_impl_header_done(text: str) -> bool:
+    return ";" in text or scan_angles(text, "brace")[1] >= 0
 
 def parse_rust_impl(line: str) -> str | None:
     m = RUST_IMPL_HEAD.match(line)
@@ -571,11 +590,12 @@ def strip_python_line(line: str, state: dict) -> str:
             continue
         triple = state["triple"]
         if triple:
-            end = line.find(triple, i)
-            if end < 0:
-                i = n
+            while i < n and not line.startswith(triple, i):
+                i += 2 if line[i] == "\\" else 1
+            if i < n:
+                state["triple"] = None; out.append(" "); i += 3
             else:
-                state["triple"] = None; out.append(" "); i = end + 3
+                i = n
             continue
         ch = line[i]
         if ch == "#":
@@ -603,8 +623,9 @@ def outline_lines(path: str, lines: list[str]) -> list[tuple[int, str, str]]:
             code = strip_rust_line(line, state)
             if impl_lines is not None:
                 impl_lines.append(code.strip())
-                if "{" in code or ";" in code or len(impl_lines) >= 40:
-                    name = parse_rust_impl(" ".join(p for p in impl_lines if p))
+                joined = " ".join(p for p in impl_lines if p)
+                if rust_impl_header_done(joined) or len(impl_lines) >= 40:
+                    name = parse_rust_impl(joined)
                     if name:
                         symbols.append((impl_start, "impl", name))
                     impl_lines = None
@@ -627,7 +648,7 @@ def outline_lines(path: str, lines: list[str]) -> list[tuple[int, str, str]]:
                 symbols.append((no, m.group("kind").removeprefix("unsafe "), m.group("name").removeprefix("r#"))); continue
             if RUST_IMPL_HEAD.match(rest):
                 impl_start, impl_lines = no, [rest.strip()]
-                if "{" in rest or ";" in rest:
+                if rust_impl_header_done(rest):
                     name = parse_rust_impl(rest)
                     if name:
                         symbols.append((no, "impl", name))
