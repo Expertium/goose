@@ -1040,17 +1040,187 @@ fn message_timestamp_to_datetime(timestamp: i64) -> Option<DateTime<Utc>> {
     Utc.timestamp_opt(timestamp, 0).single()
 }
 
-/// Newest message timestamp in normalized seconds for the session aliased `s`.
+/// Newest seconds-scale message timestamp for the session aliased `session_alias`.
 ///
-/// Two bounded index lookups (seconds-scale and millisecond-scale timestamps)
-/// replace a full scan over every message timestamp of the session.
-fn latest_message_timestamp_sql(session_alias: &str) -> String {
+/// Each branch is a bounded index lookup over `idx_messages_session_created`,
+/// replacing a full scan over every message timestamp of the session.
+fn latest_message_seconds_raw_sql(session_alias: &str) -> String {
     format!(
-        "NULLIF(MAX(
-            COALESCE((SELECT MAX(m.created_timestamp) FROM messages m WHERE m.session_id = {session_alias}.id AND m.created_timestamp <= {MILLISECOND_TIMESTAMP_THRESHOLD}), -1),
-            COALESCE((SELECT MAX(m.created_timestamp) FROM messages m WHERE m.session_id = {session_alias}.id AND m.created_timestamp > {MILLISECOND_TIMESTAMP_THRESHOLD}), -1000) / 1000
-        ), -1)"
+        "(SELECT MAX(m.created_timestamp) FROM messages m WHERE m.session_id = {session_alias}.id AND m.created_timestamp <= {MILLISECOND_TIMESTAMP_THRESHOLD})"
     )
+}
+
+/// Newest millisecond-scale message timestamp for the session aliased `session_alias`.
+fn latest_message_millis_raw_sql(session_alias: &str) -> String {
+    format!(
+        "(SELECT MAX(m.created_timestamp) FROM messages m WHERE m.session_id = {session_alias}.id AND m.created_timestamp > {MILLISECOND_TIMESTAMP_THRESHOLD})"
+    )
+}
+
+/// Combines the two timestamp branches into normalized seconds.
+///
+/// Taking two nullable maxima avoids an in-domain sentinel: legacy sessions may
+/// contain negative timestamps, which must still round-trip unchanged.
+fn latest_message_timestamp_seconds(
+    seconds_max: Option<i64>,
+    millis_max: Option<i64>,
+) -> Option<i64> {
+    match (seconds_max, millis_max) {
+        (Some(seconds), Some(millis)) => Some(seconds.max(millis / 1000)),
+        (Some(seconds), None) => Some(seconds),
+        (None, Some(millis)) => Some(millis / 1000),
+        (None, None) => None,
+    }
+}
+
+fn get_session_message_stats_sql() -> String {
+    format!(
+        "SELECT (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND {}), {}, {} FROM sessions s WHERE s.id = ?",
+        user_visible_message_sql("m.metadata_json"),
+        latest_message_seconds_raw_sql("s"),
+        latest_message_millis_raw_sql("s"),
+    )
+}
+
+fn populate_visible_message_counts_sql(session_count: usize) -> String {
+    let placeholders = (0..session_count)
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "SELECT m.session_id, COUNT(*) AS message_count FROM messages m WHERE m.session_id IN ({placeholders}) AND {} GROUP BY m.session_id",
+        user_visible_message_sql("m.metadata_json")
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionListBind {
+    Text(String),
+    Int(i64),
+}
+
+struct SessionListSql {
+    sql: String,
+    binds: Vec<SessionListBind>,
+}
+
+fn build_list_sessions_matching_sql(
+    filters: &SessionListFilters<'_>,
+    cursor: Option<&SessionListCursor>,
+    limit: Option<usize>,
+) -> SessionListSql {
+    let has_limit = limit.is_some();
+    let keywords = keyword_terms(filters.keyword);
+    let mut where_clauses = Vec::new();
+    let mut binds = Vec::new();
+
+    if let Some(types) = filters.types {
+        let placeholders = types.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        where_clauses.push(format!("s.session_type IN ({})", placeholders));
+        for session_type in types {
+            binds.push(SessionListBind::Text(session_type.to_string()));
+        }
+    }
+    if let Some(working_dir) = filters.working_dir {
+        where_clauses.push("s.working_dir = ?".to_string());
+        binds.push(SessionListBind::Text(
+            working_dir.to_string_lossy().to_string(),
+        ));
+    }
+    for (key, value) in filters.tags {
+        where_clauses.push(
+            "s.id IN (SELECT session_id FROM session_tags WHERE key = ? AND value = ?)".to_string(),
+        );
+        binds.push(SessionListBind::Text(key.clone()));
+        binds.push(SessionListBind::Text(value.clone()));
+    }
+    if !keywords.is_empty() {
+        where_clauses.push(message_keyword_clause(keywords.len()));
+        for term in keywords {
+            binds.push(SessionListBind::Text(term));
+        }
+    }
+    if filters.only_sessions_with_messages {
+        where_clauses
+            .push("EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)".to_string());
+    }
+
+    let last_timestamp_sql =
+        "CASE WHEN listed.last_seconds_raw IS NULL THEN listed.last_millis_raw / 1000 \
+         WHEN listed.last_millis_raw IS NULL THEN listed.last_seconds_raw \
+         ELSE MAX(listed.last_seconds_raw, listed.last_millis_raw / 1000) END";
+    let sort_timestamp_sql =
+        format!("COALESCE({last_timestamp_sql}, unixepoch(listed.updated_at))");
+    let cursor_clause = if let Some(cursor) = cursor {
+        let sort_at = cursor.sort_at.timestamp();
+        binds.push(SessionListBind::Int(sort_at));
+        binds.push(SessionListBind::Int(sort_at));
+        binds.push(SessionListBind::Text(cursor.session_id.clone()));
+        format!("WHERE ({sort_timestamp_sql} < ? OR ({sort_timestamp_sql} = ? AND listed.id < ?))")
+    } else {
+        String::new()
+    };
+
+    let where_clause = if where_clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", where_clauses.join(" AND "))
+    };
+    let limit_clause = if has_limit { "LIMIT ?" } else { "" };
+    if let Some(limit) = limit {
+        binds.push(SessionListBind::Int(limit as i64));
+    }
+    let message_count_sql = if has_limit {
+        "0".to_string()
+    } else {
+        format!(
+            "(SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND {})",
+            user_visible_message_sql("m.metadata_json")
+        )
+    };
+    let session_columns = "s.id, s.working_dir, s.name, s.description, s.user_set_name, s.session_type, s.created_at, s.updated_at, s.extension_data,
+                   s.total_tokens, s.input_tokens, s.output_tokens, s.usage_estimated,
+                   s.cache_read_tokens, s.cache_write_tokens,
+                   s.accumulated_total_tokens, s.accumulated_input_tokens, s.accumulated_output_tokens,
+                   s.accumulated_cache_read_tokens, s.accumulated_cache_write_tokens,
+                   s.accumulated_cost,
+                   s.schedule_id, s.recipe_json, s.user_recipe_values_json,
+                   s.provider_name, s.model_config_json, s.goose_mode,
+                   s.archived_at, s.project_id, s.parent_session_id,
+                   s.system_prompt_override, s.system_prompt_extras_json, s.container_id";
+    let outer_columns = session_columns.replace("s.", "listed.");
+    let sql = format!(
+        r#"
+        WITH base AS MATERIALIZED (
+            SELECT {},
+                   {} AS message_count,
+                   {} AS last_seconds_raw,
+                   {} AS last_millis_raw
+            FROM sessions s
+            {}
+        )
+        SELECT {},
+               listed.message_count,
+               {} AS last_message_timestamp,
+               {} AS sort_timestamp
+        FROM base listed
+        {}
+        ORDER BY sort_timestamp DESC, listed.id DESC
+        {}
+        "#,
+        session_columns,
+        message_count_sql,
+        latest_message_seconds_raw_sql("s"),
+        latest_message_millis_raw_sql("s"),
+        where_clause,
+        outer_columns,
+        last_timestamp_sql,
+        sort_timestamp_sql,
+        cursor_clause,
+        limit_clause,
+    );
+
+    SessionListSql { sql, binds }
 }
 
 fn user_visible_message_sql(column: &str) -> String {
@@ -2234,19 +2404,14 @@ impl SessionStorage {
                 .max();
             session.conversation = Some(conv);
         } else {
-            let sql = format!(
-                "SELECT (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND {}), {} FROM sessions s WHERE s.id = ?",
-                user_visible_message_sql("m.metadata_json"),
-                latest_message_timestamp_sql("s"),
-            );
-            let (count, last_message_timestamp): (i64, Option<i64>) =
-                sqlx::query_as(AssertSqlSafe(sql))
+            let (count, seconds_max, millis_max): (i64, Option<i64>, Option<i64>) =
+                sqlx::query_as(AssertSqlSafe(get_session_message_stats_sql()))
                     .bind(&session.id)
                     .fetch_one(pool)
                     .await?;
             session.message_count = count as usize;
-            session.last_message_at =
-                last_message_timestamp.and_then(message_timestamp_to_datetime);
+            session.last_message_at = latest_message_timestamp_seconds(seconds_max, millis_max)
+                .and_then(message_timestamp_to_datetime);
         }
 
         Ok(session)
@@ -2881,114 +3046,14 @@ impl SessionStorage {
         }
 
         let has_limit = query.limit.is_some();
-        let keywords = keyword_terms(filters.keyword);
-        let mut where_clauses = Vec::new();
-        let sort_timestamp_sql =
-            "COALESCE(s.last_message_timestamp, unixepoch(s.updated_at))".to_string();
-        if let Some(types) = filters.types {
-            let placeholders = types.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-            where_clauses.push(format!("s.session_type IN ({})", placeholders));
-        }
-        if filters.working_dir.is_some() {
-            where_clauses.push("s.working_dir = ?".to_string());
-        }
-        for _ in filters.tags {
-            where_clauses.push(
-                "s.id IN (SELECT session_id FROM session_tags WHERE key = ? AND value = ?)"
-                    .to_string(),
-            );
-        }
-        if !keywords.is_empty() {
-            where_clauses.push(message_keyword_clause(keywords.len()));
-        }
-        if filters.only_sessions_with_messages {
-            where_clauses
-                .push("EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)".to_string());
-        }
-        let cursor_clause = if query.cursor.is_some() {
-            format!("WHERE ({sort_timestamp_sql} < ? OR ({sort_timestamp_sql} = ? AND s.id < ?))")
-        } else {
-            String::new()
-        };
-
-        let where_clause = if where_clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", where_clauses.join(" AND "))
-        };
-        let order_by = "ORDER BY sort_timestamp DESC, s.id DESC";
-        let limit_clause = if query.limit.is_some() { "LIMIT ?" } else { "" };
-
-        let message_count_sql = if has_limit {
-            "0".to_string()
-        } else {
-            format!(
-                "(SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND {})",
-                user_visible_message_sql("m.metadata_json")
-            )
-        };
-        let session_columns = "s.id, s.working_dir, s.name, s.description, s.user_set_name, s.session_type, s.created_at, s.updated_at, s.extension_data,
-                   s.total_tokens, s.input_tokens, s.output_tokens, s.usage_estimated,
-                   s.cache_read_tokens, s.cache_write_tokens,
-                   s.accumulated_total_tokens, s.accumulated_input_tokens, s.accumulated_output_tokens,
-                   s.accumulated_cache_read_tokens, s.accumulated_cache_write_tokens,
-                   s.accumulated_cost,
-                   s.schedule_id, s.recipe_json, s.user_recipe_values_json,
-                   s.provider_name, s.model_config_json, s.goose_mode,
-                   s.archived_at, s.project_id, s.parent_session_id,
-                   s.system_prompt_override, s.system_prompt_extras_json, s.container_id";
-        let sql = format!(
-            r#"
-            WITH base AS MATERIALIZED (
-                SELECT {},
-                       {} AS message_count,
-                       {} AS last_message_timestamp
-                FROM sessions s
-                {}
-            )
-            SELECT {},
-                   s.message_count,
-                   s.last_message_timestamp,
-                   {} AS sort_timestamp
-            FROM base s
-            {}
-            {}
-            {}
-            "#,
-            session_columns,
-            message_count_sql,
-            latest_message_timestamp_sql("s"),
-            where_clause,
-            session_columns,
-            sort_timestamp_sql,
-            cursor_clause,
-            order_by,
-            limit_clause
-        );
-
+        let SessionListSql { sql, binds } =
+            build_list_sessions_matching_sql(filters, query.cursor, query.limit);
         let mut q = sqlx::query_as::<_, Session>(AssertSqlSafe(sql));
-        if let Some(types) = filters.types {
-            for session_type in types {
-                q = q.bind(session_type.to_string());
-            }
-        }
-        if let Some(working_dir) = filters.working_dir {
-            q = q.bind(working_dir.to_string_lossy().to_string());
-        }
-        for (key, value) in filters.tags {
-            q = q.bind(key).bind(value);
-        }
-        for term in keywords {
-            q = q.bind(term);
-        }
-        if let Some(cursor) = query.cursor {
-            let sort_at = cursor.sort_at.timestamp();
-            q = q.bind(sort_at);
-            q = q.bind(sort_at);
-            q = q.bind(&cursor.session_id);
-        }
-        if let Some(limit) = query.limit {
-            q = q.bind(limit as i64);
+        for bind in binds {
+            q = match bind {
+                SessionListBind::Text(value) => q.bind(value),
+                SessionListBind::Int(value) => q.bind(value),
+            };
         }
 
         let pool = self.pool().await?;
@@ -3010,18 +3075,9 @@ impl SessionStorage {
         let mut counts = HashMap::with_capacity(sessions.len());
 
         for chunk in sessions.chunks(SESSION_COUNT_BATCH_SIZE) {
-            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-            let sql = format!(
-                r#"
-                SELECT m.session_id, COUNT(*) as message_count
-                FROM messages m
-                WHERE m.session_id IN ({}) AND {}
-                GROUP BY m.session_id
-                "#,
-                placeholders,
-                user_visible_message_sql("m.metadata_json")
-            );
-            let mut q = sqlx::query_as::<_, (String, i64)>(AssertSqlSafe(sql));
+            let mut q = sqlx::query_as::<_, (String, i64)>(AssertSqlSafe(
+                populate_visible_message_counts_sql(chunk.len()),
+            ));
             for session in chunk {
                 q = q.bind(&session.id);
             }
@@ -4212,10 +4268,25 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_visible_message_index_migration_and_query_plan() {
+    async fn explain_plan(pool: &sqlx::SqlitePool, sql: &str, binds: &[SessionListBind]) -> String {
         use sqlx::Row;
 
+        let mut q = sqlx::query(AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")));
+        for bind in binds {
+            q = match bind {
+                SessionListBind::Text(value) => q.bind(value.clone()),
+                SessionListBind::Int(value) => q.bind(*value),
+            };
+        }
+        let rows = q.fetch_all(pool).await.unwrap();
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("detail").unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn test_visible_message_index_migration_and_query_plan() {
         let temp_dir = TempDir::new().unwrap();
         let db_path = temp_dir.path().join(SESSIONS_FOLDER).join(DB_NAME);
         std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
@@ -4236,6 +4307,23 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::query("INSERT INTO sessions (id, working_dir) VALUES ('malformed-visible', '/tmp')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (created_timestamp, metadata_json) in [
+            (1_767_225_600_000_i64, Some("not json")),
+            (1_767_312_245_i64, None),
+        ] {
+            sqlx::query(
+                "INSERT INTO messages (session_id, role, content_json, created_timestamp, metadata_json) VALUES ('malformed-visible', 'user', '[]', ?, ?)",
+            )
+            .bind(created_timestamp)
+            .bind(metadata_json)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
         pool.close().await;
 
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
@@ -4252,46 +4340,189 @@ mod tests {
             "migration v20 should recreate idx_messages_session_user_visible"
         );
 
-        let count_sql = format!(
-            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM messages m WHERE m.session_id = ? AND {}",
-            user_visible_message_sql("m.metadata_json")
+        let malformed = sm.get_session("malformed-visible", false).await.unwrap();
+        assert_eq!(
+            malformed.message_count, 2,
+            "malformed or NULL metadata_json rows should count as visible"
         );
-        let rows = sqlx::query(AssertSqlSafe(count_sql))
-            .bind("s1")
-            .fetch_all(pool)
+        assert_eq!(
+            malformed.last_message_at,
+            Some("2026-01-02T00:04:05Z".parse().unwrap()),
+            "malformed metadata rows should not break normalized last_message_at"
+        );
+        let types = [SessionType::User];
+        let page = sm
+            .list_sessions_paged(SessionListPageQuery {
+                filters: SessionListFilters {
+                    types: Some(&types),
+                    only_sessions_with_messages: true,
+                    ..Default::default()
+                },
+                cursor: None,
+                page_size: 50,
+                include_last_message_snippet: false,
+            })
             .await
             .unwrap();
-        let plan: String = rows
+        let listed = page
+            .sessions
             .iter()
-            .map(|r| r.try_get::<String, _>("detail").unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            plan.contains("idx_messages_session_user_visible"),
-            "visible counts should use idx_messages_session_user_visible, got: {plan}"
+            .find(|session| session.id == "malformed-visible")
+            .expect("malformed-visible session should be listed");
+        assert_eq!(
+            listed.message_count, 2,
+            "list-page visible count should treat malformed or NULL metadata_json rows as visible"
         );
 
-        let timestamp_sql = format!(
-            "EXPLAIN QUERY PLAN SELECT {} FROM sessions s WHERE s.id = ?",
-            latest_message_timestamp_sql("s")
+        let stats_plan = explain_plan(
+            pool,
+            &get_session_message_stats_sql(),
+            &[SessionListBind::Text("s1".to_string())],
+        )
+        .await;
+        assert!(
+            stats_plan.contains("idx_messages_session_user_visible"),
+            "get_session visible count should use idx_messages_session_user_visible, got: {stats_plan}"
         );
-        let rows = sqlx::query(AssertSqlSafe(timestamp_sql))
-            .bind("s1")
-            .fetch_all(pool)
+        assert_eq!(
+            stats_plan
+                .matches("SEARCH m USING COVERING INDEX idx_messages_session_created")
+                .count(),
+            2,
+            "get_session should run both timestamp branch lookups through idx_messages_session_created, got: {stats_plan}"
+        );
+        assert!(
+            !stats_plan.contains("SCAN m") && !stats_plan.contains("SCAN messages"),
+            "get_session message stats must not scan all messages, got: {stats_plan}"
+        );
+
+        for branch_sql in [
+            format!(
+                "SELECT {} FROM sessions s WHERE s.id = ?",
+                latest_message_seconds_raw_sql("s")
+            ),
+            format!(
+                "SELECT {} FROM sessions s WHERE s.id = ?",
+                latest_message_millis_raw_sql("s")
+            ),
+        ] {
+            let branch_plan = explain_plan(
+                pool,
+                &branch_sql,
+                &[SessionListBind::Text("s1".to_string())],
+            )
+            .await;
+            assert!(
+                branch_plan.contains("SEARCH m USING COVERING INDEX idx_messages_session_created"),
+                "each timestamp branch should seek idx_messages_session_created, got: {branch_plan}"
+            );
+            assert!(
+                !branch_plan.contains("SCAN m") && !branch_plan.contains("SCAN messages"),
+                "timestamp branch must not scan all messages, got: {branch_plan}"
+            );
+        }
+
+        let types = [SessionType::User];
+        let tags = [("buzz.thread".to_string(), "t1".to_string())];
+        let filters = SessionListFilters {
+            types: Some(&types),
+            working_dir: Some(Path::new("/tmp")),
+            tags: &tags,
+            only_sessions_with_messages: true,
+            ..Default::default()
+        };
+        let cursor = SessionListCursor {
+            sort_at: "2026-01-02T00:00:00Z".parse().unwrap(),
+            session_id: "cursor-session".to_string(),
+        };
+        let built = build_list_sessions_matching_sql(&filters, Some(&cursor), Some(51));
+        let list_plan = explain_plan(pool, &built.sql, &built.binds).await;
+        assert!(
+            list_plan.contains("idx_session_tags_key_value"),
+            "list query should seek idx_session_tags_key_value, got: {list_plan}"
+        );
+        assert_eq!(
+            list_plan
+                .matches("SEARCH m USING COVERING INDEX idx_messages_session_created")
+                .count(),
+            2,
+            "list query should run both timestamp branch lookups through idx_messages_session_created, got: {list_plan}"
+        );
+        assert!(
+            !list_plan.contains("SCAN m") && !list_plan.contains("SCAN messages"),
+            "list query must not scan all messages, got: {list_plan}"
+        );
+
+        let populate_sql = populate_visible_message_counts_sql(2);
+        let populate_plan = explain_plan(
+            pool,
+            &populate_sql,
+            &[
+                SessionListBind::Text("s1".to_string()),
+                SessionListBind::Text("s2".to_string()),
+            ],
+        )
+        .await;
+        assert!(
+            populate_plan.contains("idx_messages_session_user_visible"),
+            "batch visible counts should use idx_messages_session_user_visible, got: {populate_plan}"
+        );
+        assert!(
+            !populate_plan.contains("SCAN m") && !populate_plan.contains("SCAN messages"),
+            "batch visible counts must not scan all messages, got: {populate_plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_negative_message_timestamp_is_preserved_in_stats_and_listing() {
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let negative_session = create_session_for_list(&sm, "/tmp/session-list", false).await;
+        let newer_session = create_session_for_list(&sm, "/tmp/session-list", false).await;
+        add_message_at(&sm, &newer_session, "newer message", "2026-01-02T00:00:00Z").await;
+        let pool = sm.storage().pool().await.unwrap();
+        sqlx::query(
+            "INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES (?, 'user', '[]', -5)",
+        )
+        .bind(&negative_session)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let negative = sm.get_session(&negative_session, false).await.unwrap();
+        assert_eq!(
+            negative.last_message_at.unwrap().timestamp(),
+            -5,
+            "negative message timestamps must not be treated as missing"
+        );
+        assert_eq!(negative.message_count, 1);
+
+        let types = [SessionType::User];
+        let page = sm
+            .list_sessions_paged(SessionListPageQuery {
+                filters: SessionListFilters {
+                    types: Some(&types),
+                    only_sessions_with_messages: true,
+                    ..Default::default()
+                },
+                cursor: None,
+                page_size: 50,
+                include_last_message_snippet: false,
+            })
             .await
             .unwrap();
-        let plan: String = rows
-            .iter()
-            .map(|r| r.try_get::<String, _>("detail").unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            plan.contains("idx_messages_session_created"),
-            "latest timestamp should use idx_messages_session_created, got: {plan}"
+        assert_eq!(
+            page.sessions
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![newer_session.as_str(), negative_session.as_str()],
+            "negative timestamp must sort before the newer message instead of falling back to updated_at"
         );
-        assert!(
-            !plan.contains("SCAN messages"),
-            "latest timestamp must not scan all messages, got: {plan}"
+        assert_eq!(
+            page.sessions[1].last_message_at.unwrap().timestamp(),
+            -5,
+            "list page last_message_at must preserve negative message timestamps"
         );
     }
 
@@ -5346,31 +5577,24 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_tag_filter_seeks_tag_index() {
-        use sqlx::Row;
-
         let temp_dir = TempDir::new().unwrap();
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
         let pool = sm.storage().pool().await.unwrap();
 
-        let plan_rows = sqlx::query(
-            "EXPLAIN QUERY PLAN \
-             SELECT s.id FROM sessions s JOIN messages m ON s.id = m.session_id \
-             WHERE s.session_type IN (?) AND s.working_dir = ? \
-               AND s.id IN (SELECT session_id FROM session_tags WHERE key = ? AND value = ?) \
-             GROUP BY s.id",
-        )
-        .bind("acp")
-        .bind("/tmp")
-        .bind("buzz.thread")
-        .bind("t1")
-        .fetch_all(pool)
-        .await
-        .unwrap();
-        let plan_text = plan_rows
-            .iter()
-            .map(|row| row.try_get::<String, _>("detail").unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let types = [SessionType::Acp];
+        let tags = [("buzz.thread".to_string(), "t1".to_string())];
+        let filters = SessionListFilters {
+            types: Some(&types),
+            working_dir: Some(Path::new("/tmp")),
+            tags: &tags,
+            ..Default::default()
+        };
+        let cursor = SessionListCursor {
+            sort_at: "2026-01-02T00:00:00Z".parse().unwrap(),
+            session_id: "cursor-session".to_string(),
+        };
+        let built = build_list_sessions_matching_sql(&filters, Some(&cursor), Some(51));
+        let plan_text = explain_plan(pool, &built.sql, &built.binds).await;
 
         assert!(
             plan_text.contains("idx_session_tags_key_value"),
@@ -5379,6 +5603,13 @@ mod tests {
         assert!(
             !plan_text.contains("SCAN s"),
             "tag filters must not scan every session, got: {plan_text}"
+        );
+        assert_eq!(
+            plan_text
+                .matches("SEARCH m USING COVERING INDEX idx_messages_session_created")
+                .count(),
+            2,
+            "session list timestamp branches should seek idx_messages_session_created, got: {plan_text}"
         );
     }
 
