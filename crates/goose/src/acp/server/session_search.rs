@@ -193,17 +193,27 @@ fn markdown_to_search_text(markdown: &str) -> String {
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_MATH;
     let mut text = String::new();
-    let mut image_depth = 0usize;
+    let mut destinations = Vec::new();
     for event in Parser::new_ext(markdown, options) {
         match event {
-            Event::Start(Tag::Image { .. }) => image_depth += 1,
-            Event::End(TagEnd::Image) => image_depth = image_depth.saturating_sub(1),
-            Event::Text(v) | Event::Code(v) | Event::Html(v) | Event::InlineHtml(v)
-                if image_depth == 0 =>
-            {
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                destinations.push(dest_url.to_string());
+            }
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                if let Some(destination) = destinations.pop() {
+                    if !destination.is_empty() {
+                        if !text.is_empty() && !text.ends_with('\n') && !text.ends_with(' ') {
+                            text.push(' ');
+                        }
+                        text.push_str(&destination);
+                    }
+                }
+            }
+            Event::Text(v) | Event::Code(v) | Event::Html(v) | Event::InlineHtml(v) => {
                 text.push_str(&v)
             }
-            Event::InlineMath(v) | Event::DisplayMath(v) => text.push_str(&format!("${v}$")),
+            Event::InlineMath(v) => text.push_str(&format!("${v}$")),
+            Event::DisplayMath(v) => text.push_str(&format!("$${v}$$")),
             Event::SoftBreak | Event::HardBreak => text.push(' '),
             Event::End(TagEnd::CodeBlock) => {
                 if text.ends_with('\n') {
@@ -578,9 +588,7 @@ mod tests {
             .with_text("say \"hello\"")
             .with_id("m-quote");
         manager.add_message("s1", &quoted).await.unwrap();
-        let math = Message::user()
-            .with_text("foo$$alpha$$bar")
-            .with_id("m-math");
+        let math = Message::user().with_text("foo$alpha$bar").with_id("m-math");
         manager.add_message("s1", &math).await.unwrap();
         let quote_response = search_session_messages(&manager, request("\"hello\""))
             .await
@@ -624,6 +632,32 @@ mod tests {
                 .unwrap();
             assert_eq!(response.total_matches, 1, "{query:?}");
             assert_eq!(response.matches[0].message_id, "m-controls", "{query:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn searches_display_math_image_alt_and_link_destinations() {
+        let (_dir, manager) = manager_with_messages().await;
+        for (id, text) in [
+            ("m-display-math", "$$displaymath$$"),
+            ("m-image-alt", "![altneedle](https://img.example/pic.png)"),
+            ("m-link-dest", "[linklabel](https://link.example/page)"),
+        ] {
+            let message = Message::user().with_text(text).with_id(id);
+            manager.add_message("s1", &message).await.unwrap();
+        }
+        for (query, id) in [
+            ("$$displaymath$$", "m-display-math"),
+            ("altneedle", "m-image-alt"),
+            ("https://img.example/pic.png", "m-image-alt"),
+            ("linklabel", "m-link-dest"),
+            ("https://link.example/page", "m-link-dest"),
+        ] {
+            let response = search_session_messages(&manager, request(query))
+                .await
+                .unwrap();
+            assert_eq!(response.total_matches, 1, "{query}");
+            assert_eq!(response.matches[0].message_id, id, "{query}");
         }
     }
 
