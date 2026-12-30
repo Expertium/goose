@@ -78,6 +78,8 @@ export function useChatSession({
   const sessionLoadError = acpSnapshot?.sessionLoadError;
   const sessionRefreshError = acpSnapshot?.sessionRefreshError;
   const hasEarlier = acpSnapshot?.hasEarlier ?? false;
+  const hasLater = acpSnapshot?.hasLater ?? false;
+  const windowed = acpSnapshot?.windowed ?? false;
   const earlierCursor = acpSnapshot?.earlierCursor;
   const earlierHistoryError = acpSnapshot?.earlierHistoryError;
   const tokenState = acpSnapshot?.tokenState ?? initialTokenState;
@@ -293,6 +295,7 @@ export function useChatSession({
               !latest.activePromptAttemptId &&
               !latest.pendingCancelPromptAttemptId &&
               latest.activeRunId === null &&
+              !latest.windowed &&
               latest.chatState === ChatState.Idle
             );
             if (
@@ -322,14 +325,14 @@ export function useChatSession({
     };
   }, [getCurrentSnapshot, isActive, reloadSession, sessionId]);
 
+  const jump = useCallback(() => acpChatSessionController.loadLatest(sessionId), [sessionId]);
   const handleSubmit = useCallback(
-    async (input: UserInput): Promise<boolean> => {
+    async (input: UserInput, resolvedSnapshot?: AcpChatSessionSnapshot): Promise<boolean> => {
       const refuse = (msg: string) => (toastError({ title: "Couldn't send message", msg }), false);
       if (isAcpRecovering()) return refuse('Your message was not sent and was kept.');
 
       const { msg: userMessage, images } = input;
-      const currentSnapshot = getCurrentSnapshot();
-
+      const currentSnapshot = resolvedSnapshot ?? getCurrentSnapshot();
       if (
         !currentSnapshot?.session ||
         currentSnapshot.replaying ||
@@ -344,6 +347,18 @@ export function useChatSession({
         if (currentSnapshot?.session && !replaying && chatState !== ChatState.LoadingConversation)
           return refuse('The session is busy; your message was not sent.');
         return false;
+      }
+      if (currentSnapshot.windowed) {
+        try {
+          await acpChatSessionController.loadLatest(sessionId);
+        } catch (error) {
+          return refuse(errorMessage(error));
+        }
+        const latest = acpChatSessionStore.getSnapshot(sessionId) ?? getCurrentSnapshot();
+        if (latest?.windowed) {
+          return refuse('Latest messages did not load.');
+        }
+        return handleSubmit(input, latest);
       }
 
       const currentMessages = currentSnapshot.messages;
@@ -549,10 +564,13 @@ export function useChatSession({
     refreshSession,
     reloadSession,
     hasEarlier,
+    hasLater,
+    windowed,
     earlierCursor,
     earlierHistoryError,
     loadFullHistory,
     loadEarlierMessages,
+    jumpToLatest: jump,
     tokenState,
     notifications: notificationsMap,
     pauseQueueOnStop: false,

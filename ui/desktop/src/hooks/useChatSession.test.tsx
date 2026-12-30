@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   snapshot: undefined as unknown,
   submitMessage: vi.fn(),
   loadSession: vi.fn(),
+  loadLatest: vi.fn(),
   restoreSession: vi.fn(),
   retryStop: vi.fn(),
   updateMessage: vi.fn(),
@@ -19,6 +20,7 @@ vi.mock('../acp/chatSessionController', () => ({
   acpChatSessionController: {
     submitMessage: mocks.submitMessage,
     loadSession: mocks.loadSession,
+    loadLatest: mocks.loadLatest,
     restoreSession: mocks.restoreSession,
     retryStop: mocks.retryStop,
     updateMessage: mocks.updateMessage,
@@ -293,5 +295,35 @@ describe('useChatSession handleSubmit', () => {
       await vi.advanceTimersByTimeAsync(1500);
     });
     expect(mocks.getSessionListItem).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('useChatSession windowed submit', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('leaves a message window and submits after the latest messages load', async () => {
+    mocks.loadLatest.mockImplementation(async () => {
+      mocks.snapshot = { ...(mocks.snapshot as object), windowed: false };
+    });
+    const { result } = renderChatSession([], { windowed: true });
+    await act(() => result.current.handleSubmit({ msg: 'Hello', images: [] }));
+    expect(mocks.loadLatest).toHaveBeenCalledWith('sess-1');
+    expect(mocks.submitMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not submit when loading latest messages fails', async () => {
+    mocks.loadLatest.mockRejectedValue(new Error('offline'));
+    const { result } = renderChatSession([], { windowed: true });
+    await act(() => result.current.handleSubmit({ msg: 'Hello', images: [] }));
+    expect(mocks.submitMessage).not.toHaveBeenCalled();
+    expect(mocks.toastError).toHaveBeenCalled();
+  });
+
+  it('refuses a busy submit before reloading a message window', async () => {
+    const { result } = renderChatSession([], { windowed: true, chatState: ChatState.Streaming });
+    await act(() => result.current.handleSubmit({ msg: 'Hello', images: [] }));
+    expect(mocks.loadLatest).not.toHaveBeenCalled();
+    expect(mocks.submitMessage).not.toHaveBeenCalled();
+    expect(mocks.toastError).toHaveBeenCalled();
   });
 });

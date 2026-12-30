@@ -2110,3 +2110,36 @@ describe('useAcpChatSessionSnapshot', () => {
     expect(result.current?.messages).toEqual([nextMessage]);
   });
 });
+it('suppresses live messages only when later messages are hidden', () => {
+  acpChatSessionActions.failSessionLoad('windowed', 'boom');
+  acpChatSessionActions.applyMessageWindow('windowed', [], { hasEarlier: false, hasLater: true });
+  acpChatSessionActions.applyAcpSessionNotification(
+    agentMessageChunkNotification('windowed', 'live-1', 'Hidden')
+  );
+  expect(acpChatSessionStore.getSnapshot('windowed')?.messages).toHaveLength(0);
+  acpChatSessionActions.applyMessageWindow('windowed', [], { hasEarlier: true, hasLater: false });
+  acpChatSessionActions.applyAcpSessionNotification(
+    agentMessageChunkNotification('windowed', 'live-2', 'Shown')
+  );
+  expect(acpChatSessionStore.getSnapshot('windowed')?.messages).toHaveLength(1);
+});
+
+it('keeps pending request cards and local steers when applying a message window', () => {
+  const id = 'window-preserve';
+  acpChatSessionActions.failSessionLoad(id, 'boom');
+  acpChatSessionActions.applyPermissionRequest(permissionRequest(id, 'tool-1'));
+  acpChatSessionActions.applyElicitationRequest(elicitationRequest(id));
+  const steer = {
+    ...message('steer-1', 'steer me'),
+    metadata: { userVisible: true, agentVisible: true, steer: true },
+  };
+  acpChatSessionActions.addPendingLocalSteerMessage(id, steer);
+  const snapshot = acpChatSessionActions.applyMessageWindow(id, [], {
+    hasEarlier: true,
+    hasLater: false,
+  });
+  expect(
+    snapshot.messages.filter((item) => item.content[0]?.type === 'actionRequired')
+  ).toHaveLength(2);
+  expect(snapshot.messages.some((item) => item.id === 'steer-1')).toBe(true);
+});

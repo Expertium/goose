@@ -280,4 +280,13 @@ describe('ChatInput dictation', () => {
     expect(input).toHaveValue('');
     expect(handleSubmit).not.toHaveBeenCalled();
   });
+  it('merges a rejected draft with newer typing', async () => {
+    let reject!: (ok: boolean) => void;
+    const { handleSubmit, input } = renderComposer('direct');
+    handleSubmit.mockReturnValueOnce(new Promise<boolean>((r) => (reject = r)));
+    fireEvent.submit(input.closest('form')!);
+    fireEvent.change(input, { target: { value: 'new' } });
+    reject(false);
+    await waitFor(() => expect(input).toHaveValue('direct\nnew'));
+  });
 });

@@ -32,6 +32,7 @@ import {
   acpForkSession,
   acpGetSessionListItem,
   acpLoadEarlierMessages,
+  acpLoadMessagesAround,
   acpLoadSession,
   acpNewSession,
   acpTruncateSessionConversation,
@@ -48,6 +49,7 @@ export interface AcpLoadSessionOptions {
   background?: boolean;
   /** Ask for the complete transcript instead of the bounded replay tail. */
   fullHistory?: boolean;
+  leaveWindow?: boolean;
 }
 
 export interface AcpSnapshotOptions {
@@ -69,6 +71,8 @@ export interface AcpChatSessionController {
   loadSession(sessionId: string, options?: AcpLoadSessionOptions): Promise<void>;
   restoreSession(sessionId: string): Promise<void>;
   loadEarlierMessages(sessionId: string): Promise<void>;
+  loadMessageAround(sessionId: string, messageId: string, isCurrent?: () => boolean): Promise<void>;
+  loadLatest(sessionId: string): Promise<void>;
   submitMessage(
     sessionId: string,
     userMessage: Message,
@@ -239,10 +243,11 @@ async function enqueueSessionLoad(
   sessionId: string,
   options: AcpLoadSessionOptions = {}
 ): Promise<void> {
+  await enqueueSessionTask(sessionId, () => loadSessionFromServer(sessionId, options));
+}
+async function enqueueSessionTask(sessionId: string, task: () => Promise<void>): Promise<void> {
   const previous = sessionLoadQueues.get(sessionId) ?? Promise.resolve();
-  const current = previous
-    .catch(() => undefined)
-    .then(() => loadSessionFromServer(sessionId, options));
+  const current = previous.catch(() => undefined).then(task);
   sessionLoadQueues.set(sessionId, current);
   try {
     await current;
@@ -273,7 +278,7 @@ async function loadSession(sessionId: string, options: AcpLoadSessionOptions = {
 }
 
 async function restoreSession(sessionId: string): Promise<void> {
-  await enqueueSessionLoad(sessionId, { background: true });
+  await enqueueSessionLoad(sessionId, { background: true, leaveWindow: true });
 }
 
 const earlierHistoryLoads = new Map<string, Promise<void>>();
@@ -320,10 +325,36 @@ async function loadEarlierMessagesFromServer(sessionId: string): Promise<void> {
   }
 }
 
+async function loadMessageAround(
+  sessionId: string,
+  messageId: string,
+  isCurrent?: () => boolean
+): Promise<void> {
+  await enqueueSessionTask(sessionId, async () => {
+    if (isCurrent && !isCurrent()) return;
+    const { notifications, ...meta } = await acpLoadMessagesAround(sessionId, messageId);
+    if (isCurrent && !isCurrent()) return;
+    acpChatSessionActions.applyMessageWindow(sessionId, notifications, meta);
+  });
+}
+const loadLatest = (sessionId: string) => {
+  const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+  if (
+    snapshot &&
+    (snapshot.chatState !== ChatState.Idle ||
+      snapshot.activeRunId != null ||
+      snapshot.pendingCancelPromptAttemptId != null ||
+      snapshot.replaying)
+  )
+    return Promise.resolve();
+  return loadSession(sessionId, { force: true, background: true, leaveWindow: true });
+};
 async function loadSessionFromServer(
   sessionId: string,
   options: AcpLoadSessionOptions = {}
 ): Promise<void> {
+  const windowed = acpChatSessionStore.getSnapshot(sessionId)?.windowed;
+  if (options.background && !options.fullHistory && !options.leaveWindow && windowed) return;
   const fullHistory =
     options.fullHistory === true ||
     acpChatSessionStore.getSnapshot(sessionId)?.fullHistory === true;
@@ -678,6 +709,9 @@ async function updateMessage(
   if (currentSnapshot?.replaying || storedSnapshot?.replaying) {
     throw new Error('Cannot update message while the transcript is replaying');
   }
+  if (currentSnapshot?.windowed || storedSnapshot?.windowed) {
+    throw new Error('Load the latest messages before editing this message');
+  }
 
   if (!message) {
     throw new Error(`Message with id ${messageId} not found in current messages`);
@@ -749,6 +783,8 @@ export const acpChatSessionController: AcpChatSessionController = {
   loadSession,
   restoreSession,
   loadEarlierMessages,
+  loadMessageAround,
+  loadLatest,
   submitMessage,
   stop,
   retryStop,

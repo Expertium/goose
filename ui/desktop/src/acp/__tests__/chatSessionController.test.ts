@@ -16,6 +16,7 @@ import {
   acpForkSession,
   acpGetSessionListItem,
   acpLoadEarlierMessages,
+  acpLoadMessagesAround,
   acpLoadSession,
   acpTruncateSessionConversation,
   isAcpSessionLoadInFlight,
@@ -56,12 +57,14 @@ vi.mock('../chatSessionStore', () => ({
     setSessionActiveRunId: vi.fn(),
     setSessionMetadata: vi.fn(),
     setSessionLoadError: vi.fn(),
+    applyMessageWindow: vi.fn(),
   },
 }));
 
 vi.mock('../sessions', () => ({
   acpGetSessionListItem: vi.fn(),
   acpLoadEarlierMessages: vi.fn(),
+  acpLoadMessagesAround: vi.fn(),
   acpLoadSession: vi.fn(),
   isAcpSessionLoadInFlight: vi.fn(),
   sessionInfoToSession: vi.fn(),
@@ -1339,5 +1342,72 @@ describe('acpChatSessionController.updateMessage', () => {
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(earlierSnapshot(undefined));
     await acpChatSessionController.loadEarlierMessages(SESSION_ID);
     expect(acpLoadEarlierMessages).not.toHaveBeenCalled();
+  });
+  it('queues message window loads and ignores stale results', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({ replaying: false } as never);
+    let resolveFirst!: (value: unknown) => void;
+    const first = new Promise((resolve) => (resolveFirst = resolve));
+    const result = {
+      notifications: [],
+      hasEarlier: true,
+      hasLater: false,
+      earliestCursor: 'msg-1',
+    };
+    vi.mocked(acpLoadMessagesAround)
+      .mockReturnValueOnce(first as never)
+      .mockResolvedValueOnce(result as never);
+    let current = true;
+    const firstLoad = acpChatSessionController.loadMessageAround(
+      SESSION_ID,
+      'msg-2',
+      () => current
+    );
+    const secondLoad = acpChatSessionController.loadMessageAround(
+      SESSION_ID,
+      'msg-2',
+      () => current
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(acpLoadMessagesAround).toHaveBeenCalledTimes(1);
+    resolveFirst(result);
+    await Promise.all([firstLoad, secondLoad]);
+    expect(acpLoadMessagesAround).toHaveBeenCalledTimes(2);
+    expect(acpChatSessionActions.applyMessageWindow).toHaveBeenCalledTimes(2);
+    vi.mocked(acpLoadMessagesAround).mockReset();
+    vi.mocked(acpChatSessionActions.applyMessageWindow).mockReset();
+    let finish!: (value: unknown) => void;
+    vi.mocked(acpLoadMessagesAround).mockReturnValueOnce(
+      new Promise((resolve) => (finish = resolve)) as never
+    );
+    const stale = acpChatSessionController.loadMessageAround(SESSION_ID, 'msg-2', () => current);
+    current = false;
+    finish(result);
+    await stale;
+    expect(acpChatSessionActions.applyMessageWindow).not.toHaveBeenCalled();
+  });
+  it('allows explicit restore in windowed mode and loads latest with leaveWindow', async () => {
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      windowed: true,
+      replaying: false,
+      fullHistory: false,
+      chatState: ChatState.Idle,
+    } as never);
+    vi.mocked(acpLoadSession).mockResolvedValue(mockLoadResult());
+    vi.mocked(sessionInfoToSession).mockReturnValue(loadedSession());
+    vi.mocked(acpGetSessionListItem).mockResolvedValue({ messageCount: 0 } as never);
+    await acpChatSessionController.restoreSession(SESSION_ID);
+    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
+    await acpChatSessionController.loadLatest(SESSION_ID);
+    expect(acpChatSessionActions.startSessionLoad).toHaveBeenCalledWith(SESSION_ID);
+    expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      windowed: true,
+      replaying: false,
+      fullHistory: false,
+      chatState: ChatState.Streaming,
+    } as never);
+    await acpChatSessionController.loadLatest(SESSION_ID);
+    expect(acpChatSessionActions.startSessionLoad).toHaveBeenCalledTimes(2);
   });
 });
