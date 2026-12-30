@@ -40,6 +40,7 @@ type SnapshotListener = (snapshot: AcpChatSessionSnapshot) => void;
 
 interface StoreEntry extends AcpChatSessionSnapshot {
   adapter: AcpSessionNotificationAdapter;
+  activePromptRunOwned: boolean;
   promptCancellationRestoreState: {
     activeRunId: string | null;
     activeRunIdInvalidated: boolean;
@@ -269,6 +270,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       earlierHistoryError: undefined,
       activePromptAttemptId: null,
       activeRunId: null,
+      activePromptRunOwned: true,
       pendingCancelPromptAttemptId: null,
       promptCancellationRestoreState: null,
       pendingUserInputRequestIds: new Set(),
@@ -638,6 +640,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     discardPendingLocalSteerMessages(entry);
     entry.activePromptAttemptId = promptAttemptId;
     entry.activeRunId = null;
+    entry.activePromptRunOwned = true;
     entry.pendingCancelPromptAttemptId = null;
     entry.promptCancellationRestoreState = null;
     entry.pendingUserInputRequestIds.clear();
@@ -675,6 +678,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       entry.pendingLocalSteerMessages.set(cloned.id, cloneMessage(cloned));
     }
     entry.activePromptAttemptId = null;
+    entry.activePromptRunOwned = true;
     entry.pendingCancelPromptAttemptId = null;
     entry.promptCancellationRestoreState = null;
     entry.pendingUserInputRequestIds.clear();
@@ -758,7 +762,10 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
     const restoreState = entry.promptCancellationRestoreState;
     entry.activePromptAttemptId = promptAttemptId;
-    if (entry.activeRunId === null || entry.activeRunId === restoreState.activeRunId) {
+    const preservesNewerRun =
+      entry.activeRunId !== null && entry.activeRunId !== restoreState.activeRunId;
+    entry.activePromptRunOwned = !preservesNewerRun;
+    if (!preservesNewerRun) {
       entry.activeRunId = restoreState.activeRunIdInvalidated ? null : restoreState.activeRunId;
     }
     entry.pendingCancelPromptAttemptId = null;
@@ -796,13 +803,18 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     }
 
     entry.activePromptAttemptId = null;
-    entry.activeRunId = null;
     entry.pendingCancelPromptAttemptId = null;
     entry.promptCancellationRestoreState = null;
-    entry.pendingUserInputRequestIds.clear();
-    discardPendingLocalSteerMessages(entry);
-    entry.progressMessage = undefined;
-    entry.chatState = ChatState.Idle;
+    if (entry.activePromptRunOwned) {
+      entry.activeRunId = null;
+      entry.pendingUserInputRequestIds.clear();
+      discardPendingLocalSteerMessages(entry);
+      entry.progressMessage = undefined;
+      entry.chatState = ChatState.Idle;
+    } else {
+      entry.chatState = pendingRequestChatState(entry);
+    }
+    entry.activePromptRunOwned = true;
     notify(sessionId, entry);
     return true;
   };
@@ -817,6 +829,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
     entry.activePromptAttemptId = null;
     entry.activeRunId = null;
+    entry.activePromptRunOwned = true;
     entry.pendingUserInputRequestIds.clear();
     discardPendingLocalSteerMessages(entry);
     entry.chatState = ChatState.Idle;

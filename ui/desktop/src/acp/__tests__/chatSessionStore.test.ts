@@ -422,6 +422,11 @@ describe('acpChatSessionStore', () => {
     expect(acpChatSessionActions.finishPromptAttemptIfCurrent(currentSessionId, 'attempt-1')).toBe(
       true
     );
+    expect(acpChatSessionStore.getSnapshot(currentSessionId)).toMatchObject({
+      activePromptAttemptId: null,
+      activeRunId: 'run-2',
+      chatState: ChatState.Streaming,
+    });
   });
 
   it('preserves a newer active run when abandoning cancellation', () => {

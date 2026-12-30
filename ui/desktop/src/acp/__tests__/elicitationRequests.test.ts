@@ -9,10 +9,13 @@ import {
   requestAcpElicitation,
   resolveAcpElicitationRequest,
 } from '../elicitationRequests';
-import { acpChatSessionActions } from '../chatSessionStore';
+import { acpChatSessionActions, acpChatSessionStore } from '../chatSessionStore';
 
 vi.mock('../chatSessionStore', () => ({
   acpElicitationUserInputRequestId: (elicitationId: string) => `elicitation:${elicitationId}`,
+  acpChatSessionStore: {
+    getSnapshot: vi.fn(),
+  },
   acpChatSessionActions: {
     applyElicitationRequest: vi.fn(),
     resolveUserInputRequest: vi.fn(),
@@ -58,6 +61,7 @@ async function expectStillPending(promise: Promise<CreateElicitationResponse>): 
 describe('ACP elicitation requests', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(undefined);
     for (const sessionId of TEST_SESSION_IDS) {
       cancelAcpElicitationRequestsForSession(sessionId);
     }
@@ -102,6 +106,28 @@ describe('ACP elicitation requests', () => {
         project: 'goose',
       },
     });
+  });
+
+  it('blocks form submission while prompt cancellation is pending', async () => {
+    const response = requestAcpElicitation(formRequest('session-1'));
+    const appliedRequest = vi.mocked(acpChatSessionActions.applyElicitationRequest).mock
+      .calls[0][0];
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      pendingCancelPromptAttemptId: 'attempt-1',
+    } as never);
+
+    expect(resolveAcpElicitationRequest('session-1', appliedRequest.id, { project: 'goose' })).toBe(
+      false
+    );
+    await expectStillPending(response);
+    expect(acpChatSessionActions.setElicitationStatus).not.toHaveBeenCalled();
+    expect(acpChatSessionActions.resolveUserInputRequest).not.toHaveBeenCalled();
+
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(undefined);
+    expect(resolveAcpElicitationRequest('session-1', appliedRequest.id, { project: 'goose' })).toBe(
+      true
+    );
+    await expect(response).resolves.toEqual({ action: 'accept', content: { project: 'goose' } });
   });
 
   it('cancels unsupported requests', async () => {

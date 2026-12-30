@@ -6,7 +6,11 @@ import type {
 } from '@agentclientprotocol/sdk/unstable';
 import { v7 as uuidv7 } from 'uuid';
 import { isRecord } from './adapter/shared';
-import { acpChatSessionActions, acpElicitationUserInputRequestId } from './chatSessionStore';
+import {
+  acpChatSessionActions,
+  acpChatSessionStore,
+  acpElicitationUserInputRequestId,
+} from './chatSessionStore';
 
 type SessionScopedFormElicitationRequest = CreateElicitationRequest & {
   mode: 'form';
@@ -81,6 +85,9 @@ export function resolveAcpElicitationRequest(
   const key = elicitationRequestKey(sessionId, elicitationId);
   const pending = pendingRequests.get(key);
   if (!pending) {
+    return false;
+  }
+  if (acpChatSessionStore.getSnapshot(sessionId)?.pendingCancelPromptAttemptId) {
     return false;
   }
 

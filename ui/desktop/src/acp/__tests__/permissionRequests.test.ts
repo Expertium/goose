@@ -8,10 +8,13 @@ import {
   requestAcpPermission,
   resolveAcpPermissionRequest,
 } from '../permissionRequests';
-import { acpChatSessionActions } from '../chatSessionStore';
+import { acpChatSessionActions, acpChatSessionStore } from '../chatSessionStore';
 
 vi.mock('../chatSessionStore', () => ({
   acpPermissionUserInputRequestId: (toolCallId: string) => `permission:${toolCallId}`,
+  acpChatSessionStore: {
+    getSnapshot: vi.fn(),
+  },
   acpChatSessionActions: {
     applyPermissionRequest: vi.fn(),
     cancelPermissionRequest: vi.fn(),
@@ -66,6 +69,7 @@ function appliedGeneration(callIndex = 0): string {
 describe('ACP permission requests', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(undefined);
     for (const sessionId of TEST_SESSION_IDS) {
       cancelAcpPermissionRequestsForSession(sessionId);
     }
@@ -93,6 +97,27 @@ describe('ACP permission requests', () => {
         outcome: 'selected',
         optionId: 'allow-once',
       },
+    });
+  });
+
+  it('blocks approval while prompt cancellation is pending', async () => {
+    const response = requestAcpPermission(permissionRequest('session-1', 'tool-1'));
+    const generation = appliedGeneration();
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      pendingCancelPromptAttemptId: 'attempt-1',
+    } as never);
+
+    expect(resolveAcpPermissionRequest('session-1', 'tool-1', generation, 'allow_once')).toBe(
+      false
+    );
+    await expectStillPending(response);
+    expect(acpChatSessionActions.resolveUserInputRequest).not.toHaveBeenCalled();
+    expect(acpChatSessionActions.cancelPermissionRequest).not.toHaveBeenCalled();
+
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(undefined);
+    expect(resolveAcpPermissionRequest('session-1', 'tool-1', generation, 'allow_once')).toBe(true);
+    await expect(response).resolves.toEqual({
+      outcome: { outcome: 'selected', optionId: 'allow-once' },
     });
   });
 

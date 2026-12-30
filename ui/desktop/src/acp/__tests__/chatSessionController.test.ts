@@ -14,7 +14,10 @@ import {
   type AcpChatSessionSnapshot,
 } from '../chatSessionStore';
 import { acpCancelPrompt, acpPromptSession, acpSteerSession } from '../prompt';
-import { requestAcpPermission } from '../permissionRequests';
+import {
+  requestAcpPermission,
+  resolveAcpPermissionRequest,
+} from '../permissionRequests';
 import {
   acpForkSession,
   acpGetSessionListItem,
@@ -870,6 +873,55 @@ describe('acpChatSessionController.stop', () => {
       }
     }
   );
+
+  it('blocks approving a pending permission request while the stop cancellation is pending', async () => {
+    const sessionId = 'stop-pending-approval-session';
+    const activeSnapshot = snapshotWithActivePrompt('attempt-1');
+    let snapshot: AcpChatSessionSnapshot = activeSnapshot;
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(() => snapshot);
+    vi.mocked(acpChatSessionActions.startPromptCancellation).mockImplementation(() => {
+      snapshot = {
+        ...activeSnapshot,
+        activePromptAttemptId: null,
+        pendingCancelPromptAttemptId: 'attempt-1',
+      };
+      return snapshot;
+    });
+    let resolveCancel!: () => void;
+    vi.mocked(acpCancelPrompt).mockReturnValue(
+      new Promise((resolve) => {
+        resolveCancel = resolve;
+      })
+    );
+    vi.mocked(acpChatSessionActions.waitForPromptCancellation).mockReturnValue(
+      new Promise(() => {})
+    );
+    const approval = requestAcpPermission({
+      sessionId,
+      toolCall: { toolCallId: 'tool-call-1' },
+      options: [],
+    } as never);
+    const applied = vi.mocked(acpChatSessionActions.applyPermissionRequest).mock.calls[0][0];
+
+    acpChatSessionController.stop(sessionId);
+
+    expect(
+      resolveAcpPermissionRequest(sessionId, 'tool-call-1', applied.generation, 'allow_once')
+    ).toBe(false);
+    await Promise.resolve();
+    expect(acpChatSessionActions.cancelPermissionRequest).not.toHaveBeenCalled();
+
+    resolveCancel();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(acpChatSessionActions.cancelPermissionRequest).toHaveBeenCalledWith(
+      sessionId,
+      'tool-call-1',
+      expect.any(String)
+    );
+    await expect(approval).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+  });
 });
 
 describe('acpChatSessionController.submitMessage', () => {
