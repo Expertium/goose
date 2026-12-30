@@ -40,24 +40,28 @@ class NavTests(unittest.TestCase):
         source = ["pub const fn compute() {}", 'pub unsafe extern "C" fn ffi() {}', "pub static mut STATE: i32 = 0;",
             "fn r#match() {}", "unsafe trait Marker {}", "unsafe impl Send for Worker {}",
             "impl<'a> Holder<'a> {}", "impl<T> IntoVec<T> for &mut Vec<T> {}", "impl<T> Bag<{ N }> {", "    fn put() {}",
-            "}", "impl<T> SomeTrait<T>", "    for SomeType<T>", "{", "    fn real() {}", "}",
+            "}", "impl<T> Bag<{", "    M", "}> {", "    fn put_multi() {}", "}", "impl<T> SomeTrait<T>", "    for SomeType<T>", "{", "    fn real() {}", "}",
             "impl<T> SomeTrait2<T>    for SomeType2<T> {", "}", "impl<T> SomeTrait3<T>    where T: Clone {", "}",
+            "impl Foo<{ 1 < 2 }> {", "    fn inside() {}", "}",
             "#[inline] fn quick() {}", "#[test] fn test_inline() {}",
             "/* fn commented() {}", "impl Fake {}", "*/", 'const S: &str = "fn in_string()";',
             'let raw = r#"', "fn in_raw() {}", '"#;']
         expected = {("fn", "compute"), ("fn", "ffi"), ("static mut", "STATE"), ("fn", "match"), ("trait", "Marker"),
             ("impl", "Worker"), ("impl", "Holder<'a>"), ("impl", "Vec<T>"), ("impl", "Bag<{ N }>"),
-            ("impl", "SomeType<T>"), ("impl", "SomeType2<T>"), ("impl", "SomeTrait3<T>"), ("fn", "put"), ("fn", "real"),
-            ("fn", "quick"), ("test", "test_inline"), ("const", "S")}
+            ("impl", "Bag<{ M }>"), ("impl", "SomeType<T>"), ("impl", "SomeType2<T>"), ("impl", "SomeTrait3<T>"),
+            ("impl", "Foo<{ 1 < 2 }>"), ("fn", "inside"),
+            ("fn", "put"), ("fn", "put_multi"), ("fn", "real"), ("fn", "quick"), ("test", "test_inline"),
+            ("const", "S")}
         found = self.symbols("a.rs", source)
         self.assertTrue(expected <= found)
+        self.assertFalse(any(name.endswith("<{") for kind, name in found if kind == "impl"))
         self.assertFalse(any(name in {"commented", "Fake", "in_string", "in_raw"} for _, name in found))
     def test_python_outline_skips_comments_and_triple_strings(self) -> None:
         source = ["# def commented(): pass", '"""', "def in_docstring():", '"""', 'cont = "foo\\',
             "def hidden_cont(): pass", '"', "def real(x='#'):", "    '''", "    class Hidden:", "    '''", "    return x",
-            "class Visible:", "    def method(self):", "        pass"]
+            's = """a\\"""b"""', "def after_escaped(): pass", "class Visible:", "    def method(self):", "        pass"]
         found = self.symbols("a.py", source)
-        self.assertTrue({("def", "real"), ("class", "Visible"), ("def", "method")} <= found)
+        self.assertTrue({("def", "real"), ("def", "after_escaped"), ("class", "Visible"), ("def", "method")} <= found)
         self.assertFalse(any(name in {"commented", "in_docstring", "Hidden", "hidden_cont"} for _, name in found))
     def test_ts_outline_comments_strings_templates_and_jsx(self) -> None:
         source = ["/*", "export class Commented {}", "*/", "const s = \"${foo}\";", "const tpl = `", "export class InTemplate {}", "`;",
@@ -86,6 +90,42 @@ class NavTests(unittest.TestCase):
         methods = {name for kind, name in found if kind == "method"}
         self.assertEqual(methods, {"render", "check", "foo", "bar", "baz", "qux", "after", "run"})
         self.assertTrue({("class", "AfterGeneric"), ("const", "g1"), ("const", "g2")} <= found)
+        tsx3 = ['const el = <div prop={"foo\\', 'bar"} />;', "export class AfterEscaped {", "  runEscaped() {}",
+            "}", "const f = <T extends {", "  a: string", "}>(x: T) => x;", "/*", "export class Fake {}", "*/",
+            "export class AfterMultiline {", "  runMulti() {}", "}",
+            "const bad = <T extends Foo", "a < b > c;", "/*", "export class Fake2 {}", "*/",
+            "export class Recovered {", "  runRecovered() {}", "}"]
+        found = self.symbols("d.tsx", tsx3)
+        self.assertTrue({("const", "el"), ("class", "AfterEscaped"), ("method", "runEscaped"), ("const", "f"),
+            ("class", "AfterMultiline"), ("method", "runMulti"), ("class", "Recovered"),
+            ("method", "runRecovered")} <= found)
+        self.assertNotIn(("class", "Fake"), found); self.assertNotIn(("class", "Fake2"), found)
+        tsx4 = ["class GenericBody {", "  render() {", "    const f = <T extends {", '      note: ">"; // a > b',
+            "      b: `{ > }`", "      /* } > */ c: string", "    }>(x: T) => x;", "  }", "  afterBody() {}", "}",
+            "export class AfterGenericBody {", "  runBody() {}", "}"]
+        found = self.symbols("e.tsx", tsx4)
+        self.assertTrue({("class", "GenericBody"), ("method", "render"), ("method", "afterBody"),
+            ("class", "AfterGenericBody"), ("method", "runBody")} <= found)
+        ts5 = ["class GenericTs {", "  go() {", "    const f = <T extends {", '      note: ">"; // }',
+            "      a: string", "    }>(x: T) => x;", "  }", "  afterTs() {}", "}"]
+        found = self.symbols("f.ts", ts5)
+        self.assertTrue({("class", "GenericTs"), ("method", "go"), ("method", "afterTs")} <= found)
+        long_ts = ["class LongGeneric {", "  build() {", "    const f = <T extends {", "      a: string; // } >",
+            "", '      b: "unbalanced', '      quote";', "      c: /* > { */ number;"]
+        long_ts += ["      p%d: number" % k for k in range(15)] + ["    }>(x: T) => x;", "  }",
+            "  afterLong() {}", "}", "export class AfterLongGeneric {", "  runLong() {}", "}"]
+        found = self.symbols("g.ts", long_ts)
+        self.assertTrue({("class", "LongGeneric"), ("method", "build"), ("method", "afterLong"),
+            ("class", "AfterLongGeneric"), ("method", "runLong")} <= found)
+        ts6 = ["const f = <T extends `a${", "  `b`", "  }c`>(x: T) => x;", "export class AfterTemplate {",
+            "  runTmpl() {}", "}"]
+        found = self.symbols("h.ts", ts6)
+        self.assertTrue({("const", "f"), ("class", "AfterTemplate"), ("method", "runTmpl")} <= found)
+        cap = ["class BraceCap {", "  work() {", "    const f = <T extends {"] + [""] * 21 + [
+            "      p20: {", "  }", "  afterBrace() {}", "}", "export class AfterBraceCap {", "  runBrace() {}", "}"]
+        found = self.symbols("i.ts", cap)
+        self.assertTrue({("class", "BraceCap"), ("method", "afterBrace"), ("class", "AfterBraceCap"),
+            ("method", "runBrace")} <= found)
     def test_callers_and_dollar_identifiers(self) -> None:
         self.write("a.rs", "fn make() -> Target {\n    target()\n}\nfn target() { target(); }\n")
         self.write("b.ts", "const $foo = 1;\nconst foo = 2;\n")
