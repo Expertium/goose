@@ -7,6 +7,7 @@ import {
   removeConfigExtension,
   setConfigExtensionEnabled,
 } from '../acp/extensions';
+import { invalidateContextReportsForConfigChange } from '../acp/contextReport';
 import { pruneDeprecatedBundledExtensions, syncBundledExtensions } from './settings/extensions';
 import { nameToKey } from './settings/extensions/utils';
 import type { ExtensionConfig } from '../types/extensions';
@@ -102,6 +103,7 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
       await reloadConfig();
       // Refresh extensions list after successful addition
       await refreshExtensions();
+      invalidateContextReportsForConfigChange();
     },
     [reloadConfig, refreshExtensions]
   );
@@ -113,6 +115,7 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
       await reloadConfig();
       // Refresh extensions list after successful removal
       await refreshExtensions();
+      invalidateContextReportsForConfigChange();
     },
     [extensionsList, reloadConfig, refreshExtensions]
   );
@@ -132,6 +135,7 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
       await setConfigExtensionEnabled(configKey, enabled);
       await reloadConfig();
       await refreshExtensions();
+      invalidateContextReportsForConfigChange();
     },
     [reloadConfig, refreshExtensions]
   );

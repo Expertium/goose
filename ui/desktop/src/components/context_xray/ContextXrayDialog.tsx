@@ -87,6 +87,8 @@ interface ContextXrayDialogProps {
   totalTokens: number;
   /** While a turn is running, token updates must not restart the report fetch. */
   isTurnRunning: boolean;
+  /** Context-affecting settings (model, provider, working directory) at open time. */
+  contextSignature?: string;
   onCompact: () => void;
   compactDisabled: boolean;
 }
@@ -97,6 +99,7 @@ export function ContextXrayDialog({
   sessionId,
   totalTokens,
   isTurnRunning,
+  contextSignature = '',
   onCompact,
   compactDisabled,
 }: ContextXrayDialogProps) {
@@ -112,7 +115,7 @@ export function ContextXrayDialog({
     try {
       const result = await getContextReport(sessionId);
       if (requestId !== requestIdRef.current) return;
-      cacheContextReport(sessionId, result, { isTurnRunning, totalTokens });
+      cacheContextReport(sessionId, result, { isTurnRunning, totalTokens, signature: contextSignature });
       setReport(result);
       setError(false);
     } catch (err) {
@@ -122,9 +125,13 @@ export function ContextXrayDialog({
     } finally {
       if (requestId === requestIdRef.current) setLoading(false);
     }
-  }, [isTurnRunning, sessionId, totalTokens]);
+  }, [contextSignature, isTurnRunning, sessionId, totalTokens]);
 
-  const lastFetchRef = useRef<{ isTurnRunning: boolean; totalTokens: number } | null>(null);
+  const lastFetchRef = useRef<{
+    isTurnRunning: boolean;
+    totalTokens: number;
+    signature: string;
+  } | null>(null);
   useEffect(() => {
     requestIdRef.current += 1;
     lastFetchRef.current = null;
@@ -138,16 +145,26 @@ export function ContextXrayDialog({
       lastFetchRef.current = null;
       return;
     }
+    const cachedReport = readCachedContextReport(sessionId);
+    if (cachedReport) {
+      setReport(cachedReport);
+    }
+    setError(false);
     const last = lastFetchRef.current;
-    const cachedFresh = isContextReportFresh(sessionId, { isTurnRunning, totalTokens });
+    const cachedFresh = isContextReportFresh(sessionId, {
+      isTurnRunning,
+      totalTokens,
+      signature: contextSignature,
+    });
     const shouldFetch =
       !cachedFresh &&
       (!last ||
         (last.isTurnRunning && !isTurnRunning) ||
-        (!isTurnRunning && last.totalTokens !== totalTokens));
-    lastFetchRef.current = { isTurnRunning, totalTokens };
+        (!isTurnRunning &&
+          (last.totalTokens !== totalTokens || last.signature !== contextSignature)));
+    lastFetchRef.current = { isTurnRunning, totalTokens, signature: contextSignature };
     if (shouldFetch) void fetchReport();
-  }, [open, isTurnRunning, totalTokens, sessionId, fetchReport]);
+  }, [contextSignature, open, isTurnRunning, totalTokens, sessionId, fetchReport]);
 
   const handleCompact = () => {
     onCompact();

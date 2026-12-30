@@ -4,6 +4,7 @@ import {
   cacheContextReport,
   clearContextReportCache,
   getContextReport,
+  invalidateContextReportsForConfigChange,
   isContextReportFresh,
   prefetchContextReport,
   readCachedContextReport,
@@ -99,5 +100,53 @@ describe('context report cache', () => {
 
     prefetchContextReport('session-1', 1_500);
     await vi.waitFor(() => expect(readCachedContextReport('session-1')).toBe(report));
+  });
+
+  it('treats a report as stale when the context signature changes', async () => {
+    contextReport.mockResolvedValue(report);
+    cacheContextReport('session-1', await getContextReport('session-1'), {
+      isTurnRunning: false,
+      totalTokens: 1_500,
+      signature: 'model-a|provider-a|/repo',
+    });
+
+    expect(
+      isContextReportFresh('session-1', {
+        isTurnRunning: false,
+        totalTokens: 1_500,
+        signature: 'model-a|provider-a|/repo',
+      })
+    ).toBe(true);
+    expect(
+      isContextReportFresh('session-1', {
+        isTurnRunning: false,
+        totalTokens: 1_500,
+        signature: 'model-b|provider-a|/repo',
+      })
+    ).toBe(false);
+    expect(
+      isContextReportFresh('session-1', {
+        isTurnRunning: false,
+        totalTokens: 1_500,
+        signature: 'model-a|provider-a|/other-repo',
+      })
+    ).toBe(false);
+  });
+
+  it('treats every cached report as stale after an extension config change', async () => {
+    contextReport.mockResolvedValue(report);
+    cacheContextReport('session-1', await getContextReport('session-1'), {
+      isTurnRunning: false,
+      totalTokens: 1_500,
+    });
+    expect(isContextReportFresh('session-1', { isTurnRunning: false, totalTokens: 1_500 })).toBe(
+      true
+    );
+
+    invalidateContextReportsForConfigChange();
+
+    expect(isContextReportFresh('session-1', { isTurnRunning: false, totalTokens: 1_500 })).toBe(
+      false
+    );
   });
 });

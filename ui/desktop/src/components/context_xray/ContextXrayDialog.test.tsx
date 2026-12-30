@@ -1,9 +1,17 @@
 import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import type { ComponentProps } from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { IntlTestWrapper } from '../../i18n/test-utils';
 import { ContextXrayDialog } from './ContextXrayDialog';
-import { clearContextReportCache, type ContextReport } from '../../acp/contextReport';
+import {
+  cacheContextReport,
+  clearContextReportCache,
+  invalidateContextReportsForConfigChange,
+  type ContextReport,
+} from '../../acp/contextReport';
 import { ChatState, isTurnRunning } from '../../types/chatState';
+
+const defaultSignature = 'model-a|provider-a|/repo';
 
 const getContextReport = vi.fn();
 
@@ -48,8 +56,10 @@ const report: ContextReport = {
   autoCompactionPending: false,
 };
 
-function renderDialog() {
-  const props = {
+type DialogProps = ComponentProps<typeof ContextXrayDialog>;
+
+function renderDialog(overrides: Partial<DialogProps> = {}) {
+  const props: DialogProps = {
     open: true,
     onOpenChange: vi.fn(),
     sessionId: 'session-1',
@@ -57,13 +67,15 @@ function renderDialog() {
     isTurnRunning: false,
     onCompact: vi.fn(),
     compactDisabled: false,
+    contextSignature: defaultSignature,
+    ...overrides,
   };
   const view = render(
     <IntlTestWrapper>
       <ContextXrayDialog {...props} />
     </IntlTestWrapper>
   );
-  const rerender = (next: Partial<typeof props>) =>
+  const rerender = (next: Partial<DialogProps>) =>
     view.rerender(
       <IntlTestWrapper>
         <ContextXrayDialog {...props} {...next} />
@@ -163,6 +175,63 @@ describe('ContextXrayDialog', () => {
 
     rerender({ totalTokens: 1_800, isTurnRunning: false });
     expect(getContextReport).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows a report cached while the dialog was closed when it opens', async () => {
+    const { rerender } = renderDialog({ open: false });
+    cacheContextReport('session-1', report, {
+      isTurnRunning: false,
+      totalTokens: 1_750,
+      signature: defaultSignature,
+    });
+
+    rerender({ open: true });
+
+    expect(screen.getByText('1.8k')).toBeInTheDocument();
+    expect(getContextReport).not.toHaveBeenCalled();
+  });
+
+  it('refreshes the cached report when the context signature changes', async () => {
+    const updatedReport: ContextReport = { ...report, totalTokens: 2_000 };
+    getContextReport.mockResolvedValueOnce(report).mockResolvedValueOnce(updatedReport);
+    const { rerender } = renderDialog();
+    await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+
+    rerender({ contextSignature: 'model-b|provider-a|/repo' });
+
+    expect(screen.getByText('1.8k')).toBeInTheDocument();
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(screen.getByText('2k')).toBeInTheDocument());
+  });
+
+  it('refreshes the cached report after an extension config change', async () => {
+    const updatedReport: ContextReport = { ...report, totalTokens: 2_000 };
+    getContextReport.mockResolvedValueOnce(report).mockResolvedValueOnce(updatedReport);
+    const { rerender } = renderDialog();
+    await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+    rerender({ open: false });
+
+    invalidateContextReportsForConfigChange();
+    rerender({ open: true });
+
+    expect(screen.getByText('1.8k')).toBeInTheDocument();
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(screen.getByText('2k')).toBeInTheDocument());
+  });
+
+  it('clears a previous error when the dialog is reopened', async () => {
+    getContextReport
+      .mockRejectedValueOnce(new Error('boom'))
+      .mockReturnValueOnce(new Promise(() => {}));
+    const { rerender } = renderDialog();
+    await waitFor(() =>
+      expect(screen.getByText('Could not load the context report.')).toBeInTheDocument()
+    );
+
+    rerender({ open: false });
+    rerender({ open: true });
+
+    expect(screen.queryByText('Could not load the context report.')).not.toBeInTheDocument();
   });
 
   it('treats waiting for user input as not running a turn', () => {

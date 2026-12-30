@@ -427,12 +427,19 @@ export default function ChatInput({
   // Warm the context report cache while the session is idle so the dialog opens instantly.
   const contextXrayTurnRunning = isTurnRunning(chatState);
   const contextXrayTotalTokens = totalTokens || 0;
+  const contextXraySignature = `${effectiveModel ?? ''}|${effectiveProvider ?? ''}|${currentWorkingDir ?? ''}`;
   useEffect(() => {
     if (!sessionId || contextXrayOpen || contextXrayTurnRunning || !contextXrayTotalTokens) {
       return;
     }
-    prefetchContextReport(sessionId, contextXrayTotalTokens);
-  }, [sessionId, contextXrayOpen, contextXrayTurnRunning, contextXrayTotalTokens]);
+    prefetchContextReport(sessionId, contextXrayTotalTokens, contextXraySignature);
+  }, [
+    sessionId,
+    contextXrayOpen,
+    contextXrayTurnRunning,
+    contextXrayTotalTokens,
+    contextXraySignature,
+  ]);
 
   // Save queue state (paused/interrupted) to storage
   useEffect(() => {
@@ -2121,6 +2128,7 @@ export default function ChatInput({
             sessionId={sessionId}
             totalTokens={totalTokens || 0}
             isTurnRunning={isTurnRunning(chatState)}
+            contextSignature={contextXraySignature}
             onCompact={() => handleSubmit({ msg: MANUAL_COMPACT_TRIGGER, images: [] })}
             compactDisabled={!totalTokens || isLoading}
           />

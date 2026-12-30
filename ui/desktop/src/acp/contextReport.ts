@@ -9,16 +9,36 @@ export type ContextCategory = ContextSegment['category'];
 export interface ContextReportCacheMeta {
   isTurnRunning: boolean;
   totalTokens: number;
+  /** Context-affecting settings (model, provider, working directory) at fetch time. */
+  signature?: string;
 }
 
 interface ContextReportCacheEntry {
   report: ContextReport;
   totalTokens: number;
   fetchedWhileIdle: boolean;
+  signature: string;
+  generation: number;
 }
 
 const reportCache = new Map<string, ContextReportCacheEntry>();
 const prefetchesInFlight = new Set<string>();
+let configGeneration = 0;
+
+/**
+ * Invalidate every cached report after a change that alters the model's prompt,
+ * tools, or context window (for example enabling or removing an extension).
+ */
+export function invalidateContextReportsForConfigChange(): void {
+  configGeneration += 1;
+}
+
+// The report depends on settings that do not change the live token total on
+// their own (switching model/provider changes limits and system prompt; moving
+// the working directory changes workspace context).
+function signatureOf(meta: ContextReportCacheMeta): string {
+  return meta.signature ?? '';
+}
 
 export async function getContextReport(sessionId: string): Promise<ContextReport> {
   const client = await getAcpClient();
@@ -38,6 +58,8 @@ export function cacheContextReport(
     report,
     totalTokens: meta.totalTokens,
     fetchedWhileIdle: !meta.isTurnRunning,
+    signature: signatureOf(meta),
+    generation: configGeneration,
   });
 }
 
@@ -46,15 +68,25 @@ export function isContextReportFresh(sessionId: string, meta: ContextReportCache
   if (!entry) {
     return false;
   }
-  return !meta.isTurnRunning && entry.fetchedWhileIdle && entry.totalTokens === meta.totalTokens;
+  return (
+    !meta.isTurnRunning &&
+    entry.fetchedWhileIdle &&
+    entry.totalTokens === meta.totalTokens &&
+    entry.signature === signatureOf(meta) &&
+    entry.generation === configGeneration
+  );
 }
 
-export function prefetchContextReport(sessionId: string, totalTokens: number): void {
-  const meta: ContextReportCacheMeta = { isTurnRunning: false, totalTokens };
+export function prefetchContextReport(
+  sessionId: string,
+  totalTokens: number,
+  signature = ''
+): void {
+  const meta: ContextReportCacheMeta = { isTurnRunning: false, totalTokens, signature };
   if (!totalTokens || isContextReportFresh(sessionId, meta)) {
     return;
   }
-  const key = `${sessionId}:${totalTokens}`;
+  const key = `${sessionId}:${totalTokens}:${signature}:${configGeneration}`;
   if (prefetchesInFlight.has(key)) {
     return;
   }
