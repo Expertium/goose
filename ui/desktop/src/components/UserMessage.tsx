@@ -189,11 +189,12 @@ function UserMessage({ message, onMessageUpdate }: UserMessageProps) {
       }
 
       if (onMessageUpdate && message.id) {
-        let result: void | boolean = undefined;
+        let result: void | boolean;
         try {
           result = await onMessageUpdate(message.id, editContent, editType, retainedImages);
         } catch {
-          result = false;
+          setError(intl.formatMessage(i18n.editFailed));
+          return;
         }
         if (result === false) {
           setError(intl.formatMessage(i18n.editFailed));
