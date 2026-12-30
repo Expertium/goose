@@ -636,6 +636,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn searches_literal_markdown_punctuation_and_quotes() {
+        let (_dir, manager) = manager_with_messages().await;
+        for (id, text) in [
+            ("m-dash-list", "- dashonly"),
+            ("m-quoted", "say \"quoteonly\""),
+            ("m-kelvin", "kelvinonly"),
+        ] {
+            let message = Message::user().with_text(text).with_id(id);
+            manager.add_message("s1", &message).await.unwrap();
+        }
+        for (query, id) in [
+            ("dashonly", "m-dash-list"),
+            ("say \"quoteonly\"", "m-quoted"),
+            ("\u{212A}elvinonly", "m-kelvin"),
+        ] {
+            let response = search_session_messages(&manager, request(query))
+                .await
+                .unwrap();
+            assert_eq!(response.total_matches, 1, "{query}");
+            assert_eq!(response.matches[0].message_id, id, "{query}");
+        }
+    }
+
+    #[tokio::test]
     async fn searches_display_math_image_alt_and_link_destinations() {
         let (_dir, manager) = manager_with_messages().await;
         for (id, text) in [

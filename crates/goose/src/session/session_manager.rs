@@ -1249,7 +1249,7 @@ fn searchable_message_sql(case_sensitive: bool) -> (String, String, String) {
     };
     let legacy_agent = "CASE WHEN r.metadata_json IS NOT NULL AND json_valid(r.metadata_json) THEN json_type(r.metadata_json, '$.agentMessage') = 'object' ELSE 0 END";
     let markdown = r"r.search_text GLOB '*[*_`[<&~|#>\+$\\]*'";
-    let markdown_json = r"(json_extract(m.content_json, '$[0].text') GLOB '*[*_`[<&~|#>\+$\\]*' OR json_extract(m.content_json, '$[0].body') GLOB '*[*_`[<&~|#>\+$\\]*' OR json_extract(m.content_json, '$[0].message') GLOB '*[*_`[<&~|#>\+$\\]*')";
+    let non_plain_message = "(json_extract(m.content_json, '$[0].text') GLOB '*[^A-Za-z0-9 ]*' OR json_extract(m.content_json, '$[0].body') GLOB '*[^A-Za-z0-9 ]*' OR json_extract(m.content_json, '$[0].message') GLOB '*[^A-Za-z0-9 ]*')";
     let line_breaks =
         " OR instr(r.search_text, char(10)) > 0 OR instr(r.search_text, char(13)) > 0";
     let prefilter_line_breaks = " OR instr(m.content_json, char(10)) > 0 OR instr(m.content_json, char(13)) > 0 OR instr(m.content_json, '\\n') > 0 OR instr(m.content_json, '\\r') > 0 OR instr(m.content_json, '\\t') > 0 OR instr(m.content_json, '\\b') > 0 OR instr(m.content_json, '\\f') > 0";
@@ -1257,7 +1257,7 @@ fn searchable_message_sql(case_sensitive: bool) -> (String, String, String) {
     let prefilter = format!(
         "({} OR {} OR instr({}, ?) > 0 OR (SELECT count(*) FROM json_each(m.content_json)) > 1 OR length(CAST(m.content_json AS BLOB)) != length(m.content_json) OR instr(m.content_json, '\\u') > 0{prefilter_line_breaks})",
         legacy_agent.replace("r.", "m."),
-        markdown_json,
+        non_plain_message,
         if case_sensitive { "m.content_json" } else { "LOWER(m.content_json)" }
     );
     (search_text, predicate, prefilter)
