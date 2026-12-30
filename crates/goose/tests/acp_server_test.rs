@@ -884,6 +884,49 @@ fn test_load_session_resumes_pending_approval_except_for_subagents() {
 }
 
 #[test]
+fn test_load_session_response_exposes_resumed_active_run_meta() {
+    run_test(async {
+        for (session_type, resumes) in [(SessionType::Acp, true), (SessionType::SubAgent, false)] {
+            let data_root = tempfile::tempdir().unwrap();
+            let session_id = seed_session_awaiting_approval(data_root.path(), session_type).await;
+            let conn = new_connection(data_root.path()).await;
+            let work_dir = tempfile::tempdir().unwrap();
+            let response = conn
+                .cx()
+                .send_request(agent_client_protocol::schema::v1::LoadSessionRequest::new(
+                    agent_client_protocol::schema::v1::SessionId::new(session_id.clone()),
+                    work_dir.path(),
+                ))
+                .block_task()
+                .await
+                .unwrap();
+            let active_run_id = response
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("goose"))
+                .and_then(|goose| goose.get("activeRunId"));
+            if resumes {
+                let active_run_id = active_run_id
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_else(|| {
+                        panic!("expected resumed active run id for {session_type:?}")
+                    });
+                assert!(
+                    active_run_id.starts_with("resume_"),
+                    "unexpected active run id {active_run_id}"
+                );
+            } else {
+                assert_eq!(
+                    active_run_id,
+                    Some(&serde_json::Value::Null),
+                    "{session_type:?}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
 fn test_mode_set() {
     run_test(async { run_mode_set::<AcpServerConnection>().await });
 }

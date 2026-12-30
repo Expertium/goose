@@ -34,7 +34,7 @@ pub mod types;
 pub mod validate_extensions;
 
 pub use active_run::ActiveRunRegistry;
-pub(crate) use active_run::StartRunError;
+pub(crate) use active_run::{CancelAgentRunResult, StartRunError};
 pub use execute_commands::{context_management_unsupported_message, COMPACT_TRIGGERS};
 pub use extension::{ExtensionConfig, ExtensionError};
 pub use extension_manager::{ExtensionLoadResult, ExtensionManager};

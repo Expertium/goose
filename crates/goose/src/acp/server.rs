@@ -101,7 +101,7 @@ use self::tool_calls::enrichment::{spawn_chain_summary_enrichment, spawn_tool_ti
 mod agent_requests;
 pub use agent_requests::agent_request_schemas;
 mod agent_mentions;
-use crate::agents::{ActiveRunRegistry, StartRunError};
+use crate::agents::{ActiveRunRegistry, CancelAgentRunResult, StartRunError};
 mod apps;
 mod config;
 mod context_report;
@@ -801,30 +801,27 @@ fn prompt_stop_reason(was_cancelled: bool, output_token_limit_reached: bool) -> 
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CancelDisposition {
-    CancelCurrent,
-    IgnoreStale,
-    IgnoreInvalid,
+#[derive(Debug, PartialEq, Eq)]
+enum CancelRunMeta<'a> {
+    Missing,
+    Invalid,
+    Expected(&'a str),
 }
 
-fn cancel_disposition(meta: Option<&Meta>, active_run_id: Option<&str>) -> CancelDisposition {
+fn cancel_run_meta(meta: Option<&Meta>) -> CancelRunMeta<'_> {
     let Some(requested) = meta
         .and_then(|meta| meta.get("goose"))
         .and_then(|goose| goose.get("activeRunId"))
     else {
-        return CancelDisposition::CancelCurrent;
+        return CancelRunMeta::Missing;
     };
     let Some(requested_id) = requested.as_str() else {
-        return CancelDisposition::IgnoreInvalid;
+        return CancelRunMeta::Invalid;
     };
     if requested_id.is_empty() {
-        return CancelDisposition::IgnoreInvalid;
+        return CancelRunMeta::Invalid;
     }
-    match active_run_id {
-        Some(active_run_id) if active_run_id == requested_id => CancelDisposition::CancelCurrent,
-        _ => CancelDisposition::IgnoreStale,
-    }
+    CancelRunMeta::Expected(requested_id)
 }
 
 #[derive(Clone)]
@@ -2560,25 +2557,34 @@ impl AcpConnection {
         debug!(?args, "cancel request");
 
         let session_id = args.session_id.0.to_string();
-        let active_run_id = self.runs().agent_run_id(&session_id);
-        match cancel_disposition(args.meta.as_ref(), active_run_id.as_deref()) {
-            CancelDisposition::CancelCurrent => {}
-            CancelDisposition::IgnoreStale => {
-                warn!(session_id = %session_id, "ignoring cancel request for non-matching active run");
-                return Ok(());
-            }
-            CancelDisposition::IgnoreInvalid => {
+        let expected_run_id = match cancel_run_meta(args.meta.as_ref()) {
+            CancelRunMeta::Missing => None,
+            CancelRunMeta::Invalid => {
                 warn!(session_id = %session_id, "ignoring cancel request with invalid active run id");
                 return Ok(());
             }
-        }
-        let token = self.runs().agent_cancel_token(&session_id);
-
-        if let Some(token) = token {
-            info!(session_id = %session_id, "prompt cancelled");
-            token.cancel();
-        } else if !self.has_session(&session_id) {
-            warn!(session_id = %session_id, "cancel request for unknown session");
+            CancelRunMeta::Expected(expected) => Some(expected),
+        };
+        match self
+            .runs()
+            .cancel_agent_run_if_matches(&session_id, expected_run_id)
+        {
+            CancelAgentRunResult::Cancelled => {
+                info!(session_id = %session_id, expected_run_id = ?expected_run_id, "prompt cancelled");
+            }
+            CancelAgentRunResult::Stale { active_run_id } => {
+                warn!(
+                    session_id = %session_id,
+                    expected_run_id = ?expected_run_id,
+                    active_run_id = %active_run_id,
+                    "ignoring stale cancel request for a different active run"
+                );
+            }
+            CancelAgentRunResult::Absent => {
+                if !self.has_session(&session_id) {
+                    warn!(session_id = %session_id, "cancel request for unknown session");
+                }
+            }
         }
 
         Ok(())
@@ -4364,45 +4370,27 @@ print(\"hello, world\")
     }
 
     #[test]
-    fn cancel_without_active_run_meta_keeps_legacy_behavior() {
-        assert_eq!(
-            cancel_disposition(None, Some("run-1")),
-            CancelDisposition::CancelCurrent
-        );
+    fn cancel_run_meta_without_active_run_id_is_missing() {
+        assert_eq!(cancel_run_meta(None), CancelRunMeta::Missing);
         let mut unrelated = Meta::new();
         unrelated.insert("goose".to_string(), serde_json::json!({"other": "x"}));
-        assert_eq!(
-            cancel_disposition(Some(&unrelated), Some("run-1")),
-            CancelDisposition::CancelCurrent
-        );
-        assert_eq!(
-            cancel_disposition(None, None),
-            CancelDisposition::CancelCurrent
-        );
+        assert_eq!(cancel_run_meta(Some(&unrelated)), CancelRunMeta::Missing);
     }
 
     #[test]
-    fn cancel_with_active_run_meta_cancels_only_on_match() {
+    fn cancel_run_meta_parses_expected_run_id() {
         let meta = serde_json::json!({"goose": {"activeRunId": "run-1"}})
             .as_object()
             .unwrap()
             .clone();
         assert_eq!(
-            cancel_disposition(Some(&meta), Some("run-1")),
-            CancelDisposition::CancelCurrent
-        );
-        assert_eq!(
-            cancel_disposition(Some(&meta), Some("run-2")),
-            CancelDisposition::IgnoreStale
-        );
-        assert_eq!(
-            cancel_disposition(Some(&meta), None),
-            CancelDisposition::IgnoreStale
+            cancel_run_meta(Some(&meta)),
+            CancelRunMeta::Expected("run-1")
         );
     }
 
     #[test]
-    fn cancel_with_invalid_active_run_meta_is_ignored() {
+    fn cancel_run_meta_rejects_invalid_active_run_id() {
         for active_run in [
             serde_json::Value::Null,
             serde_json::json!(""),
@@ -4412,10 +4400,53 @@ print(\"hello, world\")
                 .as_object()
                 .unwrap()
                 .clone();
-            assert_eq!(
-                cancel_disposition(Some(&meta), Some("run-1")),
-                CancelDisposition::IgnoreInvalid
-            );
+            assert_eq!(cancel_run_meta(Some(&meta)), CancelRunMeta::Invalid);
         }
+    }
+
+    #[test]
+    fn cancel_agent_run_if_matches_only_cancels_matching_run() {
+        use tokio_util::sync::CancellationToken;
+
+        let registry = ActiveRunRegistry::default();
+        let token = CancellationToken::new();
+        registry
+            .start_prompt_run("session-1", "run-new".into(), token.clone())
+            .unwrap();
+
+        assert_eq!(
+            registry.cancel_agent_run_if_matches("session-1", Some("run-old")),
+            CancelAgentRunResult::Stale {
+                active_run_id: "run-new".into()
+            }
+        );
+        assert!(!token.is_cancelled());
+        assert_eq!(
+            registry.cancel_agent_run_if_matches("session-1", Some("run-new")),
+            CancelAgentRunResult::Cancelled
+        );
+        assert!(token.is_cancelled());
+        assert_eq!(
+            registry.cancel_agent_run_if_matches("missing-session", Some("run-new")),
+            CancelAgentRunResult::Absent
+        );
+
+        assert!(registry.remove_agent_run("session-1", "run-new"));
+        let next_token = CancellationToken::new();
+        registry
+            .start_prompt_run("session-1", "run-next".into(), next_token.clone())
+            .unwrap();
+        assert_eq!(
+            registry.cancel_agent_run_if_matches("session-1", Some("run-new")),
+            CancelAgentRunResult::Stale {
+                active_run_id: "run-next".into()
+            }
+        );
+        assert!(!next_token.is_cancelled());
+        assert_eq!(
+            registry.cancel_agent_run_if_matches("session-1", None),
+            CancelAgentRunResult::Cancelled
+        );
+        assert!(next_token.is_cancelled());
     }
 }
