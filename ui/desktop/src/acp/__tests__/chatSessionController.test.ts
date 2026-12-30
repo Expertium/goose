@@ -954,6 +954,62 @@ describe('acpChatSessionController.submitMessage', () => {
     expect(acpPromptSession).toHaveBeenCalledTimes(1);
   });
 
+  it('waits for a queued session replay that starts after the first replay finishes', async () => {
+    let replaying = false;
+    const snapshot = () => ({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+      replaying,
+    });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    vi.mocked(sessionInfoToSession).mockReturnValue(loadedSession());
+    let resolveFirstLoad!: (value: ReturnType<typeof mockLoadResult>) => void;
+    let resolveSecondLoad!: (value: ReturnType<typeof mockLoadResult>) => void;
+    vi.mocked(acpLoadSession)
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveFirstLoad = resolve;
+        })
+      )
+      .mockImplementationOnce(() => {
+        replaying = true;
+        return new Promise((resolve) => {
+          resolveSecondLoad = resolve;
+        });
+      });
+
+    const firstLoad = acpChatSessionController.loadSession(SESSION_ID, {
+      force: true,
+      background: true,
+    });
+    await vi.waitFor(() => expect(acpLoadSession).toHaveBeenCalledTimes(1));
+    replaying = true;
+    const submit = acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: snapshot,
+      onFinish: vi.fn(),
+    });
+    await Promise.resolve();
+    expect(acpPromptSession).not.toHaveBeenCalled();
+
+    const secondLoad = acpChatSessionController.loadSession(SESSION_ID, {
+      force: true,
+      background: true,
+    });
+
+    replaying = false;
+    resolveFirstLoad(mockLoadResult());
+    await vi.waitFor(() => expect(acpLoadSession).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    expect(acpPromptSession).not.toHaveBeenCalled();
+
+    replaying = false;
+    resolveSecondLoad(mockLoadResult());
+    await Promise.all([firstLoad, secondLoad]);
+    await expect(submit).resolves.toBe(true);
+    expect(acpPromptSession).toHaveBeenCalledTimes(1);
+  });
+
   it('returns true when stop() cancels an in-flight prompt', async () => {
     let attemptId = '';
     let resolve!: (value: { stopReason: string }) => void;

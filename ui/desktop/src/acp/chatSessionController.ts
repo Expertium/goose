@@ -538,11 +538,29 @@ function waitForActiveRunEnd(sessionId: string, runId: string): Promise<void> {
   });
 }
 
+function waitForSessionReplayFlagToClear(sessionId: string): Promise<void> {
+  if (!acpChatSessionStore.getSnapshot(sessionId)?.replaying) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const unsubscribe = acpChatSessionStore.subscribe(sessionId, (next) => {
+      if (!next.replaying) {
+        unsubscribe();
+        resolve();
+      }
+    });
+  });
+}
+
 async function waitForSessionReplay(sessionId: string): Promise<void> {
-  while (acpChatSessionStore.getSnapshot(sessionId)?.replaying) {
+  while (
+    acpChatSessionStore.getSnapshot(sessionId)?.replaying ||
+    sessionLoadQueues.has(sessionId)
+  ) {
     const pendingLoad = sessionLoadQueues.get(sessionId);
     if (!pendingLoad) {
-      return;
+      await waitForSessionReplayFlagToClear(sessionId);
+      continue;
     }
     await pendingLoad.catch(() => undefined);
   }
