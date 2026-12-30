@@ -150,6 +150,22 @@ def template_end_on_line(line: str, start: int) -> int | None:
             i += 1
     return None
 
+def template_open_expr(line: str, start: int) -> bool:
+    i = start
+    while i < len(line):
+        if line[i] == "\\":
+            i += 2
+        elif line[i] == "`":
+            return False
+        elif line.startswith("${", i):
+            end = skip_braced_expression(line, i + 2)
+            if end is None:
+                return True
+            i = end
+        else:
+            i += 1
+    return False
+
 def closes_control_header(text: str) -> bool:
     depth = 0
     for i in range(len(text) - 1, -1, -1):
@@ -295,7 +311,10 @@ def scan_generic_angle(line: str, i: int, state: dict, out: list[str]) -> int:
         if ch == "`" or ch in "'\"":
             end = template_end_on_line(line, i + 1) if ch == "`" else closing_quote_on_line(line, i + 1, ch)
             if end is None:
-                state["quote"] = ch; out.append(" ")
+                state["quote"] = None if ch == "`" and template_open_expr(line, i + 1) else ch
+                out.append(" ")
+                if ch == "`" and state["quote"] is None:
+                    state["tpl_expr"].append(1)
                 state["generic_angle"], state["generic_braces"] = depth, braces; return n
             i = end + 1; out.append(" "); continue
         if ch == "<" and braces == 0: depth += 1
@@ -343,6 +362,12 @@ def strip_ts_line(line: str, state: dict) -> str:
             else:
                 i += 1
             continue
+        tag = state["tag"]
+        if state["tpl_expr"] and (state["jsx_expr"] > 0 or state["generic_angle"] or (tag is not None and tag["brace"] > 0)):
+            i, state["tpl_expr"][-1] = scan_js_expression(line, i, state, state["tpl_expr"][-1])
+            if state["tpl_expr"][-1] == 0:
+                state["tpl_expr"].pop(); state["quote"] = "`"
+            continue
         if state["generic_angle"]:
             if not line.strip():
                 break
@@ -350,13 +375,6 @@ def strip_ts_line(line: str, state: dict) -> str:
                 state["generic_lines"] += 1
                 i = scan_generic_angle(line, i, state, out); continue
             state["generic_angle"] = 0; state["generic_braces"] = 0; state["generic_lines"] = 0
-            break
-        tag = state["tag"]
-        if state["tpl_expr"] and (state["jsx_expr"] > 0 or (tag is not None and tag["brace"] > 0)):
-            i, state["tpl_expr"][-1] = scan_js_expression(line, i, state, state["tpl_expr"][-1])
-            if state["tpl_expr"][-1] == 0:
-                state["tpl_expr"].pop(); state["quote"] = "`"
-            continue
         if state["jsx_expr"] > 0:
             i, state["jsx_expr"] = scan_js_expression(line, i, state, state["jsx_expr"])
             continue
@@ -461,23 +479,26 @@ def skip_angle_group(text: str, start: int) -> int:
 
 def scan_angles(text: str, on_top_brace: str | None = None) -> tuple[int, int]:
     """Scan angle groups, optionally returning on a top-level brace or ' for '."""
-    depth, i = 0, 0
+    depth, braces, i = 0, 0, 0
     while i < len(text):
         if text.startswith("=>", i) or text.startswith("->", i):
             i += 2
             continue
         ch = text[i]
-        if ch == "<":
-            depth += 1
-        elif ch == ">":
-            depth = max(0, depth - 1)
-        elif depth == 0:
-            if on_top_brace == "brace" and ch == "{":
+        if ch == "{":
+            if depth == 0 and on_top_brace == "brace":
                 return -1, i
-            if on_top_brace == "for":
-                match = re.match(r"\s+for\s+", text[i:])
-                if match:
-                    return -1, i + match.end()
+            braces += 1
+        elif ch == "}":
+            braces = max(0, braces - 1)
+        elif braces == 0 and ch == "<":
+            depth += 1
+        elif braces == 0 and ch == ">":
+            depth = max(0, depth - 1)
+        elif depth == 0 and braces == 0 and on_top_brace == "for":
+            match = re.match(r"\s+for\s+", text[i:])
+            if match:
+                return -1, i + match.end()
         i += 1
     return depth, -1
 

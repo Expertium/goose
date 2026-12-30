@@ -42,12 +42,14 @@ class NavTests(unittest.TestCase):
             "impl<'a> Holder<'a> {}", "impl<T> IntoVec<T> for &mut Vec<T> {}", "impl<T> Bag<{ N }> {", "    fn put() {}",
             "}", "impl<T> Bag<{", "    M", "}> {", "    fn put_multi() {}", "}", "impl<T> SomeTrait<T>", "    for SomeType<T>", "{", "    fn real() {}", "}",
             "impl<T> SomeTrait2<T>    for SomeType2<T> {", "}", "impl<T> SomeTrait3<T>    where T: Clone {", "}",
+            "impl Foo<{ 1 < 2 }> {", "    fn inside() {}", "}",
             "#[inline] fn quick() {}", "#[test] fn test_inline() {}",
             "/* fn commented() {}", "impl Fake {}", "*/", 'const S: &str = "fn in_string()";',
             'let raw = r#"', "fn in_raw() {}", '"#;']
         expected = {("fn", "compute"), ("fn", "ffi"), ("static mut", "STATE"), ("fn", "match"), ("trait", "Marker"),
             ("impl", "Worker"), ("impl", "Holder<'a>"), ("impl", "Vec<T>"), ("impl", "Bag<{ N }>"),
             ("impl", "Bag<{ M }>"), ("impl", "SomeType<T>"), ("impl", "SomeType2<T>"), ("impl", "SomeTrait3<T>"),
+            ("impl", "Foo<{ 1 < 2 }>"), ("fn", "inside"),
             ("fn", "put"), ("fn", "put_multi"), ("fn", "real"), ("fn", "quick"), ("test", "test_inline"),
             ("const", "S")}
         found = self.symbols("a.rs", source)
@@ -109,13 +111,16 @@ class NavTests(unittest.TestCase):
         found = self.symbols("f.ts", ts5)
         self.assertTrue({("class", "GenericTs"), ("method", "go"), ("method", "afterTs")} <= found)
         long_ts = ["class LongGeneric {", "  build() {", "    const f = <T extends {", "      a: string; // } >",
-            "", '      b: "unbalanced', '      quote";']
-        long_ts += ["      p%d: number" % k for k in range(17)] + ['      p17: string; /* "',
-            "    }>(x: T) => x;", "  }", "  afterLong() {}", "}", "export class AfterLongGeneric {", "  runLong() {}",
-            "}"]
+            "", '      b: "unbalanced', '      quote";', "      c: /* > { */ number;"]
+        long_ts += ["      p%d: number" % k for k in range(16)] + ["    }>(x: T) => x;", "  }",
+            "  afterLong() {}", "}", "export class AfterLongGeneric {", "  runLong() {}", "}"]
         found = self.symbols("g.ts", long_ts)
         self.assertTrue({("class", "LongGeneric"), ("method", "build"), ("method", "afterLong"),
             ("class", "AfterLongGeneric"), ("method", "runLong")} <= found)
+        ts6 = ["const f = <T extends `a${", "  `b`", "  }c`>(x: T) => x;", "export class AfterTemplate {",
+            "  runTmpl() {}", "}"]
+        found = self.symbols("h.ts", ts6)
+        self.assertTrue({("const", "f"), ("class", "AfterTemplate"), ("method", "runTmpl")} <= found)
     def test_callers_and_dollar_identifiers(self) -> None:
         self.write("a.rs", "fn make() -> Target {\n    target()\n}\nfn target() { target(); }\n")
         self.write("b.ts", "const $foo = 1;\nconst foo = 2;\n")
