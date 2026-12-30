@@ -224,13 +224,15 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
 
     case 'streamFinished':
       if (state.phase !== 'streaming') return state;
-      if (event.attemptId != null && state.attemptId !== event.attemptId) return state;
+      if (state.attemptId !== null && state.attemptId !== event.attemptId) return state;
       return finishStreaming(state);
 
     case 'cancelRequested': {
       if ((state.phase !== 'streaming' && state.phase !== 'submitting') || state.cancellation) {
         return state;
       }
+      if (event.attemptId != null && event.attemptId !== state.attemptId) return state;
+      if (event.runId != null && event.runId !== state.runId) return state;
       const attemptId = event.attemptId !== undefined ? event.attemptId : state.attemptId;
       const runId = event.runId ?? state.runId;
       const cancellation: TurnCancellation = {
@@ -326,6 +328,7 @@ export function turnStateReducer(state: TurnState, event: TurnEvent): TurnState 
         state.phase === 'cancelling' &&
         cancellation &&
         cancellation.attemptId === null &&
+        cancellation.submissionId === null &&
         cancellation.runId !== null &&
         cancellation.runId === event.runId
       ) {

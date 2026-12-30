@@ -318,6 +318,44 @@ describe('turnState cancellation', () => {
     expect(reduce(acked, { type: 'promptSettled', attemptId: 'attempt-1' }).phase).toBe('idle');
   });
 
+  it('rejects stale cancellation ids and ID-less stream completion while an attempt is active', () => {
+    const active = running();
+    expect(
+      reduce(active, { type: 'cancelRequested', requestId: 'request-stale', attemptId: 'attempt-old' })
+    ).toBe(active);
+    expect(
+      reduce(active, { type: 'cancelRequested', requestId: 'request-stale', runId: 'run-other' })
+    ).toBe(active);
+    expect(reduce(active, { type: 'streamFinished' })).toBe(active);
+    expect(reduce(active, { type: 'streamFinished', attemptId: null })).toBe(active);
+    const cancelled = reduce(active, {
+      type: 'cancelRequested',
+      requestId: 'request-1',
+      attemptId: 'attempt-1',
+      runId: 'run-1',
+    });
+    expect(cancelled).toMatchObject({
+      phase: 'cancelling',
+      cancellation: { attemptId: 'attempt-1', runId: 'run-1' },
+    });
+  });
+
+  it('keeps a pending-submission cancellation awaiting its submission outcome', () => {
+    const rejectedRunId = reduce(submitting(), {
+      type: 'cancelRequested',
+      requestId: 'request-1',
+      runId: 'run-1',
+    });
+    expect(rejectedRunId.phase).toBe('submitting');
+    const cancelling = reduce(submitting(), { type: 'cancelRequested', requestId: 'request-1' });
+    const pendingWithRun = {
+      ...cancelling,
+      runId: 'run-1',
+      cancellation: { ...cancelling.cancellation!, runId: 'run-1' },
+    };
+    expect(reduce(pendingWithRun, { type: 'runEnded', runId: 'run-1' })).toBe(pendingWithRun);
+  });
+
   it('guards in-flight local cancellations from reload but clears stalled local ones', () => {
     const cancelling = localCancelling();
     expect(reduce(cancelling, { type: 'authoritativeNoActiveRun' })).toBe(cancelling);
