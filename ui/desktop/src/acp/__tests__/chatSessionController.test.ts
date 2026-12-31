@@ -15,6 +15,7 @@ import {
   acpPromptSession,
   acpSteerSession,
 } from '../prompt';
+import { AcpClientAcquireError } from '../errors';
 import { cancelAcpPermissionRequests, pendingAcpPermissionRequestIds } from '../permissionRequests';
 import { pendingAcpElicitationRequestIds } from '../elicitationRequests';
 import {
@@ -1147,6 +1148,110 @@ describe('acpChatSessionController.submitMessage', () => {
       SESSION_ID,
       'message-1'
     );
+  });
+
+  it('reports a refused prompt when the ACP client cannot be acquired', async () => {
+    const promptMessage = userMessage();
+    const snapshot = () => ({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+      replaying: false,
+      messages: [promptMessage],
+    });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    vi.mocked(acquireAcpPromptClient).mockRejectedValueOnce(
+      new AcpClientAcquireError(new Error('no backend'))
+    );
+    const onFinish = vi.fn();
+
+    await expect(
+      acpChatSessionController.submitMessage(SESSION_ID, promptMessage, {
+        getCurrentSnapshot: snapshot,
+        onFinish,
+      })
+    ).resolves.toBe(false);
+    expect(onFinish).toHaveBeenCalledWith({
+      status: 'failed',
+      message: expect.stringContaining('no backend'),
+    });
+    expect(acpPromptSession).not.toHaveBeenCalled();
+    expect(acpChatSessionActions.clearPendingLocalPromptMessage).toHaveBeenCalledWith(
+      SESSION_ID,
+      'message-1'
+    );
+  });
+
+  it('rejects a barrier-cancelled prompt before waiting on replay', async () => {
+    const promptMessage = userMessage();
+    const snapshot = () => ({
+      ...snapshotWithActivePrompt(null),
+      pendingCancelPromptAttemptId: 'cancelled-attempt',
+      session: loadedSession(),
+      replaying: true,
+      messages: [promptMessage],
+    });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+
+    await expect(
+      acpChatSessionController.submitMessage(SESSION_ID, promptMessage, {
+        getCurrentSnapshot: snapshot,
+        onFinish: vi.fn(),
+      })
+    ).rejects.toThrow('Cannot submit while prompt cancellation is pending');
+    expect(acpChatSessionActions.markPendingLocalPromptMessage).not.toHaveBeenCalled();
+    expect(acquireAcpPromptClient).not.toHaveBeenCalled();
+  });
+
+  it('unsubscribes from replay flag updates when the wait is cancelled', async () => {
+    const promptMessage = userMessage();
+    const unsubscribe = vi.fn();
+    const snapshot = () => ({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+      replaying: true,
+      messages: [promptMessage],
+    });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    vi.mocked(acpChatSessionStore.subscribe).mockReturnValueOnce(unsubscribe);
+
+    const submit = acpChatSessionController.submitMessage(SESSION_ID, promptMessage, {
+      getCurrentSnapshot: snapshot,
+      onFinish: vi.fn(),
+    });
+    await vi.waitFor(() => expect(acpChatSessionStore.subscribe).toHaveBeenCalledTimes(1));
+    acpChatSessionController.stop(SESSION_ID);
+    await expect(submit).resolves.toBe(false);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels a replay wait even when a prompt cancellation is already pending', async () => {
+    const promptMessage = userMessage();
+    const unsubscribe = vi.fn();
+    let cancellationPending = false;
+    const snapshot = () => ({
+      ...(cancellationPending
+        ? snapshotWithCancellation(cancellingState('attempt-1', 'request-1'))
+        : snapshotWithActivePrompt(null)),
+      session: loadedSession(),
+      replaying: true,
+      messages: [promptMessage],
+    });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    vi.mocked(acpChatSessionStore.subscribe).mockReturnValueOnce(unsubscribe);
+
+    const submit = acpChatSessionController.submitMessage(SESSION_ID, promptMessage, {
+      getCurrentSnapshot: snapshot,
+      onFinish: vi.fn(),
+    });
+    await vi.waitFor(() => expect(acpChatSessionStore.subscribe).toHaveBeenCalledTimes(1));
+    cancellationPending = true;
+    acpChatSessionController.stop(SESSION_ID);
+    await expect(submit).resolves.toBe(false);
+    expect(acpChatSessionActions.retryPromptCancellation).toHaveBeenCalledWith(
+      SESSION_ID,
+      expect.any(String)
+    );
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
   });
 
   it('waits for a replay enqueued during ACP client acquisition before dispatching', async () => {

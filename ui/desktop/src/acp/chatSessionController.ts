@@ -558,16 +558,30 @@ function waitForActiveRunEnd(sessionId: string, runId: string): Promise<void> {
   });
 }
 
-function waitForSessionReplayFlagToClear(sessionId: string): Promise<void> {
+function waitForSessionReplayFlagToClear(
+  sessionId: string,
+  cancelPromise: Promise<void>
+): Promise<void> {
   if (!acpChatSessionStore.getSnapshot(sessionId)?.replaying) {
     return Promise.resolve();
   }
   return new Promise((resolve) => {
+    let settled = false;
     const unsubscribe = acpChatSessionStore.subscribe(sessionId, (next) => {
-      if (!next.replaying) {
-        unsubscribe();
-        resolve();
+      if (next.replaying || settled) {
+        return;
       }
+      settled = true;
+      unsubscribe();
+      resolve();
+    });
+    void cancelPromise.then(() => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      unsubscribe();
+      resolve();
     });
   });
 }
@@ -637,7 +651,7 @@ async function waitForSessionReplay(
   ) {
     const pendingLoad = replayLoadQueues.get(sessionId);
     if (!pendingLoad) {
-      await Promise.race([waitForSessionReplayFlagToClear(sessionId), handle.cancelPromise]);
+      await waitForSessionReplayFlagToClear(sessionId, handle.cancelPromise);
       continue;
     }
     await Promise.race([pendingLoad.catch(() => undefined), handle.cancelPromise]);
@@ -653,6 +667,7 @@ async function submitMessage(
   // While the replay wait or client acquisition is pending the optimistic user message is
   // kept in the store strictly by its client id across replay completions. It is cleared just
   // before the prompt dispatches, after which the server transcript owns the message.
+  assertNoPendingPromptCancellation(sessionId);
   const initialSnapshot = acpChatSessionStore.getSnapshot(sessionId);
   if (initialSnapshot?.activePromptAttemptId) {
     return false;
@@ -684,10 +699,20 @@ async function submitMessage(
         return false;
       }
       if (!clientAcquired) {
-        const acquired = await Promise.race([
-          acquireAcpPromptClient().then(() => true),
-          replayWait.cancelPromise.then(() => false),
-        ]);
+        let acquired: boolean;
+        try {
+          acquired = await Promise.race([
+            acquireAcpPromptClient().then(() => true),
+            replayWait.cancelPromise.then(() => false),
+          ]);
+        } catch (error) {
+          if (replayWait.cancelled) {
+            return false;
+          }
+          const message = formatAcpError(error);
+          void options.onFinish({ status: 'failed', message });
+          return !isAcpPromptRejectedError(error);
+        }
         if (!acquired) {
           return false;
         }
@@ -818,13 +843,13 @@ function retryStop(sessionId: string): void {
 
 function stop(sessionId: string): void {
   const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+  // A prompt still waiting for the transcript replay has no server request yet; abort the
+  // wait so a deferred submit does not fire after the user pressed Stop.
+  cancelReplayWaits(sessionId);
   if (snapshot?.promptCancellation) {
     retryStop(sessionId);
     return;
   }
-  // A prompt still waiting for the transcript replay has no server request yet; abort the
-  // wait so a deferred submit does not fire after the user pressed Stop.
-  cancelReplayWaits(sessionId);
   const storedPromptAttemptId = snapshot?.activePromptAttemptId;
   const requestId = uuidv7();
 
