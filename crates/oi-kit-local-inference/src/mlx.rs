@@ -105,7 +105,9 @@ mod imp {
         build_emulator_tool_description, load_tiny_model_prompt, message_for_emulator_action,
         StreamingEmulatorParser,
     };
-    use crate::{extract_text_content, ResolvedModelPaths};
+    use crate::{
+        collect_dropped_tool_request_ids, extract_text_content_with_dropped, ResolvedModelPaths,
+    };
     use oi_kit_provider_types::conversation::message::{Message, MessageContent};
     use oi_kit_provider_types::conversation::token_usage::{
         DraftStats, ProviderStats, ProviderUsage, Usage,
@@ -647,8 +649,9 @@ mod imp {
             }));
         }
 
+        let dropped = collect_dropped_tool_request_ids(messages);
         for message in messages.iter().filter(|message| message.is_agent_visible()) {
-            let text = extract_text_content(message);
+            let text = extract_text_content_with_dropped(message, &dropped);
             if text.trim().is_empty() {
                 continue;
             }
@@ -723,12 +726,13 @@ mod imp {
                 content: system.trim().to_string(),
             });
         }
+        let dropped = collect_dropped_tool_request_ids(messages);
         for message in messages.iter().filter(|message| message.is_agent_visible()) {
             let role = match message.role {
                 rmcp::model::Role::User => Role::User,
                 rmcp::model::Role::Assistant => Role::Assistant,
             };
-            let text = extract_text_content(message);
+            let text = extract_text_content_with_dropped(message, &dropped);
             if !text.trim().is_empty() {
                 conversations.push(Conversation {
                     role,
@@ -979,12 +983,13 @@ mod imp {
             prompt.push_str(system.trim());
             prompt.push('\n');
         }
+        let dropped = collect_dropped_tool_request_ids(messages);
         for message in messages.iter().filter(|message| message.is_agent_visible()) {
             let role = match message.role {
                 rmcp::model::Role::User => "User",
                 rmcp::model::Role::Assistant => "Assistant",
             };
-            let text = extract_text_content(message);
+            let text = extract_text_content_with_dropped(message, &dropped);
             if !text.trim().is_empty() {
                 prompt.push_str(role);
                 prompt.push_str(": ");
