@@ -144,7 +144,26 @@ impl EnabledExtensionsState {
 
     pub fn from_extension_data(extension_data: &ExtensionData) -> Option<Self> {
         let mut state = <Self as ExtensionState>::from_extension_data(extension_data)?;
-        state.extensions.retain(is_extension_available);
+        state.extensions.retain_mut(|config| {
+            let tools_allowed_none = match config {
+                ExtensionConfig::Builtin {
+                    name,
+                    available_tools,
+                    ..
+                }
+                | ExtensionConfig::Platform {
+                    name,
+                    available_tools,
+                    ..
+                } if name == "developer" => {
+                    crate::agents::platform_extensions::native_tools::prune_native_available_tools(
+                        available_tools,
+                    )
+                }
+                _ => false,
+            };
+            !tools_allowed_none && is_extension_available(config)
+        });
         Some(state)
     }
 
@@ -325,5 +344,28 @@ mod tests {
         assert!(!names
             .iter()
             .any(|name| name == "definitely_not_real_platform_extension"));
+    }
+
+    #[test]
+    fn test_developer_available_tools_are_pruned_on_load() {
+        let developer = |tools: Vec<&str>| ExtensionConfig::Platform {
+            name: "developer".to_string(),
+            description: String::new(),
+            display_name: None,
+            bundled: None,
+            available_tools: tools.into_iter().map(String::from).collect(),
+        };
+        let kept = extension_data_with(vec![developer(vec!["shell", "write"])]);
+        let loaded = EnabledExtensionsState::from_extension_data(&kept).unwrap();
+        assert!(matches!(
+            &loaded.extensions[0],
+            ExtensionConfig::Platform { available_tools, .. } if available_tools == &["shell"]
+        ));
+
+        let dropped = extension_data_with(vec![developer(vec!["write"])]);
+        assert!(EnabledExtensionsState::from_extension_data(&dropped)
+            .unwrap()
+            .extensions
+            .is_empty());
     }
 }

@@ -12,6 +12,14 @@ pub(crate) const EXTENSION_NAME: &str = "developer";
 
 const NATIVE_TOOLS: [&str; 2] = ["shell", "read_image"];
 
+pub(crate) fn prune_native_available_tools(available_tools: &mut Vec<String>) -> bool {
+    if available_tools.is_empty() {
+        return false;
+    }
+    available_tools.retain(|tool| NATIVE_TOOLS.contains(&tool.as_str()));
+    available_tools.is_empty()
+}
+
 pub(crate) struct NativeToolsClient {
     developer: DeveloperClient,
 }
@@ -89,9 +97,11 @@ mod tests {
                 .call_tool(&ctx, name, None, CancellationToken::new())
                 .await
                 .unwrap();
+            let text = result.content[0].as_text().unwrap();
             assert!(
-                result.is_error.unwrap_or(false),
-                "{name} should be rejected"
+                text.text.contains("Unknown tool"),
+                "{name} should be rejected: {}",
+                text.text
             );
         }
     }

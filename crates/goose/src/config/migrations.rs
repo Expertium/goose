@@ -57,10 +57,12 @@ fn migrate_platform_extensions(config: &mut Mapping) -> bool {
             }
         }
 
+        let existing_entry =
+            existing.and_then(|v| serde_yaml::from_value::<ExtensionEntry>(v.clone()).ok());
         let needs_migration = match existing {
             None => true,
-            Some(value) => match serde_yaml::from_value::<ExtensionEntry>(value.clone()) {
-                Ok(entry) => match &entry.config {
+            Some(_) => match &existing_entry {
+                Some(entry) => match &entry.config {
                     ExtensionConfig::Platform {
                         description,
                         display_name,
@@ -76,37 +78,33 @@ fn migrate_platform_extensions(config: &mut Mapping) -> bool {
                     }
                     _ => true,
                 },
-                Err(_) => true,
+                None => true,
             },
         };
 
-        if needs_migration {
-            let existing_entry =
-                existing.and_then(|v| serde_yaml::from_value::<ExtensionEntry>(v.clone()).ok());
+        let mut available_tools = existing_entry
+            .as_ref()
+            .and_then(|entry| match &entry.config {
+                ExtensionConfig::Builtin {
+                    available_tools, ..
+                }
+                | ExtensionConfig::Platform {
+                    available_tools, ..
+                } => Some(available_tools.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let tools_allowed_none = def.name == "developer"
+            && crate::agents::platform_extensions::native_tools::prune_native_available_tools(
+                &mut available_tools,
+            );
 
+        if needs_migration || tools_allowed_none {
             let mut enabled = existing
                 .and_then(read_enabled_field)
                 .unwrap_or(def.default_enabled);
-
-            let mut available_tools = existing_entry
-                .as_ref()
-                .and_then(|entry| match &entry.config {
-                    ExtensionConfig::Builtin {
-                        available_tools, ..
-                    }
-                    | ExtensionConfig::Platform {
-                        available_tools, ..
-                    } => Some(available_tools.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            if def.name == "developer" && !available_tools.is_empty() {
-                available_tools.retain(|tool| matches!(tool.as_str(), "shell" | "read_image"));
-                if available_tools.is_empty() {
-                    // The old whitelist allowed none of the native tools; disable instead
-                    // of clearing it (an empty whitelist would allow every tool).
-                    enabled = false;
-                }
+            if tools_allowed_none {
+                enabled = false;
             }
 
             // If the extension already exists as type 'builtin', preserve that type
@@ -439,20 +437,32 @@ mod tests {
 
     #[test]
     fn test_migrate_developer_available_tools_intersects_native_tools() {
-        for (old_tools, expected, expected_enabled) in [
+        for (description, old_tools, expected, expected_enabled) in [
             (
+                "old description",
                 vec!["write", "shell", "read_image"],
                 vec!["shell", "read_image"],
                 true,
             ),
-            (vec!["write", "edit", "read_file"], vec![], false),
+            (
+                "old description",
+                vec!["write", "edit", "read_file"],
+                vec![],
+                false,
+            ),
+            (
+                "Run shell commands and read images with native tools",
+                vec!["write"],
+                vec![],
+                false,
+            ),
         ] {
             let mut config = Mapping::new();
             let mut extensions = Mapping::new();
             let developer_entry = ExtensionEntry {
                 config: ExtensionConfig::Platform {
                     name: "developer".to_string(),
-                    description: "old description".to_string(),
+                    description: description.to_string(),
                     display_name: Some("Developer".to_string()),
                     bundled: Some(true),
                     available_tools: old_tools.iter().map(|t| t.to_string()).collect(),

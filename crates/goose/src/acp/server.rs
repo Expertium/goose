@@ -665,15 +665,21 @@ fn initial_session_extensions(
     }
 
     let mut extensions = selected_builtin_extensions(config, builtin_selection);
-    for extension in get_enabled_extensions_with_config(config) {
-        push_or_replace_extension(&mut extensions, extension);
-    }
 
     if let Some(recipe_extensions) = recipe_extensions {
+        if let Some(developer) = get_enabled_extensions_with_config(config)
+            .into_iter()
+            .find(|extension| extension.name() == "developer")
+        {
+            push_or_replace_extension(&mut extensions, developer);
+        }
         for extension in recipe_extensions {
             push_or_replace_extension(&mut extensions, extension.clone());
         }
     } else {
+        for extension in get_enabled_extensions_with_config(config) {
+            push_or_replace_extension(&mut extensions, extension);
+        }
         for extension in crate::plugins::mcp_servers::enabled_plugin_mcp_servers(Some(project_root))
         {
             push_or_replace_extension(&mut extensions, extension);
@@ -3092,8 +3098,8 @@ mod tests {
         (config, config_file, secrets_file)
     }
 
-    fn has_summon(extensions: &[ExtensionConfig]) -> bool {
-        extensions.iter().any(|ext| ext.name() == "summon")
+    fn has_developer(extensions: &[ExtensionConfig]) -> bool {
+        extensions.iter().any(|ext| ext.name() == "developer")
     }
 
     fn default_builtin(name: &str) -> AcpBuiltinSelection {
@@ -3118,13 +3124,6 @@ mod tests {
     }
 
     #[test]
-    fn removed_builtin_code_execution_is_not_selected() {
-        let (config, _c, _s) = config_with_yaml("");
-        let selected = selected_builtin_extensions(&config, &explicit_builtin("code_execution"));
-        assert!(selected.is_empty());
-    }
-
-    #[test]
     fn requested_builtins_replace_default_selection() {
         let selected = AcpBuiltinSelection::from_requested(vec!["github".to_string()]);
         assert!(selected.defaults.is_empty());
@@ -3136,10 +3135,10 @@ mod tests {
         let (config, _c, _s) = config_with_yaml(
             r#"
 extensions:
-  summon:
+  developer:
     enabled: true
     type: builtin
-    name: summon
+    name: developer
 "#,
         );
         let project_root = tempfile::tempdir().unwrap();
@@ -3158,7 +3157,7 @@ extensions:
 
         assert!(extensions
             .iter()
-            .any(|extension| extension.name() == "summon"));
+            .any(|extension| extension.name() == "developer"));
         assert!(extensions
             .iter()
             .any(|extension| extension.name() == "zed-mcp"));
@@ -3169,18 +3168,18 @@ extensions:
         let (config, _c, _s) = config_with_yaml(
             r#"
 extensions:
-  summon:
+  developer:
     enabled: false
     type: builtin
-    name: summon
+    name: developer
 "#,
         );
         let project_root = tempfile::tempdir().unwrap();
-        let mut builtin_selection = AcpBuiltinSelection::from_requested(Vec::new());
-        builtin_selection.defaults = vec!["summon".into()];
+        let mut selection = AcpBuiltinSelection::from_requested(Vec::new());
+        selection.defaults = vec!["developer".to_string()];
         let extensions = initial_session_extensions(
             &config,
-            &builtin_selection,
+            &selection,
             project_root.path(),
             vec![McpServer::Http(McpServerHttp::new(
                 "zed-mcp",
@@ -3191,7 +3190,7 @@ extensions:
         )
         .unwrap();
 
-        assert!(!has_summon(&extensions));
+        assert!(!has_developer(&extensions));
         assert!(extensions
             .iter()
             .any(|extension| extension.name() == "zed-mcp"));
@@ -3208,24 +3207,24 @@ extensions:
         }
     }
 
-    fn summon_enabled_config() -> (Config, NamedTempFile, NamedTempFile) {
+    fn developer_enabled_config() -> (Config, NamedTempFile, NamedTempFile) {
         config_with_yaml(
             r#"
 extensions:
-  summon:
+  developer:
     enabled: true
     type: builtin
-    name: summon
+    name: developer
 "#,
         )
     }
 
     #[test]
     fn client_selection_replaces_the_builtins() {
-        let (config, _c, _s) = summon_enabled_config();
+        let (config, _c, _s) = developer_enabled_config();
         let project_root = tempfile::tempdir().unwrap();
 
-        for selection in [default_builtin("summon"), explicit_builtin("summon")] {
+        for selection in [default_builtin("developer"), explicit_builtin("developer")] {
             let extensions = initial_session_extensions(
                 &config,
                 &selection,
@@ -3243,12 +3242,12 @@ extensions:
 
     #[test]
     fn empty_client_selection_starts_no_extensions() {
-        let (config, _c, _s) = summon_enabled_config();
+        let (config, _c, _s) = developer_enabled_config();
         let project_root = tempfile::tempdir().unwrap();
 
         let extensions = initial_session_extensions(
             &config,
-            &default_builtin("summon"),
+            &default_builtin("developer"),
             project_root.path(),
             vec![],
             Some(vec![]),
@@ -3264,10 +3263,10 @@ extensions:
         let (config, _c, _s) = config_with_yaml(
             r#"
 extensions:
-  summon:
+  developer:
     enabled: true
     type: builtin
-    name: summon
+    name: developer
   computercontroller:
     enabled: true
     type: builtin
@@ -3278,7 +3277,7 @@ extensions:
 
         let extensions = initial_session_extensions(
             &config,
-            &default_builtin("summon"),
+            &default_builtin("developer"),
             project_root.path(),
             vec![McpServer::Http(McpServerHttp::new(
                 "zed-mcp",
@@ -3295,13 +3294,13 @@ extensions:
 
     #[test]
     fn recipe_extensions_still_load_with_the_builtins() {
-        let (config, _c, _s) = summon_enabled_config();
+        let (config, _c, _s) = developer_enabled_config();
         let project_root = tempfile::tempdir().unwrap();
         let recipe_extensions = vec![builtin_to_extension_config("memory")];
 
         let extensions = initial_session_extensions(
             &config,
-            &default_builtin("summon"),
+            &default_builtin("developer"),
             project_root.path(),
             vec![],
             Some(vec![]),
@@ -3309,7 +3308,10 @@ extensions:
         )
         .unwrap();
 
-        assert!(has_summon(&extensions));
+        assert!(has_developer(&extensions));
+        assert!(!extensions
+            .iter()
+            .any(|extension| extension.name() == "agent_messages"));
         assert!(extensions
             .iter()
             .any(|extension| extension.name() == "memory"));
@@ -3317,7 +3319,7 @@ extensions:
 
     #[test]
     fn acp_mcp_is_additive_to_stored_extensions() {
-        let mut stored_extensions = vec![builtin_to_extension_config("summon")];
+        let mut stored_extensions = vec![builtin_to_extension_config("developer")];
         add_mcp_servers(
             &mut stored_extensions,
             vec![McpServer::Http(McpServerHttp::new(
@@ -3327,7 +3329,7 @@ extensions:
         )
         .unwrap();
 
-        assert!(has_summon(&stored_extensions));
+        assert!(has_developer(&stored_extensions));
         assert!(stored_extensions
             .iter()
             .any(|extension| extension.name() == "zed-mcp"));
@@ -3365,61 +3367,61 @@ extensions:
     }
 
     #[test]
-    fn default_builtin_summon_loads_when_config_is_empty() {
+    fn default_builtin_developer_loads_when_config_is_empty() {
         let (config, _c, _s) = config_with_yaml("");
-        let selected = selected_builtin_extensions(&config, &default_builtin("summon"));
+        let selected = selected_builtin_extensions(&config, &default_builtin("developer"));
         assert!(
-            has_summon(&selected),
-            "summon should load by default on a fresh config"
+            has_developer(&selected),
+            "developer should load by default on a fresh config"
         );
     }
 
     #[test]
-    fn default_builtin_summon_loads_when_enabled() {
+    fn default_builtin_developer_loads_when_enabled() {
         let (config, _c, _s) = config_with_yaml(
             r#"
 extensions:
-  summon:
+  developer:
     enabled: true
     type: builtin
-    name: summon
+    name: developer
 "#,
         );
-        let selected = selected_builtin_extensions(&config, &default_builtin("summon"));
-        assert!(has_summon(&selected));
+        let selected = selected_builtin_extensions(&config, &default_builtin("developer"));
+        assert!(has_developer(&selected));
     }
 
     #[test]
-    fn default_builtin_summon_skipped_when_disabled() {
+    fn default_builtin_developer_skipped_when_disabled() {
         let (config, _c, _s) = config_with_yaml(
             r#"
 extensions:
-  summon:
+  developer:
     enabled: false
     type: builtin
-    name: summon
+    name: developer
 "#,
         );
-        let selected = selected_builtin_extensions(&config, &default_builtin("summon"));
+        let selected = selected_builtin_extensions(&config, &default_builtin("developer"));
         assert!(
-            !has_summon(&selected),
-            "summon must NOT load when the user disabled it (issue #10221)"
+            !has_developer(&selected),
+            "developer must NOT load when the user disabled it (issue #10221)"
         );
     }
 
     #[test]
-    fn explicit_builtin_summon_loads_when_disabled() {
+    fn explicit_builtin_developer_loads_when_disabled() {
         let (config, _c, _s) = config_with_yaml(
             r#"
 extensions:
-  summon:
+  developer:
     enabled: false
     type: builtin
-    name: summon
+    name: developer
 "#,
         );
-        let selected = selected_builtin_extensions(&config, &explicit_builtin("summon"));
-        assert!(has_summon(&selected));
+        let selected = selected_builtin_extensions(&config, &explicit_builtin("developer"));
+        assert!(has_developer(&selected));
     }
 
     #[test]

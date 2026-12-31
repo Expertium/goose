@@ -14,7 +14,7 @@ pub mod developer;
 pub mod ext_manager;
 #[cfg(feature = "code-mode")]
 mod javascript;
-mod native_tools;
+pub(crate) mod native_tools;
 #[cfg(feature = "scheduler")]
 pub mod scheduler;
 pub mod summarize;
