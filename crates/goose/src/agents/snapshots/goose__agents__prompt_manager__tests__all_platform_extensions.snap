@@ -88,9 +88,6 @@ Two modes:
 - Search mode: Use query with keywords/synonyms to find relevant messages
 - Load mode: Use session_id to get first and last messages of a specific session
 
-## developer
-
-
 ## scheduler
 
 ### Instructions

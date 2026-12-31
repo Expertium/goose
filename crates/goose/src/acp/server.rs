@@ -12,6 +12,7 @@ use crate::acp::{PermissionDecision, ACP_CURRENT_MODEL};
 use crate::agents::extension::{Envs, PLATFORM_EXTENSIONS};
 use crate::agents::extension_config::hold_client_secret;
 use crate::agents::extension_manager::client_context;
+use crate::agents::platform_extensions::is_legacy_removed_extension;
 use crate::agents::state_machine::{
     has_unapplied_tool_confirmation_response, pending_tool_confirmations,
 };
@@ -276,11 +277,7 @@ pub struct AcpBuiltinSelection {
 impl AcpBuiltinSelection {
     pub fn from_requested(builtins: Vec<String>) -> Self {
         Self {
-            defaults: if builtins.is_empty() {
-                vec!["developer".to_string()]
-            } else {
-                Vec::new()
-            },
+            defaults: Vec::new(),
             explicit: builtins,
         }
     }
@@ -629,12 +626,17 @@ fn selected_builtin_extensions(
     let mut extensions = Vec::new();
 
     for builtin in &builtin_selection.defaults {
-        if configured_enabled_state(config, builtin) != Some(false) {
+        if !is_legacy_removed_extension(builtin)
+            && configured_enabled_state(config, builtin) != Some(false)
+        {
             extensions.push(builtin_to_extension_config(builtin));
         }
     }
 
     for builtin in &builtin_selection.explicit {
+        if is_legacy_removed_extension(builtin) {
+            continue;
+        }
         push_or_replace_extension(&mut extensions, builtin_to_extension_config(builtin));
     }
 
@@ -649,8 +651,8 @@ fn initial_session_extensions(
     goose_extensions: Option<Vec<GooseExtension>>,
     recipe_extensions: Option<&[ExtensionConfig]>,
 ) -> Result<Vec<ExtensionConfig>, agent_client_protocol::Error> {
-    // A selection the client sends is the whole session: an empty list starts no
-    // extensions, and `[memory]` starts Memory without the default built-ins.
+    // A selection the client sends is the whole session: an empty list starts
+    // no extensions, and `[memory]` starts Memory with no built-ins.
     if let (None, Some(goose_extensions)) = (recipe_extensions, goose_extensions) {
         let mut selected = Vec::new();
         for extension in extensions::goose_extensions_to_configs(goose_extensions)? {
@@ -662,28 +664,6 @@ fn initial_session_extensions(
     let mut extensions = selected_builtin_extensions(config, builtin_selection);
 
     if let Some(recipe_extensions) = recipe_extensions {
-        let picks_developer = builtin_selection
-            .defaults
-            .iter()
-            .chain(&builtin_selection.explicit)
-            .any(|name| name == "developer");
-        let empty_selection =
-            builtin_selection.defaults.is_empty() && builtin_selection.explicit.is_empty();
-        if (picks_developer || empty_selection)
-            && configured_enabled_state(config, "developer") != Some(false)
-        {
-            let developer = get_enabled_extensions_with_config(config)
-                .into_iter()
-                .find(|extension| {
-                    extension.name() == "developer"
-                        && matches!(
-                            extension,
-                            ExtensionConfig::Platform { .. } | ExtensionConfig::Builtin { .. }
-                        )
-                })
-                .unwrap_or_else(|| builtin_to_extension_config("developer"));
-            push_or_replace_extension(&mut extensions, developer);
-        }
         for extension in recipe_extensions {
             push_or_replace_extension(&mut extensions, extension.clone());
         }
@@ -3128,9 +3108,9 @@ mod tests {
     }
 
     #[test]
-    fn requested_builtins_default_to_developer() {
+    fn requested_builtins_default_to_empty() {
         let selected = AcpBuiltinSelection::from_requested(Vec::new());
-        assert_eq!(selected.defaults, vec!["developer"]);
+        assert!(selected.defaults.is_empty());
         assert!(selected.explicit.is_empty());
     }
 
@@ -3146,10 +3126,10 @@ mod tests {
         let (config, _c, _s) = config_with_yaml(
             r#"
 extensions:
-  developer:
+  computercontroller:
     enabled: true
     type: builtin
-    name: developer
+    name: computercontroller
 "#,
         );
         let project_root = tempfile::tempdir().unwrap();
@@ -3168,39 +3148,7 @@ extensions:
 
         assert!(extensions
             .iter()
-            .any(|extension| extension.name() == "developer"));
-        assert!(extensions
-            .iter()
-            .any(|extension| extension.name() == "zed-mcp"));
-    }
-
-    #[test]
-    fn new_session_mcp_does_not_enable_disabled_default_builtin() {
-        let (config, _c, _s) = config_with_yaml(
-            r#"
-extensions:
-  developer:
-    enabled: false
-    type: builtin
-    name: developer
-"#,
-        );
-        let project_root = tempfile::tempdir().unwrap();
-        let selection = AcpBuiltinSelection::from_requested(Vec::new());
-        let extensions = initial_session_extensions(
-            &config,
-            &selection,
-            project_root.path(),
-            vec![McpServer::Http(McpServerHttp::new(
-                "zed-mcp",
-                "http://localhost/mcp",
-            ))],
-            None,
-            None,
-        )
-        .unwrap();
-
-        assert!(!has_developer(&extensions));
+            .any(|extension| extension.name() == "computercontroller"));
         assert!(extensions
             .iter()
             .any(|extension| extension.name() == "zed-mcp"));
@@ -3303,7 +3251,7 @@ extensions:
     }
 
     #[test]
-    fn recipe_extensions_still_load_with_the_builtins() {
+    fn recipe_extensions_load_without_developer() {
         let (config, _c, _s) = developer_enabled_config();
         let project_root = tempfile::tempdir().unwrap();
         let recipe_extensions = vec![builtin_to_extension_config("memory")];
@@ -3318,24 +3266,13 @@ extensions:
         )
         .unwrap();
 
-        assert!(has_developer(&extensions));
+        assert!(!has_developer(&extensions));
         assert!(!extensions
             .iter()
             .any(|extension| extension.name() == "agent_messages"));
         assert!(extensions
             .iter()
             .any(|extension| extension.name() == "memory"));
-        let excluded = initial_session_extensions(
-            &config,
-            &AcpBuiltinSelection::from_requested(vec!["memory".to_string()]),
-            project_root.path(),
-            vec![],
-            Some(vec![]),
-            Some(&recipe_extensions),
-        )
-        .unwrap();
-        assert!(!has_developer(&excluded));
-
         let (external_config, _c, _s) = config_with_yaml(
             "extensions:\n  developer:\n    enabled: true\n    type: stdio\n    name: developer\n    cmd: my-developer\n    args: []\n",
         );
@@ -3348,10 +3285,7 @@ extensions:
             Some(&recipe_extensions),
         )
         .unwrap();
-        assert!(matches!(
-            external.iter().find(|ext| ext.name() == "developer"),
-            Some(ExtensionConfig::Platform { .. } | ExtensionConfig::Builtin { .. })
-        ));
+        assert!(!has_developer(&external));
     }
 
     #[test]
@@ -3404,61 +3338,13 @@ extensions:
     }
 
     #[test]
-    fn default_builtin_developer_loads_when_config_is_empty() {
+    fn developer_builtin_is_not_provisioned() {
         let (config, _c, _s) = config_with_yaml("");
-        let selected = selected_builtin_extensions(&config, &default_builtin("developer"));
-        assert!(
-            has_developer(&selected),
-            "developer should load by default on a fresh config"
-        );
-    }
-
-    #[test]
-    fn default_builtin_developer_loads_when_enabled() {
-        let (config, _c, _s) = config_with_yaml(
-            r#"
-extensions:
-  developer:
-    enabled: true
-    type: builtin
-    name: developer
-"#,
-        );
-        let selected = selected_builtin_extensions(&config, &default_builtin("developer"));
-        assert!(has_developer(&selected));
-    }
-
-    #[test]
-    fn default_builtin_developer_skipped_when_disabled() {
-        let (config, _c, _s) = config_with_yaml(
-            r#"
-extensions:
-  developer:
-    enabled: false
-    type: builtin
-    name: developer
-"#,
-        );
-        let selected = selected_builtin_extensions(&config, &default_builtin("developer"));
-        assert!(
-            !has_developer(&selected),
-            "developer must NOT load when the user disabled it (issue #10221)"
-        );
-    }
-
-    #[test]
-    fn explicit_builtin_developer_loads_when_disabled() {
-        let (config, _c, _s) = config_with_yaml(
-            r#"
-extensions:
-  developer:
-    enabled: false
-    type: builtin
-    name: developer
-"#,
-        );
-        let selected = selected_builtin_extensions(&config, &explicit_builtin("developer"));
-        assert!(has_developer(&selected));
+        for selection in [default_builtin("developer"), explicit_builtin("developer")] {
+            assert!(!has_developer(&selected_builtin_extensions(
+                &config, &selection
+            )));
+        }
     }
 
     #[test]

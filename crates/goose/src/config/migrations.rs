@@ -1,5 +1,4 @@
 use crate::agents::extension::PLATFORM_EXTENSIONS;
-use crate::agents::platform_extensions::native_tools;
 use crate::agents::ExtensionConfig;
 use crate::config::extensions::ExtensionEntry;
 use crate::config::providers::ProviderEntry;
@@ -48,22 +47,11 @@ fn migrate_platform_extensions(config: &mut Mapping) -> bool {
     for (name, def) in PLATFORM_EXTENSIONS.iter() {
         let ext_key = serde_yaml::Value::String(name.to_string());
         let existing = extensions_map.get(&ext_key);
-        if *name == "developer" {
-            if let Some(entry) =
-                existing.and_then(|v| serde_yaml::from_value::<ExtensionEntry>(v.clone()).ok())
-            {
-                if matches!(entry.config, ExtensionConfig::External(_)) {
-                    continue;
-                }
-            }
-        }
 
-        let existing_entry =
-            existing.and_then(|v| serde_yaml::from_value::<ExtensionEntry>(v.clone()).ok());
         let needs_migration = match existing {
             None => true,
-            Some(_) => match &existing_entry {
-                Some(entry) => match &entry.config {
+            Some(value) => match serde_yaml::from_value::<ExtensionEntry>(value.clone()) {
+                Ok(entry) => match &entry.config {
                     ExtensionConfig::Platform {
                         description,
                         display_name,
@@ -79,39 +67,30 @@ fn migrate_platform_extensions(config: &mut Mapping) -> bool {
                     }
                     _ => true,
                 },
-                None => true,
+                Err(_) => true,
             },
         };
 
-        let mut available_tools = existing_entry
-            .as_ref()
-            .and_then(|entry| match &entry.config {
-                ExtensionConfig::Builtin {
-                    available_tools, ..
-                }
-                | ExtensionConfig::Platform {
-                    available_tools, ..
-                } => Some(available_tools.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let mut enabled = existing
-            .and_then(read_enabled_field)
-            .unwrap_or(def.default_enabled);
-        let sentinel_reenabled = def.name == "developer"
-            && available_tools
-                .iter()
-                .any(|tool| tool == native_tools::NO_NATIVE_TOOLS);
-        if sentinel_reenabled && enabled {
-            available_tools.clear();
-        }
-        let tools_allowed_none = def.name == "developer"
-            && native_tools::prune_native_available_tools(&mut available_tools);
+        if needs_migration {
+            let existing_entry =
+                existing.and_then(|v| serde_yaml::from_value::<ExtensionEntry>(v.clone()).ok());
 
-        if needs_migration || tools_allowed_none || sentinel_reenabled {
-            if tools_allowed_none {
-                enabled = false;
-            }
+            let enabled = existing
+                .and_then(read_enabled_field)
+                .unwrap_or(def.default_enabled);
+
+            let available_tools = existing_entry
+                .as_ref()
+                .and_then(|entry| match &entry.config {
+                    ExtensionConfig::Builtin {
+                        available_tools, ..
+                    }
+                    | ExtensionConfig::Platform {
+                        available_tools, ..
+                    } => Some(available_tools.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
 
             // If the extension already exists as type 'builtin', preserve that type
             let is_existing_builtin = existing_entry
@@ -411,91 +390,6 @@ mod tests {
 
         let changed = run_migrations(&mut config);
         assert!(!changed);
-    }
-
-    fn migrate_developer_entry(value: serde_yaml::Value) -> ExtensionEntry {
-        let mut config = Mapping::new();
-        let mut extensions = Mapping::new();
-        extensions.insert("developer".into(), value);
-        config.insert(EXTENSIONS_CONFIG_KEY.into(), extensions.into());
-        run_migrations(&mut config);
-        let before = serde_yaml::to_string(&config).unwrap();
-        run_migrations(&mut config);
-        assert_eq!(before, serde_yaml::to_string(&config).unwrap());
-        let entry = config
-            .get(EXTENSIONS_CONFIG_KEY)
-            .unwrap()
-            .get("developer")
-            .unwrap()
-            .clone();
-        serde_yaml::from_value(entry).unwrap()
-    }
-
-    #[test]
-    fn test_migrate_platform_extensions_preserves_external_developer() {
-        let external = serde_yaml::from_str(
-            "enabled: true\ntype: stdio\nname: developer\ncmd: my-developer\nargs: []",
-        )
-        .unwrap();
-        let developer = migrate_developer_entry(external);
-        assert!(matches!(developer.config, ExtensionConfig::External(_)));
-    }
-
-    #[test]
-    fn test_migrate_developer_available_tools_intersects_native_tools() {
-        let platform = |description: &str, tools: Vec<&str>| ExtensionEntry {
-            config: ExtensionConfig::Platform {
-                name: "developer".to_string(),
-                description: description.to_string(),
-                display_name: Some("Developer".to_string()),
-                bundled: Some(true),
-                available_tools: tools.into_iter().map(String::from).collect(),
-            },
-            enabled: true,
-        };
-        for (description, old_tools, expected, expected_enabled) in [
-            (
-                "old",
-                vec!["write", "shell", "read_image"],
-                vec!["shell", "read_image"],
-                true,
-            ),
-            (
-                "old",
-                vec!["write", "edit", "read_file"],
-                vec!["__no_native_tools__"],
-                false,
-            ),
-            (
-                "Run shell commands and read images with native tools",
-                vec!["write"],
-                vec!["__no_native_tools__"],
-                false,
-            ),
-        ] {
-            let developer = migrate_developer_entry(
-                serde_yaml::to_value(platform(description, old_tools)).unwrap(),
-            );
-            assert!(matches!(
-                developer.config,
-                ExtensionConfig::Platform {
-                    available_tools,
-                    ..
-                } if available_tools == expected
-            ));
-            assert_eq!(developer.enabled, expected_enabled);
-            if !expected_enabled {
-                let reenabled = migrate_developer_entry(
-                    serde_yaml::to_value(platform(description, vec!["__no_native_tools__"]))
-                        .unwrap(),
-                );
-                assert!(reenabled.enabled);
-                assert!(matches!(
-                    reenabled.config,
-                    ExtensionConfig::Platform { available_tools, .. } if available_tools.is_empty()
-                ));
-            }
-        }
     }
 
     // -----------------------------------------------------------------------

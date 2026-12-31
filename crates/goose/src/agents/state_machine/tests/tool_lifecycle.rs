@@ -487,11 +487,38 @@ async fn approvals_and_per_tool_permissions() -> Result<()> {
 }
 
 #[tokio::test]
+async fn native_shell_and_view_image_tools_are_advertised_and_handled() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_goose_mode(GooseMode::Auto).await;
+    let image_path = pipeline.working_dir().join("note.txt");
+    std::fs::write(&image_path, b"not an image\n")?;
+    api.on("use native tools").calls([
+        (
+            "run_shell",
+            "shell",
+            json!({ "command": "echo native-tools-ok" }),
+        ),
+        (
+            "inspect_image",
+            "view_image",
+            json!({ "source": image_path.to_string_lossy() }),
+        ),
+    ]);
+    api.on("native-tools-ok").reply("done");
+
+    let result = pipeline.run(["use native tools"]).await?;
+    result.assert_message(-3, ToolResponse, "native-tools-ok");
+    result.assert_message(-2, ToolResponse, "this is a text file, not an image");
+    result.assert_message(-1, Agent, "done");
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn security_inspection_requires_approval_in_auto_mode() -> Result<()> {
     let _env = env_lock::lock_env([("SECURITY_PROMPT_ENABLED_OVERRIDE", Some("true"))]);
     let (pipeline, api) = test_pipeline().await?;
     let pipeline = pipeline.with_goose_mode(GooseMode::Auto).await;
-    pipeline.add_extension("developer").await?;
     api.on("run a dangerous command").calls([(
         "dangerous",
         "shell",

@@ -1267,10 +1267,10 @@ async fn pre_tool_use_hook_failure_blocks_when_configured() -> Result<()> {
     Ok(())
 }
 
-const BANG_COMMAND_NO_TOOL_RUNS: &str = "!echo hi";
+const BANG_FAILING_COMMAND: &str = "!exit 1";
 
 #[tokio::test]
-async fn unclaimed_offered_call_gets_pre_and_failed_post_hooks() -> Result<()> {
+async fn failing_bang_call_gets_pre_and_failed_post_hooks() -> Result<()> {
     let env = RecordingHookEnv::new(&[
         ("PreToolUseResult", "", "result.sh", RECORD_RESULT_SCRIPT),
         (
@@ -1286,7 +1286,7 @@ async fn unclaimed_offered_call_gets_pre_and_failed_post_hooks() -> Result<()> {
         .with_goose_mode(GooseMode::Auto)
         .await;
 
-    pipeline.run([BANG_COMMAND_NO_TOOL_RUNS]).await?;
+    pipeline.run([BANG_FAILING_COMMAND]).await?;
 
     assert_eq!(env.payloads("result.log").len(), 1);
     assert_eq!(env.payloads("postfail.log").len(), 1);
@@ -1294,12 +1294,12 @@ async fn unclaimed_offered_call_gets_pre_and_failed_post_hooks() -> Result<()> {
 }
 
 #[tokio::test]
-async fn pre_tool_denial_answers_an_unclaimed_call_with_the_hook_reason() -> Result<()> {
+async fn pre_tool_denial_answers_a_bang_call_with_the_hook_reason() -> Result<()> {
     let env = RecordingHookEnv::new(&[("PreToolUse", "", "pre.sh", DENY_AND_RECORD_SCRIPT)]);
     let (pipeline, _) = test_pipeline().await?;
     let pipeline = pipeline.with_hook_manager(env.hook_manager());
 
-    let result = pipeline.run([BANG_COMMAND_NO_TOOL_RUNS]).await?;
+    let result = pipeline.run([BANG_FAILING_COMMAND]).await?;
 
     result.assert_message(-1, ToolResponse, "blocked by test policy");
     Ok(())
@@ -1385,12 +1385,12 @@ async fn post_tool_use_failure_carries_the_text_and_result_of_an_error_result() 
         .with_goose_mode(GooseMode::Auto)
         .await;
 
-    pipeline.run([BANG_COMMAND_NO_TOOL_RUNS]).await?;
+    pipeline.run([BANG_FAILING_COMMAND]).await?;
 
     let failures = env.payloads("postfail.log");
     assert_eq!(failures.len(), 1);
     let error = failures[0]["error"].as_str().expect("error is a string");
-    assert!(error.contains("is not available"), "{error}");
+    assert!(error.contains("Command exited with code 1"), "{error}");
     assert_eq!(failures[0]["tool_output"]["isError"], true);
     assert_eq!(failures[0]["tool_output"]["content"][0]["text"], error);
     Ok(())

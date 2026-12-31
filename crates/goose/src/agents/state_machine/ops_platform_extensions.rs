@@ -2,17 +2,24 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use rmcp::model::Tool;
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 
 use super::ops_toolcalling::{
     extension_prompt_parts, pending_tool_requests, requests_can_resolve_tools, ToolDisposition,
     ToolExecution,
 };
 use super::{
-    messages_since_kickoff, not_applicable, Emitter, GooseEffect, Operation, OperationResult,
+    applied, messages_since_kickoff, not_applicable, Emitter, GooseEffect, Operation,
+    OperationResult,
 };
+use crate::agents::platform_extensions::developer::{
+    self, image::ImageReadParams, image::ImageTool, parse_args, shell::ShellParams,
+    SHELL_TOOL_NAME, VIEW_IMAGE_TOOL_NAME,
+};
+use crate::agents::tool_execution::ToolCallNotificationEmitter;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::StateMachineServices;
+use crate::conversation::message::Message;
 use crate::conversation::Conversation;
 use crate::session::Session;
 
@@ -33,6 +40,58 @@ impl PlatformExtensionOperation {
             execution: ToolExecution::new(),
         }
     }
+
+    async fn run_shell(
+        &self,
+        session: &Session,
+        arguments: Option<JsonObject>,
+        emit: &Emitter,
+    ) -> CallToolResult {
+        let params: ShellParams = match parse_args(arguments) {
+            Ok(params) => params,
+            Err(error) => return error_result(error),
+        };
+        let tool = self.services.native_shell_tool(&session.id);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
+        let emitter = ToolCallNotificationEmitter::new(sender);
+        let future = tool.shell_with_cwd_and_emitter(
+            params,
+            Some(&session.working_dir),
+            Some(&session.id),
+            Some(emitter),
+            emit.cancel_token().clone(),
+        );
+        tokio::pin!(future);
+        loop {
+            tokio::select! {
+                result = &mut future => return result,
+                Some(notification) = receiver.recv() => {
+                    emit.emit(crate::agents::AgentEvent::McpNotification((
+                        SHELL_TOOL_NAME.to_string(),
+                        notification,
+                    )));
+                }
+            }
+        }
+    }
+
+    async fn run_view_image(
+        &self,
+        session: &Session,
+        arguments: Option<JsonObject>,
+    ) -> CallToolResult {
+        let params: ImageReadParams = match parse_args(arguments) {
+            Ok(params) => params,
+            Err(error) => return error_result(error),
+        };
+        ImageTool::new()
+            .image_read_with_cwd(params, Some(&session.working_dir))
+            .await
+    }
+}
+
+fn error_result(message: String) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(format!("Error: {message}"))])
 }
 
 #[async_trait]
@@ -43,7 +102,9 @@ impl Operation<Session, GooseEffect> for PlatformExtensionOperation {
 
     async fn inference_tools(&self, session: &Session) -> Result<Vec<Tool>> {
         let tools = ToolSnapshot::for_session(&self.tools, &self.services, &session.id).await?;
-        Ok(tools.platform_tools().await)
+        let mut advertised = tools.platform_tools().await;
+        advertised.extend(developer::native_tools());
+        Ok(advertised)
     }
 
     async fn prompt_parts(
@@ -108,22 +169,55 @@ impl Operation<Session, GooseEffect> for PlatformExtensionOperation {
             }
             None => return not_applicable(),
         };
+        let mut session = session.clone();
+        if let Some(directory) = tools.working_dir() {
+            session.working_dir = directory.to_path_buf();
+        }
+        let native = pending
+            .iter()
+            .filter(|(_, disposition)| *disposition == ToolDisposition::Execute)
+            .filter_map(|(request, _)| match &request.tool_call {
+                Ok(call) if call.name == SHELL_TOOL_NAME || call.name == VIEW_IMAGE_TOOL_NAME => {
+                    Some(request.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if !native.is_empty() {
+            let mut response = Message::user();
+            for request in native {
+                let call = request
+                    .tool_call
+                    .as_ref()
+                    .expect("selected calls are parsed");
+                let result = match call.name.as_ref() {
+                    SHELL_TOOL_NAME => self.run_shell(&session, call.arguments.clone(), emit).await,
+                    VIEW_IMAGE_TOOL_NAME => {
+                        self.run_view_image(&session, call.arguments.clone()).await
+                    }
+                    _ => unreachable!(),
+                };
+                response.add_tool_response_with_metadata(
+                    request.id,
+                    Ok(result),
+                    request.metadata.as_ref(),
+                );
+            }
+            let response = emit.message(response);
+            return applied([response.into()]);
+        }
         let calls = tools
             .platform
             .prepare(
                 &tools,
                 pending.into_iter().map(|(request, _)| request).collect(),
-                session,
+                &session,
                 emit.cancel_token().clone(),
                 &self.services,
             )
             .await;
         if calls.is_empty() {
             return not_applicable();
-        }
-        let mut session = session.clone();
-        if let Some(directory) = tools.working_dir() {
-            session.working_dir = directory.to_path_buf();
         }
         self.execution.run(calls, &session, emit).await
     }

@@ -14,7 +14,6 @@ pub mod developer;
 pub mod ext_manager;
 #[cfg(feature = "code-mode")]
 mod javascript;
-pub(crate) mod native_tools;
 #[cfg(feature = "scheduler")]
 pub mod scheduler;
 pub mod summarize;
@@ -53,21 +52,6 @@ pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>
                     Some(Box::new(
                         agent_messages::AgentMessagesClient::new(ctx).unwrap(),
                     ))
-                },
-            },
-        );
-
-        map.insert(
-            native_tools::EXTENSION_NAME,
-            PlatformExtensionDef {
-                name: native_tools::EXTENSION_NAME,
-                display_name: "Developer",
-                description: "Run shell commands and read images with native tools",
-                default_enabled: true,
-                unprefixed_tools: true,
-                hidden: false,
-                client_factory: |_ctx| {
-                    Some(Box::new(native_tools::NativeToolsClient::new().unwrap()))
                 },
             },
         );
@@ -301,7 +285,7 @@ pub struct PlatformExtensionDef {
 
 /// Extensions removed from the platform registry. Legacy configs for them are
 /// ignored instead of being treated as MCP extensions that cannot start.
-pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 1] = ["code_execution"];
+pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 2] = ["code_execution", "developer"];
 
 pub(crate) fn is_legacy_removed_extension(name: &str) -> bool {
     let key = crate::config::extensions::name_to_key(name);
@@ -311,11 +295,13 @@ pub(crate) fn is_legacy_removed_extension(name: &str) -> bool {
 /// Returns true if the named extension is a first-class platform extension
 /// whose tools are exposed unprefixed and remain visible during code execution mode.
 pub fn is_unprefixed_extension(name: &str) -> bool {
+    if is_legacy_removed_extension(name) {
+        return true;
+    }
     let key = crate::config::extensions::name_to_key(name);
     PLATFORM_EXTENSIONS
         .get(key.as_str())
         .is_some_and(|def| def.unprefixed_tools)
-        || is_legacy_removed_extension(name)
 }
 
 pub fn is_hidden_extension(name: &str) -> bool {

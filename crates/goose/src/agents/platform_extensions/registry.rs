@@ -9,14 +9,10 @@ pub(crate) type PlatformClients =
     std::collections::HashMap<(String, String), Arc<dyn PlatformExtension>>;
 
 pub(crate) fn is_platform(config: &ExtensionConfig) -> bool {
-    if !matches!(
+    matches!(
         config,
         ExtensionConfig::Builtin { .. } | ExtensionConfig::Platform { .. }
-    ) {
-        return false;
-    }
-    let key = name_to_key(&config.name());
-    PLATFORM_EXTENSIONS.contains_key(key.as_str()) || super::is_legacy_removed_extension(&key)
+    ) && PLATFORM_EXTENSIONS.contains_key(name_to_key(&config.name()).as_str())
 }
 
 #[derive(Default)]
@@ -39,7 +35,7 @@ impl PlatformExtensions {
             .collect();
         let mut clients = self.clients.lock().expect("platform clients unavailable");
         clients.retain(|(session, key), _| session != scope || selected.contains(key));
-        let entries: Vec<PlatformEntry> = configs
+        let entries = configs
             .iter()
             .filter(|config| is_platform(config))
             .filter_map(|config| {
@@ -85,58 +81,5 @@ impl PlatformExtensions {
             .lock()
             .unwrap()
             .contains_key(&(scope.to_string(), key.to_string()))
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agents::platform_extensions::PlatformExtensionContext;
-
-    fn test_context() -> PlatformExtensionContext {
-        PlatformExtensionContext {
-            providers: Default::default(),
-            session_manager: std::sync::Arc::new(crate::session::SessionManager::instance()),
-            scheduler: None,
-        }
-    }
-
-    fn developer_config(available_tools: Vec<&str>) -> ExtensionConfig {
-        ExtensionConfig::Platform {
-            name: "developer".to_string(),
-            description: String::new(),
-            display_name: None,
-            bundled: None,
-            available_tools: available_tools.into_iter().map(str::to_string).collect(),
-        }
-    }
-
-    #[test]
-    fn select_only_builds_configured_platform_extensions() {
-        let platform = PlatformExtensions::default();
-        let context = test_context();
-
-        let selected = platform.select("scope", None, &[], &context);
-        assert!(selected.entries.is_empty());
-
-        let config = developer_config(vec!["shell"]);
-        let selected = platform.select("scope", None, &[config], &context);
-        assert_eq!(selected.entries.len(), 1);
-        assert!(matches!(
-            &selected.entries[0].config,
-            ExtensionConfig::Platform { available_tools, .. } if available_tools == &["shell"]
-        ));
-    }
-
-    #[test]
-    fn native_client_is_scoped_per_session() {
-        let platform = PlatformExtensions::default();
-        let context = test_context();
-        let config = developer_config(vec![]);
-
-        let first = platform.select("session-a", None, std::slice::from_ref(&config), &context);
-        let second = platform.select("session-b", None, &[config], &context);
-
-        let shared = std::sync::Arc::ptr_eq(&first.entries[0].client, &second.entries[0].client);
-        assert!(!shared);
     }
 }

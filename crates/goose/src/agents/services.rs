@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -16,6 +16,7 @@ use crate::agents::extension::{ExtensionConfig, ExtensionError, ExtensionResult}
 use crate::agents::extension_manager::{
     client_context, ExtensionManager, ExtensionMutation, ExtensionSet,
 };
+use crate::agents::platform_extensions::developer::shell::ShellTool;
 use crate::agents::platform_extensions::{PlatformExtensionContext, PlatformExtensions};
 use crate::agents::provider_manager::{model_config_for, provider_name_for, ProviderManager};
 use crate::agents::session_runtime::{Attachment, SessionLiveEvent, SessionRuntime};
@@ -360,6 +361,7 @@ pub struct StateMachineServices {
 
     pub extension_manager: Arc<ExtensionManager>,
     pub platform_extensions: PlatformExtensions,
+    native_shell_tools: Arc<StdMutex<HashMap<String, Arc<ShellTool>>>>,
 
     pub(super) tool_inspection_manager: ToolInspectionManager,
     pub(super) hook_manager: crate::hooks::HookManager,
@@ -388,7 +390,17 @@ fn agent_visible_message_text(message: &Message) -> String {
 impl StateMachineServices {
     pub(crate) async fn release_tool_session(&self, session_id: &str) {
         self.platform_extensions.release(session_id);
+        self.native_shell_tools.lock().unwrap().remove(session_id);
         self.extension_manager.release(session_id).await;
+    }
+
+    pub(super) fn native_shell_tool(&self, session_id: &str) -> Arc<ShellTool> {
+        let mut tools = self.native_shell_tools.lock().unwrap();
+        Arc::clone(
+            tools
+                .entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(ShellTool::new())),
+        )
     }
 
     pub fn platform_context(&self) -> PlatformExtensionContext {
@@ -604,6 +616,7 @@ impl StateMachineServices {
                 default_client,
             )),
             platform_extensions: PlatformExtensions::default(),
+            native_shell_tools: Arc::default(),
             tool_inspection_manager: Self::create_tool_inspection_manager(
                 config.permission_manager.clone(),
                 config.providers.clone(),
