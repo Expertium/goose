@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { RefreshCw, ScrollText } from 'lucide-react';
 import { defineMessages, useIntl } from '../../i18n';
 import { cn } from '../../utils';
@@ -6,8 +6,10 @@ import {
   beginContextReportRequest,
   cacheContextReport,
   getContextReport,
+  getContextReportCacheVersion,
   isContextReportFresh,
   readCachedContextReport,
+  subscribeContextReportCache,
   type ContextReport,
 } from '../../acp/contextReport';
 import { formatPercent, formatTokenCount } from '../../utils/usageFormatting';
@@ -110,6 +112,11 @@ export function ContextXrayDialog({
   const [error, setError] = useState(false);
   const requestIdRef = useRef(0);
   const wasOpenRef = useRef(false);
+  const cacheVersion = useSyncExternalStore(
+    subscribeContextReportCache,
+    getContextReportCacheVersion,
+    getContextReportCacheVersion
+  );
 
   const fetchReport = useCallback(
     async (retryAfterStale = false) => {
@@ -129,7 +136,17 @@ export function ContextXrayDialog({
         if (!cached) {
           // The config or session changed while this request was in flight; discard
           // the superseded report and retry once so the dialog never shows stale data.
-          if (!retryAfterStale) void fetchReport(true);
+          if (!retryAfterStale) {
+            void fetchReport(true);
+            return;
+          }
+          const fallback = readCachedContextReport(sessionId);
+          if (fallback) {
+            setReport(fallback);
+            setError(false);
+          } else {
+            setError(true);
+          }
           return;
         }
         setReport(result);
@@ -178,10 +195,12 @@ export function ContextXrayDialog({
       signature: contextSignature,
     });
     const turnJustFinished = Boolean(last?.isTurnRunning) && !isTurnRunning;
-    const shouldFetch = turnJustFinished || (!cachedFresh && (!last || !isTurnRunning));
+    const openedWithoutCachedReport = justOpened && !cachedReport;
+    const shouldFetch =
+      turnJustFinished || openedWithoutCachedReport || (!cachedFresh && (!last || !isTurnRunning));
     lastFetchRef.current = { isTurnRunning, totalTokens, signature: contextSignature };
     if (shouldFetch) void fetchReport();
-  }, [contextSignature, open, isTurnRunning, totalTokens, sessionId, fetchReport]);
+  }, [cacheVersion, contextSignature, open, isTurnRunning, totalTokens, sessionId, fetchReport]);
 
   const handleCompact = () => {
     onCompact();
