@@ -266,6 +266,8 @@ These variables control how goose handles [tool execution](/docs/guides/managing
 | `GOOSE_MAX_TOOL_RESPONSE_SIZE` | Maximum character count for a single tool response before it is written to a temporary file instead of being included inline in the conversation | Positive integer (e.g., 100000, 200000) | 200000 |
 | `GOOSE_SHELL` | Overrides the shell used for the native shell tool (`shell`) | Shell executable path or name (for example, `/bin/zsh`, `pwsh`, `cmd`, `C:\cygwin64\bin\bash.exe`) | Unix: `bash` if found on PATH, otherwise `sh`. Windows: `pwsh` if found on PATH, otherwise `powershell.exe` (previously `cmd`; set `GOOSE_SHELL=cmd` to keep the old behavior) |
 
+Shell commands always have a timeout: `timeout_secs` defaults to the `GOOSE_DEFAULT_EXTENSION_TIMEOUT` setting (300 seconds when unset or 0) and is clamped to 1–3600 seconds.
+
 **Examples**
 
 ```bash

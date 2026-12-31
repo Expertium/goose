@@ -197,7 +197,8 @@ impl DeveloperClient {
                      syntax.{newline_note} Returns an object with stdout and stderr as separate \
                      fields. The output of each stream is limited to up to 2000 lines, and \
                      longer outputs will be saved to a temporary file. timeout_secs defaults \
-                     to 300 seconds and is clamped to 1..=3600 seconds.",
+                     to GOOSE_DEFAULT_EXTENSION_TIMEOUT (300 seconds when unset or 0) and is \
+                     clamped to 1..=3600 seconds.",
                 );
                 Tool::new("shell".to_string(), description, Self::schema::<ShellParams>())
             }

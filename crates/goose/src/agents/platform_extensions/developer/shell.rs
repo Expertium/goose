@@ -544,18 +544,19 @@ pub const MIN_SHELL_TIMEOUT_SECS: u64 = 1;
 pub const MAX_SHELL_TIMEOUT_SECS: u64 = 3600;
 
 pub(crate) fn resolve_shell_timeout(timeout_secs: Option<u64>) -> u64 {
-    resolve_shell_timeout_with_default(
-        timeout_secs,
-        Config::global()
-            .get_goose_default_extension_timeout()
-            .unwrap_or(DEFAULT_EXTENSION_TIMEOUT),
-    )
+    match timeout_secs {
+        Some(secs) => secs.clamp(MIN_SHELL_TIMEOUT_SECS, MAX_SHELL_TIMEOUT_SECS),
+        None => {
+            configured_shell_timeout(Config::global().get_goose_default_extension_timeout().ok())
+        }
+    }
 }
 
-fn resolve_shell_timeout_with_default(timeout_secs: Option<u64>, default_secs: u64) -> u64 {
-    timeout_secs
-        .unwrap_or(default_secs)
-        .clamp(MIN_SHELL_TIMEOUT_SECS, MAX_SHELL_TIMEOUT_SECS)
+fn configured_shell_timeout(configured: Option<u64>) -> u64 {
+    match configured {
+        None | Some(0) => DEFAULT_EXTENSION_TIMEOUT,
+        Some(secs) => secs.clamp(MIN_SHELL_TIMEOUT_SECS, MAX_SHELL_TIMEOUT_SECS),
+    }
 }
 
 async fn run_command(
@@ -2001,15 +2002,12 @@ mod tests {
 
     #[test]
     fn resolve_shell_timeout_defaults_and_clamps() {
-        assert_eq!(
-            resolve_shell_timeout_with_default(None, DEFAULT_EXTENSION_TIMEOUT),
-            300
-        );
-        assert_eq!(resolve_shell_timeout_with_default(None, 600), 600);
-        assert_eq!(resolve_shell_timeout_with_default(None, 0), 1);
-        assert_eq!(resolve_shell_timeout_with_default(None, 99_999), 3600);
-        assert_eq!(resolve_shell_timeout_with_default(Some(0), 600), 1);
-        assert_eq!(resolve_shell_timeout_with_default(Some(99_999), 600), 3600);
+        assert_eq!(configured_shell_timeout(None), 300);
+        assert_eq!(configured_shell_timeout(Some(600)), 600);
+        assert_eq!(configured_shell_timeout(Some(0)), 300);
+        assert_eq!(configured_shell_timeout(Some(99_999)), 3600);
+        assert_eq!(resolve_shell_timeout(Some(0)), 1);
+        assert_eq!(resolve_shell_timeout(Some(99_999)), 3600);
     }
 
     #[cfg(not(windows))]

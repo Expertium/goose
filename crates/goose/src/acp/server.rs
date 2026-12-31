@@ -665,15 +665,15 @@ fn initial_session_extensions(
     }
 
     let mut extensions = selected_builtin_extensions(config, builtin_selection);
+    for extension in get_enabled_extensions_with_config(config) {
+        push_or_replace_extension(&mut extensions, extension);
+    }
 
     if let Some(recipe_extensions) = recipe_extensions {
         for extension in recipe_extensions {
             push_or_replace_extension(&mut extensions, extension.clone());
         }
     } else {
-        for extension in get_enabled_extensions_with_config(config) {
-            push_or_replace_extension(&mut extensions, extension);
-        }
         for extension in crate::plugins::mcp_servers::enabled_plugin_mcp_servers(Some(project_root))
         {
             push_or_replace_extension(&mut extensions, extension);
@@ -3176,9 +3176,11 @@ extensions:
 "#,
         );
         let project_root = tempfile::tempdir().unwrap();
+        let mut builtin_selection = AcpBuiltinSelection::from_requested(Vec::new());
+        builtin_selection.defaults = vec!["summon".into()];
         let extensions = initial_session_extensions(
             &config,
-            &AcpBuiltinSelection::from_requested(Vec::new()),
+            &builtin_selection,
             project_root.path(),
             vec![McpServer::Http(McpServerHttp::new(
                 "zed-mcp",

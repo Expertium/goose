@@ -484,9 +484,6 @@ impl PlatformTools {
                 .get_instructions(&self.session_id, directory)
                 .await
                 .unwrap_or_default();
-            if instructions.is_empty() {
-                continue;
-            }
             infos.push(ExtensionInfo::new(
                 &entry.key,
                 &instructions.replace("{{WORKING_DIR}}", &directory.to_string_lossy()),

@@ -84,7 +84,7 @@ fn migrate_platform_extensions(config: &mut Mapping) -> bool {
             let existing_entry =
                 existing.and_then(|v| serde_yaml::from_value::<ExtensionEntry>(v.clone()).ok());
 
-            let enabled = existing
+            let mut enabled = existing
                 .and_then(read_enabled_field)
                 .unwrap_or(def.default_enabled);
 
@@ -103,8 +103,9 @@ fn migrate_platform_extensions(config: &mut Mapping) -> bool {
             if def.name == "developer" && !available_tools.is_empty() {
                 available_tools.retain(|tool| matches!(tool.as_str(), "shell" | "read_image"));
                 if available_tools.is_empty() {
-                    // Restrict to nothing rather than clearing the whitelist (empty means all tools).
-                    available_tools.push("__no_native_tools__".to_string());
+                    // The old whitelist allowed none of the native tools; disable instead
+                    // of clearing it (an empty whitelist would allow every tool).
+                    enabled = false;
                 }
             }
 
@@ -438,15 +439,13 @@ mod tests {
 
     #[test]
     fn test_migrate_developer_available_tools_intersects_native_tools() {
-        for (old_tools, expected) in [
+        for (old_tools, expected, expected_enabled) in [
             (
                 vec!["write", "shell", "read_image"],
                 vec!["shell", "read_image"],
+                true,
             ),
-            (
-                vec!["write", "edit", "read_file"],
-                vec!["__no_native_tools__"],
-            ),
+            (vec!["write", "edit", "read_file"], vec![], false),
         ] {
             let mut config = Mapping::new();
             let mut extensions = Mapping::new();
@@ -487,6 +486,7 @@ mod tests {
                     ..
                 } if available_tools == expected
             ));
+            assert_eq!(developer.enabled, expected_enabled);
         }
     }
 

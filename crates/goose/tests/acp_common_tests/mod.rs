@@ -458,7 +458,12 @@ pub async fn run_load_session_mcp<C: Connection>() {
     let global_config = fs::read_to_string(temp_dir.path().join(CONFIG_YAML_NAME)).unwrap();
     let SessionData { mut session, .. } = conn.new_session().await.unwrap();
     expected_session_id.set(&session.session_id().0);
-    assert_stored_extensions(&conn, &session.session_id().0, &["mcp-fixture"]).await;
+    assert_stored_extensions(
+        &conn,
+        &session.session_id().0,
+        &["developer", "mcp-fixture"],
+    )
+    .await;
 
     let output = session
         .prompt(&shell_prompt, PermissionDecision::AllowOnce)
@@ -480,7 +485,7 @@ pub async fn run_load_session_mcp<C: Connection>() {
         session: mut loaded_session,
         ..
     } = conn.load_session(&session_id, vec![]).await.unwrap();
-    assert_stored_extensions(&conn, &session_id, &["mcp-fixture"]).await;
+    assert_stored_extensions(&conn, &session_id, &["developer", "mcp-fixture"]).await;
 
     let output = loaded_session
         .prompt(&shell_prompt, PermissionDecision::AllowOnce)
