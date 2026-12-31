@@ -31,7 +31,6 @@ struct SystemPromptContext {
     current_date_time: String,
     goose_mode: GooseMode,
     is_autonomous: bool,
-    code_execution_mode: bool,
     include_extensions: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     moim_system_prompt_block: Option<String>,
@@ -44,7 +43,6 @@ pub struct SystemPromptBuilder<'a, M> {
     extensions_info: Vec<ExtensionInfo>,
     prompt_extras: IndexMap<String, String>,
     hints: Option<String>,
-    code_execution_mode: bool,
     include_extensions: bool,
     goose_mode: Option<GooseMode>,
 }
@@ -74,11 +72,6 @@ impl<'a> SystemPromptBuilder<'a, PromptManager> {
         extras: impl IntoIterator<Item = (String, String)>,
     ) -> Self {
         self.prompt_extras.extend(extras);
-        self
-    }
-
-    pub fn with_code_execution_mode(mut self, enabled: bool) -> Self {
-        self.code_execution_mode = enabled;
         self
     }
 
@@ -130,7 +123,6 @@ impl<'a> SystemPromptBuilder<'a, PromptManager> {
             current_date_time: self.manager.current_date_timestamp.clone(),
             goose_mode,
             is_autonomous: goose_mode == GooseMode::Auto,
-            code_execution_mode: self.code_execution_mode,
             include_extensions: self.include_extensions,
             moim_system_prompt_block: moim::system_prompt_block(),
         };
@@ -238,7 +230,6 @@ impl PromptManager {
             extensions_info: vec![],
             prompt_extras: IndexMap::new(),
             hints: None,
-            code_execution_mode: false,
             include_extensions: true,
             goose_mode: None,
         }
@@ -520,7 +511,6 @@ mod tests {
     // The snapshot lists every platform extension, so it needs every feature that adds one.
     #[cfg(all(
         feature = "chat-recall",
-        feature = "code-mode",
         feature = "platform-apps",
         feature = "scheduler",
         feature = "tree-sitter"

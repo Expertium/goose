@@ -131,10 +131,6 @@ impl Operation<Session, GooseEffect> for PlatformExtensionOperation {
         _conversation: &Conversation,
     ) -> Result<Vec<(String, String)>> {
         let tools = ToolSnapshot::for_session(&self.tools, &self.services, &session.id).await?;
-        #[cfg(feature = "code-mode")]
-        if tools.is_enabled(crate::agents::platform_extensions::code_execution::EXTENSION_NAME) {
-            return Ok(Vec::new());
-        }
         let mut extensions = tools.platform.instructions().await;
         extensions.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(if extensions.is_empty() {

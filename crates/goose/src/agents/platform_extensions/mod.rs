@@ -8,12 +8,8 @@ pub mod analyze;
 pub mod apps;
 #[cfg(feature = "chat-recall")]
 pub mod chatrecall;
-#[cfg(feature = "code-mode")]
-pub mod code_execution;
 pub mod developer;
 pub mod ext_manager;
-#[cfg(feature = "code-mode")]
-mod javascript;
 #[cfg(feature = "scheduler")]
 pub mod scheduler;
 pub mod summarize;

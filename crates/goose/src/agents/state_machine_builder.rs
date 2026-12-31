@@ -201,7 +201,6 @@ pub(crate) fn build_state_machine(
             Arc::clone(&deferral),
         )))),
         Arc::new(ToolDeferralOperation::new(
-            Arc::clone(&services),
             Arc::clone(&tool_snapshot),
             deferral,
         )),
