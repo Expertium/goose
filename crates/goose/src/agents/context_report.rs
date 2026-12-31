@@ -115,16 +115,6 @@ impl StateMachineServices {
             .unwrap_or_else(Conversation::empty);
 
         let (session, lease) = self.current_session_snapshot(&session).await?;
-        let code_execution_active = {
-            #[cfg(feature = "code-mode")]
-            {
-                lease.is_enabled(crate::agents::platform_extensions::code_execution::EXTENSION_NAME)
-            }
-            #[cfg(not(feature = "code-mode"))]
-            {
-                false
-            }
-        };
         let tool_snapshot = Arc::new(std::sync::Mutex::new(Some(Arc::new(lease))));
 
         let mut next_messages = session
@@ -157,12 +147,7 @@ impl StateMachineServices {
             self.tool_inspection_manager
                 .apply_tool_annotations(&input.tools);
         }
-        let tools = crate::agents::reply_parts::prepare_inference_tools(
-            input.tools,
-            code_execution_active,
-            session.goose_mode,
-            &self.tool_inspection_manager,
-        );
+        let tools = crate::agents::reply_parts::prepare_inference_tools(input.tools);
         let prompt = PromptManager::new().build_system_prompt_parts(
             &session,
             input.prompt_parts,

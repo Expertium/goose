@@ -226,7 +226,7 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
             .into_iter()
             .filter(|tool| !platform_names.contains(tool.name.as_ref()))
             .collect();
-        if self.deferral.applies(&snapshot) {
+        if self.deferral.applies() {
             let enabled = session
                 .conversation
                 .as_ref()
@@ -249,21 +249,16 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
 
     async fn prompt_parts(
         &self,
-        session: &Session,
+        _session: &Session,
         lease: &McpLease,
     ) -> Result<Vec<(String, String)>> {
-        let snapshot = self.snapshot(session).await?;
-        #[cfg(feature = "code-mode")]
-        if snapshot.is_enabled(crate::agents::platform_extensions::code_execution::EXTENSION_NAME) {
-            return Ok(Vec::new());
-        }
         let mut extensions = lease.instructions().await;
         if extensions.is_empty() {
             return Ok(Vec::new());
         }
         // HashMap order shuffles across restarts and would bust the prompt cache.
         extensions.sort_by(|a, b| a.name.cmp(&b.name));
-        let defers = self.deferral.applies(&snapshot);
+        let defers = self.deferral.applies();
         let mut parts = extension_prompt_parts(&extensions, defers);
         if defers {
             let mut names: Vec<_> = self
@@ -320,12 +315,7 @@ impl ToolDeferral {
         }
     }
 
-    fn applies(&self, tools: &ToolSnapshot) -> bool {
-        #[cfg(feature = "code-mode")]
-        if tools.is_enabled(crate::agents::platform_extensions::code_execution::EXTENSION_NAME) {
-            return false;
-        }
-        let _ = tools;
+    fn applies(&self) -> bool {
         self.enabled
     }
 
@@ -345,22 +335,16 @@ impl ToolDeferral {
 
 /// Advertises and answers `enable_tools` while [`ToolDeferral`] applies.
 pub struct ToolDeferralOperation {
-    services: Arc<StateMachineServices>,
     tools: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
     deferral: Arc<ToolDeferral>,
 }
 
 impl ToolDeferralOperation {
     pub fn new(
-        services: Arc<StateMachineServices>,
         tools: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
         deferral: Arc<ToolDeferral>,
     ) -> Self {
-        Self {
-            services,
-            tools,
-            deferral,
-        }
+        Self { tools, deferral }
     }
 
     async fn enable_tools(&self, lease: &McpLease, call: &CallToolRequestParams) -> CallToolResult {
@@ -398,9 +382,8 @@ impl Operation<Session, GooseEffect> for ToolDeferralOperation {
         "tool_deferral"
     }
 
-    async fn inference_tools(&self, session: &Session) -> Result<Vec<Tool>> {
-        let snapshot = ToolSnapshot::for_session(&self.tools, &self.services, &session.id).await?;
-        Ok(if self.deferral.applies(&snapshot) {
+    async fn inference_tools(&self, _session: &Session) -> Result<Vec<Tool>> {
+        Ok(if self.deferral.applies() {
             vec![enable_tools_tool()?]
         } else {
             Vec::new()
@@ -424,7 +407,7 @@ impl Operation<Session, GooseEffect> for ToolDeferralOperation {
                         .is_ok_and(|call| call.name == ENABLE_TOOLS)
             })
             .collect();
-        if requests.is_empty() {
+        if requests.is_empty() || !self.deferral.applies() {
             return not_applicable();
         }
         let tools = self
@@ -432,7 +415,7 @@ impl Operation<Session, GooseEffect> for ToolDeferralOperation {
             .lock()
             .expect("tool snapshot unavailable")
             .clone();
-        let Some(tools) = tools.filter(|tools| self.deferral.applies(tools)) else {
+        let Some(tools) = tools else {
             return not_applicable();
         };
         let mut response = Message::user();

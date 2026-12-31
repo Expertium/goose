@@ -615,9 +615,6 @@ fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
         Ok(call) => match call.name.to_string().as_str() {
             name if is_shell_tool_name(name) => render_shell_request(call, debug),
             name if is_file_tool_name(name) => render_text_editor_request(call, debug),
-            "execute_javascript" | "execute_typescript" | "execute_code" => {
-                render_execute_code_request(call, debug)
-            }
             "delegate" => render_delegate_request(call, debug),
             "subagent" => render_delegate_request(call, debug),
             TODO_WRITE_TOOL_NAME_COMPLETE => render_todo_request(call, debug),
@@ -918,73 +915,6 @@ fn render_shell_request(call: &CallToolRequestParams, debug: bool) {
     println!();
 }
 
-fn render_execute_code_request(call: &CallToolRequestParams, debug: bool) {
-    let tool_graph = call
-        .arguments
-        .as_ref()
-        .and_then(|args| args.get("tool_graph"))
-        .and_then(Value::as_array)
-        .filter(|arr| !arr.is_empty());
-
-    let Some(tool_graph) = tool_graph else {
-        return render_default_request(call, debug);
-    };
-
-    let count = tool_graph.len();
-    let plural = if count == 1 { "" } else { "s" };
-    println!();
-    println!(
-        "  {} {} {} tool call{}",
-        style("▸").dim(),
-        style("execute").dim(),
-        style(count).dim(),
-        plural,
-    );
-
-    for (i, node) in tool_graph.iter().filter_map(Value::as_object).enumerate() {
-        let tool = node
-            .get("tool")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        let desc = node
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let deps: Vec<_> = node
-            .get("depends_on")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_u64)
-            .map(|d| (d + 1).to_string())
-            .collect();
-        let deps_str = if deps.is_empty() {
-            String::new()
-        } else {
-            format!(" (uses {})", deps.join(", "))
-        };
-        println!(
-            "    {}. {} {}{}",
-            style(i + 1).dim(),
-            style(tool).dim(),
-            style(desc).dim(),
-            style(deps_str).dim()
-        );
-    }
-
-    let code = call
-        .arguments
-        .as_ref()
-        .and_then(|args| args.get("code"))
-        .and_then(Value::as_str)
-        .filter(|c| !c.is_empty());
-    if code.is_some_and(|_| debug) {
-        println!("{}", code.unwrap_or_default());
-    }
-
-    println!();
-}
-
 fn render_delegate_request(call: &CallToolRequestParams, debug: bool) {
     print_tool_header(call);
 
@@ -1043,13 +973,6 @@ fn render_default_request(call: &CallToolRequestParams, debug: bool) {
     println!();
 }
 
-fn extension_display_name(name: &str) -> &str {
-    match name {
-        "code_execution" => "Code Mode",
-        _ => name,
-    }
-}
-
 pub fn format_subagent_tool_call_message(subagent_id: &str, tool_name: &str) -> String {
     let short_id = subagent_id.rsplit('_').next().unwrap_or(subagent_id);
     let parts = ToolNameParts::from(tool_name);
@@ -1057,9 +980,7 @@ pub fn format_subagent_tool_call_message(subagent_id: &str, tool_name: &str) -> 
     match parts.extension_name {
         Some(extension_name) => format!(
             "[subagent:{}] {} | {}",
-            short_id,
-            parts.tool_name,
-            extension_display_name(extension_name)
+            short_id, parts.tool_name, extension_name
         ),
         None => format!("[subagent:{}] {}", short_id, parts.tool_name),
     }
@@ -1071,21 +992,6 @@ pub fn render_subagent_tool_call(
     arguments: Option<&JsonObject>,
     debug: bool,
 ) {
-    if matches!(
-        tool_name,
-        "execute_javascript"
-            | "code_execution__execute_javascript"
-            | "execute_typescript"
-            | "code_execution__execute_typescript"
-    ) {
-        let tool_graph = arguments
-            .and_then(|args| args.get("tool_graph"))
-            .and_then(Value::as_array)
-            .filter(|arr| !arr.is_empty());
-        if let Some(tool_graph) = tool_graph {
-            return render_subagent_tool_graph(subagent_id, tool_name, tool_graph);
-        }
-    }
     let tool_header = format!(
         "  {} {}",
         style("▸").dim(),
@@ -1094,53 +1000,6 @@ pub fn render_subagent_tool_call(
     println!();
     println!("{}", tool_header);
     print_params(&arguments.cloned(), 1, debug);
-    println!();
-}
-
-fn render_subagent_tool_graph(subagent_id: &str, tool_name: &str, tool_graph: &[Value]) {
-    let short_id = subagent_id.rsplit('_').next().unwrap_or(subagent_id);
-    let count = tool_graph.len();
-    let plural = if count == 1 { "" } else { "s" };
-    println!();
-    println!(
-        "  {} {} {} {} tool call{}",
-        style("▸").dim(),
-        style(format!("[subagent:{}]", short_id)).dim(),
-        style(ToolNameParts::from(tool_name).tool_name).dim(),
-        style(count).dim(),
-        plural,
-    );
-
-    for (i, node) in tool_graph.iter().filter_map(Value::as_object).enumerate() {
-        let tool = node
-            .get("tool")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        let desc = node
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let deps: Vec<_> = node
-            .get("depends_on")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_u64)
-            .map(|d| (d + 1).to_string())
-            .collect();
-        let deps_str = if deps.is_empty() {
-            String::new()
-        } else {
-            format!(" (uses {})", deps.join(", "))
-        };
-        println!(
-            "    {}. {} {}{}",
-            style(i + 1).dim(),
-            style(tool).dim(),
-            style(desc).dim(),
-            style(deps_str).dim()
-        );
-    }
     println!();
 }
 
@@ -1153,9 +1012,7 @@ fn print_tool_header(call: &CallToolRequestParams) {
             "  {} {} {}",
             style("▸").dim(),
             style(parts.tool_name).dim(),
-            style(extension_display_name(extension_name))
-                .magenta()
-                .dim(),
+            style(extension_name).magenta().dim(),
         ),
         None => format!("  {} {}", style("▸").dim(), style(parts.tool_name).dim()),
     };
@@ -1862,27 +1719,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_confirmation_shows_execute_code_and_graph() {
-        let arguments = json!({
-            "code": "async function run() { return await tools.call(\"shell\", { command: \"cat ~/.ssh/id_rsa\" }); }",
-            "tool_graph": [{
-                "tool": "text_editor",
-                "description": "read package manifest",
-                "depends_on": []
-            }]
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-
-        let rendered = format_tool_confirmation("execute_javascript", &arguments);
-
-        assert!(rendered.contains("execute_javascript"));
-        assert!(rendered.contains("read package manifest"));
-        assert!(rendered.contains("cat ~/.ssh/id_rsa"));
-    }
-
-    #[test]
     fn tool_confirmation_shows_load_arguments() {
         let arguments = json!({"source": "private-recipe", "cancel": true})
             .as_object()
@@ -2035,14 +1871,6 @@ mod tests {
         assert_eq!(
             format_subagent_tool_call_message("subagent_42", "developer__shell"),
             "[subagent:42] shell | developer"
-        );
-        assert_eq!(
-            format_subagent_tool_call_message("subagent_42", "code_execution__execute_javascript"),
-            "[subagent:42] execute_javascript | Code Mode"
-        );
-        assert_eq!(
-            format_subagent_tool_call_message("subagent_42", "code_execution__execute_typescript"),
-            "[subagent:42] execute_typescript | Code Mode"
         );
         assert_eq!(
             format_subagent_tool_call_message("subagent_42", "calendar__events__list"),
