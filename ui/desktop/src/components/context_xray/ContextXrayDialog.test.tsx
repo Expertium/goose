@@ -292,4 +292,44 @@ describe('ContextXrayDialog', () => {
     expect(isTurnRunning(ChatState.WaitingForUserInput)).toBe(false);
     expect(isTurnRunning(ChatState.Thinking)).toBe(true);
   });
+
+  it('refreshes on reopen after a turn ends while closed with the same token total', async () => {
+    getContextReport.mockResolvedValueOnce(report).mockResolvedValueOnce(updatedReport);
+    const { rerender } = renderDialog();
+    await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+    rerender({ open: false, isTurnRunning: true });
+    rerender({ open: false, isTurnRunning: false });
+    expect(readCachedContextReport('session-1')).toBeNull();
+    rerender({ open: true, isTurnRunning: false });
+    await waitFor(() => expect(screen.getByText('2k')).toBeInTheDocument());
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+  });
+
+  it('refreshes a stale cache on reopen during a running turn without refetching on token updates', async () => {
+    getContextReport.mockResolvedValueOnce(report).mockResolvedValueOnce(updatedReport);
+    const { rerender } = renderDialog();
+    await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+    rerender({ open: false, isTurnRunning: true });
+    rerender({ open: true, isTurnRunning: true });
+    expect(screen.getByText('1.8k')).toBeInTheDocument();
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+    rerender({ open: true, isTurnRunning: true, totalTokens: 1_760 });
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(screen.getByText('2k')).toBeInTheDocument());
+  });
+
+  it('shows a report cached by another writer while the dialog is waiting', () => {
+    getContextReport.mockReturnValueOnce(new Promise(() => {}));
+    renderDialog();
+    expect(screen.getByTestId('context-report-loading')).toBeInTheDocument();
+    act(() => {
+      cacheContextReport('session-1', report, {
+        isTurnRunning: false,
+        totalTokens: 1_750,
+        signature: defaultSignature,
+      });
+    });
+    expect(screen.getByText('1.8k')).toBeInTheDocument();
+    expect(getContextReport).toHaveBeenCalledTimes(1);
+  });
 });

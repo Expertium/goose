@@ -8,6 +8,7 @@ import {
   deleteCachedContextReport,
   getContextReport,
   getContextReportCacheVersion,
+  invalidateContextReportForTurnEnd,
   invalidateContextReportsForConfigChange,
   isContextReportFresh,
   prefetchContextReport,
@@ -204,5 +205,34 @@ describe('context report cache', () => {
     unsubscribe();
     invalidateContextReportsForConfigChange();
     expect(listener).toHaveBeenCalledTimes(2);
+  });
+
+  it('drops the cached report when a turn ends so an equal token total still refetches', () => {
+    const request = beginContextReportRequest('session-1');
+    cacheContextReport('session-1', report, meta({ request }));
+    expect(isContextReportFresh('session-1', meta())).toBe(true);
+
+    invalidateContextReportForTurnEnd('session-1');
+
+    expect(readCachedContextReport('session-1')).toBeNull();
+    expect(isContextReportFresh('session-1', meta())).toBe(false);
+    expect(cacheContextReport('session-1', report, meta({ request }))).toBe(false);
+  });
+
+  it('notifies subscribers when a report is cached and not when a stale one is rejected', () => {
+    const listener = vi.fn();
+    const unsubscribe = subscribeContextReportCache(listener);
+    const version = getContextReportCacheVersion();
+    const request = beginContextReportRequest('session-1');
+
+    expect(cacheContextReport('session-1', report, meta({ request }))).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(getContextReportCacheVersion()).toBe(version + 1);
+
+    invalidateContextReportForTurnEnd('session-1');
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(cacheContextReport('session-1', report, meta({ request }))).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(2);
+    unsubscribe();
   });
 });

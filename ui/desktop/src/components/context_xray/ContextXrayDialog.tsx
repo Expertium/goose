@@ -7,6 +7,7 @@ import {
   cacheContextReport,
   getContextReport,
   getContextReportCacheVersion,
+  invalidateContextReportForTurnEnd,
   isContextReportFresh,
   readCachedContextReport,
   subscribeContextReportCache,
@@ -167,6 +168,7 @@ export function ContextXrayDialog({
     totalTokens: number;
     signature: string;
   } | null>(null);
+  const previousTurnRef = useRef({ sessionId, running: isTurnRunning });
   useEffect(() => {
     requestIdRef.current += 1;
     lastFetchRef.current = null;
@@ -176,6 +178,16 @@ export function ContextXrayDialog({
   }, [sessionId]);
 
   useEffect(() => {
+    const previousTurn = previousTurnRef.current;
+    previousTurnRef.current = { sessionId, running: isTurnRunning };
+    if (previousTurn.sessionId === sessionId && previousTurn.running && !isTurnRunning) {
+      // Retire the report even when the dialog is closed: a finished turn changes
+      // the transcript without necessarily changing the token total. The cache
+      // version bump re-runs this effect, which then decides whether to fetch.
+      invalidateContextReportForTurnEnd(sessionId);
+      wasOpenRef.current = open;
+      return;
+    }
     const justOpened = open && !wasOpenRef.current;
     wasOpenRef.current = open;
     if (!open) {
@@ -195,9 +207,8 @@ export function ContextXrayDialog({
       signature: contextSignature,
     });
     const turnJustFinished = Boolean(last?.isTurnRunning) && !isTurnRunning;
-    const openedWithoutCachedReport = justOpened && !cachedReport;
     const shouldFetch =
-      turnJustFinished || openedWithoutCachedReport || (!cachedFresh && (!last || !isTurnRunning));
+      turnJustFinished || (justOpened && !cachedFresh) || (!cachedFresh && (!last || !isTurnRunning));
     lastFetchRef.current = { isTurnRunning, totalTokens, signature: contextSignature };
     if (shouldFetch) void fetchReport();
   }, [cacheVersion, contextSignature, open, isTurnRunning, totalTokens, sessionId, fetchReport]);
