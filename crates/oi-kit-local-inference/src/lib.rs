@@ -632,6 +632,7 @@ fn collect_dropped_tool_request_ids(messages: &[Message]) -> HashSet<String> {
         .collect()
 }
 
+#[cfg(test)]
 fn extract_text_content(msg: &Message) -> String {
     extract_text_content_with_dropped(msg, &HashSet::new())
 }
