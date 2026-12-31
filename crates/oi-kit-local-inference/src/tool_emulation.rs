@@ -254,6 +254,7 @@ pub(crate) fn message_for_emulator_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oi_kit_provider_types::conversation::message::MessageContent;
 
     fn parse_chunks(chunks: &[&str]) -> Vec<EmulatorAction> {
         let mut parser = StreamingEmulatorParser::new();
