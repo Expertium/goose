@@ -158,10 +158,7 @@ impl StreamingEmulatorParser {
         self.append_markdown_context(chunk);
         let mut results = Vec::new();
 
-        loop {
-            let Some(line_end) = self.buffer.find('\n') else {
-                break;
-            };
+        while let Some(line_end) = self.buffer.find('\n') {
             let markdown_range = self.markdown_context_available.then(|| {
                 let line_start = self.document.len() - self.buffer.len();
                 (line_start, line_start + line_end + 1)
