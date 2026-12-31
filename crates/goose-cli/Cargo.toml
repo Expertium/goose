@@ -101,7 +101,6 @@ libc = { version = "0.2.182", default-features = false, features = ["std"] }
 [features]
 default = [
     "legacy-charsets",
-    "code-mode",
     "tree-sitter",
     "local-inference",
     "aws-providers",
@@ -121,7 +120,6 @@ default = [
 legacy-charsets = ["goose/legacy-charsets"]
 online-model-meta = ["goose/online-model-meta"]
 roaming = ["dep:goose-roaming", "dep:qrcode", "dep:fs2", "dep:agent-client-protocol"]
-code-mode = ["goose/code-mode"]
 tree-sitter = ["goose/tree-sitter"]
 live-voice = ["goose/live-voice"]
 local-inference = ["goose/local-inference"]
