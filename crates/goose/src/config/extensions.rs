@@ -193,8 +193,15 @@ pub(crate) fn add_extensions(config: &Config, entries: &[ExtensionEntry]) -> any
                 if let Some(key) = key.as_str() {
                     occupied.insert(name_to_key(key));
                 }
-                if let Some(entry) = classified {
-                    occupied.insert(name_to_key(&entry.config.name()));
+                match classified {
+                    Some(entry) => {
+                        occupied.insert(name_to_key(&entry.config.name()));
+                    }
+                    None => {
+                        if let Some(name) = value.get("name").and_then(serde_yaml::Value::as_str) {
+                            occupied.insert(name_to_key(name));
+                        }
+                    }
                 }
             }
         }
@@ -496,6 +503,26 @@ extensions:
         let error = add_extensions(&config, &[builtin_entry("foo", true)]).unwrap_err();
 
         assert!(error.to_string().contains("extension 'foo' already exists"));
+        assert_eq!(std::fs::read_to_string(config_file.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn import_rejects_collision_with_malformed_raw_entry_using_declared_name() {
+        let (config, config_file, _secrets_file) = test_config(
+            r#"
+extensions:
+  my_alias:
+    enabled: true
+    name: weather
+"#,
+        );
+        let before = std::fs::read_to_string(config_file.path()).unwrap();
+
+        let error = add_extensions(&config, &[builtin_entry("weather", true)]).unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("extension 'weather' already exists"));
         assert_eq!(std::fs::read_to_string(config_file.path()).unwrap(), before);
     }
 
