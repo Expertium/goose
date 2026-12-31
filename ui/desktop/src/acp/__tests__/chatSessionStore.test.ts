@@ -960,6 +960,21 @@ describe('acpChatSessionStore', () => {
     expect(reloaded.messages.map((item) => item.id)).toEqual(['message-2']);
   });
 
+  it('does not carry a local-only notice added while idle into a later replay', () => {
+    const currentSessionId = sessionId('session-1');
+    acpChatSessionActions.setMessages(currentSessionId, [message('kept-1', 'Kept')]);
+    acpChatSessionActions.appendLocalTranscriptMessage(
+      currentSessionId,
+      message('notice-1', 'Out of credits')
+    );
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'World')
+    );
+    const replayed = acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(replayed.messages.map((item) => item.id)).toEqual(['message-2']);
+  });
+
   it('drops local-only transcript messages when the transcript is cleared during a replay', () => {
     const currentSessionId = sessionId('session-1');
     acpChatSessionActions.startSessionLoad(currentSessionId);

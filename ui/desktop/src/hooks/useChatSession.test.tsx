@@ -163,6 +163,7 @@ describe('useChatSession handleSubmit', () => {
   it.each([
     ['replaying', { replaying: true }, false],
     ['busy', { chatState: ChatState.Streaming }, true],
+    ['pending dispatch', { chatState: ChatState.Thinking }, true],
     ['unloaded', { session: undefined }, false],
     ['loading', { chatState: ChatState.LoadingConversation }, false],
   ])('does not submit while %s', async (_state, options, toasted) => {

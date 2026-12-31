@@ -960,6 +960,20 @@ const submit = (promptMessage: Message, getCurrentSnapshot: () => AcpChatSession
     expect(accepted).toBe(true);
     expect(readCachedContextReport(SESSION_ID)).toBeNull();
   });
+  it('marks the session thinking while the first prompt is parked and refuses a second submit', async () => {
+    const state = { replaying: true };
+    const promptMessage = userMessage();
+    const snapshot = promptSnapshot(promptMessage, state);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    const firstSubmit = submit(promptMessage, snapshot);
+    expect(acpChatSessionActions.setChatState).toHaveBeenCalledWith(SESSION_ID, ChatState.Thinking);
+    await expect(submit(userMessage(), snapshot)).resolves.toBe(false);
+    expect(acpChatSessionActions.markPendingLocalPromptMessage).toHaveBeenCalledTimes(1);
+    expect(acpPromptSession).not.toHaveBeenCalled();
+    acpChatSessionController.stop(SESSION_ID);
+    await expect(firstSubmit).resolves.toBe(false);
+    expect(acpChatSessionActions.setChatState).toHaveBeenLastCalledWith(SESSION_ID, ChatState.Idle);
+  });
   it('settles a cancelled prompt when the original prompt resolves', async () => {
     vi.mocked(acpChatSessionActions.settlePromptCancellation).mockReturnValueOnce(
       snapshotWithActivePrompt(null)

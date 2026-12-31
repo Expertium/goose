@@ -884,7 +884,9 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     if (!messageId || entry.messages.some((existing) => existing.id === messageId)) {
       return notify(sessionId, entry);
     }
-    entry.localTranscriptMessages.set(messageId, cloneMessage(message));
+    if (entry.replaying) {
+      entry.localTranscriptMessages.set(messageId, cloneMessage(message));
+    }
     entry.messages = [...entry.messages, cloneMessage(message)];
     if (!entry.replaying) {
       entry.adapter = createAdapterForEntry(entry);
