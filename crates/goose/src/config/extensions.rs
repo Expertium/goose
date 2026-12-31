@@ -474,6 +474,9 @@ mod tests {
         assert!(is_extension_available(&builtin));
         assert!(!is_extension_available(&removed_code_execution));
         assert!(is_extension_available(&external_developer));
+        let unprefixed = crate::agents::platform_extensions::is_unprefixed_with;
+        assert!(!unprefixed("developer", Some(&external_developer)));
+        assert!(unprefixed("developer", None));
     }
 
     #[test]

@@ -462,15 +462,10 @@ impl McpClientTrait for SubagentMetaClient {
         _next_cursor: Option<String>,
         _cancellation_token: CancellationToken,
     ) -> Result<ListToolsResult, Error> {
-        let tool = |name: &str| {
-            Tool::new(
-                name.to_string(),
-                "test tool".to_string(),
-                Arc::new(serde_json::Map::new()),
-            )
-        };
         Ok(ListToolsResult {
-            tools: vec![tool("delegate"), tool("shell"), tool("view_image")],
+            tools: ["delegate", "shell", "view_image"]
+                .map(|name| Tool::new(name, "test tool", Arc::new(serde_json::Map::new())))
+                .to_vec(),
             ..Default::default()
         })
     }

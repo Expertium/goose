@@ -23,6 +23,9 @@ pub mod tom;
 
 use std::collections::HashMap;
 
+use crate::agents::ExtensionConfig as Ext;
+use crate::config::extensions::{get_extension_by_name, name_to_key};
+
 mod client;
 pub use client::PlatformExtension;
 use once_cell::sync::Lazy;
@@ -292,16 +295,15 @@ pub(crate) fn is_legacy_removed_extension(name: &str) -> bool {
     LEGACY_REMOVED_EXTENSIONS.contains(&key.as_str())
 }
 
-/// Returns true if the named extension is a first-class platform extension
-/// whose tools are exposed unprefixed and remain visible during code execution mode.
+/// Returns true if the named extension's tools are exposed unprefixed in code execution mode.
 pub fn is_unprefixed_extension(name: &str) -> bool {
-    if is_legacy_removed_extension(name) {
-        return true;
+    is_unprefixed_with(name, get_extension_by_name(name).as_ref())
+}
+pub(crate) fn is_unprefixed_with(name: &str, configured: Option<&Ext>) -> bool {
+    if let Some(def) = PLATFORM_EXTENSIONS.get(name_to_key(name).as_str()) {
+        return def.unprefixed_tools;
     }
-    let key = crate::config::extensions::name_to_key(name);
-    PLATFORM_EXTENSIONS
-        .get(key.as_str())
-        .is_some_and(|def| def.unprefixed_tools)
+    is_legacy_removed_extension(name) && !matches!(configured, Some(Ext::External { .. }))
 }
 
 pub fn is_hidden_extension(name: &str) -> bool {

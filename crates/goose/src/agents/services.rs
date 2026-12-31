@@ -396,11 +396,10 @@ impl StateMachineServices {
 
     pub(super) fn native_shell_tool(&self, session_id: &str) -> Arc<ShellTool> {
         let mut tools = self.native_shell_tools.lock().unwrap();
-        Arc::clone(
-            tools
-                .entry(session_id.to_string())
-                .or_insert_with(|| Arc::new(ShellTool::new())),
-        )
+        let tool = tools
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(ShellTool::new()));
+        Arc::clone(tool)
     }
 
     pub fn platform_context(&self) -> PlatformExtensionContext {

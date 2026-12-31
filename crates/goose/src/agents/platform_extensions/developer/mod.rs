@@ -363,18 +363,10 @@ pub(crate) fn is_native_tool_name(name: &str) -> bool {
     name == SHELL_TOOL_NAME || name == VIEW_IMAGE_TOOL_NAME
 }
 
-fn native_schema<T: JsonSchema>() -> JsonObject {
-    serde_json::to_value(schema_for!(T))
-        .expect("schema serialization should succeed")
-        .as_object()
-        .expect("schema should serialize to an object")
-        .clone()
-}
-
 pub(crate) fn parse_args<T: JsonSchema + serde::de::DeserializeOwned>(
     arguments: Option<JsonObject>,
 ) -> Result<T, String> {
-    let schema = Value::Object(native_schema::<T>()).to_string();
+    let schema = Value::Object(DeveloperClient::schema::<T>()).to_string();
     let value = arguments
         .map(Value::Object)
         .ok_or_else(|| format!("Missing arguments. Expected schema: {schema}"))?;
@@ -399,7 +391,7 @@ pub(crate) fn native_tools() -> Vec<Tool> {
         Tool::new(
             SHELL_TOOL_NAME.to_string(),
             shell_description,
-            native_schema::<ShellParams>(),
+            DeveloperClient::schema::<ShellParams>(),
         )
         .with_output_schema::<ShellOutput>()
         .annotate(ToolAnnotations::from_raw(
@@ -412,7 +404,7 @@ pub(crate) fn native_tools() -> Vec<Tool> {
         Tool::new(
             VIEW_IMAGE_TOOL_NAME.to_string(),
             "View IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. Reports the image width and height and clamps out-of-bounds crops to the image bounds. To read text files, use the shell tool.".to_string(),
-            native_schema::<ImageReadParams>(),
+            DeveloperClient::schema::<ImageReadParams>(),
         )
         .annotate(ToolAnnotations::from_raw(
             Some("View Image".to_string()),
