@@ -72,6 +72,11 @@ export function getContextReportCacheVersion(): number {
   return cacheVersion;
 }
 
+/** Session-relevant generation token; unrelated cache writes do not change it. */
+export function getContextReportFreshnessToken(sessionId: string): string {
+  return `${configGeneration}:${sessionGenerationOf(sessionId)}:${turnGenerationOf(sessionId)}`;
+}
+
 export function beginContextReportRequest(sessionId: string): ContextReportRequest {
   requestSequence += 1;
   return {

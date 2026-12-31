@@ -6,6 +6,7 @@ import { ContextXrayDialog } from './ContextXrayDialog';
 import {
   cacheContextReport,
   clearContextReportCache,
+  invalidateContextReportForTurnEnd,
   invalidateContextReportsForConfigChange,
   readCachedContextReport,
   type ContextReport,
@@ -350,6 +351,18 @@ describe('ContextXrayDialog', () => {
     });
     expect(getContextReport).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByLabelText('Refresh'));
+    await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['config change', () => invalidateContextReportsForConfigChange()],
+    ['turn end', () => invalidateContextReportForTurnEnd('session-1')],
+  ])('retries a failed fetch after a same-session invalidation (%s)', async (_name, invalidate) => {
+    getContextReport.mockRejectedValueOnce(new Error('boom')).mockResolvedValueOnce(report);
+    renderDialog();
+    await waitFor(() => expect(screen.getByText(loadError)).toBeInTheDocument());
+    act(invalidate);
     await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
     expect(getContextReport).toHaveBeenCalledTimes(2);
   });
