@@ -570,6 +570,7 @@ describe("acpChatSessionController.submitMessage into another client's run", () 
     vi.mocked(acpChatSessionStore.subscribe).mockReturnValue(vi.fn());
     vi.mocked(acpChatSessionActions.settlePromptCancellation).mockReturnValue(undefined);
     vi.mocked(acpChatSessionActions.finishPromptAttemptIfCurrent).mockReturnValue(true);
+    vi.mocked(acpChatSessionActions.isCurrentPromptAttempt).mockReturnValue(true);
     vi.mocked(acpChatSessionActions.acceptSteeredPromptAttempt).mockReturnValue(
       snapshotWithActivePrompt(null)
     );
@@ -905,6 +906,7 @@ describe('acpChatSessionController.submitMessage', () => {
     vi.mocked(acpPromptSession).mockResolvedValue({ stopReason: 'cancelled' } as never);
     vi.mocked(acpChatSessionActions.settlePromptCancellation).mockReturnValue(undefined);
     vi.mocked(acpChatSessionActions.finishPromptAttemptIfCurrent).mockReturnValue(true);
+    vi.mocked(acpChatSessionActions.isCurrentPromptAttempt).mockReturnValue(true);
     vi.mocked(pendingAcpPermissionRequestIds).mockReturnValue([]);
     vi.mocked(pendingAcpElicitationRequestIds).mockReturnValue([]);
   });
@@ -1111,6 +1113,84 @@ describe('acpChatSessionController.submitMessage', () => {
     expect(acpPromptSession).toHaveBeenCalledTimes(1);
   });
 
+  it('does not register a re-sent prompt message that already exists under a server id', async () => {
+    const promptMessage = userMessage();
+    const snapshot = () => ({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+      replaying: false,
+      messages: [{ ...promptMessage, id: 'server-message-1' }, promptMessage],
+    });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+
+    await expect(
+      acpChatSessionController.submitMessage(SESSION_ID, promptMessage, {
+        getCurrentSnapshot: snapshot,
+        onFinish: vi.fn(),
+      })
+    ).resolves.toBe(true);
+
+    expect(acpChatSessionActions.markPendingLocalPromptMessage).not.toHaveBeenCalled();
+    expect(acpPromptSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not dispatch when Stop is pressed while the ACP client is still being acquired', async () => {
+    const promptMessage = userMessage();
+    let attemptId: string | null = null;
+    let cancellation: ReturnType<typeof cancellingState> | null = null;
+    const snapshot = () => ({
+      ...(cancellation
+        ? snapshotWithCancellation(cancellation)
+        : snapshotWithActivePrompt(attemptId)),
+      session: loadedSession(),
+      replaying: false,
+      messages: [promptMessage],
+    });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    vi.mocked(acpCancelPrompt).mockResolvedValue(undefined);
+    vi.mocked(acpChatSessionActions.startPromptAttempt).mockImplementation((_sid, id) => {
+      attemptId = id;
+      return snapshot();
+    });
+    vi.mocked(acpChatSessionActions.startPromptCancellation).mockImplementation((_sid, id, req) => {
+      cancellation = cancellingState(id, req);
+      return snapshotWithCancellation(cancellation);
+    });
+    vi.mocked(acpChatSessionActions.settlePromptCancellation).mockImplementation((_sid, id) =>
+      id === attemptId ? snapshotWithActivePrompt(null) : undefined
+    );
+    vi.mocked(acpChatSessionActions.isCurrentPromptAttempt).mockImplementation(
+      (_sid, id) => id === attemptId
+    );
+    let resolveClient!: (client: never) => void;
+    vi.mocked(acquireAcpPromptClient).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveClient = resolve;
+      })
+    );
+
+    const submit = acpChatSessionController.submitMessage(SESSION_ID, promptMessage, {
+      getCurrentSnapshot: snapshot,
+      onFinish: vi.fn(),
+    });
+    await vi.waitFor(() => expect(acquireAcpPromptClient).toHaveBeenCalledTimes(1));
+
+    acpChatSessionController.stop(SESSION_ID);
+    expect(acpChatSessionActions.startPromptCancellation).toHaveBeenCalledWith(
+      SESSION_ID,
+      expect.any(String),
+      expect.any(String)
+    );
+
+    resolveClient({} as never);
+    await expect(submit).resolves.toBe(true);
+    expect(acpPromptSession).not.toHaveBeenCalled();
+    expect(acpChatSessionActions.clearPendingLocalPromptMessage).toHaveBeenCalledWith(
+      SESSION_ID,
+      'message-1'
+    );
+  });
+
   it('does not register a prompt message that is missing from the transcript', async () => {
     let replaying = false;
     const clearMessage = userMessage();
@@ -1233,19 +1313,22 @@ describe('acpChatSessionController.submitMessage', () => {
       snapshotWithActivePrompt((attemptId = id))
     );
     vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    let cancelled = false;
     vi.mocked(acpChatSessionActions.startPromptCancellation).mockImplementation(
-      (_sid, id, requestId) =>
-        snapshotWithCancellation({
+      (_sid, id, requestId) => {
+        cancelled = true;
+        return snapshotWithCancellation({
           attemptId: id,
           runId: 'run-1',
           phase: 'cancelling',
           requestId,
           cancelInFlight: true,
           promptSettled: false,
-        })
+        });
+      }
     );
     vi.mocked(acpChatSessionActions.settlePromptCancellation).mockImplementation((_sid, id) =>
-      id === attemptId ? snapshotWithActivePrompt(null) : undefined
+      cancelled && id === attemptId ? snapshotWithActivePrompt(null) : undefined
     );
     vi.mocked(acpCancelPrompt).mockResolvedValue(undefined);
     const accepted = acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
@@ -1352,6 +1435,8 @@ describe('acpChatSessionController.updateMessage', () => {
     vi.mocked(acpPromptSession).mockResolvedValue({ stopReason: 'end_turn' } as never);
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(snapshotWithActivePrompt(null));
     vi.mocked(acpChatSessionStore.subscribe).mockReturnValue(vi.fn());
+    vi.mocked(acpChatSessionActions.isCurrentPromptAttempt).mockReturnValue(true);
+    vi.mocked(acpChatSessionActions.settlePromptCancellation).mockReturnValue(undefined);
     vi.mocked(pendingAcpPermissionRequestIds).mockReturnValue([]);
     vi.mocked(pendingAcpElicitationRequestIds).mockReturnValue([]);
   });

@@ -15,6 +15,7 @@ import {
   acpChatSessionStore,
   type AcpChatSessionSnapshot,
 } from './chatSessionStore';
+import { pendingPromptMatchesMessage } from './pendingPromptMessages';
 import {
   cancelAcpElicitationRequests,
   pendingAcpElicitationRequestIds,
@@ -652,12 +653,13 @@ async function submitMessage(
   // message is kept in the store across replay completions. It is cleared right before the
   // prompt request dispatches because after that the server transcript carries the message
   // under its own id. Messages not in the transcript (a /clear submit) are never registered.
+  const initialSnapshot = acpChatSessionStore.getSnapshot(sessionId);
   const promptInTranscript =
     Boolean(userMessage.id) &&
-    Boolean(
-      acpChatSessionStore
-        .getSnapshot(sessionId)
-        ?.messages.some((message) => message.id === userMessage.id)
+    Boolean(initialSnapshot?.messages.some((message) => message.id === userMessage.id)) &&
+    !initialSnapshot?.messages.some(
+      (message) =>
+        message.id !== userMessage.id && pendingPromptMatchesMessage(userMessage, message)
     );
   if (promptInTranscript) {
     acpChatSessionActions.markPendingLocalPromptMessage(sessionId, userMessage);
@@ -695,6 +697,24 @@ async function submitMessage(
       // The client can take a while to acquire and a recovery replay may complete during
       // that wait; only clear the pending marker once the prompt can actually be dispatched.
       await acquireAcpPromptClient();
+      const cancelledDuringAcquire = acpChatSessionActions.settlePromptCancellation(
+        sessionId,
+        promptAttemptId
+      );
+      if (cancelledDuringAcquire) {
+        clearCancelRequestTimerIfFinished(sessionId, cancelledDuringAcquire);
+        return true;
+      }
+      const afterAcquire = acpChatSessionStore.getSnapshot(sessionId);
+      if (
+        !acpChatSessionActions.isCurrentPromptAttempt(sessionId, promptAttemptId) ||
+        afterAcquire?.pendingCancelPromptAttemptId === promptAttemptId ||
+        afterAcquire?.promptCancellation != null
+      ) {
+        // Stop was pressed while the client was still being acquired; there is no server
+        // prompt yet to cancel, so abort instead of dispatching after the Stop.
+        return true;
+      }
       clearPendingPrompt();
       const outcome = await promptOrSteer(sessionId, userMessage);
     const settledCancellation = acpChatSessionActions.settlePromptCancellation(

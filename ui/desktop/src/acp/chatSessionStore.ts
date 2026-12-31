@@ -13,6 +13,7 @@ import {
 import type { ElicitationStatus } from './adapter/elicitations';
 import { cloneMessage, isCreatedFallback, markCreatedFallback } from './adapter/shared';
 import type { AcpElicitationRequest } from './elicitationRequests';
+import { pendingPromptMatchesMessage } from './pendingPromptMessages';
 import type { AcpPermissionRequest } from './permissionRequestTypes';
 import type { AcpReplayNotification } from './sessions';
 
@@ -889,6 +890,16 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     if (!message.id || !entry.messages.some((existing) => existing.id === message.id)) {
       return snapshotFromEntry(entry);
     }
+    // A re-sent prompt whose content is already in the transcript (server copy under its own
+    // id) is already persisted; preserving it would show a duplicate next to that copy.
+    if (
+      entry.messages.some(
+        (existing) =>
+          existing.id !== message.id && pendingPromptMatchesMessage(message, existing)
+      )
+    ) {
+      return snapshotFromEntry(entry);
+    }
     entry.pendingLocalPromptMessages.set(message.id, cloneMessage(message));
     return snapshotFromEntry(entry);
   };
@@ -1606,17 +1617,26 @@ function mergePendingLocalPromptMessages(entry: StoreEntry): void {
     return;
   }
 
-  const presentIds = new Set(
-    entry.messages.map((message) => message.id).filter((id): id is string => Boolean(id))
-  );
   // Entries stay until the controller clears them: an adapter rebuilt from the merged
   // transcript contains the message, yet another replay may still drop it while waiting.
   for (const [messageId, pending] of entry.pendingLocalPromptMessages) {
-    if (presentIds.has(messageId)) {
+    const optimisticIndex = entry.messages.findIndex((message) => message.id === messageId);
+    // The server assigns its own message id, so a replayed transcript can carry the same
+    // prompt under a different id. Reconcile by role/content/created and keep only the
+    // server copy instead of appending the optimistic one beside it.
+    const serverIndex = entry.messages.findIndex(
+      (message, index) =>
+        index !== optimisticIndex && pendingPromptMatchesMessage(pending, message)
+    );
+    if (serverIndex !== -1) {
+      if (optimisticIndex !== -1) {
+        entry.messages = entry.messages.filter((_, index) => index !== optimisticIndex);
+      }
       continue;
     }
-    entry.messages = [...entry.messages, cloneMessage(pending)];
-    presentIds.add(messageId);
+    if (optimisticIndex === -1) {
+      entry.messages = [...entry.messages, cloneMessage(pending)];
+    }
   }
 }
 

@@ -170,6 +170,23 @@ function userSteerChunkNotification(
   };
 }
 
+function userMessageNotification(
+  sessionId: string,
+  messageId: string,
+  text: string,
+  created: number
+): SessionNotification {
+  return {
+    sessionId,
+    update: {
+      sessionUpdate: 'user_message_chunk',
+      messageId,
+      content: { type: 'text', text },
+      _meta: { goose: { messageId, created } },
+    } as SessionNotification['update'],
+  };
+}
+
 function activeRunNotification(sessionId: string, activeRunId: string | null): SessionNotification {
   return {
     sessionId,
@@ -933,6 +950,47 @@ describe('acpChatSessionStore', () => {
     const currentSessionId = sessionId('session-1');
     const clearMessage = message('clear-1', '/clear');
     acpChatSessionActions.markPendingLocalPromptMessage(currentSessionId, clearMessage);
+
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'World')
+    );
+    const replayed = acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(replayed.messages.map((item) => item.id)).toEqual(['message-2']);
+  });
+
+  it('reconciles a pending prompt with a replayed server copy of the same message', () => {
+    const currentSessionId = sessionId('session-1');
+    const pending = message('client-prompt', 'Hello');
+    acpChatSessionActions.setMessages(currentSessionId, [pending]);
+    acpChatSessionActions.markPendingLocalPromptMessage(currentSessionId, pending);
+
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      userMessageNotification(currentSessionId, 'server-prompt', 'Hello', 123)
+    );
+    const replayed = acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(replayed.messages.map((item) => item.id)).toEqual(['server-prompt']);
+  });
+
+  it('removes the pending optimistic copy once the server transcript confirms the prompt', () => {
+    const currentSessionId = sessionId('session-1');
+    const pending = message('client-prompt', 'Hello');
+    acpChatSessionActions.setMessages(currentSessionId, [pending]);
+    acpChatSessionActions.markPendingLocalPromptMessage(currentSessionId, pending);
+
+    const live = acpChatSessionActions.applyAcpSessionNotification(
+      userMessageNotification(currentSessionId, 'server-prompt', 'Hello', 123)
+    );
+    expect(live.messages.map((item) => item.id)).toEqual(['server-prompt']);
+  });
+
+  it('ignores a pending prompt registration when a matching user message already exists', () => {
+    const currentSessionId = sessionId('session-1');
+    const persisted = message('server-prompt', 'Hello');
+    const resent = message('client-prompt', 'Hello');
+    acpChatSessionActions.setMessages(currentSessionId, [persisted, resent]);
+    acpChatSessionActions.markPendingLocalPromptMessage(currentSessionId, resent);
 
     acpChatSessionActions.startSessionLoad(currentSessionId);
     acpChatSessionActions.applyAcpSessionNotification(
