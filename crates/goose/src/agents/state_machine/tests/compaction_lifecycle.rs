@@ -325,7 +325,7 @@ async fn a_failed_in_band_request_reports_the_error_and_restores_the_prompt() ->
 #[tokio::test]
 async fn an_attachment_only_prompt_is_replayed_after_compaction_in_a_tool_loop() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
-    let image = "A".repeat((pipeline.context_limit() as f64 * 0.35) as usize);
+    let image = "A".repeat((pipeline.context_limit() as f64 * 0.57) as usize);
     api.on(&image).call(ADD, value(1));
     api.on(WRITE_SUMMARY).reply("inband-notes");
     api.on("Your context was compacted")
