@@ -143,26 +143,3 @@ async fn builtin_commands_win_over_skills_and_recipes() -> Result<()> {
 
     Ok(())
 }
-
-#[cfg(feature = "code-mode")]
-#[tokio::test]
-async fn load_skill_stays_a_direct_tool_in_code_mode() -> Result<()> {
-    let (pipeline, api) = test_pipeline().await?;
-    let skill_dir = pipeline.working_dir().join(".agents/skills/review");
-    std::fs::create_dir_all(&skill_dir)?;
-    std::fs::write(
-        skill_dir.join("SKILL.md"),
-        "---\nname: review\ndescription: Review code\n---\nREVIEW_SKILL_CONTENT",
-    )?;
-    pipeline.add_extension("code_execution").await?;
-    api.on("review this")
-        .call("load_skill", json!({ "name": "review" }));
-    api.on("REVIEW_SKILL_CONTENT").reply("following the skill");
-
-    let result = pipeline.run(["review this"]).await?;
-
-    assert!(api.calls()[0].advertises_tool("load_skill"));
-    result.assert_message(-2, ToolResponse, "REVIEW_SKILL_CONTENT");
-    result.assert_message(-1, Agent, "following the skill");
-    Ok(())
-}

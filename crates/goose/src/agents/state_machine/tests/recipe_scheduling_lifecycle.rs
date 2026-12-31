@@ -472,39 +472,6 @@ async fn empty_responses_hand_the_turn_to_recipe_operations() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "code-mode")]
-#[tokio::test]
-async fn code_mode_advertises_and_accepts_final_output() -> Result<()> {
-    let (pipeline, api) = test_pipeline().await?;
-    let recipe = Recipe::builder()
-        .title("Structured output")
-        .description("Return structured output")
-        .instructions("Compute the answer")
-        .response(Response {
-            json_schema: json!({
-                "type": "object",
-                "properties": { "result": { "type": "string" } },
-                "required": ["result"]
-            }),
-        })
-        .build()
-        .expect("valid recipe");
-    pipeline.set_recipe(recipe).await?;
-    pipeline.add_extension("code_execution").await?;
-    api.on("compute the answer")
-        .call(FINAL_OUTPUT_TOOL_NAME, json!({ "result": "42" }));
-
-    let result = pipeline.run(["compute the answer"]).await?;
-
-    assert_eq!(api.call_count(), 1);
-    assert!(api.calls()[0].advertises_tool("execute_javascript"));
-    assert!(api.calls()[0].system_contains("You MUST use the `final_output` tool"));
-    assert!(api.calls()[0].advertises_tool(FINAL_OUTPUT_TOOL_NAME));
-    result.assert_message(-1, Agent, r#"{"result":"42"}"#);
-
-    Ok(())
-}
-
 #[tokio::test]
 async fn structured_output_fails_fast_when_provider_manages_own_context() -> Result<()> {
     let (pipeline, api) = test_pipeline_with(ProviderFeatures {

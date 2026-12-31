@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agents::extension::{ExtensionConfig, ExtensionInfo};
 use crate::agents::extension_manager::{get_tool_owner, recover_mangled_tool_name};
 use crate::agents::extension_manager::{CallRequest, ExtensionLoadResult};
+use crate::agents::platform_extensions::developer::is_native_tool_name;
 use crate::agents::platform_extensions::PlatformExtension;
 #[cfg(test)]
 use crate::agents::platform_extensions::PLATFORM_EXTENSIONS;
@@ -125,6 +126,7 @@ impl ToolSnapshot {
             .await
             .iter()
             .map(|item| item.tool.clone())
+            .filter(|tool| !is_native_tool_name(&tool.name))
             .collect()
     }
 

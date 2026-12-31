@@ -26,6 +26,9 @@ pub(crate) fn is_extension_available(config: &ExtensionConfig) -> bool {
         ExtensionConfig::Platform { name, .. } => {
             crate::agents::extension::PLATFORM_EXTENSIONS.contains_key(name_to_key(name).as_str())
         }
+        ExtensionConfig::Builtin { name, .. } => {
+            !crate::agents::platform_extensions::is_legacy_removed_extension(name)
+        }
         _ => true,
     }
 }
@@ -438,16 +441,41 @@ mod tests {
         };
 
         let builtin = ExtensionConfig::Builtin {
-            name: "developer".to_string(),
+            name: "fixture".to_string(),
             description: "".to_string(),
-            display_name: Some("Developer".to_string()),
+            display_name: Some("Fixture".to_string()),
             timeout: None,
             bundled: None,
             available_tools: Vec::new(),
         };
+        let removed_code_execution = ExtensionConfig::Builtin {
+            name: "code_execution".to_string(),
+            description: "".to_string(),
+            display_name: Some("Code Execution".to_string()),
+            timeout: None,
+            bundled: None,
+            available_tools: Vec::new(),
+        };
+        let external_developer =
+            ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
+                name: "developer".to_string(),
+                description: "".to_string(),
+                cmd: "my-developer".to_string(),
+                args: Vec::new(),
+                envs: Default::default(),
+                env_keys: Vec::new(),
+                timeout: None,
+                cwd: None,
+                bundled: None,
+                available_tools: Vec::new(),
+            });
 
         assert!(!is_extension_available(&unknown_platform));
         assert!(is_extension_available(&builtin));
+        assert!(!is_extension_available(&removed_code_execution));
+        assert!(is_extension_available(&external_developer));
+        let u = crate::agents::platform_extensions::is_unprefixed_with;
+        assert!(u("developer", None) && !u("developer", Some(&external_developer)));
     }
 
     #[test]
@@ -866,18 +894,27 @@ extensions:
     fn test_default_on_extension_enabled_when_config_empty() {
         let (config, _config_file, _secrets_file) = test_config("");
 
-        assert_eq!(configured_enabled_state(&config, "developer"), Some(true));
+        assert_eq!(
+            configured_enabled_state(&config, "agent_messages"),
+            Some(true)
+        );
     }
 
     #[test]
     fn test_configured_enabled_state_tracks_changes() {
         let (config, _config_file, _secrets_file) = test_config("");
-        set_extension_with_config(&config, builtin_entry("developer", false));
+        set_extension_with_config(&config, builtin_entry("agent_messages", false));
 
-        assert_eq!(configured_enabled_state(&config, "developer"), Some(false));
+        assert_eq!(
+            configured_enabled_state(&config, "agent_messages"),
+            Some(false)
+        );
 
-        set_extension_enabled_with_config(&config, "developer", true);
-        assert_eq!(configured_enabled_state(&config, "developer"), Some(true));
+        set_extension_enabled_with_config(&config, "agent_messages", true);
+        assert_eq!(
+            configured_enabled_state(&config, "agent_messages"),
+            Some(true)
+        );
     }
 
     #[cfg(feature = "chat-recall")]

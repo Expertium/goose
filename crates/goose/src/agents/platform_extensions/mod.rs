@@ -23,6 +23,9 @@ pub mod tom;
 
 use std::collections::HashMap;
 
+use crate::agents::ExtensionConfig as Ext;
+use crate::config::extensions::{get_extension_by_name, name_to_key};
+
 mod client;
 pub use client::PlatformExtension;
 use once_cell::sync::Lazy;
@@ -174,38 +177,6 @@ pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>
             },
         );
 
-        #[cfg(feature = "code-mode")]
-        map.insert(
-            code_execution::EXTENSION_NAME,
-            PlatformExtensionDef {
-                name: code_execution::EXTENSION_NAME,
-                display_name: "Code Mode",
-                description:
-                    "Goose will make extension calls through code execution, saving tokens",
-                default_enabled: false,
-                unprefixed_tools: true,
-                hidden: false,
-                client_factory: |ctx| {
-                    Some(Box::new(
-                        code_execution::CodeExecutionClient::new(ctx).unwrap(),
-                    ))
-                },
-            },
-        );
-
-        map.insert(
-            developer::EXTENSION_NAME,
-            PlatformExtensionDef {
-                name: developer::EXTENSION_NAME,
-                display_name: "Developer",
-                description: "Write and edit files, and execute shell commands",
-                default_enabled: true,
-                unprefixed_tools: true,
-                hidden: false,
-                client_factory: |_| Some(Box::new(developer::DeveloperClient::new().unwrap())),
-            },
-        );
-
         map.insert(
             tom::EXTENSION_NAME,
             PlatformExtensionDef {
@@ -315,12 +286,24 @@ pub struct PlatformExtensionDef {
     pub client_factory: fn(PlatformExtensionContext) -> Option<Box<dyn PlatformExtension>>,
 }
 
-/// Returns true if the named extension is a first-class platform extension
-/// whose tools are exposed unprefixed and remain visible during code execution mode.
+/// Extensions removed from the platform registry. Legacy configs for them are
+/// ignored instead of being treated as MCP extensions that cannot start.
+pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 2] = ["code_execution", "developer"];
+
+pub(crate) fn is_legacy_removed_extension(name: &str) -> bool {
+    let key = crate::config::extensions::name_to_key(name);
+    LEGACY_REMOVED_EXTENSIONS.contains(&key.as_str())
+}
+
+/// Returns true if the named extension's tools are exposed unprefixed in code execution mode.
 pub fn is_unprefixed_extension(name: &str) -> bool {
-    PLATFORM_EXTENSIONS
-        .get(crate::config::extensions::name_to_key(name).as_str())
-        .is_some_and(|def| def.unprefixed_tools)
+    is_unprefixed_with(name, get_extension_by_name(name).as_ref())
+}
+pub(crate) fn is_unprefixed_with(name: &str, configured: Option<&Ext>) -> bool {
+    if let Some(def) = PLATFORM_EXTENSIONS.get(name_to_key(name).as_str()) {
+        return def.unprefixed_tools;
+    }
+    is_legacy_removed_extension(name) && !matches!(configured, Some(Ext::External { .. }))
 }
 
 pub fn is_hidden_extension(name: &str) -> bool {

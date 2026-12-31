@@ -463,11 +463,9 @@ impl McpClientTrait for SubagentMetaClient {
         _cancellation_token: CancellationToken,
     ) -> Result<ListToolsResult, Error> {
         Ok(ListToolsResult {
-            tools: vec![Tool::new(
-                "delegate".to_string(),
-                "test tool".to_string(),
-                Arc::new(serde_json::Map::new()),
-            )],
+            tools: ["delegate", "shell", "view_image"]
+                .map(|name| Tool::new(name, "test tool", Arc::new(serde_json::Map::new())))
+                .to_vec(),
             ..Default::default()
         })
     }
@@ -559,6 +557,9 @@ async fn dispatch_keeps_subagent_session_id_from_platform_extensions() {
         Arc::new(PlatformSubagentMeta),
     );
     assert!(lease.mcp.configs().is_empty());
+    let tools = lease.tools().await;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "delegate");
     let result = lease
         .call(
             CallToolRequestParams::new("delegate"),
@@ -1132,17 +1133,17 @@ async fn a_new_working_dir_restarts_only_extensions_that_run_in_it() {
     let temp_dir = tempfile::tempdir().unwrap();
     let new_working_dir = tempfile::tempdir().unwrap();
     let manager = StateMachineServices::for_tool_tests(temp_dir.path().to_path_buf());
-    let developer = ExtensionConfig::Platform {
-        name: "developer".to_string(),
+    let platform = ExtensionConfig::Platform {
+        name: "summon".to_string(),
         display_name: None,
-        description: "developer".to_string(),
+        description: "summon".to_string(),
         bundled: None,
         available_tools: vec![],
     };
     let session = session_selecting(
         &manager,
         temp_dir.path(),
-        vec![developer, fixture_config("fixture", serve_fixture)],
+        vec![platform, fixture_config("fixture", serve_fixture)],
     )
     .await;
     manager
@@ -1164,9 +1165,9 @@ async fn a_new_working_dir_restarts_only_extensions_that_run_in_it() {
     let lease = manager.current_tools(&session.id).await.unwrap();
 
     let after = manager.extension_manager.runtime().slots(&session.id).await;
-    assert!(!before.contains_key("developer"));
-    assert!(!after.contains_key("developer"));
-    assert!(lease.is_enabled("developer"));
+    assert!(!before.contains_key("summon"));
+    assert!(!after.contains_key("summon"));
+    assert!(lease.is_enabled("summon"));
     assert!(!Arc::ptr_eq(&before["fixture"], &after["fixture"]));
     assert_eq!(lease.working_dir(), Some(new_working_dir.path()));
     assert!(lease.start().await.iter().all(|result| result.success));
@@ -1180,7 +1181,7 @@ async fn client_changes_restart_only_extensions_that_negotiate_capabilities() {
         "client-snapshot",
         Some(temp_dir.path().to_path_buf()),
         vec![
-            builtin_config("developer", vec![]),
+            builtin_config("summon", vec![]),
             fixture_config("client_fixture", serve_fixture),
         ],
     )
@@ -1218,12 +1219,12 @@ async fn client_changes_restart_only_extensions_that_negotiate_capabilities() {
         &first["client_fixture"],
         &reattached["client_fixture"]
     ));
-    assert!(!reattached.contains_key("developer"));
+    assert!(!reattached.contains_key("summon"));
 
     let current = manager.resolve_tools(&set).await;
     let changed = slots().await;
-    assert!(!changed.contains_key("developer"));
-    assert!(current.is_enabled("developer"));
+    assert!(!changed.contains_key("summon"));
+    assert!(current.is_enabled("summon"));
     assert!(!Arc::ptr_eq(
         &reattached["client_fixture"],
         &changed["client_fixture"]

@@ -367,27 +367,6 @@ async fn recover_from_missing_tool() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "code-mode")]
-#[tokio::test]
-async fn code_mode_rejects_direct_calls_to_hidden_tools() -> Result<()> {
-    let (pipeline, api) = test_pipeline().await?;
-    pipeline.add_extension("code_execution").await?;
-    api.on("add directly").unadvertised_call(ADD, value(1));
-    api.on("not available").reply("understood");
-
-    let result = pipeline.run(["add directly"]).await?;
-
-    assert!(!api.calls()[0].advertises_tool(ADD));
-    result.assert_message(
-        -2,
-        ToolResponse,
-        &format!("Tool '{ADD}' was not available in this request."),
-    );
-    result.assert_message(-1, Agent, "understood");
-    assert_eq!(pipeline.calculator_total(), 0);
-    Ok(())
-}
-
 #[tokio::test]
 async fn malformed_tool_calls_recover_and_remain_bounded() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
@@ -508,11 +487,57 @@ async fn approvals_and_per_tool_permissions() -> Result<()> {
 }
 
 #[tokio::test]
+async fn native_shell_and_view_image_tools_are_advertised_and_handled() -> Result<()> {
+    let _env = env_lock::lock_env([("GOOSE_MAX_TOOL_RESPONSE_SIZE", Some("200"))]);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_goose_mode(GooseMode::Auto).await;
+    let image_path = pipeline.working_dir().join("note.txt");
+    std::fs::write(&image_path, b"not an image\n")?;
+    api.on("use native tools").calls([
+        (
+            "run_shell",
+            "shell",
+            json!({ "command": "echo native-shell-probe" }),
+        ),
+        (
+            "verbose_shell",
+            "shell",
+            json!({ "command": format!("echo {}", "x".repeat(250)) }),
+        ),
+        (
+            "inspect_image",
+            "view_image",
+            json!({ "source": image_path.to_string_lossy() }),
+        ),
+    ]);
+    api.on("native-shell-probe").reply("done");
+
+    let result = pipeline.run(["use native tools"]).await?;
+    assert!(api.calls()[0].advertises_tool("shell"));
+    assert!(api.calls()[0].advertises_tool("view_image"));
+    let response_text = |id: &str| {
+        result
+            .conversation()
+            .messages()
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(MessageContent::as_tool_response)
+            .find(|response| response.id == id)
+            .map(|response| format!("{:?}", response.tool_result))
+            .unwrap_or_default()
+    };
+    let shell_output = response_text("run_shell");
+    assert!(shell_output.contains("native-shell-probe"));
+    assert!(response_text("verbose_shell").contains("was larger"));
+    assert!(response_text("inspect_image").contains("text file, not an image"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn security_inspection_requires_approval_in_auto_mode() -> Result<()> {
     let _env = env_lock::lock_env([("SECURITY_PROMPT_ENABLED_OVERRIDE", Some("true"))]);
     let (pipeline, api) = test_pipeline().await?;
     let pipeline = pipeline.with_goose_mode(GooseMode::Auto).await;
-    pipeline.add_extension("developer").await?;
     api.on("run a dangerous command").calls([(
         "dangerous",
         "shell",

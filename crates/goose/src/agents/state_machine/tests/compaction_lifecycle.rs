@@ -19,6 +19,8 @@ const WRITE_SUMMARY: &str = "write a structured summary of the conversation so f
 /// The standalone summarization request used for recovery and fallback.
 const SUMMARIZE_HISTORY: &str = "Please summarize the conversation history";
 const SUMMARIZE_TOOL_PAIR: &str = "summarize a tool call & response pair";
+/// Room for the always-advertised native tool schemas inside the context limit.
+const NATIVE_TOOL_SCHEMA_HEADROOM: usize = 30_000;
 
 #[tokio::test]
 async fn proactive_and_manual_compaction_continue_with_replaced_usage() -> Result<()> {
@@ -32,7 +34,7 @@ async fn proactive_and_manual_compaction_continue_with_replaced_usage() -> Resul
 
     let half_full = format!(
         "fill the context {}",
-        "x".repeat(pipeline.context_limit() / 2)
+        "x".repeat(pipeline.context_limit() / 2 - NATIVE_TOOL_SCHEMA_HEADROOM)
     );
     pipeline.run([half_full.as_str()]).await?;
     let budget = pipeline.run(["check the budget"]).await?;
@@ -323,7 +325,7 @@ async fn a_failed_in_band_request_reports_the_error_and_restores_the_prompt() ->
 #[tokio::test]
 async fn an_attachment_only_prompt_is_replayed_after_compaction_in_a_tool_loop() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
-    let image = "A".repeat((pipeline.context_limit() as f64 * 0.7) as usize);
+    let image = "A".repeat((pipeline.context_limit() as f64 * 0.8) as usize);
     api.on(&image).call(ADD, value(1));
     api.on(WRITE_SUMMARY).reply("inband-notes");
     api.on("Your context was compacted")
@@ -354,7 +356,7 @@ async fn a_tool_call_in_reply_to_the_compaction_request_is_not_executed() -> Res
 
     let half_full = format!(
         "fill the context {}",
-        "x".repeat(pipeline.context_limit() / 2)
+        "x".repeat(pipeline.context_limit() / 2 - NATIVE_TOOL_SCHEMA_HEADROOM)
     );
     pipeline.run([half_full.as_str()]).await?;
     pipeline

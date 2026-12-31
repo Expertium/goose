@@ -356,6 +356,66 @@ impl PlatformExtension for DeveloperClient {
     }
 }
 
+pub(crate) const SHELL_TOOL_NAME: &str = "shell";
+pub(crate) const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
+
+pub(crate) fn is_native_tool_name(name: &str) -> bool {
+    name == SHELL_TOOL_NAME || name == VIEW_IMAGE_TOOL_NAME
+}
+
+pub(crate) fn parse_args<T: JsonSchema + serde::de::DeserializeOwned>(
+    arguments: Option<JsonObject>,
+) -> Result<T, String> {
+    let schema = Value::Object(DeveloperClient::schema::<T>()).to_string();
+    let value = arguments
+        .map(Value::Object)
+        .ok_or_else(|| format!("Missing arguments. Expected schema: {schema}"))?;
+    serde_json::from_value(value)
+        .map_err(|e| format!("Failed to parse arguments: {e}. Expected schema: {schema}"))
+}
+
+pub(crate) fn native_tools() -> Vec<Tool> {
+    let shell = shell_display_name();
+    let newline_note = if shell == "cmd" {
+        " cmd.exe silently truncates commands at the first newline. Multi-line `python -c` \
+         and `powershell -Command` commands are rewritten to run safely; for other \
+         multi-line content use `&` to chain on one line, write a script file, or set \
+         GOOSE_SHELL=powershell."
+    } else {
+        ""
+    };
+    let shell_description = format!(
+        "Execute a shell command in the current dir. Commands run under `{shell}` (set GOOSE_SHELL to override) - write command strings in that shell's syntax.{newline_note} Returns an object with stdout and stderr as separate fields. The output of each stream is limited to up to 2000 lines, and longer outputs will be saved to a temporary file. timeouts default to GOOSE_DEFAULT_EXTENSION_TIMEOUT (300 seconds if unset) and clamp to 1..=3600 seconds.",
+    );
+    vec![
+        Tool::new(
+            SHELL_TOOL_NAME.to_string(),
+            shell_description,
+            DeveloperClient::schema::<ShellParams>(),
+        )
+        .with_output_schema::<ShellOutput>()
+        .annotate(ToolAnnotations::from_raw(
+            Some("Shell".to_string()),
+            Some(false),
+            Some(true),
+            Some(false),
+            Some(true),
+        )),
+        Tool::new(
+            VIEW_IMAGE_TOOL_NAME.to_string(),
+            "View IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. Reports the image width and height and clamps out-of-bounds crops to the image bounds. To read text files, use the shell tool.".to_string(),
+            DeveloperClient::schema::<ImageReadParams>(),
+        )
+        .annotate(ToolAnnotations::from_raw(
+            Some("View Image".to_string()),
+            Some(false),
+            Some(false),
+            Some(true),
+            Some(true),
+        )),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

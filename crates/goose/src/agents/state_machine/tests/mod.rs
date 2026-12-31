@@ -5,7 +5,6 @@ use self::pipeline::MessageKind::{Agent, Error, ToolCall};
 use self::pipeline::{test_pipeline, MAX_TURNS};
 use crate::agents::state_machine::ops_retry::NUDGED;
 use crate::agents::state_machine::Emitter;
-use crate::session::extension_data::{EnabledExtensionsState, ExtensionData, ExtensionState};
 use oi_kit_agent::max_turns::MAX_TURNS_MESSAGE;
 
 mod agent_reply;
@@ -154,30 +153,6 @@ async fn bang_shell_requests_the_shell_tool() -> Result<()> {
 
     let result = pipeline.run(["!echo hello"]).await?;
     result.assert_message(1, ToolCall, r#"shell({"command":"echo hello"})"#);
-    assert_eq!(api.call_count(), 0);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn doctor_refuses_without_developer_before_inference() -> Result<()> {
-    let (pipeline, api) = test_pipeline().await?;
-    let mut extension_data = ExtensionData::default();
-    EnabledExtensionsState::new(Vec::new()).to_extension_data(&mut extension_data)?;
-    pipeline
-        .session_manager
-        .update(&pipeline.session_id)
-        .extension_data(extension_data)
-        .apply()
-        .await?;
-
-    let result = pipeline.run(["/doctor"]).await?;
-
-    result.assert_message(
-        -1,
-        Agent,
-        crate::doctor::DEVELOPER_EXTENSION_REQUIRED_MESSAGE,
-    );
     assert_eq!(api.call_count(), 0);
 
     Ok(())

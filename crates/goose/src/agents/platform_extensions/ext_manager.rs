@@ -485,7 +485,7 @@ mod tests {
     }
 
     fn manage_arguments(action: &str) -> JsonObject {
-        manage_arguments_for(action, "developer")
+        manage_arguments_for(action, "todo")
     }
 
     fn manage_arguments_for(action: &str, extension_name: &str) -> JsonObject {
@@ -531,7 +531,7 @@ mod tests {
         assert_eq!(
             ExtensionMutation::take(&mut user_enable),
             Some(ExtensionMutation::Enable {
-                name: "developer".to_string()
+                name: "todo".to_string()
             })
         );
         assert!(
@@ -541,7 +541,7 @@ mod tests {
         assert!(
             !manager
                 .extension_manager
-                .is_extension_enabled(&user_id, "developer")
+                .is_extension_enabled(&user_id, "todo")
                 .await
                 .unwrap(),
             "the tool declares the change; the loop applies it"
@@ -551,7 +551,7 @@ mod tests {
         assert_eq!(
             ExtensionMutation::take(&mut user_disable),
             Some(ExtensionMutation::Disable {
-                name: "developer".to_string()
+                name: "todo".to_string()
             })
         );
     }
@@ -608,7 +608,7 @@ mod tests {
         assert!(unknown_enable.is_error.unwrap_or(false));
         assert!(!manager
             .extension_manager
-            .is_extension_enabled(&subagent_id, "developer")
+            .is_extension_enabled(&subagent_id, "todo")
             .await
             .unwrap());
     }
