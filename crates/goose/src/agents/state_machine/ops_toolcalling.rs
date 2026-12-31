@@ -407,7 +407,7 @@ impl Operation<Session, GooseEffect> for ToolDeferralOperation {
                         .is_ok_and(|call| call.name == ENABLE_TOOLS)
             })
             .collect();
-        if requests.is_empty() {
+        if requests.is_empty() || !self.deferral.applies() {
             return not_applicable();
         }
         let tools = self

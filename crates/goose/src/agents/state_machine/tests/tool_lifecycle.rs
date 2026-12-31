@@ -225,6 +225,21 @@ async fn deferred_tools_follow_the_conversation_lifecycle() -> Result<()> {
 }
 
 #[tokio::test]
+async fn enable_tools_is_rejected_when_deferral_is_disabled() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    api.on("enable add")
+        .unadvertised_call("enable_tools", json!({"tool_names": [ADD]}));
+    api.on("not available").reply("enable_tools was rejected");
+
+    let result = pipeline.run(["enable add"]).await?;
+
+    assert!(!api.calls()[0].advertises_tool("enable_tools"));
+    result.assert_message(-2, ToolResponse, "not available");
+    result.assert_message(-1, Agent, "enable_tools was rejected");
+    Ok(())
+}
+
+#[tokio::test]
 async fn provider_turn_executes_only_advertised_registered_tools() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
     api.on("try the app-only tool")
