@@ -628,15 +628,45 @@ async fn platform_tools_named_like_native_tools_are_not_advertised() {
     let tools = lease.tools().await;
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "visible_tool");
-    let _ = lease
+
+    let visible = lease
         .call(
-            CallToolRequestParams::new("set_thinking_effort"),
+            CallToolRequestParams::new("visible_tool"),
             CallRequest::default(),
             CancellationToken::new(),
             &manager,
         )
-        .await;
-    assert!(!called.load(Ordering::SeqCst));
+        .await
+        .unwrap()
+        .result
+        .await
+        .unwrap();
+    assert!(called.load(Ordering::SeqCst));
+    assert!(visible.is_error != Some(true));
+    called.store(false, Ordering::SeqCst);
+
+    for name in ["set_thinking_effort", "send_message"] {
+        let rejected = match lease
+            .call(
+                CallToolRequestParams::new(name),
+                CallRequest::default(),
+                CancellationToken::new(),
+                &manager,
+            )
+            .await
+        {
+            Err(_) => true,
+            Ok(call) => match call.result.await {
+                Err(_) => true,
+                Ok(result) => result.is_error.unwrap_or(false),
+            },
+        };
+        assert!(
+            rejected,
+            "colliding native name {name} must not execute the platform handler"
+        );
+        assert!(!called.load(Ordering::SeqCst));
+    }
 }
 
 fn app_tool(name: &str) -> Tool {
