@@ -318,32 +318,25 @@ describe('ContextXrayDialog', () => {
     await waitFor(() => expect(screen.getByText('2k')).toBeInTheDocument());
   });
 
+  const cacheIdleReport = (sessionId: string, totalTokens = 1_750, signature = defaultSignature) =>
+    cacheContextReport(sessionId, report, { isTurnRunning: false, totalTokens, signature });
+
   it('shows a report cached by another writer while the dialog is waiting', () => {
     getContextReport.mockReturnValueOnce(new Promise(() => {}));
     renderDialog();
     expect(screen.getByTestId('context-report-loading')).toBeInTheDocument();
     act(() => {
-      cacheContextReport('session-1', report, {
-        isTurnRunning: false,
-        totalTokens: 1_750,
-        signature: defaultSignature,
-      });
+      cacheIdleReport('session-1');
     });
     expect(screen.getByText('1.8k')).toBeInTheDocument();
     expect(getContextReport).toHaveBeenCalledTimes(1);
   });
 
-  it('does not restart an in-flight fetch when the cache changes elsewhere', async () => {
-    const pending = deferred();
-    getContextReport.mockReturnValueOnce(pending.promise);
+  it('does not restart an in-flight fetch when the cache changes elsewhere', () => {
+    getContextReport.mockReturnValueOnce(deferred().promise);
     renderDialog();
-    await waitFor(() => expect(getContextReport).toHaveBeenCalledTimes(1));
     act(() => {
-      cacheContextReport('other-session', report, {
-        isTurnRunning: false,
-        totalTokens: 900,
-        signature: 'other',
-      });
+      cacheIdleReport('other-session', 900, 'other');
     });
     expect(getContextReport).toHaveBeenCalledTimes(1);
   });
@@ -353,11 +346,7 @@ describe('ContextXrayDialog', () => {
     renderDialog();
     await waitFor(() => expect(screen.getByText(loadError)).toBeInTheDocument());
     act(() => {
-      cacheContextReport('other-session', report, {
-        isTurnRunning: false,
-        totalTokens: 900,
-        signature: 'other',
-      });
+      cacheIdleReport('other-session', 900, 'other');
     });
     expect(getContextReport).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByLabelText('Refresh'));

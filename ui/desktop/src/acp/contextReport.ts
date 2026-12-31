@@ -101,11 +101,7 @@ export function deleteCachedContextReport(sessionId: string): void {
   bumpCacheVersion();
 }
 
-/**
- * A turn changed the transcript, so a report fetched while idle before the turn
- * is stale even when the token total happens to be unchanged. Drop the cache
- * entry and reject any request that started before the turn ended.
- */
+// A turn or transcript reload can stale an idle report even with an unchanged token total.
 export function invalidateContextReportForTurnEnd(sessionId: string): void {
   turnGenerations.set(sessionId, turnGenerationOf(sessionId) + 1);
   reportCache.delete(sessionId);
