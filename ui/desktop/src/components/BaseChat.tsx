@@ -702,6 +702,7 @@ export default function BaseChat({
             <ChatInput
               inputRef={chatInputRef}
               sessionId={sessionId}
+              isActiveSession={isActiveSession}
               handleSubmit={chatInputSubmit}
               chatState={chatState}
               hasActiveRun={hasActiveRun}

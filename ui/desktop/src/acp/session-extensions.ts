@@ -1,5 +1,6 @@
 import type { ExtensionConfig } from '../types/extensions';
 import { getAcpClient } from './acpConnection';
+import { deleteCachedContextReport } from './contextReport';
 import { extensionConfigToGooseExtension, gooseExtensionToExtensionConfig } from './extensions';
 import { withAcpRequestTimeout } from './requestTimeout';
 
@@ -38,6 +39,7 @@ export async function addSessionExtension(
   }
   const client = await getAcpClient();
   await client.goose.sessionExtensionsAdd_unstable({ sessionId, extension });
+  deleteCachedContextReport(sessionId);
 }
 
 export async function removeSessionExtension(
@@ -46,4 +48,5 @@ export async function removeSessionExtension(
 ): Promise<void> {
   const client = await getAcpClient();
   await client.goose.sessionExtensionsRemove_unstable({ sessionId, extensionKey });
+  deleteCachedContextReport(sessionId);
 }

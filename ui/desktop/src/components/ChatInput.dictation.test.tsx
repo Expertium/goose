@@ -7,6 +7,7 @@ import { ChatState } from '../types/chatState';
 import type { UserInput } from '../types/message';
 import { LocalMessageStorage } from '../utils/localMessageStorage';
 import ChatInput from './ChatInput';
+import { invalidateContextReportsForConfigChange, prefetchContextReport } from '../acp/contextReport';
 import { TooltipProvider } from './ui/Tooltip';
 
 vi.mock('../hooks/useAudioRecorder', () => ({
@@ -30,6 +31,10 @@ vi.mock('./GitBranchIndicator', () => ({ GitBranchIndicator: () => null }));
 vi.mock('./bottom_menu/BottomMenuExtensionSelection', () => ({
   BottomMenuExtensionSelection: () => null,
 }));
+vi.mock('../acp/contextReport', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../acp/contextReport')>();
+  return { ...actual, prefetchContextReport: vi.fn() };
+});
 
 let nextSessionId = 0;
 const throwRefusal = () => {
@@ -105,6 +110,40 @@ describe('ChatInput dictation', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('prefetches the context report only for the active session', () => {
+    vi.mocked(prefetchContextReport).mockClear();
+    const renderWithActive = (isActiveSession: boolean) => (
+      <IntlTestWrapper>
+        <TooltipProvider>
+          <ChatInput
+            sessionId="session-1"
+            isActiveSession={isActiveSession}
+            handleSubmit={vi.fn()}
+            hasActiveRun={false}
+            chatState={ChatState.Idle}
+            initialValue=""
+            setView={vi.fn()}
+            totalTokens={1500}
+            workingDir="/repo"
+            onWorkingDirChange={vi.fn()}
+          />
+        </TooltipProvider>
+      </IntlTestWrapper>
+    );
+
+    const { rerender, unmount } = render(renderWithActive(false));
+    expect(prefetchContextReport).not.toHaveBeenCalled();
+
+    rerender(renderWithActive(true));
+    expect(prefetchContextReport).toHaveBeenCalledWith('session-1', 1500, expect.any(String));
+
+    act(() => {
+      invalidateContextReportsForConfigChange();
+    });
+    expect(prefetchContextReport).toHaveBeenCalledTimes(2);
+    unmount();
   });
 
   it.each(['submit', 'submit.', ' \nSuBmIt.\t '])('sends the current draft for %j', (text) => {

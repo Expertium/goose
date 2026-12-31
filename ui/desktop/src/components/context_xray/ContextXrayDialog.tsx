@@ -1,8 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { RefreshCw, ScrollText } from 'lucide-react';
 import { defineMessages, useIntl } from '../../i18n';
 import { cn } from '../../utils';
-import { getContextReport, type ContextReport } from '../../acp/contextReport';
+import {
+  beginContextReportRequest,
+  cacheContextReport,
+  getContextReport,
+  getContextReportCacheVersion,
+  isContextReportFresh,
+  readCachedContextReport,
+  subscribeContextReportCache,
+  type ContextReport,
+} from '../../acp/contextReport';
 import { formatPercent, formatTokenCount } from '../../utils/usageFormatting';
 import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog';
@@ -81,6 +90,8 @@ interface ContextXrayDialogProps {
   totalTokens: number;
   /** While a turn is running, token updates must not restart the report fetch. */
   isTurnRunning: boolean;
+  /** Context-affecting settings (model, provider, working directory) at open time. */
+  contextSignature?: string;
   onCompact: () => void;
   compactDisabled: boolean;
 }
@@ -91,55 +102,105 @@ export function ContextXrayDialog({
   sessionId,
   totalTokens,
   isTurnRunning,
+  contextSignature = '',
   onCompact,
   compactDisabled,
 }: ContextXrayDialogProps) {
   const intl = useIntl();
-  const [report, setReport] = useState<ContextReport | null>(null);
+  const [report, setReport] = useState<ContextReport | null>(() => readCachedContextReport(sessionId));
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
   const requestIdRef = useRef(0);
+  const wasOpenRef = useRef(false);
+  const cacheVersion = useSyncExternalStore(
+    subscribeContextReportCache,
+    getContextReportCacheVersion,
+    getContextReportCacheVersion
+  );
 
-  const fetchReport = useCallback(async () => {
-    const requestId = ++requestIdRef.current;
-    setLoading(true);
-    try {
-      const result = await getContextReport(sessionId);
-      if (requestId !== requestIdRef.current) return;
-      setReport(result);
+  const fetchReport = useCallback(
+    async (retryAfterStale = false) => {
+      const requestId = ++requestIdRef.current;
+      const request = beginContextReportRequest(sessionId);
+      setLoading(true);
       setError(false);
-    } catch (err) {
-      if (requestId !== requestIdRef.current) return;
-      console.error('Failed to load context report:', err);
-      setReport(null);
-      setError(true);
-    } finally {
-      if (requestId === requestIdRef.current) setLoading(false);
-    }
-  }, [sessionId]);
+      try {
+        const result = await getContextReport(sessionId);
+        if (requestId !== requestIdRef.current) return;
+        const cached = cacheContextReport(sessionId, result, {
+          isTurnRunning,
+          totalTokens,
+          signature: contextSignature,
+          request,
+        });
+        if (!cached) {
+          // The config or session changed while this request was in flight; discard
+          // the superseded report and retry once so the dialog never shows stale data.
+          if (!retryAfterStale) {
+            void fetchReport(true);
+            return;
+          }
+          const fallback = readCachedContextReport(sessionId);
+          if (fallback) {
+            setReport(fallback);
+            setError(false);
+          } else {
+            setError(true);
+          }
+          return;
+        }
+        setReport(result);
+        setError(false);
+      } catch (err) {
+        if (requestId !== requestIdRef.current) return;
+        console.error('Failed to load context report:', err);
+        setError(true);
+      } finally {
+        if (requestId === requestIdRef.current) setLoading(false);
+      }
+    },
+    [contextSignature, isTurnRunning, sessionId, totalTokens]
+  );
 
-  const lastFetchRef = useRef<{ isTurnRunning: boolean; totalTokens: number } | null>(null);
+  const lastFetchRef = useRef<{
+    isTurnRunning: boolean;
+    totalTokens: number;
+    signature: string;
+  } | null>(null);
   useEffect(() => {
     requestIdRef.current += 1;
     lastFetchRef.current = null;
-    setReport(null);
+    setReport(readCachedContextReport(sessionId));
     setError(false);
     setLoading(false);
   }, [sessionId]);
 
   useEffect(() => {
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
     if (!open) {
-      lastFetchRef.current = null;
       return;
     }
+    const cachedReport = readCachedContextReport(sessionId);
+    if (cachedReport) {
+      setReport(cachedReport);
+    }
+    if (justOpened) {
+      setError(false);
+    }
     const last = lastFetchRef.current;
+    const cachedFresh = isContextReportFresh(sessionId, {
+      isTurnRunning,
+      totalTokens,
+      signature: contextSignature,
+    });
+    const turnJustFinished = Boolean(last?.isTurnRunning) && !isTurnRunning;
+    const openedWithoutCachedReport = justOpened && !cachedReport;
     const shouldFetch =
-      !last ||
-      (last.isTurnRunning && !isTurnRunning) ||
-      (!isTurnRunning && last.totalTokens !== totalTokens);
-    lastFetchRef.current = { isTurnRunning, totalTokens };
+      turnJustFinished || openedWithoutCachedReport || (!cachedFresh && (!last || !isTurnRunning));
+    lastFetchRef.current = { isTurnRunning, totalTokens, signature: contextSignature };
     if (shouldFetch) void fetchReport();
-  }, [open, isTurnRunning, totalTokens, fetchReport]);
+  }, [cacheVersion, contextSignature, open, isTurnRunning, totalTokens, sessionId, fetchReport]);
 
   const handleCompact = () => {
     onCompact();
