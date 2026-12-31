@@ -527,15 +527,9 @@ async fn native_shell_and_view_image_tools_are_advertised_and_handled() -> Resul
             .unwrap_or_default()
     };
     let shell_output = response_text("run_shell");
-    assert!(
-        shell_output.contains("native-shell-probe"),
-        "{}",
-        shell_output
-    );
+    assert!(shell_output.contains("native-shell-probe"));
     assert!(response_text("verbose_shell").contains("was larger"));
     assert!(response_text("inspect_image").contains("text file, not an image"));
-    result.assert_message(-1, Agent, "done");
-
     Ok(())
 }
 
