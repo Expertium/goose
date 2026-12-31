@@ -28,7 +28,12 @@ import {
   type AcpCreditsExhaustedError,
 } from './errors';
 import { cancelAcpPermissionRequests, pendingAcpPermissionRequestIds } from './permissionRequests';
-import { acpCancelPrompt, acpPromptSession, acpSteerSession } from './prompt';
+import {
+  acquireAcpPromptClient,
+  acpCancelPrompt,
+  acpPromptSession,
+  acpSteerSession,
+} from './prompt';
 import {
   acpForkSession,
   acpGetSessionListItem,
@@ -61,6 +66,12 @@ export type PromptOutcome = { status: 'completed' } | { status: 'failed'; messag
 
 export interface AcpSubmitMessageOptions extends AcpSnapshotOptions {
   onFinish(outcome: PromptOutcome): void | Promise<void>;
+  /** Keep a newly inserted optimistic message across replays until it dispatches. */
+  preserveOptimisticMessage?: boolean;
+  /** Runs once after the replay barrier and client acquisition, before the prompt dispatches. */
+  preparePromptDispatch?: () => Promise<void>;
+  /** Reapplies the prepared local transcript after a replay completes while dispatch is pending. */
+  syncPromptTranscript?: () => void;
 }
 
 export interface AcpChatSessionController {
@@ -88,7 +99,7 @@ export interface AcpChatSessionController {
     editType: 'fork' | 'edit',
     retainedImages: ImageData[],
     options: AcpSubmitMessageOptions
-  ): Promise<void>;
+  ): Promise<boolean>;
 }
 
 function createAcpCreditsExhaustedMessage(error: AcpCreditsExhaustedError): Message {
@@ -239,22 +250,35 @@ async function createSession(
 }
 
 const sessionLoadQueues = new Map<string, Promise<void>>();
+// Only session loads that replay the transcript. Message window loads share the queue for
+// serialization but do not block a prompt.
+const replayLoadQueues = new Map<string, Promise<void>>();
 
 async function enqueueSessionLoad(
   sessionId: string,
   options: AcpLoadSessionOptions = {}
 ): Promise<void> {
-  await enqueueSessionTask(sessionId, () => loadSessionFromServer(sessionId, options));
+  await enqueueSessionTask(sessionId, () => loadSessionFromServer(sessionId, options), true);
 }
-async function enqueueSessionTask(sessionId: string, task: () => Promise<void>): Promise<void> {
+async function enqueueSessionTask(
+  sessionId: string,
+  task: () => Promise<void>,
+  replay = false
+): Promise<void> {
   const previous = sessionLoadQueues.get(sessionId) ?? Promise.resolve();
   const current = previous.catch(() => undefined).then(task);
   sessionLoadQueues.set(sessionId, current);
+  if (replay) {
+    replayLoadQueues.set(sessionId, current);
+  }
   try {
     await current;
   } finally {
     if (sessionLoadQueues.get(sessionId) === current) {
       sessionLoadQueues.delete(sessionId);
+    }
+    if (replay && replayLoadQueues.get(sessionId) === current) {
+      replayLoadQueues.delete(sessionId);
     }
   }
 }
@@ -540,23 +564,202 @@ function waitForActiveRunEnd(sessionId: string, runId: string): Promise<void> {
   });
 }
 
+function waitForSessionReplayFlagToClear(
+  sessionId: string,
+  cancelPromise: Promise<void>
+): Promise<void> {
+  if (!acpChatSessionStore.getSnapshot(sessionId)?.replaying) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const unsubscribe = acpChatSessionStore.subscribe(sessionId, (next) => {
+      if (next.replaying || settled) {
+        return;
+      }
+      settled = true;
+      unsubscribe();
+      resolve();
+    });
+    void cancelPromise.then(() => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      unsubscribe();
+      resolve();
+    });
+  });
+}
+
+interface ReplayWaitHandle {
+  cancelled: boolean;
+  cancelPromise: Promise<void>;
+  cancel: () => void;
+}
+
+const replayWaitHandles = new Map<string, Set<ReplayWaitHandle>>();
+
+function createReplayWaitHandle(sessionId: string): ReplayWaitHandle {
+  let resolveCancel!: () => void;
+  const cancelPromise = new Promise<void>((resolve) => {
+    resolveCancel = resolve;
+  });
+  const handle: ReplayWaitHandle = {
+    cancelled: false,
+    cancelPromise,
+    cancel: () => {
+      if (handle.cancelled) {
+        return;
+      }
+      handle.cancelled = true;
+      resolveCancel();
+    },
+  };
+  let handles = replayWaitHandles.get(sessionId);
+  if (!handles) {
+    handles = new Set();
+    replayWaitHandles.set(sessionId, handles);
+  }
+  handles.add(handle);
+  return handle;
+}
+
+function releaseReplayWaitHandle(sessionId: string, handle: ReplayWaitHandle): void {
+  const handles = replayWaitHandles.get(sessionId);
+  if (!handles) {
+    return;
+  }
+  handles.delete(handle);
+  if (handles.size === 0) {
+    replayWaitHandles.delete(sessionId);
+  }
+}
+
+function cancelReplayWaits(sessionId: string): void {
+  const handles = replayWaitHandles.get(sessionId);
+  if (!handles) {
+    return;
+  }
+  for (const handle of handles) {
+    handle.cancel();
+  }
+}
+
+async function waitForSessionReplay(
+  sessionId: string,
+  handle: ReplayWaitHandle
+): Promise<boolean> {
+  while (
+    !handle.cancelled &&
+    (acpChatSessionStore.getSnapshot(sessionId)?.replaying ||
+      replayLoadQueues.has(sessionId))
+  ) {
+    const pendingLoad = replayLoadQueues.get(sessionId);
+    if (!pendingLoad) {
+      await waitForSessionReplayFlagToClear(sessionId, handle.cancelPromise);
+      continue;
+    }
+    await Promise.race([pendingLoad.catch(() => undefined), handle.cancelPromise]);
+  }
+  return !handle.cancelled;
+}
+
 async function submitMessage(
   sessionId: string,
   userMessage: Message,
   options: AcpSubmitMessageOptions
 ): Promise<boolean> {
+  // While the replay wait or client acquisition is pending the optimistic user message is
+  // kept in the store strictly by its client id across replay completions. It is cleared just
+  // before the prompt dispatches, after which the server transcript owns the message.
   assertNoPendingPromptCancellation(sessionId);
-
-  const snapshot = acpChatSessionStore.getSnapshot(sessionId);
-  if (snapshot?.activePromptAttemptId) {
+  const initialSnapshot = acpChatSessionStore.getSnapshot(sessionId);
+  if (initialSnapshot?.activePromptAttemptId) {
     return false;
   }
+  const preserveOptimistic =
+    options.preserveOptimisticMessage !== false &&
+    Boolean(userMessage.id) &&
+    Boolean(initialSnapshot?.messages.some((message) => message.id === userMessage.id));
+  if (preserveOptimistic) {
+    acpChatSessionActions.markPendingLocalPromptMessage(sessionId, userMessage);
+  }
+  let pendingCleared = false;
+  const clearPendingPrompt = () => {
+    if (!preserveOptimistic || pendingCleared) {
+      return;
+    }
+    pendingCleared = true;
+    acpChatSessionActions.clearPendingLocalPromptMessage(sessionId, userMessage.id ?? '');
+  };
 
-  const promptAttemptId = uuidv7();
-  acpChatSessionActions.startPromptAttempt(sessionId, promptAttemptId);
-
+  const replayWait = createReplayWaitHandle(sessionId);
   try {
-    const outcome = await promptOrSteer(sessionId, userMessage);
+    // Keep the replay wait open across client acquisition: a recovery or background replay
+    // may be enqueued during either wait, and the prompt must never dispatch during a replay.
+    let clientAcquired = false;
+    let prepared = false;
+    while (true) {
+      const awaitingReplay =
+        acpChatSessionStore.getSnapshot(sessionId)?.replaying || replayLoadQueues.has(sessionId);
+      const replayed = await waitForSessionReplay(sessionId, replayWait);
+      if (!replayed) {
+        return false;
+      }
+      if (prepared && awaitingReplay) {
+        options.syncPromptTranscript?.();
+      }
+      if (!clientAcquired) {
+        let acquired: boolean;
+        try {
+          acquired = await Promise.race([
+            acquireAcpPromptClient().then(() => true),
+            replayWait.cancelPromise.then(() => false),
+          ]);
+        } catch (error) {
+          if (replayWait.cancelled) {
+            return false;
+          }
+          const message = formatAcpError(error);
+          void options.onFinish({ status: 'failed', message });
+          return !isAcpPromptRejectedError(error);
+        }
+        if (!acquired) {
+          return false;
+        }
+        clientAcquired = true;
+      }
+      if (!prepared && options.preparePromptDispatch) {
+        if (replayWait.cancelled) {
+          return false;
+        }
+        await options.preparePromptDispatch();
+        prepared = true;
+        continue;
+      }
+      if (
+        !replayWait.cancelled &&
+        !acpChatSessionStore.getSnapshot(sessionId)?.replaying &&
+        !replayLoadQueues.has(sessionId)
+      ) {
+        break;
+      }
+    }
+    releaseReplayWaitHandle(sessionId, replayWait);
+    clearPendingPrompt();
+
+    assertNoPendingPromptCancellation(sessionId);
+    const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+    if (snapshot?.activePromptAttemptId) {
+      return false;
+    }
+
+    const promptAttemptId = uuidv7();
+    acpChatSessionActions.startPromptAttempt(sessionId, promptAttemptId);
+
+    try {
+      const outcome = await promptOrSteer(sessionId, userMessage);
     const settledCancellation = acpChatSessionActions.settlePromptCancellation(
       sessionId,
       promptAttemptId
@@ -611,11 +814,10 @@ async function submitMessage(
         return false;
       }
 
-      const messages = [
-        ...(options.getCurrentSnapshot()?.messages ?? []),
-        createAcpCreditsExhaustedMessage(creditsExhaustedError),
-      ];
-      acpChatSessionActions.setMessages(sessionId, messages);
+      acpChatSessionActions.appendLocalTranscriptMessage(
+        sessionId,
+        createAcpCreditsExhaustedMessage(creditsExhaustedError)
+      );
       if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
         void options.onFinish({ status: 'failed' });
         invalidateContextReportForTurnEnd(sessionId);
@@ -629,6 +831,10 @@ async function submitMessage(
       invalidateContextReportForTurnEnd(sessionId);
     }
     return !isAcpPromptRejectedError(error);
+  }
+  } finally {
+    releaseReplayWaitHandle(sessionId, replayWait);
+    clearPendingPrompt();
   }
 }
 
@@ -662,6 +868,9 @@ function retryStop(sessionId: string): void {
 
 function stop(sessionId: string): void {
   const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+  // A prompt still waiting for the transcript replay has no server request yet; abort the
+  // wait so a deferred submit does not fire after the user pressed Stop.
+  cancelReplayWaits(sessionId);
   if (snapshot?.promptCancellation) {
     retryStop(sessionId);
     return;
@@ -705,7 +914,7 @@ async function updateMessage(
   editType: 'fork' | 'edit',
   retainedImages: ImageData[],
   options: AcpSubmitMessageOptions
-): Promise<void> {
+): Promise<boolean> {
   assertNoPendingPromptCancellation(sessionId);
 
   const currentSnapshot = options.getCurrentSnapshot();
@@ -727,7 +936,7 @@ async function updateMessage(
 
   if (editType === 'fork') {
     await forkSessionWithEditedMessage(sessionId, message, newContent, retainedImages);
-    return;
+    return true;
   }
 
   const editSnapshot = currentSnapshot ?? storedSnapshot;
@@ -768,19 +977,31 @@ async function updateMessage(
     }
   }
 
+  const updatedUserMessage = createUserMessage(newContent, retainedImages);
+  const truncatedMessages = currentMessages.filter((m) => m.created < message.created);
+  const messagesForUI = [...truncatedMessages, updatedUserMessage];
   acpChatSessionActions.setChatState(sessionId, ChatState.Thinking);
+  acpChatSessionActions.setMessages(sessionId, messagesForUI);
 
+  let truncated = false;
   try {
-    await acpTruncateSessionConversation(sessionId, message.created);
-
-    const truncatedMessages = currentMessages.filter((m) => m.created < message.created);
-    const updatedUserMessage = createUserMessage(newContent, retainedImages);
-
-    const messagesForUI = [...truncatedMessages, updatedUserMessage];
-    acpChatSessionActions.setMessages(sessionId, messagesForUI);
-
-    await submitMessage(sessionId, updatedUserMessage, options);
+    const sent = await submitMessage(sessionId, updatedUserMessage, {
+      ...options,
+      preserveOptimisticMessage: true,
+      preparePromptDispatch: async () => {
+        await acpTruncateSessionConversation(sessionId, message.created);
+        truncated = true;
+        acpChatSessionActions.setMessages(sessionId, messagesForUI);
+      },
+      syncPromptTranscript: () => acpChatSessionActions.setMessages(sessionId, messagesForUI),
+    });
+    if (!sent) {
+      acpChatSessionActions.setMessages(sessionId, truncated ? truncatedMessages : currentMessages);
+      acpChatSessionActions.setChatState(sessionId, ChatState.Idle);
+    }
+    return sent;
   } catch (error) {
+    acpChatSessionActions.setMessages(sessionId, truncated ? truncatedMessages : currentMessages);
     acpChatSessionActions.setChatState(sessionId, ChatState.Idle);
     throw error;
   }

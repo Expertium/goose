@@ -104,6 +104,19 @@ describe('useChatSession onMessageUpdate', () => {
     expect(accepted).toBe(false);
     expect(mocks.toastError).toHaveBeenCalled();
   });
+
+  it('returns false without a toast when the update is refused before sending', async () => {
+    mocks.updateMessage.mockResolvedValue(false);
+    const { result } = renderChatSession([createUserMessage('Question')]);
+
+    let accepted = true;
+    await act(async () => {
+      accepted = await result.current.onMessageUpdate('msg-1', 'Updated', 'edit', []);
+    });
+
+    expect(accepted).toBe(false);
+    expect(mocks.toastError).not.toHaveBeenCalled();
+  });
 });
 
 describe('useChatSession handleSubmit', () => {
@@ -133,6 +146,18 @@ describe('useChatSession handleSubmit', () => {
 
     expect(mocks.submitMessage).toHaveBeenCalledTimes(1);
     expect(mocks.submitMessage).toHaveBeenCalledWith('sess-1', question, expect.anything());
+  });
+
+  it('refuses to submit when a session replay started after the last render', async () => {
+    const question = createUserMessage('Question');
+    const { result } = renderChatSession([question]);
+    mocks.snapshot = { ...(mocks.snapshot as object), replaying: true };
+
+    const accepted = await act(() => result.current.handleSubmit({ msg: 'Next', images: [] }));
+
+    expect(accepted).toBe(false);
+    expect(mocks.submitMessage).not.toHaveBeenCalled();
+    expect(mocks.setMessages).not.toHaveBeenCalled();
   });
 
   it.each([

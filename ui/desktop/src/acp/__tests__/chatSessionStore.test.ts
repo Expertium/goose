@@ -777,6 +777,56 @@ describe('acpChatSessionStore', () => {
     expect(nextSnapshot.notifications).toEqual([]);
   });
 
+  it('shows live reasoning, tool calls, and text before the prompt finishes', () => {
+    const id = sessionId('session-live-streaming');
+    acpChatSessionActions.startSessionLoad(id);
+    acpChatSessionActions.finishSessionLoad(id, session(id));
+    acpChatSessionActions.startPromptAttempt(id, 'attempt-1');
+    const listener = vi.fn();
+    const unsubscribe = acpChatSessionStore.subscribe(id, listener);
+
+    const withTool = acpChatSessionActions.applyAcpSessionNotification({
+      sessionId: id,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tool-1',
+        title: 'Read file',
+        kind: 'read',
+        status: 'pending',
+        rawInput: { path: 'README.md' },
+        _meta: { goose: { messageId: 'assistant-live' } },
+      },
+    } as SessionNotification);
+    expect(withTool.messages[0].content).toEqual([
+      expect.objectContaining({ type: 'toolRequest', id: 'tool-1' }),
+    ]);
+
+    const withThought = acpChatSessionActions.applyAcpSessionNotification({
+      sessionId: id,
+      update: {
+        sessionUpdate: 'agent_thought_chunk',
+        messageId: 'assistant-live',
+        content: { type: 'text', text: 'Checking the README' },
+      },
+    } as SessionNotification);
+    expect(withThought.messages[0].content).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'thinking', thinking: 'Checking the README' }),
+        expect.objectContaining({ type: 'toolRequest', id: 'tool-1' }),
+      ])
+    );
+
+    const final = acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(id, 'assistant-live', 'Done')
+    );
+    expect(final.messages[0].content).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: 'text', text: 'Done' })])
+    );
+    expect(listener).toHaveBeenCalledTimes(3);
+    expect(final.chatState).toBe(ChatState.Streaming);
+    unsubscribe();
+  });
+
   it('keeps the transcript on screen while a reload replays it', () => {
     const currentSessionId = sessionId('session-1');
     acpChatSessionActions.startSessionLoad(currentSessionId);
@@ -849,6 +899,111 @@ describe('acpChatSessionStore', () => {
       session(currentSessionId)
     );
     expect(afterSecondReplay.messages.filter((item) => item.id === 'steer-1')).toHaveLength(1);
+  });
+
+  it('keeps a pending local prompt message across a reload until cleared', () => {
+    const currentSessionId = sessionId('session-1');
+    const promptMessage = message('prompt-1', 'Hello');
+    acpChatSessionActions.setMessages(currentSessionId, [promptMessage]);
+    acpChatSessionActions.markPendingLocalPromptMessage(currentSessionId, promptMessage);
+
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'World')
+    );
+    const afterFirstReplay = acpChatSessionActions.finishSessionLoad(
+      currentSessionId,
+      session(currentSessionId)
+    );
+    expect(afterFirstReplay.messages.map((item) => item.id)).toEqual(['message-2', 'prompt-1']);
+
+    acpChatSessionActions.clearPendingLocalPromptMessage(currentSessionId, 'prompt-1');
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-server', 'Hello')
+    );
+    const afterSecondReplay = acpChatSessionActions.finishSessionLoad(
+      currentSessionId,
+      session(currentSessionId)
+    );
+    expect(afterSecondReplay.messages.map((item) => item.id)).toEqual(['message-server']);
+  });
+
+  it('does not keep a pending prompt message that is not in the transcript', () => {
+    const currentSessionId = sessionId('session-1');
+    const clearMessage = message('clear-1', '/clear');
+    acpChatSessionActions.markPendingLocalPromptMessage(currentSessionId, clearMessage);
+
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'World')
+    );
+    const replayed = acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(replayed.messages.map((item) => item.id)).toEqual(['message-2']);
+  });
+
+  it('keeps local-only transcript messages added during a replay', () => {
+    const currentSessionId = sessionId('session-1');
+    const notice = message('notice-1', 'Out of credits');
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.appendLocalTranscriptMessage(currentSessionId, notice);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'World')
+    );
+    const replayed = acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(replayed.messages.map((item) => item.id)).toEqual(['notice-1', 'message-2']);
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'World')
+    );
+    const reloaded = acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(reloaded.messages.map((item) => item.id)).toEqual(['message-2']);
+  });
+
+  it('drops local-only transcript messages when the transcript is cleared during a replay', () => {
+    const currentSessionId = sessionId('session-1');
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.appendLocalTranscriptMessage(
+      currentSessionId,
+      message('notice-1', 'Out of credits')
+    );
+    acpChatSessionActions.setMessages(currentSessionId, []);
+    const replayed = acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(replayed.messages).toEqual([]);
+  });
+
+  it('prunes a local-only notice removed by an explicit transcript update', () => {
+    const currentSessionId = sessionId('session-1');
+    acpChatSessionActions.appendLocalTranscriptMessage(
+      currentSessionId,
+      message('notice-1', 'Out of credits')
+    );
+    acpChatSessionActions.setMessages(currentSessionId, [message('kept-1', 'Kept')]);
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    const replayed = acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(replayed.messages).toEqual([]);
+  });
+
+  it('keeps in-flight replay notifications when messages roll back during the replay', () => {
+    const currentSessionId = sessionId('session-1');
+    const question = message('question-1', 'Question');
+    const clearMessage = message('clear-1', '/clear');
+    acpChatSessionActions.setMessages(currentSessionId, [question, clearMessage]);
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-server', 'Answer')
+    );
+
+    // A deferred submit cancelled by Stop rolls back: /clear is removed, then the visible transcript is restored.
+    acpChatSessionActions.setMessages(currentSessionId, []);
+    const rolledBack = acpChatSessionActions.setMessages(currentSessionId, [question]);
+    expect(rolledBack.messages.map((item) => item.id)).toEqual(['question-1']);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'Follow up')
+    );
+
+    const replayed = acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(replayed.messages.map((item) => item.id)).toEqual(['message-server', 'message-2']);
   });
 
   it('surfaces a background refresh failure without replacing the visible chat', () => {

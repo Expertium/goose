@@ -93,7 +93,7 @@ export function useChatSession({
   snapshotRef.current = acpSnapshot;
 
   const getCurrentSnapshot = useCallback(
-    () => snapshotRef.current ?? acpChatSessionStore.getSnapshot(sessionId),
+    () => acpChatSessionStore.getSnapshot(sessionId) ?? snapshotRef.current,
     [sessionId]
   );
 
@@ -156,13 +156,14 @@ export function useChatSession({
   );
 
   const submitToAcpSession = useCallback(
-    async (targetSessionId: string, userMessage: Message) =>
+    async (targetSessionId: string, userMessage: Message, preserveOptimisticMessage: boolean) =>
       acpChatSessionController.submitMessage(targetSessionId, userMessage, {
         getCurrentSnapshot: () =>
           targetSessionId === sessionId
             ? getCurrentSnapshot()
             : acpChatSessionStore.getSnapshot(targetSessionId),
         onFinish,
+        preserveOptimisticMessage,
       }),
     [getCurrentSnapshot, onFinish, sessionId]
   );
@@ -398,7 +399,10 @@ export function useChatSession({
         acpChatSessionActions.setMessages(sessionId, rollback);
       };
       try {
-        if (await submitToAcpSession(sessionId, newMessage)) return true;
+        if (
+          await submitToAcpSession(sessionId, newMessage, hasNewMessage && !clearsConversation)
+        )
+          return true;
         rollbackOptimistic();
       } catch (error) {
         rollbackOptimistic();
@@ -499,7 +503,7 @@ export function useChatSession({
       retainedImages: ImageData[]
     ): Promise<boolean> => {
       try {
-        await acpChatSessionController.updateMessage(
+        return await acpChatSessionController.updateMessage(
           sessionId,
           messageId,
           newContent,
@@ -510,7 +514,6 @@ export function useChatSession({
             onFinish,
           }
         );
-        return true;
       } catch (error) {
         const errorMsg = errorMessage(error);
         console.error('Failed to edit message:', error);

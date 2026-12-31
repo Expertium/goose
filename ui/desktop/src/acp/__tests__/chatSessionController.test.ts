@@ -9,8 +9,14 @@ import {
   acpChatSessionStore,
   type AcpChatSessionSnapshot,
 } from '../chatSessionStore';
-import { acpCancelPrompt, acpPromptSession, acpSteerSession } from '../prompt';
 import { cacheContextReport, clearContextReportCache, readCachedContextReport } from '../contextReport';
+import {
+  acquireAcpPromptClient,
+  acpCancelPrompt,
+  acpPromptSession,
+  acpSteerSession,
+} from '../prompt';
+import { AcpClientAcquireError } from '../errors';
 import { cancelAcpPermissionRequests, pendingAcpPermissionRequestIds } from '../permissionRequests';
 import { pendingAcpElicitationRequestIds } from '../elicitationRequests';
 import {
@@ -46,7 +52,10 @@ vi.mock('../chatSessionStore', () => ({
     finishPromptAttemptIfCurrent: vi.fn(),
     isCurrentPromptAttempt: vi.fn(),
     setMessages: vi.fn(),
+    appendLocalTranscriptMessage: vi.fn(),
     addPendingLocalSteerMessage: vi.fn(),
+    markPendingLocalPromptMessage: vi.fn(),
+    clearPendingLocalPromptMessage: vi.fn(),
     clearActivePromptAttempt: vi.fn(),
     startPromptCancellation: vi.fn(),
     startActiveRunCancellation: vi.fn(),
@@ -74,6 +83,7 @@ vi.mock('../sessions', () => ({
 }));
 
 vi.mock('../prompt', () => ({
+  acquireAcpPromptClient: vi.fn(async () => ({})),
   acpCancelPrompt: vi.fn(),
   acpPromptSession: vi.fn(),
   acpSteerSession: vi.fn(),
@@ -571,6 +581,7 @@ describe("acpChatSessionController.submitMessage into another client's run", () 
     vi.mocked(acpChatSessionStore.subscribe).mockReturnValue(vi.fn());
     vi.mocked(acpChatSessionActions.settlePromptCancellation).mockReturnValue(undefined);
     vi.mocked(acpChatSessionActions.finishPromptAttemptIfCurrent).mockReturnValue(true);
+    vi.mocked(acpChatSessionActions.isCurrentPromptAttempt).mockReturnValue(true);
     vi.mocked(acpChatSessionActions.acceptSteeredPromptAttempt).mockReturnValue(
       snapshotWithActivePrompt(null)
     );
@@ -727,6 +738,25 @@ describe("acpChatSessionController.submitMessage into another client's run", () 
   });
 });
 
+const promptSnapshot =
+  (promptMessage: Message, state = { replaying: false }, extra: Partial<AcpChatSessionSnapshot> = {}) =>
+  (): AcpChatSessionSnapshot => ({
+    ...snapshotWithActivePrompt(null),
+    session: loadedSession(),
+    replaying: state.replaying,
+    messages: [promptMessage],
+    ...extra,
+  });
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => (resolve = done));
+  return { promise, resolve };
+};
+const editMessage = (message: Message, getCurrentSnapshot: () => AcpChatSessionSnapshot) =>
+  acpChatSessionController.updateMessage(SESSION_ID, message.id ?? 'message-1', 'Updated', 'edit', [], {
+    getCurrentSnapshot,
+    onFinish: vi.fn(),
+  });
 describe('activeRunIdFromError', () => {
   it('reads the run id from the error data', () => {
     const error = new RequestError(
@@ -902,13 +932,23 @@ describe('acpChatSessionController.stop', () => {
 describe('acpChatSessionController.submitMessage', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    vi.mocked(sessionInfoToSession).mockReturnValue(loadedSession());
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(snapshotWithActivePrompt(null));
+    vi.mocked(acquireAcpPromptClient).mockResolvedValue({} as never);
     vi.mocked(acpPromptSession).mockResolvedValue({ stopReason: 'cancelled' } as never);
     vi.mocked(acpChatSessionActions.settlePromptCancellation).mockReturnValue(undefined);
     vi.mocked(acpChatSessionActions.finishPromptAttemptIfCurrent).mockReturnValue(true);
+    vi.mocked(acpChatSessionActions.isCurrentPromptAttempt).mockReturnValue(true);
     vi.mocked(pendingAcpPermissionRequestIds).mockReturnValue([]);
     vi.mocked(pendingAcpElicitationRequestIds).mockReturnValue([]);
   });
+
+const submit = (promptMessage: Message, getCurrentSnapshot: () => AcpChatSessionSnapshot) =>
+    acpChatSessionController.submitMessage(SESSION_ID, promptMessage, {
+      getCurrentSnapshot,
+      onFinish: vi.fn(),
+    });
 
   it('invalidates the cached context report when a prompt settles', async () => {
     clearContextReportCache();
@@ -920,7 +960,6 @@ describe('acpChatSessionController.submitMessage', () => {
     expect(accepted).toBe(true);
     expect(readCachedContextReport(SESSION_ID)).toBeNull();
   });
-
   it('settles a cancelled prompt when the original prompt resolves', async () => {
     vi.mocked(acpChatSessionActions.settlePromptCancellation).mockReturnValueOnce(
       snapshotWithActivePrompt(null)
@@ -940,6 +979,267 @@ describe('acpChatSessionController.submitMessage', () => {
     expect(acpChatSessionActions.finishPromptAttemptIfCurrent).not.toHaveBeenCalled();
     expect(onFinish).not.toHaveBeenCalled();
   });
+  it('waits for an in-flight session replay before sending the prompt', async () => {
+    const state = { replaying: false };
+    const snapshot = promptSnapshot(userMessage(), state);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    const loadResult = deferred<ReturnType<typeof mockLoadResult>>();
+    vi.mocked(acpLoadSession).mockReturnValueOnce(loadResult.promise);
+    const load = acpChatSessionController.loadSession(SESSION_ID, { force: true, background: true });
+    await vi.waitFor(() => expect(acpLoadSession).toHaveBeenCalledTimes(1));
+    state.replaying = true;
+    const submitted = submit(userMessage(), snapshot);
+    await Promise.resolve();
+    expect(acpPromptSession).not.toHaveBeenCalled();
+    state.replaying = false;
+    loadResult.resolve(mockLoadResult());
+    await load;
+    await expect(submitted).resolves.toBe(true);
+    expect(acpPromptSession).toHaveBeenCalledTimes(1);
+  });
+  it('waits for a queued session replay that starts after the first replay finishes', async () => {
+    const state = { replaying: false };
+    const snapshot = promptSnapshot(userMessage(), state);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    const firstResult = deferred<ReturnType<typeof mockLoadResult>>();
+    const secondResult = deferred<ReturnType<typeof mockLoadResult>>();
+    vi.mocked(acpLoadSession)
+      .mockReturnValueOnce(firstResult.promise)
+      .mockImplementationOnce(() => {
+        state.replaying = true;
+        return secondResult.promise;
+      });
+    const loadOptions = { force: true, background: true };
+    const firstLoad = acpChatSessionController.loadSession(SESSION_ID, loadOptions);
+    await vi.waitFor(() => expect(acpLoadSession).toHaveBeenCalledTimes(1));
+    state.replaying = true;
+    const submitted = submit(userMessage(), snapshot);
+    await Promise.resolve();
+    expect(acpPromptSession).not.toHaveBeenCalled();
+
+    const secondLoad = acpChatSessionController.loadSession(SESSION_ID, loadOptions);
+    state.replaying = false;
+    firstResult.resolve(mockLoadResult());
+    await vi.waitFor(() => expect(acpLoadSession).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    expect(acpPromptSession).not.toHaveBeenCalled();
+
+    state.replaying = false;
+    secondResult.resolve(mockLoadResult());
+    await Promise.all([firstLoad, secondLoad]);
+    await expect(submitted).resolves.toBe(true);
+    expect(acpPromptSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the optimistic prompt message marked until the replay wait finishes', async () => {
+    const state = { replaying: false };
+    const promptMessage = userMessage();
+    const snapshot = promptSnapshot(promptMessage, state);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    const loadResult = deferred<ReturnType<typeof mockLoadResult>>();
+    vi.mocked(acpLoadSession).mockReturnValueOnce(loadResult.promise);
+    const load = acpChatSessionController.loadSession(SESSION_ID, { force: true, background: true });
+    await vi.waitFor(() => expect(acpLoadSession).toHaveBeenCalledTimes(1));
+    state.replaying = true;
+    const submitted = submit(promptMessage, snapshot);
+    await Promise.resolve();
+    expect(acpChatSessionActions.markPendingLocalPromptMessage).toHaveBeenCalledWith(SESSION_ID, promptMessage);
+    expect(acpPromptSession).not.toHaveBeenCalled();
+    expect(acpChatSessionActions.clearPendingLocalPromptMessage).not.toHaveBeenCalled();
+
+    state.replaying = false;
+    loadResult.resolve(mockLoadResult());
+    await load;
+    await expect(submitted).resolves.toBe(true);
+    expect(acpChatSessionActions.clearPendingLocalPromptMessage).toHaveBeenCalledWith(SESSION_ID, 'message-1');
+    const clearOrder = vi.mocked(acpChatSessionActions.clearPendingLocalPromptMessage).mock.invocationCallOrder[0];
+    expect(vi.mocked(acpChatSessionActions.markPendingLocalPromptMessage).mock.invocationCallOrder[0]).toBeLessThan(
+      clearOrder
+    );
+    expect(clearOrder).toBeLessThan(vi.mocked(acpPromptSession).mock.invocationCallOrder[0]);
+    expect(acpPromptSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not dispatch when Stop is pressed while the ACP client is still being acquired', async () => {
+    const promptMessage = userMessage();
+    const snapshot = promptSnapshot(promptMessage);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    const client = deferred<never>();
+    vi.mocked(acquireAcpPromptClient).mockReturnValueOnce(client.promise);
+    const submitted = submit(promptMessage, snapshot);
+    await vi.waitFor(() => expect(acquireAcpPromptClient).toHaveBeenCalledTimes(1));
+    acpChatSessionController.stop(SESSION_ID);
+    expect(acpChatSessionActions.startPromptCancellation).not.toHaveBeenCalled();
+    expect(acpPromptSession).not.toHaveBeenCalled();
+    client.resolve({} as never);
+    await expect(submitted).resolves.toBe(false);
+    expect(acpPromptSession).not.toHaveBeenCalled();
+    expect(acpChatSessionActions.clearPendingLocalPromptMessage).toHaveBeenCalledWith(SESSION_ID, 'message-1');
+  });
+
+  it('reports a refused prompt when the ACP client cannot be acquired', async () => {
+    const promptMessage = userMessage();
+    const snapshot = promptSnapshot(promptMessage);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    vi.mocked(acquireAcpPromptClient).mockRejectedValueOnce(new AcpClientAcquireError(new Error('no backend')));
+    const onFinish = vi.fn();
+    await expect(
+      acpChatSessionController.submitMessage(SESSION_ID, promptMessage, { getCurrentSnapshot: snapshot, onFinish })
+    ).resolves.toBe(false);
+    expect(onFinish).toHaveBeenCalledWith({ status: 'failed', message: expect.stringContaining('no backend') });
+    expect(acpPromptSession).not.toHaveBeenCalled();
+    expect(acpChatSessionActions.clearPendingLocalPromptMessage).toHaveBeenCalledWith(SESSION_ID, 'message-1');
+  });
+
+  it('rejects a barrier-cancelled prompt before waiting on replay', async () => {
+    const promptMessage = userMessage();
+    const snapshot = promptSnapshot(promptMessage, { replaying: true }, {
+      pendingCancelPromptAttemptId: 'cancelled-attempt',
+    });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    await expect(submit(promptMessage, snapshot)).rejects.toThrow(
+      'Cannot submit while prompt cancellation is pending'
+    );
+    expect(acpChatSessionActions.markPendingLocalPromptMessage).not.toHaveBeenCalled();
+    expect(acquireAcpPromptClient).not.toHaveBeenCalled();
+  });
+
+  it('unsubscribes from replay flag updates when the wait is cancelled', async () => {
+    const promptMessage = userMessage();
+    const unsubscribe = vi.fn();
+    const snapshot = promptSnapshot(promptMessage, { replaying: true });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    vi.mocked(acpChatSessionStore.subscribe).mockReturnValueOnce(unsubscribe);
+    const submitted = submit(promptMessage, snapshot);
+    await vi.waitFor(() => expect(acpChatSessionStore.subscribe).toHaveBeenCalledTimes(1));
+    acpChatSessionController.stop(SESSION_ID);
+    await expect(submitted).resolves.toBe(false);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels a replay wait even when a prompt cancellation is already pending', async () => {
+    const promptMessage = userMessage();
+    const unsubscribe = vi.fn();
+    let cancellationPending = false;
+    const snapshot = (): AcpChatSessionSnapshot => ({
+      ...(cancellationPending
+        ? snapshotWithCancellation(cancellingState('attempt-1', 'request-1'))
+        : snapshotWithActivePrompt(null)),
+      session: loadedSession(),
+      replaying: true,
+      messages: [promptMessage],
+    });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    vi.mocked(acpChatSessionStore.subscribe).mockReturnValueOnce(unsubscribe);
+    const submitted = submit(promptMessage, snapshot);
+    await vi.waitFor(() => expect(acpChatSessionStore.subscribe).toHaveBeenCalledTimes(1));
+    cancellationPending = true;
+    acpChatSessionController.stop(SESSION_ID);
+    await expect(submitted).resolves.toBe(false);
+    expect(acpChatSessionActions.retryPromptCancellation).toHaveBeenCalledWith(SESSION_ID, expect.any(String));
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+  it('waits for a replay enqueued during ACP client acquisition before dispatching', async () => {
+    const state = { replaying: false };
+    const promptMessage = userMessage();
+    const snapshot = promptSnapshot(promptMessage, state);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    const client = deferred<never>();
+    vi.mocked(acquireAcpPromptClient).mockReturnValueOnce(client.promise);
+    const loadResult = deferred<ReturnType<typeof mockLoadResult>>();
+    vi.mocked(acpLoadSession).mockReturnValueOnce(loadResult.promise);
+    const submitted = submit(promptMessage, snapshot);
+    await vi.waitFor(() => expect(acquireAcpPromptClient).toHaveBeenCalledTimes(1));
+    const load = acpChatSessionController.loadSession(SESSION_ID, { force: true, background: true });
+    await vi.waitFor(() => expect(acpLoadSession).toHaveBeenCalledTimes(1));
+    state.replaying = true;
+    client.resolve({} as never);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(acpPromptSession).not.toHaveBeenCalled();
+    expect(acpChatSessionActions.clearPendingLocalPromptMessage).not.toHaveBeenCalled();
+    state.replaying = false;
+    loadResult.resolve(mockLoadResult());
+    await load;
+    await expect(submitted).resolves.toBe(true);
+    expect(acpChatSessionActions.clearPendingLocalPromptMessage).toHaveBeenCalledWith(SESSION_ID, 'message-1');
+    expect(vi.mocked(acpChatSessionActions.clearPendingLocalPromptMessage).mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(acpPromptSession).mock.invocationCallOrder[0]
+    );
+    expect(acpPromptSession).toHaveBeenCalledTimes(1);
+  });
+  it('does not register a prompt message that is missing from the transcript', async () => {
+    const clearMessage = userMessage();
+    const snapshot = (): AcpChatSessionSnapshot => ({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+      replaying: false,
+      messages: [],
+    });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    await expect(submit(clearMessage, snapshot)).resolves.toBe(true);
+    expect(acpChatSessionActions.markPendingLocalPromptMessage).not.toHaveBeenCalled();
+    expect(acpChatSessionActions.clearPendingLocalPromptMessage).not.toHaveBeenCalled();
+    expect(acpPromptSession).toHaveBeenCalledTimes(1);
+  });
+  it('aborts a prompt waiting for replay when stop is called', async () => {
+    let replaying = false;
+    const promptMessage = userMessage();
+    const snapshot = () => ({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+      replaying,
+      messages: [promptMessage],
+    });
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    const loadResult = deferred<ReturnType<typeof mockLoadResult>>();
+    vi.mocked(acpLoadSession).mockReturnValueOnce(loadResult.promise);
+    const load = acpChatSessionController.loadSession(SESSION_ID, { force: true, background: true });
+    await vi.waitFor(() => expect(acpLoadSession).toHaveBeenCalledTimes(1));
+    replaying = true;
+    const submit = acpChatSessionController.submitMessage(SESSION_ID, promptMessage, {
+      getCurrentSnapshot: snapshot,
+      onFinish: vi.fn(),
+    });
+    await Promise.resolve();
+    expect(acpChatSessionActions.markPendingLocalPromptMessage).toHaveBeenCalled();
+    expect(acpPromptSession).not.toHaveBeenCalled();
+    acpChatSessionController.stop(SESSION_ID);
+    await expect(submit).resolves.toBe(false);
+    expect(acpPromptSession).not.toHaveBeenCalled();
+    expect(acpChatSessionActions.startPromptAttempt).not.toHaveBeenCalled();
+    expect(acpChatSessionActions.clearPendingLocalPromptMessage).toHaveBeenCalledWith(
+      SESSION_ID,
+      promptMessage.id
+    );
+    replaying = false;
+    loadResult.resolve(mockLoadResult());
+    await load;
+  });
+  it('does not block the prompt on a message window load', async () => {
+    vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue({
+      ...snapshotWithActivePrompt(null),
+      session: loadedSession(),
+      replaying: false,
+    });
+    let resolveWindow!: (value: unknown) => void;
+    vi.mocked(acpLoadMessagesAround).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveWindow = resolve;
+      }) as never
+    );
+    const windowLoad = acpChatSessionController.loadMessageAround(SESSION_ID, 'msg-2');
+    await vi.waitFor(() => expect(acpLoadMessagesAround).toHaveBeenCalledTimes(1));
+    await expect(
+      acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+        getCurrentSnapshot: () => snapshotWithActivePrompt(null),
+        onFinish: vi.fn(),
+      })
+    ).resolves.toBe(true);
+    expect(acpPromptSession).toHaveBeenCalledTimes(1);
+    resolveWindow({ notifications: [], hasEarlier: false, hasLater: false });
+    await windowLoad;
+  });
   it('returns true when stop() cancels an in-flight prompt', async () => {
     let attemptId = '';
     let resolve!: (value: { stopReason: string }) => void;
@@ -949,26 +1249,29 @@ describe('acpChatSessionController.submitMessage', () => {
       snapshotWithActivePrompt((attemptId = id))
     );
     vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    let cancelled = false;
     vi.mocked(acpChatSessionActions.startPromptCancellation).mockImplementation(
-      (_sid, id, requestId) =>
-        snapshotWithCancellation({
+      (_sid, id, requestId) => {
+        cancelled = true;
+        return snapshotWithCancellation({
           attemptId: id,
           runId: 'run-1',
           phase: 'cancelling',
           requestId,
           cancelInFlight: true,
           promptSettled: false,
-        })
+        });
+      }
     );
     vi.mocked(acpChatSessionActions.settlePromptCancellation).mockImplementation((_sid, id) =>
-      id === attemptId ? snapshotWithActivePrompt(null) : undefined
+      cancelled && id === attemptId ? snapshotWithActivePrompt(null) : undefined
     );
     vi.mocked(acpCancelPrompt).mockResolvedValue(undefined);
     const accepted = acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
       getCurrentSnapshot: () => snapshotWithActivePrompt(null),
       onFinish: vi.fn(),
     });
-    await Promise.resolve();
+    await vi.waitFor(() => expect(acpPromptSession).toHaveBeenCalledTimes(1));
     void (acpChatSessionController.stop(SESSION_ID), resolve({ stopReason: 'cancelled' }));
     await expect(accepted).resolves.toBe(true);
     expect(acpChatSessionActions.startPromptCancellation).toHaveBeenCalledWith(
@@ -1029,7 +1332,7 @@ describe('acpChatSessionController.submitMessage', () => {
     });
 
     expect(accepted).toBe(true);
-    expect(acpChatSessionActions.setMessages).toHaveBeenCalled();
+    expect(acpChatSessionActions.appendLocalTranscriptMessage).toHaveBeenCalled();
     expect(onFinish).toHaveBeenCalledWith({ status: 'failed' });
   });
 
@@ -1064,12 +1367,17 @@ describe('acpChatSessionController.submitMessage', () => {
 describe('acpChatSessionController.updateMessage', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    vi.mocked(sessionInfoToSession).mockReturnValue(loadedSession());
     vi.mocked(acpTruncateSessionConversation).mockResolvedValue(undefined as never);
     vi.mocked(acpPromptSession).mockResolvedValue({ stopReason: 'end_turn' } as never);
     vi.mocked(acpChatSessionStore.getSnapshot).mockReturnValue(snapshotWithActivePrompt(null));
     vi.mocked(acpChatSessionStore.subscribe).mockReturnValue(vi.fn());
+    vi.mocked(acpChatSessionActions.isCurrentPromptAttempt).mockReturnValue(true);
+    vi.mocked(acpChatSessionActions.settlePromptCancellation).mockReturnValue(undefined);
     vi.mocked(pendingAcpPermissionRequestIds).mockReturnValue([]);
     vi.mocked(pendingAcpElicitationRequestIds).mockReturnValue([]);
+    vi.mocked(acquireAcpPromptClient).mockResolvedValue({} as never);
   });
 
   it('rejects edits before truncating while cancellation is pending', async () => {
@@ -1143,6 +1451,98 @@ describe('acpChatSessionController.updateMessage', () => {
     expect(acpTruncateSessionConversation).not.toHaveBeenCalled();
     expect(acpChatSessionActions.setMessages).not.toHaveBeenCalled();
     expect(acpPromptSession).not.toHaveBeenCalled();
+  });
+
+  it('rolls back an edit when the prompt cannot be dispatched', async () => {
+    vi.mocked(acquireAcpPromptClient).mockRejectedValueOnce(
+      new AcpClientAcquireError(new Error('no backend'))
+    );
+    const existingMessage = userMessage();
+    const currentSnapshot = promptSnapshot(existingMessage);
+    const accepted = await editMessage(existingMessage, currentSnapshot);
+    expect(accepted).toBe(false);
+    expect(acpTruncateSessionConversation).not.toHaveBeenCalled();
+    expect(acpChatSessionActions.setMessages).toHaveBeenLastCalledWith(SESSION_ID, [existingMessage]);
+    expect(acpChatSessionActions.setChatState).toHaveBeenLastCalledWith(SESSION_ID, ChatState.Idle);
+    expect(acpPromptSession).not.toHaveBeenCalled();
+  });
+  it('keeps the truncated transcript when the prompt is refused after truncation', async () => {
+    vi.mocked(acpPromptSession).mockRejectedValueOnce(new RequestError(-32602, 'Session not found'));
+    const existingMessage = userMessage();
+    const currentSnapshot = promptSnapshot(existingMessage);
+    const accepted = await editMessage(existingMessage, currentSnapshot);
+    expect(accepted).toBe(false);
+    expect(acpTruncateSessionConversation).toHaveBeenCalled();
+    expect(acpChatSessionActions.setMessages).toHaveBeenCalledTimes(3);
+    expect(acpChatSessionActions.setMessages).toHaveBeenLastCalledWith(SESSION_ID, []);
+    expect(acpChatSessionActions.setChatState).toHaveBeenLastCalledWith(SESSION_ID, ChatState.Idle);
+  });
+  it('reapplies the truncated transcript when a replay completes during an edit wait', async () => {
+    const existingMessage = userMessage();
+    const state = { replaying: false };
+    const currentSnapshot = promptSnapshot(existingMessage, state);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(currentSnapshot);
+    const client = deferred<never>();
+    vi.mocked(acquireAcpPromptClient).mockReturnValueOnce(client.promise);
+    const loadResult = deferred<ReturnType<typeof mockLoadResult>>();
+    vi.mocked(acpLoadSession).mockReturnValueOnce(loadResult.promise);
+    const editPromise = editMessage(existingMessage, currentSnapshot);
+    await vi.waitFor(() => expect(acquireAcpPromptClient).toHaveBeenCalledTimes(1));
+    const load = acpChatSessionController.loadSession(SESSION_ID, { force: true, background: true });
+    await vi.waitFor(() => expect(acpLoadSession).toHaveBeenCalledTimes(1));
+    state.replaying = true;
+    client.resolve({} as never);
+    await vi.waitFor(() => expect(acpTruncateSessionConversation).toHaveBeenCalledTimes(1));
+    state.replaying = false;
+    loadResult.resolve(mockLoadResult());
+    await load;
+    await expect(editPromise).resolves.toBe(true);
+    const finishOrder = vi.mocked(acpChatSessionActions.finishSessionLoad).mock.invocationCallOrder[0];
+    expect(vi.mocked(acpChatSessionActions.setMessages).mock.invocationCallOrder.some((o) => o > finishOrder)).toBe(true);
+    expect(acpPromptSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps truncated history without the unsent edit when Stop interrupts truncation', async () => {
+    const existingMessage = userMessage();
+    const currentSnapshot = promptSnapshot(existingMessage);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(currentSnapshot);
+    const truncate = deferred<void>();
+    vi.mocked(acpTruncateSessionConversation).mockReturnValueOnce(truncate.promise);
+
+    const editPromise = acpChatSessionController.updateMessage(SESSION_ID, existingMessage.id, 'Updated', 'edit', [], { getCurrentSnapshot: currentSnapshot, onFinish: vi.fn() });
+    await vi.waitFor(() => expect(acpTruncateSessionConversation).toHaveBeenCalledTimes(1));
+    acpChatSessionController.stop(SESSION_ID);
+    truncate.resolve();
+    await expect(editPromise).resolves.toBe(false);
+    expect(acpChatSessionActions.setMessages).toHaveBeenLastCalledWith(SESSION_ID, []);
+    expect(acpPromptSession).not.toHaveBeenCalled();
+  });
+
+  it('keeps truncated history without the unsent edit when Stop cancels the wait after truncation', async () => {
+    const existingMessage = userMessage();
+    const state = { replaying: false };
+    const currentSnapshot = promptSnapshot(existingMessage, state);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(currentSnapshot);
+    const truncate = deferred<void>();
+    vi.mocked(acpTruncateSessionConversation).mockReturnValueOnce(truncate.promise);
+    const loadResult = deferred<ReturnType<typeof mockLoadResult>>();
+    vi.mocked(acpLoadSession).mockReturnValueOnce(loadResult.promise);
+
+    const editPromise = acpChatSessionController.updateMessage(SESSION_ID, existingMessage.id, 'Updated', 'edit', [], { getCurrentSnapshot: currentSnapshot, onFinish: vi.fn() });
+    await vi.waitFor(() => expect(acpTruncateSessionConversation).toHaveBeenCalledTimes(1));
+    const load = acpChatSessionController.loadSession(SESSION_ID, { force: true, background: true });
+    await vi.waitFor(() => expect(acpLoadSession).toHaveBeenCalledTimes(1));
+    state.replaying = true;
+    truncate.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    acpChatSessionController.stop(SESSION_ID);
+    await expect(editPromise).resolves.toBe(false);
+    expect(acpChatSessionActions.setMessages).toHaveBeenLastCalledWith(SESSION_ID, []);
+    expect(acpPromptSession).not.toHaveBeenCalled();
+    state.replaying = false;
+    loadResult.resolve(mockLoadResult());
+    await load;
   });
 
   it('waits for pending tool permission cancellation before truncating and rerunning', async () => {
@@ -1414,7 +1814,6 @@ describe('acpChatSessionController.updateMessage', () => {
       chatState: ChatState.Idle,
     } as never);
     vi.mocked(acpLoadSession).mockResolvedValue(mockLoadResult());
-    vi.mocked(sessionInfoToSession).mockReturnValue(loadedSession());
     vi.mocked(acpGetSessionListItem).mockResolvedValue({ messageCount: 0 } as never);
     await acpChatSessionController.restoreSession(SESSION_ID);
     expect(acpLoadSession).toHaveBeenCalledWith(SESSION_ID);

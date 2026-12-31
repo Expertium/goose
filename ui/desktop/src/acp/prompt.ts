@@ -5,9 +5,15 @@ import type {
 } from '@aaif/goose-acp-client';
 import type { Message } from '../types/message';
 import { getAcpClient } from './acpConnection';
+import type { GooseAcpClient } from './gooseAcpClient';
 import { AcpClientAcquireError } from './errors';
 const requireAcpClient = () =>
   getAcpClient().catch((error) => Promise.reject(new AcpClientAcquireError(error)));
+
+/** Waits until a connected ACP client is available before a prompt is dispatched. */
+export function acquireAcpPromptClient(): Promise<GooseAcpClient> {
+  return requireAcpClient();
+}
 
 export async function acpPromptSession(
   sessionId: string,
