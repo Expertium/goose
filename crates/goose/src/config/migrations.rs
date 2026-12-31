@@ -407,36 +407,48 @@ mod tests {
         assert!(!changed);
     }
 
-    #[test]
-    fn test_migrate_platform_extensions_preserves_external_developer() {
+    fn migrate_developer_entry(value: serde_yaml::Value) -> ExtensionEntry {
         let mut config = Mapping::new();
         let mut extensions = Mapping::new();
-        let external = serde_yaml::from_str(
-            "enabled: true\ntype: stdio\nname: developer\ncmd: my-developer\nargs: []",
-        )
-        .unwrap();
-        extensions.insert(serde_yaml::Value::String("developer".to_string()), external);
+        extensions.insert(serde_yaml::Value::String("developer".to_string()), value);
         config.insert(
             serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string()),
             serde_yaml::Value::Mapping(extensions),
         );
-
         run_migrations(&mut config);
-
-        let extensions_key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string());
-        let extensions = config.get(&extensions_key).unwrap().as_mapping().unwrap();
-        let developer: ExtensionEntry = serde_yaml::from_value(
+        let key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string());
+        let extensions = config.get(&key).unwrap().as_mapping().unwrap();
+        serde_yaml::from_value(
             extensions
                 .get(serde_yaml::Value::String("developer".to_string()))
                 .unwrap()
                 .clone(),
         )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_migrate_platform_extensions_preserves_external_developer() {
+        let external = serde_yaml::from_str(
+            "enabled: true\ntype: stdio\nname: developer\ncmd: my-developer\nargs: []",
+        )
         .unwrap();
+        let developer = migrate_developer_entry(external);
         assert!(matches!(developer.config, ExtensionConfig::External(_)));
     }
 
     #[test]
     fn test_migrate_developer_available_tools_intersects_native_tools() {
+        let platform = |description: &str, tools: Vec<&str>| ExtensionEntry {
+            config: ExtensionConfig::Platform {
+                name: "developer".to_string(),
+                description: description.to_string(),
+                display_name: Some("Developer".to_string()),
+                bundled: Some(true),
+                available_tools: tools.into_iter().map(String::from).collect(),
+            },
+            enabled: true,
+        };
         for (description, old_tools, expected, expected_enabled) in [
             (
                 "old description",
@@ -447,48 +459,19 @@ mod tests {
             (
                 "old description",
                 vec!["write", "edit", "read_file"],
-                vec![],
+                vec!["__no_native_tools__"],
                 false,
             ),
             (
                 "Run shell commands and read images with native tools",
                 vec!["write"],
-                vec![],
+                vec!["__no_native_tools__"],
                 false,
             ),
         ] {
-            let mut config = Mapping::new();
-            let mut extensions = Mapping::new();
-            let developer_entry = ExtensionEntry {
-                config: ExtensionConfig::Platform {
-                    name: "developer".to_string(),
-                    description: description.to_string(),
-                    display_name: Some("Developer".to_string()),
-                    bundled: Some(true),
-                    available_tools: old_tools.iter().map(|t| t.to_string()).collect(),
-                },
-                enabled: true,
-            };
-            extensions.insert(
-                serde_yaml::Value::String("developer".to_string()),
-                serde_yaml::to_value(&developer_entry).unwrap(),
+            let developer = migrate_developer_entry(
+                serde_yaml::to_value(platform(description, old_tools)).unwrap(),
             );
-            config.insert(
-                serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string()),
-                serde_yaml::Value::Mapping(extensions),
-            );
-
-            run_migrations(&mut config);
-
-            let extensions_key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string());
-            let extensions = config.get(&extensions_key).unwrap().as_mapping().unwrap();
-            let developer: ExtensionEntry = serde_yaml::from_value(
-                extensions
-                    .get(serde_yaml::Value::String("developer".to_string()))
-                    .unwrap()
-                    .clone(),
-            )
-            .unwrap();
             assert!(matches!(
                 developer.config,
                 ExtensionConfig::Platform {

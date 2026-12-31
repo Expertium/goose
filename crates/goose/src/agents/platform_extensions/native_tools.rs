@@ -17,7 +17,11 @@ pub(crate) fn prune_native_available_tools(available_tools: &mut Vec<String>) ->
         return false;
     }
     available_tools.retain(|tool| NATIVE_TOOLS.contains(&tool.as_str()));
-    available_tools.is_empty()
+    if available_tools.is_empty() {
+        available_tools.push("__no_native_tools__".to_string());
+        return true;
+    }
+    false
 }
 
 pub(crate) struct NativeToolsClient {

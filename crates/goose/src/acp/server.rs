@@ -20,9 +20,7 @@ use crate::agents::{
     StateMachineServices, StateMachineServicesConfig,
 };
 use crate::config::base::CONFIG_YAML_NAME;
-use crate::config::extensions::{
-    configured_enabled_state, get_enabled_extensions_with_config, is_extension_available,
-};
+use crate::config::extensions::{configured_enabled_state, get_enabled_extensions_with_config};
 use crate::config::paths::Paths;
 use crate::config::permission::PermissionManager;
 use crate::config::{Config, GooseMode};
@@ -278,7 +276,11 @@ pub struct AcpBuiltinSelection {
 impl AcpBuiltinSelection {
     pub fn from_requested(builtins: Vec<String>) -> Self {
         Self {
-            defaults: Vec::new(),
+            defaults: if builtins.is_empty() {
+                vec!["developer".to_string()]
+            } else {
+                Vec::new()
+            },
             explicit: builtins,
         }
     }
@@ -628,22 +630,15 @@ fn selected_builtin_extensions(
 
     for builtin in &builtin_selection.defaults {
         if configured_enabled_state(config, builtin) != Some(false) {
-            push_available_builtin_extension(&mut extensions, builtin);
+            extensions.push(builtin_to_extension_config(builtin));
         }
     }
 
     for builtin in &builtin_selection.explicit {
-        push_available_builtin_extension(&mut extensions, builtin);
+        push_or_replace_extension(&mut extensions, builtin_to_extension_config(builtin));
     }
 
     extensions
-}
-
-fn push_available_builtin_extension(extensions: &mut Vec<ExtensionConfig>, builtin: &str) {
-    let extension = builtin_to_extension_config(builtin);
-    if is_extension_available(&extension) {
-        push_or_replace_extension(extensions, extension);
-    }
 }
 
 fn initial_session_extensions(
@@ -667,11 +662,27 @@ fn initial_session_extensions(
     let mut extensions = selected_builtin_extensions(config, builtin_selection);
 
     if let Some(recipe_extensions) = recipe_extensions {
-        if let Some(developer) = get_enabled_extensions_with_config(config)
-            .into_iter()
-            .find(|extension| extension.name() == "developer")
+        let picks_developer = builtin_selection
+            .defaults
+            .iter()
+            .chain(&builtin_selection.explicit)
+            .any(|name| name == "developer");
+        let empty_selection =
+            builtin_selection.defaults.is_empty() && builtin_selection.explicit.is_empty();
+        if (picks_developer || empty_selection)
+            && configured_enabled_state(config, "developer") != Some(false)
         {
-            push_or_replace_extension(&mut extensions, developer);
+            if let Some(developer) = get_enabled_extensions_with_config(config)
+                .into_iter()
+                .find(|extension| extension.name() == "developer")
+            {
+                push_or_replace_extension(&mut extensions, developer);
+            } else if empty_selection {
+                push_or_replace_extension(
+                    &mut extensions,
+                    builtin_to_extension_config("developer"),
+                );
+            }
         }
         for extension in recipe_extensions {
             push_or_replace_extension(&mut extensions, extension.clone());
@@ -3117,9 +3128,9 @@ mod tests {
     }
 
     #[test]
-    fn requested_builtins_start_with_no_default_selection() {
+    fn requested_builtins_default_to_developer() {
         let selected = AcpBuiltinSelection::from_requested(Vec::new());
-        assert!(selected.defaults.is_empty());
+        assert_eq!(selected.defaults, vec!["developer"]);
         assert!(selected.explicit.is_empty());
     }
 
@@ -3175,8 +3186,7 @@ extensions:
 "#,
         );
         let project_root = tempfile::tempdir().unwrap();
-        let mut selection = AcpBuiltinSelection::from_requested(Vec::new());
-        selection.defaults = vec!["developer".to_string()];
+        let selection = AcpBuiltinSelection::from_requested(Vec::new());
         let extensions = initial_session_extensions(
             &config,
             &selection,
@@ -3315,6 +3325,16 @@ extensions:
         assert!(extensions
             .iter()
             .any(|extension| extension.name() == "memory"));
+        let excluded = initial_session_extensions(
+            &config,
+            &AcpBuiltinSelection::from_requested(vec!["memory".to_string()]),
+            project_root.path(),
+            vec![],
+            Some(vec![]),
+            Some(&recipe_extensions),
+        )
+        .unwrap();
+        assert!(!has_developer(&excluded));
     }
 
     #[test]
