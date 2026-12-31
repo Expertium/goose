@@ -1,7 +1,7 @@
 mod registry;
 pub(crate) use registry::is_platform;
 pub use registry::PlatformExtensions;
-pub(crate) mod agent_messages;
+pub mod agent_messages;
 #[cfg(feature = "tree-sitter")]
 pub mod analyze;
 #[cfg(feature = "platform-apps")]
@@ -14,6 +14,7 @@ pub mod scheduler;
 pub mod summarize;
 pub mod summon;
 pub mod todo;
+pub mod tom;
 
 use std::collections::HashMap;
 
@@ -35,6 +36,23 @@ pub use ext_manager::SEARCH_AVAILABLE_EXTENSIONS_TOOL_NAME;
 pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>> = Lazy::new(
     || {
         let mut map = HashMap::new();
+
+        map.insert(
+            agent_messages::EXTENSION_NAME,
+            PlatformExtensionDef {
+                name: agent_messages::EXTENSION_NAME,
+                display_name: "Agent Messages",
+                description: "Send messages to agents in other chats and wake idle chats",
+                default_enabled: true,
+                unprefixed_tools: false,
+                hidden: false,
+                client_factory: |ctx| {
+                    Some(Box::new(
+                        agent_messages::AgentMessagesClient::new(ctx).unwrap(),
+                    ))
+                },
+            },
+        );
 
         #[cfg(feature = "tree-sitter")]
         map.insert(
@@ -136,6 +154,20 @@ pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>
             },
         );
 
+        map.insert(
+            tom::EXTENSION_NAME,
+            PlatformExtensionDef {
+                name: tom::EXTENSION_NAME,
+                display_name: "Top Of Mind",
+                description:
+                    "Inject custom context into every turn via GOOSE_MOIM_MESSAGE_TEXT and GOOSE_MOIM_MESSAGE_FILE environment variables",
+                default_enabled: true,
+                unprefixed_tools: false,
+                hidden: false,
+                client_factory: |ctx| Some(Box::new(tom::TomClient::new(ctx).unwrap())),
+            },
+        );
+
         map
     },
 );
@@ -233,20 +265,19 @@ pub struct PlatformExtensionDef {
 
 /// Extensions removed from the platform registry. Legacy configs for them are
 /// ignored instead of being treated as MCP extensions that cannot start.
-pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 5] = [
-    "code_execution",
-    "developer",
-    "agent_messages",
-    "chatrecall",
-    "tom",
-];
+pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 3] =
+    ["code_execution", "developer", "chatrecall"];
 
 pub(crate) fn is_legacy_removed_extension(name: &str) -> bool {
     let key = crate::config::extensions::name_to_key(name);
     LEGACY_REMOVED_EXTENSIONS.contains(&key.as_str())
 }
 
-/// Returns true if the named extension's tools are exposed unprefixed.
+/// Returns true if the named extension's tools are exposed unprefixed in code execution mode.
+pub(crate) fn is_native_tool_name(name: &str) -> bool {
+    developer::is_native_tool_name(name) || native_tools::is_native_tool_name(name)
+}
+
 pub fn is_unprefixed_extension(name: &str) -> bool {
     is_unprefixed_with(name, get_extension_by_name(name).as_ref())
 }

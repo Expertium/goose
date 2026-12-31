@@ -3267,6 +3267,9 @@ extensions:
         .unwrap();
 
         assert!(!has_developer(&extensions));
+        assert!(!extensions
+            .iter()
+            .any(|extension| extension.name() == "agent_messages"));
         assert!(extensions
             .iter()
             .any(|extension| extension.name() == "memory"));

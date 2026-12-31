@@ -3,11 +3,14 @@
 use std::sync::Arc;
 
 use futures::StreamExt;
-use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
+use rmcp::model::{
+    CallToolResult, ContentBlock, Implementation, InitializeResult, JsonObject, ServerCapabilities,
+    Tool,
+};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::agents::platform_extensions::PlatformExtensionContext;
+use crate::agents::platform_extensions::{PlatformExtension, PlatformExtensionContext};
 use crate::agents::tool_execution::ToolCallContext;
 use crate::agents::{
     AgentEvent, SessionConfig, SessionLiveEvent, StartRunError, StateMachineServices,
@@ -18,7 +21,11 @@ use crate::conversation::message::{
 use crate::permission::Permission;
 use crate::session::{Session, SessionType};
 use crate::utils::sanitize_unicode_tags;
+use oi_kit_agent::mcp::client::Error;
+
+pub const EXTENSION_NAME: &str = "agent_messages";
 pub const SEND_MESSAGE_TOOL_NAME: &str = "send_message";
+pub const LIST_CHATS_TOOL_NAME: &str = "list_chats";
 
 const MAX_CHATS_SHOWN: usize = 40;
 const VISIBLE_CHAT_TYPES: &[SessionType] = &[
@@ -29,20 +36,21 @@ const VISIBLE_CHAT_TYPES: &[SessionType] = &[
 ];
 
 pub struct AgentMessagesClient {
+    info: InitializeResult,
     context: PlatformExtensionContext,
 }
 
 impl AgentMessagesClient {
-    pub fn new(context: PlatformExtensionContext) -> Self {
-        Self { context }
-    }
-
-    pub(crate) fn from_services(services: &StateMachineServices) -> Self {
-        Self::new(PlatformExtensionContext {
-            providers: Arc::clone(&services.providers),
-            session_manager: Arc::clone(&services.session_manager),
-            scheduler: None,
-        })
+    pub fn new(context: PlatformExtensionContext) -> Option<Self> {
+        let info = InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(
+                Implementation::new(EXTENSION_NAME, "1.0.0").with_title("Agent Messages"),
+            )
+            .with_instructions(
+                "Send messages to agents in other chats. A message wakes the recipient chat if \
+                 it is idle. Use list_chats to find a chat title or session id.",
+            );
+        Some(Self { info, context })
     }
 
     async fn visible_chats(&self) -> Vec<ChatSummary> {
@@ -90,7 +98,7 @@ impl AgentMessagesClient {
         CallToolResult::success(vec![ContentBlock::text(lines.join("\n"))])
     }
 
-    pub(crate) async fn handle_send_message(
+    async fn handle_send_message(
         &self,
         ctx: &ToolCallContext,
         arguments: Option<JsonObject>,
@@ -105,17 +113,13 @@ impl AgentMessagesClient {
                 ))]);
             }
         };
-        let Some(message) = args.message else {
-            return self.handle_list_chats(&ctx.session_id).await;
-        };
-        let body = message.trim();
+        let body = args.message.trim();
         if body.is_empty() {
             return CallToolResult::error(vec![ContentBlock::text(
                 "Message text must not be empty.",
             )]);
         }
-        let to = args.to.unwrap_or_default();
-        let to = to.trim();
+        let to = args.to.trim();
         if to.is_empty() {
             return CallToolResult::error(vec![ContentBlock::text(
                 "Recipient chat must not be empty.",
@@ -216,10 +220,35 @@ impl AgentMessagesClient {
     }
 }
 
+#[async_trait::async_trait]
+impl PlatformExtension for AgentMessagesClient {
+    async fn list_tools(&self, _session_id: &str) -> Result<Vec<Tool>, Error> {
+        Ok(vec![send_message_tool(), list_chats_tool()])
+    }
+
+    async fn call_tool(
+        &self,
+        ctx: &ToolCallContext,
+        name: &str,
+        arguments: Option<JsonObject>,
+        _cancellation_token: CancellationToken,
+    ) -> Result<CallToolResult, Error> {
+        Ok(match name {
+            SEND_MESSAGE_TOOL_NAME => self.handle_send_message(ctx, arguments).await,
+            LIST_CHATS_TOOL_NAME => self.handle_list_chats(&ctx.session_id).await,
+            _ => CallToolResult::error(vec![ContentBlock::text(format!("Unknown tool: {name}"))]),
+        })
+    }
+
+    fn get_info(&self) -> Option<&InitializeResult> {
+        Some(&self.info)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct SendMessageArgs {
-    to: Option<String>,
-    message: Option<String>,
+    to: String,
+    message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,25 +258,39 @@ struct ChatSummary {
     updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-pub(crate) fn send_message_tool() -> Tool {
+fn send_message_tool() -> Tool {
     let schema = serde_json::json!({
         "type": "object",
         "properties": {
             "to": {
                 "type": "string",
-                "description": "Recipient chat title or session id. Omit message to list chats first."
+                "description": "Recipient chat title or session id. Call list_chats to see available chats."
             },
             "message": {
                 "type": "string",
-                "description": "Message text to deliver to the agent in the recipient chat. Omit to list available chats."
+                "description": "Message text to deliver to the agent in the recipient chat."
             }
         },
+        "required": ["to", "message"],
         "additionalProperties": false
     });
     Tool::new(
         SEND_MESSAGE_TOOL_NAME.to_string(),
-        "Send a message to the agent in another chat. The recipient sees it as received from this chat and wakes to process it if idle. Omit message to list chats. The result confirms which chat received the message.".to_string(),
+        "Send a message to the agent in another chat. The recipient chat sees the message as received from this chat and wakes up to process it if it is idle. The result confirms which chat the message was sent to.".to_string(),
         schema.as_object().expect("send_message schema is an object").clone(),
+    )
+}
+
+fn list_chats_tool() -> Tool {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+    });
+    Tool::new(
+        LIST_CHATS_TOOL_NAME.to_string(),
+        "List the chats (sessions) that can receive messages with send_message, including their titles and session ids.".to_string(),
+        schema.as_object().expect("list_chats schema is an object").clone(),
     )
 }
 
@@ -303,7 +346,7 @@ fn resolve_recipient(
     }
 
     Err(format!(
-        "No chat matches '{query}'. Call send_message without a message to list available chats."
+        "No chat matches '{query}'. Call list_chats to see available chats."
     ))
 }
 
@@ -809,20 +852,5 @@ mod tests {
             .pending_elicitation("s", &id)
             .await
             .is_none());
-    }
-
-    #[test]
-    fn send_message_tool_supports_list_mode() {
-        let tool = send_message_tool();
-        assert!(tool
-            .description
-            .as_deref()
-            .expect("description")
-            .contains("list chats"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(serde_json::Value::as_array);
-        assert!(required.is_none_or(|fields| fields.is_empty()));
     }
 }

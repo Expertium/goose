@@ -1,69 +1,39 @@
-use std::sync::Arc;
-
 use oi_kit_providers::thinking::ThinkingEffortSupport;
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::json;
 
-use crate::agents::platform_extensions::agent_messages::{self, AgentMessagesClient};
 use crate::agents::services::StateMachineServices;
-use crate::agents::tool_execution::ToolCallContext;
-use crate::config::Config;
 use crate::session::{Session, SessionType};
 
 pub(crate) const SET_THINKING_EFFORT_TOOL_NAME: &str = "set_thinking_effort";
-const AGENT_MESSAGES_EXTENSION: &str = "agent_messages";
+/// Reserved for the future native send_message tool so extension tools cannot claim the name.
+pub(crate) const RESERVED_SEND_MESSAGE_TOOL_NAME: &str = "send_message";
 
 pub(crate) fn is_native_tool_name(name: &str) -> bool {
-    name == SET_THINKING_EFFORT_TOOL_NAME || name == agent_messages::SEND_MESSAGE_TOOL_NAME
+    is_dispatchable_native_tool_name(name) || name == RESERVED_SEND_MESSAGE_TOOL_NAME
+}
+
+pub(crate) fn is_dispatchable_native_tool_name(name: &str) -> bool {
+    name == SET_THINKING_EFFORT_TOOL_NAME
 }
 
 pub(crate) fn tools(session: &Session) -> Vec<Tool> {
-    tools_for_session_type(session.session_type, send_message_enabled())
+    tools_for_session_type(session.session_type)
 }
 
-fn tools_for_session_type(session_type: SessionType, send_message_enabled: bool) -> Vec<Tool> {
-    let mut tools = Vec::new();
-    if session_type != SessionType::SubAgent {
-        tools.push(set_thinking_effort_tool());
+fn tools_for_session_type(session_type: SessionType) -> Vec<Tool> {
+    if session_type == SessionType::SubAgent {
+        Vec::new()
+    } else {
+        vec![set_thinking_effort_tool()]
     }
-    if send_message_enabled {
-        tools.push(agent_messages::send_message_tool());
-    }
-    tools
-}
-
-fn send_message_enabled() -> bool {
-    send_message_enabled_with(Config::global())
-}
-
-fn send_message_enabled_with(config: &Config) -> bool {
-    let Ok(merged) = config.load_raw_merged() else {
-        return true;
-    };
-    let Some(raw) = merged
-        .get("extensions")
-        .and_then(serde_yaml::Value::as_mapping)
-    else {
-        return true;
-    };
-    let target_key = crate::config::extensions::name_to_key(AGENT_MESSAGES_EXTENSION);
-    let matches_key = |value: &str| crate::config::extensions::name_to_key(value) == target_key;
-    !raw.iter().any(|(candidate, value)| {
-        let key_match = candidate.as_str().is_some_and(matches_key);
-        let name_match = value
-            .get("name")
-            .and_then(serde_yaml::Value::as_str)
-            .is_some_and(matches_key);
-        (key_match || name_match)
-            && value.get("enabled").and_then(serde_yaml::Value::as_bool) == Some(false)
-    })
 }
 
 fn set_thinking_effort_tool() -> Tool {
     let schema = json!({"type":"object","properties":{"effort":{"type":"string","enum":["low","medium","high","max"],"description":"Thinking effort level for this session."}},"required":["effort"],"additionalProperties":false});
     Tool::new(
         SET_THINKING_EFFORT_TOOL_NAME,
-        "Set the thinking effort level for this session.",
+        "Change the thinking effort for this session. The choice persists for all future turns until you or the user changes it.",
         schema.as_object().expect("schema is an object").clone(),
     )
 }
@@ -73,7 +43,7 @@ fn tool_error(message: impl Into<String>) -> CallToolResult {
 }
 
 pub(crate) async fn call(
-    services: Arc<StateMachineServices>,
+    services: std::sync::Arc<StateMachineServices>,
     session: &Session,
     name: &str,
     arguments: Option<JsonObject>,
@@ -118,18 +88,6 @@ pub(crate) async fn call(
                 ))]),
                 Err(error) => tool_error(format!("Failed to set thinking effort: {error}")),
             }
-        }
-        agent_messages::SEND_MESSAGE_TOOL_NAME => {
-            if !send_message_enabled() {
-                return tool_error(
-                    "send_message is disabled by extensions.agent_messages.enabled: false.",
-                );
-            }
-            let client = AgentMessagesClient::from_services(&services);
-            let ctx =
-                ToolCallContext::new(session.id.clone(), Some(session.working_dir.clone()), None)
-                    .with_services(services);
-            client.handle_send_message(&ctx, arguments).await
         }
         _ => tool_error(format!("Unknown tool: {name}")),
     }
@@ -194,7 +152,6 @@ fn unspecified_supports_thinking_effort(
 mod tests {
     use super::*;
     use oi_kit_providers::thinking::{ThinkingEffortCapability, ThinkingEffortOption};
-    use tempfile::NamedTempFile;
 
     fn has(tools: Vec<Tool>, name: &str) -> bool {
         tools.iter().any(|tool| tool.name.as_ref() == name)
@@ -203,29 +160,21 @@ mod tests {
     #[test]
     fn set_thinking_effort_is_main_session_only() {
         assert!(has(
-            tools_for_session_type(SessionType::User, true),
+            tools_for_session_type(SessionType::User),
             SET_THINKING_EFFORT_TOOL_NAME
         ));
-        let subagent = tools_for_session_type(SessionType::SubAgent, true);
-        assert!(!has(subagent.clone(), SET_THINKING_EFFORT_TOOL_NAME));
-        assert!(has(subagent, agent_messages::SEND_MESSAGE_TOOL_NAME));
-        assert!(!has(
-            tools_for_session_type(SessionType::User, false),
-            agent_messages::SEND_MESSAGE_TOOL_NAME
-        ));
+        let subagent = tools_for_session_type(SessionType::SubAgent);
+        assert!(!has(subagent, SET_THINKING_EFFORT_TOOL_NAME));
     }
 
     #[test]
-    fn send_message_is_enabled_by_default_and_honors_disable_config() {
-        let cf = NamedTempFile::new().unwrap();
-        let sf = NamedTempFile::new().unwrap();
-        assert!(send_message_enabled_with(
-            &Config::new_with_file_secrets(cf.path(), sf.path()).unwrap()
+    fn send_message_name_is_reserved_without_dispatch() {
+        assert!(is_native_tool_name(RESERVED_SEND_MESSAGE_TOOL_NAME));
+        assert!(!is_dispatchable_native_tool_name(
+            RESERVED_SEND_MESSAGE_TOOL_NAME
         ));
-        let disabled = NamedTempFile::new().unwrap();
-        std::fs::write(disabled.path(), "extensions:\n  agent_messages:\n    type: builtin\n    name: agent_messages\n    enabled: false\n").unwrap();
-        assert!(!send_message_enabled_with(
-            &Config::new_with_file_secrets(disabled.path(), sf.path()).unwrap()
+        assert!(is_dispatchable_native_tool_name(
+            SET_THINKING_EFFORT_TOOL_NAME
         ));
     }
 

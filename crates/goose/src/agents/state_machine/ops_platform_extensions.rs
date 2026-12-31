@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -99,7 +100,7 @@ impl PlatformExtensionOperation {
                 },
                 Err(message) => error_call(message),
             },
-            name if native_tools::is_native_tool_name(name) => {
+            name if native_tools::is_dispatchable_native_tool_name(name) => {
                 let services = Arc::clone(&self.services);
                 let session = session.clone();
                 let name = name.to_string();
@@ -162,12 +163,12 @@ impl Operation<Session, GooseEffect> for PlatformExtensionOperation {
         session: &Session,
         _conversation: &Conversation,
     ) -> Result<Vec<String>> {
-        let mut parts = ToolSnapshot::for_session(&self.tools, &self.services, &session.id)
-            .await?
-            .moim()
-            .await;
-        parts.extend(crate::agents::moim::env_moim_parts().await);
-        Ok(parts)
+        Ok(
+            ToolSnapshot::for_session(&self.tools, &self.services, &session.id)
+                .await?
+                .moim()
+                .await,
+        )
     }
 
     async fn run(
@@ -204,16 +205,18 @@ impl Operation<Session, GooseEffect> for PlatformExtensionOperation {
         if let Some(directory) = tools.working_dir() {
             session.working_dir = directory.to_path_buf();
         }
+        let advertised_native: HashSet<String> = developer::native_tools()
+            .into_iter()
+            .chain(native_tools::tools(&session))
+            .map(|tool| tool.name.to_string())
+            .collect();
         let mut calls = Vec::new();
         let mut platform_requests = Vec::new();
         for (request, disposition) in pending {
             let is_native = disposition == ToolDisposition::Execute
                 && matches!(
                     &request.tool_call,
-                    Ok(call)
-                        if call.name == SHELL_TOOL_NAME
-                            || call.name == VIEW_IMAGE_TOOL_NAME
-                            || native_tools::is_native_tool_name(call.name.as_ref())
+                    Ok(call) if advertised_native.contains(call.name.as_ref())
                 );
             if is_native {
                 let result = self.native_call(&session, &request, emit.cancel_token().clone());

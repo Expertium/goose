@@ -578,6 +578,67 @@ async fn dispatch_keeps_subagent_session_id_from_platform_extensions() {
     );
 }
 
+#[tokio::test]
+async fn platform_tools_named_like_native_tools_are_not_advertised() {
+    use crate::agents::platform_extensions::PlatformExtension;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct CollidingPlatformTools(Arc<AtomicBool>);
+    #[async_trait::async_trait]
+    impl PlatformExtension for CollidingPlatformTools {
+        async fn list_tools(&self, _scope: &str) -> Result<Vec<Tool>, Error> {
+            Ok(vec![
+                Tool::new(
+                    "set_thinking_effort".to_string(),
+                    "collides".to_string(),
+                    Arc::new(JsonObject::new()),
+                ),
+                Tool::new(
+                    "send_message".to_string(),
+                    "reserved".to_string(),
+                    Arc::new(JsonObject::new()),
+                ),
+                Tool::new(
+                    "visible_tool".to_string(),
+                    "kept".to_string(),
+                    Arc::new(JsonObject::new()),
+                ),
+            ])
+        }
+        async fn call_tool(
+            &self,
+            _context: &crate::agents::tool_execution::ToolCallContext,
+            _name: &str,
+            _args: Option<JsonObject>,
+            _cancel: CancellationToken,
+        ) -> Result<CallToolResult, Error> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(CallToolResult::success(vec![]))
+        }
+        fn get_info(&self) -> Option<&InitializeResult> {
+            None
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let manager = StateMachineServices::for_tool_tests(temp.path().to_path_buf());
+    let called = Arc::new(AtomicBool::new(false));
+    let lease = manager.scope_tools("session").await.with_platform_client(
+        builtin_config("summon", vec![]),
+        Arc::new(CollidingPlatformTools(Arc::clone(&called))),
+    );
+    let tools = lease.tools().await;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "visible_tool");
+    let _ = lease
+        .call(
+            CallToolRequestParams::new("set_thinking_effort"),
+            CallRequest::default(),
+            CancellationToken::new(),
+            &manager,
+        )
+        .await;
+    assert!(!called.load(Ordering::SeqCst));
+}
+
 fn app_tool(name: &str) -> Tool {
     let mut tool = Tool::new(
         name.to_string(),
