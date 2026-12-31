@@ -234,17 +234,14 @@ echo "goose hook: event=$event tool=$tool" >> "${PLUGIN_ROOT}/hook.log"
 
 ### Tool Input Keys
 
-`tool_name` is the name goose sends to the model, and `tool_input` holds that tool's own arguments. Most extensions namespace their tools as `{extension}__{tool}`, for example `todo__todo_write`. The `developer`, `analyze`, `summon` and `code_execution` extensions are exposed without that prefix, so their tools arrive under their bare name: the shell tool is `shell`, not `developer__shell`. The keys are the tool's schema, so they vary by tool—a hook that inspects a file path must read the right field for the tool it matched. The keys for goose's built-in `developer` tools are:
+`tool_name` is the name goose sends to the model, and `tool_input` holds that tool's own arguments. Most extensions namespace their tools as `{extension}__{tool}`, for example `todo__todo_write`. The `analyze` and `summon` extensions are exposed without that prefix, and goose's native `shell` and `view_image` tools are advertised directly. The keys are the tool's schema, so they vary by tool—a hook that inspects a file path must read the right field for the tool it matched. The keys for goose's native tools are:
 
 | `tool_name` | `tool_input` keys |
 |---|---|
 | `shell` | `command`, `timeout_secs` (optional) |
-| `write` | `path`, `content` |
-| `edit` | `path`, `before`, `after` |
-| `tree` | `path`, `depth` |
-| `read_image` | `source`, `crop` (optional) |
+| `view_image` | `source`, `crop` (optional) |
 
-For the shell and file tools, `matcher_context` already carries the shell command (on `BeforeShellExecution`/`AfterShellExecution`) or the file path (on `BeforeReadFile`/`AfterFileEdit`), so those hooks can match without parsing `tool_input`.
+For the shell tool, `matcher_context` already carries the shell command (on `BeforeShellExecution`/`AfterShellExecution`), so those hooks can match without parsing `tool_input`.
 
 ## Blocking a Tool Call
 
