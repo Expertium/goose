@@ -441,6 +441,13 @@ impl StateMachineServices {
         session_id: &str,
         config: ExtensionConfig,
     ) -> ExtensionResult<()> {
+        if matches!(
+            &config,
+            ExtensionConfig::Builtin { name, .. } | ExtensionConfig::Platform { name, .. }
+                if crate::agents::platform_extensions::is_legacy_removed_extension(name)
+        ) {
+            return Ok(());
+        }
         if self.is_extension_disabled(&config) {
             return Err(ExtensionError::ConfigError(format!(
                 "Extension '{}' is disabled in the current configuration",

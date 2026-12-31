@@ -185,7 +185,7 @@ mod tests {
 
     fn test_extension() -> ExtensionConfig {
         ExtensionConfig::Builtin {
-            name: "developer".into(),
+            name: "todo".into(),
             description: "dev".into(),
             display_name: None,
             timeout: None,
@@ -313,6 +313,14 @@ mod tests {
                 bundled: None,
                 available_tools: Vec::new(),
             },
+            ExtensionConfig::Builtin {
+                name: "todo".to_string(),
+                description: "".to_string(),
+                display_name: Some("Todo".to_string()),
+                timeout: None,
+                bundled: None,
+                available_tools: Vec::new(),
+            },
         ]);
 
         state.to_extension_data(&mut extension_data).unwrap();
@@ -321,7 +329,8 @@ mod tests {
             EnabledExtensionsState::from_extension_data(&extension_data).expect("state present");
         let names: Vec<String> = loaded.extensions.iter().map(|ext| ext.name()).collect();
 
-        assert!(names.iter().any(|name| name == "developer"));
+        assert!(names.iter().any(|name| name == "todo"));
+        assert!(!names.iter().any(|name| name == "developer"));
         assert!(!names
             .iter()
             .any(|name| name == "definitely_not_real_platform_extension"));

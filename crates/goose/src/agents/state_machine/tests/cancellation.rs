@@ -144,6 +144,7 @@ async fn stop_kills_a_running_shell_command() -> Result<()> {
     let pipeline = pipeline
         .with_goose_mode(crate::config::GooseMode::Auto)
         .await;
+    pipeline.add_extension("developer").await?;
     let pid_file = pipeline.working_dir().join("shell.pid");
     api.on("run the tests").calls([(
         "call_tests",

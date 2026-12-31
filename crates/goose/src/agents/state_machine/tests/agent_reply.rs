@@ -135,6 +135,22 @@ async fn agent_with_calculator(
     Ok((services, api, session_id, calculator, temp_dir))
 }
 
+async fn enable_developer(services: &Arc<StateMachineServices>, session_id: &str) -> Result<()> {
+    services
+        .enable_extension(
+            session_id,
+            ExtensionConfig::Platform {
+                name: crate::agents::platform_extensions::developer::EXTENSION_NAME.to_string(),
+                description: "Developer tools".to_string(),
+                display_name: Some("Developer".to_string()),
+                bundled: None,
+                available_tools: Vec::new(),
+            },
+        )
+        .await?;
+    Ok(())
+}
+
 fn confirmation_ids(messages: &[Message]) -> Vec<String> {
     messages
         .iter()
@@ -561,6 +577,7 @@ async fn state_machine_rejects_resumed_approval_without_its_lease() -> Result<()
 async fn state_machine_rejects_resumed_bang_shell_without_its_lease() -> Result<()> {
     let (services, api, session_id, _temp_dir) = agent_with_dummy_api().await?;
     api.on(EXPIRED_APPROVAL_RESPONSE).reply("request it again");
+    enable_developer(&services, &session_id).await?;
     services
         .update_goose_mode(GooseMode::Approve, &session_id)
         .await?;
@@ -657,6 +674,7 @@ async fn reply_streams_the_turn_and_ends() -> Result<()> {
 #[tokio::test]
 async fn bang_shell_uses_state_machine_when_explicitly_enabled() -> Result<()> {
     let (services, api, session_id, _temp_dir) = agent_with_dummy_api().await?;
+    enable_developer(&services, &session_id).await?;
     let session_config = SessionConfig {
         id: session_id,
         schedule_id: None,
@@ -861,6 +879,7 @@ async fn a_subagent_runs_the_parents_hooks_and_is_released_when_it_finishes() ->
     let (hooks, _hook_dir, hook_log_path) = hook_log(&["PreToolUse", "SessionEnd"], 0)?;
     let (services, api, session_id, _temp_dir) = agent_with_hooks(hooks).await?;
     let _guard = openai_env_for(&api);
+    enable_developer(&services, &session_id).await?;
     enable_summon(&services, &session_id).await?;
 
     api.on("hand this off").call(
@@ -1024,6 +1043,7 @@ async fn a_subagent_asks_the_parents_client_for_approval_in_the_parents_mode() -
         .goose_mode(GooseMode::Approve)
         .apply()
         .await?;
+    enable_developer(&services, &session_id).await?;
     enable_summon(&services, &session_id).await?;
 
     api.on("hand this off").call(
@@ -1179,6 +1199,7 @@ async fn concurrent_subagents_get_their_own_answers_for_the_same_tool_call_id() 
         .goose_mode(GooseMode::Approve)
         .apply()
         .await?;
+    enable_developer(&services, &session_id).await?;
     enable_summon(&services, &session_id).await?;
 
     api.on("hand both off").calls([
@@ -1344,6 +1365,7 @@ async fn cancelling_the_parent_ends_a_waiting_subagent() -> Result<()> {
         .goose_mode(GooseMode::Approve)
         .apply()
         .await?;
+    enable_developer(&services, &session_id).await?;
     enable_summon(&services, &session_id).await?;
     api.on("hand this off").call(
         "delegate",
@@ -1519,6 +1541,7 @@ async fn resume_until_completed(
 async fn a_subagent_that_ran_out_of_turns_finishes_after_resume() -> Result<()> {
     let (services, api, session_id, _temp_dir) = agent_with_dummy_api().await?;
     let _guard = openai_env_for(&api);
+    enable_developer(&services, &session_id).await?;
     enable_summon(&services, &session_id).await?;
     api.on("hand this off").call(
         "delegate",
@@ -1555,6 +1578,7 @@ async fn a_stopped_subagent_is_released_before_a_slow_session_end_hook_and_resum
         .goose_mode(GooseMode::Approve)
         .apply()
         .await?;
+    enable_developer(&services, &session_id).await?;
     enable_summon(&services, &session_id).await?;
     api.on("hand this off").call(
         "delegate",
@@ -1594,6 +1618,7 @@ async fn a_parent_tool_call_id_that_looks_forwarded_is_still_the_parents() -> Re
         .goose_mode(GooseMode::Approve)
         .apply()
         .await?;
+    enable_developer(&services, &session_id).await?;
     api.on("run it").calls([(
         "subagent:not-a-session:call",
         "shell",
