@@ -494,7 +494,11 @@ async fn native_shell_and_view_image_tools_are_advertised_and_handled() -> Resul
     let image_path = pipeline.working_dir().join("note.txt");
     std::fs::write(&image_path, b"not an image\n")?;
     api.on("use native tools").calls([
-        ("run_shell", "shell", json!({ "command": "echo $((6*7))" })),
+        (
+            "run_shell",
+            "shell",
+            json!({ "command": "echo native-shell-probe" }),
+        ),
         (
             "verbose_shell",
             "shell",
@@ -506,7 +510,7 @@ async fn native_shell_and_view_image_tools_are_advertised_and_handled() -> Resul
             json!({ "source": image_path.to_string_lossy() }),
         ),
     ]);
-    api.on("42").reply("done");
+    api.on("native-shell-probe").reply("done");
 
     let result = pipeline.run(["use native tools"]).await?;
     assert!(api.calls()[0].advertises_tool("shell"));
@@ -522,7 +526,12 @@ async fn native_shell_and_view_image_tools_are_advertised_and_handled() -> Resul
             .map(|response| format!("{:?}", response.tool_result))
             .unwrap_or_default()
     };
-    assert!(response_text("run_shell").contains("42"));
+    let shell_output = response_text("run_shell");
+    assert!(
+        shell_output.contains("native-shell-probe"),
+        "{}",
+        shell_output
+    );
     assert!(response_text("verbose_shell").contains("was larger"));
     assert!(response_text("inspect_image").contains("text file, not an image"));
     result.assert_message(-1, Agent, "done");
