@@ -19,8 +19,7 @@ use crate::config::extensions::name_to_key;
 #[derive(Clone)]
 pub(crate) struct PlatformEntry {
     pub(crate) key: String,
-    /// `None` marks the always-on native tools entry.
-    pub(crate) config: Option<ExtensionConfig>,
+    pub(crate) config: ExtensionConfig,
     pub(crate) client: Arc<dyn PlatformExtension>,
     pub(crate) unprefixed: bool,
 }
@@ -110,7 +109,7 @@ impl ToolSnapshot {
         self.platform = Arc::new(PlatformTools {
             entries: vec![PlatformEntry {
                 key,
-                config: Some(config),
+                config,
                 client,
                 unprefixed: definition.unprefixed_tools,
             }],
@@ -165,7 +164,7 @@ impl ToolSnapshot {
         self.platform
             .entries
             .iter()
-            .filter_map(|entry| entry.config.clone())
+            .map(|entry| entry.config.clone())
             .chain(self.mcp.configs())
             .collect()
     }
@@ -179,7 +178,6 @@ impl ToolSnapshot {
         self.platform
             .entries
             .iter()
-            .filter(|entry| entry.config.is_some())
             .map(|entry| entry.key.clone())
             .chain(
                 self.mcp
@@ -196,9 +194,8 @@ impl ToolSnapshot {
             self.platform
                 .entries
                 .iter()
-                .filter_map(|entry| entry.config.as_ref())
-                .map(|config| ExtensionLoadResult {
-                    name: config.name(),
+                .map(|entry| ExtensionLoadResult {
+                    name: entry.config.name(),
                     success: true,
                     error: None,
                 }),
@@ -438,19 +435,17 @@ impl PlatformTools {
             };
             for mut tool in tools {
                 let server_name = tool.name.to_string();
-                if let Some(config) = &entry.config {
-                    let available = match config {
-                        ExtensionConfig::Builtin {
-                            available_tools, ..
-                        }
-                        | ExtensionConfig::Platform {
-                            available_tools, ..
-                        } => available_tools,
-                        _ => unreachable!(),
-                    };
-                    if !available.is_empty() && !available.contains(&server_name) {
-                        continue;
+                let available = match &entry.config {
+                    ExtensionConfig::Builtin {
+                        available_tools, ..
                     }
+                    | ExtensionConfig::Platform {
+                        available_tools, ..
+                    } => available_tools,
+                    _ => unreachable!(),
+                };
+                if !available.is_empty() && !available.contains(&server_name) {
+                    continue;
                 }
                 if entry.key == "extensionmanager"
                     && !has_resources
@@ -484,14 +479,14 @@ impl PlatformTools {
         let mut infos = Vec::new();
         let directory = self.working_dir.as_deref().unwrap_or(Path::new(""));
         for entry in &self.entries {
-            if entry.config.is_none() {
-                continue;
-            }
             let instructions = entry
                 .client
                 .get_instructions(&self.session_id, directory)
                 .await
                 .unwrap_or_default();
+            if instructions.is_empty() {
+                continue;
+            }
             infos.push(ExtensionInfo::new(
                 &entry.key,
                 &instructions.replace("{{WORKING_DIR}}", &directory.to_string_lossy()),

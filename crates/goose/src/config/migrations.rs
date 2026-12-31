@@ -47,6 +47,15 @@ fn migrate_platform_extensions(config: &mut Mapping) -> bool {
     for (name, def) in PLATFORM_EXTENSIONS.iter() {
         let ext_key = serde_yaml::Value::String(name.to_string());
         let existing = extensions_map.get(&ext_key);
+        if *name == "developer" {
+            if let Some(entry) =
+                existing.and_then(|v| serde_yaml::from_value::<ExtensionEntry>(v.clone()).ok())
+            {
+                if matches!(entry.config, ExtensionConfig::External(_)) {
+                    continue;
+                }
+            }
+        }
 
         let needs_migration = match existing {
             None => true,
@@ -390,6 +399,34 @@ mod tests {
 
         let changed = run_migrations(&mut config);
         assert!(!changed);
+    }
+
+    #[test]
+    fn test_migrate_platform_extensions_preserves_external_developer() {
+        let mut config = Mapping::new();
+        let mut extensions = Mapping::new();
+        let external = serde_yaml::from_str(
+            "enabled: true\ntype: stdio\nname: developer\ncmd: my-developer\nargs: []",
+        )
+        .unwrap();
+        extensions.insert(serde_yaml::Value::String("developer".to_string()), external);
+        config.insert(
+            serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string()),
+            serde_yaml::Value::Mapping(extensions),
+        );
+
+        run_migrations(&mut config);
+
+        let extensions_key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string());
+        let extensions = config.get(&extensions_key).unwrap().as_mapping().unwrap();
+        let developer: ExtensionEntry = serde_yaml::from_value(
+            extensions
+                .get(serde_yaml::Value::String("developer".to_string()))
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert!(matches!(developer.config, ExtensionConfig::External(_)));
     }
 
     // -----------------------------------------------------------------------

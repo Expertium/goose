@@ -57,6 +57,21 @@ pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>
             },
         );
 
+        map.insert(
+            native_tools::EXTENSION_NAME,
+            PlatformExtensionDef {
+                name: native_tools::EXTENSION_NAME,
+                display_name: "Developer",
+                description: "Run shell commands and read images with native tools",
+                default_enabled: true,
+                unprefixed_tools: true,
+                hidden: false,
+                client_factory: |_ctx| {
+                    Some(Box::new(native_tools::NativeToolsClient::new().unwrap()))
+                },
+            },
+        );
+
         #[cfg(feature = "tree-sitter")]
         map.insert(
             analyze::EXTENSION_NAME,
@@ -286,7 +301,7 @@ pub struct PlatformExtensionDef {
 
 /// Extensions removed from the platform registry. Legacy configs for them are
 /// ignored instead of being treated as MCP extensions that cannot start.
-pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 2] = ["developer", "code_execution"];
+pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 1] = ["code_execution"];
 
 pub(crate) fn is_legacy_removed_extension(name: &str) -> bool {
     let key = crate::config::extensions::name_to_key(name);

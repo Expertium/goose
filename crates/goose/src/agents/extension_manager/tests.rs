@@ -30,13 +30,6 @@ type McpClientBox = Arc<dyn McpClientTrait>;
 
 const TOOL_EXTENSION_META_KEY: &str = "goose_extension";
 
-fn without_native_tools(tools: Vec<Tool>) -> Vec<Tool> {
-    tools
-        .into_iter()
-        .filter(|tool| get_tool_owner(tool).as_deref() != Some("developer"))
-        .collect()
-}
-
 impl ExtensionManager {
     pub(crate) async fn add_test_client(
         &self,
@@ -622,9 +615,12 @@ async fn app_dispatch_rejects_colliding_flattened_name_from_sibling_owner() {
         .await;
 
     let lease = extension_manager.scope_tools("session").await;
-    let tools = without_native_tools(lease.tools().await);
-    assert_eq!(tools.len(), 1, "colliding names collapse to one entry");
-    let owner = get_tool_owner(&tools[0]).unwrap();
+    assert_eq!(
+        lease.tools().await.len(),
+        1,
+        "colliding names collapse to one entry"
+    );
+    let owner = get_tool_owner(&lease.tools().await[0]).unwrap();
     let other = if owner == "ext_a" {
         "ext_a__ext_b"
     } else {
@@ -710,23 +706,6 @@ fn builtin_config(name: &str, available_tools: Vec<String>) -> ExtensionConfig {
 }
 
 #[tokio::test]
-async fn native_tools_are_advertised_without_any_extension_configs() {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let services = StateMachineServices::for_tool_tests(temp_dir.path().to_path_buf());
-    let set = ExtensionSet::new("session", None, vec![]).unwrap();
-    let lease = services.resolve_tools(&set).await;
-    let mut names = lease
-        .tools()
-        .await
-        .into_iter()
-        .map(|tool| tool.name.to_string())
-        .collect::<Vec<_>>();
-    names.sort();
-    assert_eq!(names, vec!["read_image".to_string(), "shell".to_string()]);
-    assert!(lease.configs().is_empty());
-}
-
-#[tokio::test]
 async fn resolve_replaces_a_slot_whose_config_changed() {
     let temp_dir = tempfile::tempdir().unwrap();
     let extension_manager = StateMachineServices::for_tool_tests(temp_dir.path().to_path_buf());
@@ -736,10 +715,12 @@ async fn resolve_replaces_a_slot_whose_config_changed() {
         .await;
 
     let same = ExtensionSet::new("session", None, vec![builtin_config("ext_a", vec![])]).unwrap();
-    assert!(
-        !without_native_tools(extension_manager.resolve_tools(&same).await.tools().await)
-            .is_empty()
-    );
+    assert!(!extension_manager
+        .resolve_tools(&same)
+        .await
+        .tools()
+        .await
+        .is_empty());
 
     let narrower = ExtensionSet::new(
         "session",
@@ -748,7 +729,7 @@ async fn resolve_replaces_a_slot_whose_config_changed() {
     )
     .unwrap();
     let lease = extension_manager.resolve_tools(&narrower).await;
-    assert!(without_native_tools(lease.tools().await).is_empty());
+    assert!(lease.tools().await.is_empty());
     let results = lease.start().await;
     assert!(!results[0].success);
     assert!(results[0]
@@ -1068,7 +1049,7 @@ async fn selection_changes_show_up_in_the_next_lease_only() {
         .unwrap());
     let after = manager.current_tools(&session.id).await.unwrap();
 
-    assert!(without_native_tools(after.tools().await).is_empty());
+    assert!(after.tools().await.is_empty());
     assert!(before
         .tools()
         .await
@@ -1139,7 +1120,9 @@ async fn a_failing_extension_is_reported_and_left_out() {
             .collect::<Vec<_>>(),
         vec![("broken", false), ("fixture", true)]
     );
-    assert!(without_native_tools(lease.tools().await)
+    assert!(lease
+        .tools()
+        .await
         .iter()
         .all(|tool| get_tool_owner(tool).as_deref() == Some("fixture")));
 }

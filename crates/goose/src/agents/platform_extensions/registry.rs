@@ -1,16 +1,12 @@
-use super::{native_tools, PlatformExtension, PlatformExtensionContext, PLATFORM_EXTENSIONS};
+use super::{PlatformExtension, PlatformExtensionContext, PLATFORM_EXTENSIONS};
 use crate::agents::extension::ExtensionConfig;
 use crate::agents::tool_snapshot::{PlatformEntry, PlatformTools};
 use crate::config::extensions::name_to_key;
-use once_cell::sync::Lazy;
 use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
 
 pub(crate) type PlatformClients =
     std::collections::HashMap<(String, String), Arc<dyn PlatformExtension>>;
-
-static NATIVE_CLIENT: Lazy<Arc<dyn PlatformExtension>> =
-    Lazy::new(|| Arc::new(native_tools::NativeToolsClient::new().expect("native tools client")));
 
 pub(crate) fn is_platform(config: &ExtensionConfig) -> bool {
     if !matches!(
@@ -43,37 +39,30 @@ impl PlatformExtensions {
             .collect();
         let mut clients = self.clients.lock().expect("platform clients unavailable");
         clients.retain(|(session, key), _| session != scope || selected.contains(key));
-        let mut entries = vec![PlatformEntry {
-            key: native_tools::EXTENSION_NAME.to_string(),
-            config: None,
-            client: Arc::clone(Lazy::force(&NATIVE_CLIENT)),
-            unprefixed: true,
-        }];
-        entries.extend(
-            configs
-                .iter()
-                .filter(|config| is_platform(config))
-                .filter_map(|config| {
-                    let key = name_to_key(&config.name());
-                    let definition = PLATFORM_EXTENSIONS.get(key.as_str())?;
-                    let cache_key = (scope.to_string(), key.clone());
-                    let client = match clients.get(&cache_key) {
-                        Some(client) => Arc::clone(client),
-                        None => {
-                            let client: Arc<dyn PlatformExtension> =
-                                Arc::from((definition.client_factory)(context.clone())?);
-                            clients.insert(cache_key, Arc::clone(&client));
-                            client
-                        }
-                    };
-                    Some(PlatformEntry {
-                        key,
-                        config: Some(config.clone()),
-                        client,
-                        unprefixed: definition.unprefixed_tools,
-                    })
-                }),
-        );
+        let entries: Vec<PlatformEntry> = configs
+            .iter()
+            .filter(|config| is_platform(config))
+            .filter_map(|config| {
+                let key = name_to_key(&config.name());
+                let definition = PLATFORM_EXTENSIONS.get(key.as_str())?;
+                let cache_key = (scope.to_string(), key.clone());
+                let client = match clients.get(&cache_key) {
+                    Some(client) => Arc::clone(client),
+                    None => {
+                        let client: Arc<dyn PlatformExtension> =
+                            Arc::from((definition.client_factory)(context.clone())?);
+                        clients.insert(cache_key, Arc::clone(&client));
+                        client
+                    }
+                };
+                Some(PlatformEntry {
+                    key,
+                    config: config.clone(),
+                    client,
+                    unprefixed: definition.unprefixed_tools,
+                })
+            })
+            .collect();
         drop(clients);
         Arc::new(PlatformTools {
             entries,
@@ -96,5 +85,62 @@ impl PlatformExtensions {
             .lock()
             .unwrap()
             .contains_key(&(scope.to_string(), key.to_string()))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::platform_extensions::PlatformExtensionContext;
+
+    fn test_context() -> PlatformExtensionContext {
+        PlatformExtensionContext {
+            providers: Default::default(),
+            session_manager: std::sync::Arc::new(crate::session::SessionManager::instance()),
+            scheduler: None,
+        }
+    }
+
+    fn developer_config(available_tools: Vec<&str>) -> ExtensionConfig {
+        ExtensionConfig::Platform {
+            name: "developer".to_string(),
+            description: String::new(),
+            display_name: None,
+            bundled: None,
+            available_tools: available_tools.into_iter().map(str::to_string).collect(),
+        }
+    }
+
+    #[test]
+    fn select_only_builds_configured_platform_extensions() {
+        let platform = PlatformExtensions::default();
+        let context = test_context();
+
+        assert!(platform
+            .select("scope", None, &[], &context)
+            .entries
+            .is_empty());
+
+        let config = developer_config(vec!["shell"]);
+        let selected = platform.select("scope", None, &[config], &context);
+        assert_eq!(selected.entries.len(), 1);
+        assert!(matches!(
+            &selected.entries[0].config,
+            ExtensionConfig::Platform { available_tools, .. } if available_tools == &["shell"]
+        ));
+    }
+
+    #[test]
+    fn native_client_is_scoped_per_session() {
+        let platform = PlatformExtensions::default();
+        let context = test_context();
+        let config = developer_config(vec![]);
+
+        let first = platform.select("session-a", None, std::slice::from_ref(&config), &context);
+        let second = platform.select("session-b", None, &[config], &context);
+
+        assert!(!std::sync::Arc::ptr_eq(
+            &first.entries[0].client,
+            &second.entries[0].client
+        ));
     }
 }

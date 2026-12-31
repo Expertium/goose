@@ -3118,9 +3118,9 @@ mod tests {
     }
 
     #[test]
-    fn removed_builtin_developer_is_not_selected() {
+    fn removed_builtin_code_execution_is_not_selected() {
         let (config, _c, _s) = config_with_yaml("");
-        let selected = selected_builtin_extensions(&config, &explicit_builtin("developer"));
+        let selected = selected_builtin_extensions(&config, &explicit_builtin("code_execution"));
         assert!(selected.is_empty());
     }
 
