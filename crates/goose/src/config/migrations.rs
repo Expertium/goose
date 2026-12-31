@@ -9,6 +9,7 @@ const EXTENSIONS_CONFIG_KEY: &str = "extensions";
 const PROVIDERS_CONFIG_KEY: &str = "providers";
 const ACTIVE_PROVIDER_KEY: &str = "active_provider";
 
+#[cfg(test)]
 pub fn run_migrations(config: &mut Mapping) -> bool {
     run_migrations_inner(config, None)
 }
