@@ -1,8 +1,7 @@
 //! Tool call emulation for models without native tool-calling support.
 //!
-//! The model is prompted to emit shell commands as `$ command` on a new line and
-//! code blocks as `` ```execute_javascript `` fenced blocks. A streaming parser detects these
-//! patterns and converts them into tool-call messages.
+//! The model is prompted to emit shell commands as $ command on a new line.
+//! A streaming parser detects these patterns and converts them into tool-call messages.
 //!
 //! # Known false-positive scenarios
 //!
@@ -12,10 +11,6 @@
 //!   with `$` as an example (e.g. "$ is the jQuery selector"), it will be treated as
 //!   a shell command. Mid-sentence `$` (e.g. "costs $50") is safe — only `\n$` or
 //!   `$` at the very start of output triggers command detection.
-//!
-//! - **`` ```execute_javascript `` as a top-level explanatory fence.** If the model
-//!   uses this exact fence tag in prose, the content will be executed. Nested Markdown
-//!   examples and fences with other info strings remain text.
 //!
 //! These are inherent to text-based tool emulation. Models with native tool-calling
 //! support should use the `inference_native_tools` path instead.
@@ -42,7 +37,6 @@ fn send_emulator_action(
 
 pub(super) fn generate_with_emulated_tools(
     ctx: &mut GenerationContext<'_>,
-    code_mode_enabled: bool,
     oai_messages_json: &str,
 ) -> Result<(), ProviderError> {
     let prepared = prepare_generation(ctx, oai_messages_json, None, None)?;
@@ -53,7 +47,7 @@ pub(super) fn generate_with_emulated_tools(
 
     let message_id = ctx.message_id;
     let tx = ctx.tx;
-    let mut emulator_parser = StreamingEmulatorParser::new(code_mode_enabled);
+    let mut emulator_parser = StreamingEmulatorParser::new();
     let mut output_filter = ThinkingOutputFilter::new(
         ctx.settings.enable_thinking,
         &template_result.generation_prompt,
@@ -176,12 +170,9 @@ mod tests {
         (output, stopped)
     }
 
-    fn parse_with_seeded_thinking(
-        chunks: &[&str],
-        code_mode: bool,
-    ) -> (String, Vec<EmulatorAction>) {
+    fn parse_with_seeded_thinking(chunks: &[&str]) -> (String, Vec<EmulatorAction>) {
         let mut output_filter = ThinkingOutputFilter::new(true, "<|assistant|><think>\n");
-        let mut parser = StreamingEmulatorParser::new(code_mode);
+        let mut parser = StreamingEmulatorParser::new();
         let mut thinking = String::new();
         let mut actions = Vec::new();
 
@@ -220,7 +211,7 @@ mod tests {
     #[test]
     fn thinking_seeded_from_generation_prompt_is_not_emulated_text() {
         let (thinking, actions) =
-            parse_with_seeded_thinking(&["reasoning\n$ echo hidden\n</think>The answer."], false);
+            parse_with_seeded_thinking(&["reasoning\n$ echo hidden\n</think>The answer."]);
 
         assert_eq!(thinking.trim(), "reasoning\n$ echo hidden");
         assert!(actions

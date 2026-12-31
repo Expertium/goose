@@ -103,7 +103,7 @@ mod imp {
     use crate::thinking_output::ThinkingOutputFilter;
     use crate::tool_emulation::{
         build_emulator_tool_description, load_tiny_model_prompt, message_for_emulator_action,
-        StreamingEmulatorParser, CODE_EXECUTION_TOOL,
+        StreamingEmulatorParser,
     };
     use crate::{extract_text_content, ResolvedModelPaths};
     use oi_kit_provider_types::conversation::message::{Message, MessageContent};
@@ -198,12 +198,7 @@ mod imp {
             } else {
                 match request.settings.tool_calling {
                     ToolCallingMode::ForceNative => ToolMode::Native,
-                    ToolCallingMode::Auto | ToolCallingMode::ForceEmulated => ToolMode::Emulated {
-                        code_mode_enabled: request
-                            .tools
-                            .iter()
-                            .any(|t| t.name == CODE_EXECUTION_TOOL),
-                    },
+                    ToolCallingMode::Auto | ToolCallingMode::ForceEmulated => ToolMode::Emulated,
                 }
             };
             let prompt = build_prompt(
@@ -374,7 +369,7 @@ mod imp {
     enum ToolMode {
         None,
         Native,
-        Emulated { code_mode_enabled: bool },
+        Emulated,
     }
 
     struct MlxGeneration {
@@ -468,11 +463,11 @@ mod imp {
 
                 Ok(render_prompt(system, messages))
             }
-            ToolMode::Emulated { code_mode_enabled } => {
+            ToolMode::Emulated => {
                 let system_prompt = format!(
                     "{}{}",
                     load_tiny_model_prompt(),
-                    build_emulator_tool_description(tools, code_mode_enabled)
+                    build_emulator_tool_description(tools)
                 );
                 if is_gemma4(model) {
                     let conversations = gemma4_messages_with_system(&system_prompt, messages);
@@ -775,9 +770,9 @@ mod imp {
                     emit_assistant_message(message_id, &thinking, &content, tx)?;
                 }
             }
-            ToolMode::Emulated { code_mode_enabled } => {
+            ToolMode::Emulated => {
                 emit_assistant_message(message_id, &thinking, "", tx)?;
-                let mut parser = StreamingEmulatorParser::new(code_mode_enabled);
+                let mut parser = StreamingEmulatorParser::new();
                 let mut actions = parser.process_chunk(&content);
                 actions.extend(parser.flush());
 
@@ -814,9 +809,7 @@ mod imp {
             >,
         ) -> Self {
             let emulator_parser = match tool_mode {
-                ToolMode::Emulated { code_mode_enabled } => {
-                    Some(StreamingEmulatorParser::new(code_mode_enabled))
-                }
+                ToolMode::Emulated => Some(StreamingEmulatorParser::new()),
                 ToolMode::None | ToolMode::Native => None,
             };
             Self {
@@ -882,7 +875,7 @@ mod imp {
                     message.id = Some(self.message_id.to_string());
                     self.send(message)
                 }
-                ToolMode::Emulated { .. } => {
+                ToolMode::Emulated => {
                     let actions = self
                         .emulator_parser
                         .as_mut()
