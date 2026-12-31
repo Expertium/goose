@@ -104,6 +104,19 @@ describe('useChatSession onMessageUpdate', () => {
     expect(accepted).toBe(false);
     expect(mocks.toastError).toHaveBeenCalled();
   });
+
+  it('returns false without a toast when the update is refused before sending', async () => {
+    mocks.updateMessage.mockResolvedValue(false);
+    const { result } = renderChatSession([createUserMessage('Question')]);
+
+    let accepted = true;
+    await act(async () => {
+      accepted = await result.current.onMessageUpdate('msg-1', 'Updated', 'edit', []);
+    });
+
+    expect(accepted).toBe(false);
+    expect(mocks.toastError).not.toHaveBeenCalled();
+  });
 });
 
 describe('useChatSession handleSubmit', () => {

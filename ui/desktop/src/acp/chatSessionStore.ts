@@ -60,6 +60,8 @@ interface StoreEntry extends AcpChatSessionSnapshot {
   // A prompt the user just sent, kept across a session load that finishes while the prompt
   // waits for replay: the replayed transcript does not contain it yet and has no matching id.
   pendingLocalPromptMessages: Map<string, Message>;
+  // Local-only transcript messages (e.g. credits notice) kept across replay materialization.
+  localTranscriptMessages: Map<string, Message>;
   replayFallback: {
     tokenState: TokenState;
     notifications: NotificationEvent[];
@@ -159,6 +161,7 @@ export interface AcpChatSessionActions {
   ): AcpChatSessionSnapshot;
 
   setMessages(sessionId: string, messages: Message[]): AcpChatSessionSnapshot;
+  appendLocalTranscriptMessage(sessionId: string, message: Message): AcpChatSessionSnapshot;
   addPendingLocalSteerMessage(sessionId: string, message: Message): AcpChatSessionSnapshot;
   markPendingLocalPromptMessage(sessionId: string, message: Message): AcpChatSessionSnapshot;
   clearPendingLocalPromptMessage(sessionId: string, messageId: string): AcpChatSessionSnapshot;
@@ -311,6 +314,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       pendingUserInputRequestIds: new Set(),
       pendingLocalSteerMessages: new Map(),
       pendingLocalPromptMessages: new Map(),
+      localTranscriptMessages: new Map(),
       replayFallback: null,
       replaying: false,
       hasEarlier: false,
@@ -479,6 +483,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.latestCursor = undefined;
     mergePendingLocalPromptMessages(entry);
     mergePendingLocalSteerMessages(entry);
+    mergeLocalTranscriptMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     entry.chatState = pendingRequestChatState(entry);
     return notify(sessionId, entry);
@@ -540,6 +545,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     if (meta.hasLater) entry.pendingLocalSteerMessages.clear();
     mergePendingLocalPromptMessages(entry);
     mergePendingLocalSteerMessages(entry);
+    mergeLocalTranscriptMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     entry.notifications = windowNotifications;
     entry.progressMessage = undefined;
@@ -812,6 +818,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     applyReplayFailureMetadata(entry, hadVisibleMessages, prependedReplay, previousFirstId);
     mergePendingLocalPromptMessages(entry);
     mergePendingLocalSteerMessages(entry);
+    mergeLocalTranscriptMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     return notify(sessionId, entry);
   };
@@ -843,6 +850,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     applyReplayFailureMetadata(entry, hadVisibleMessages, prependedReplay, previousFirstId);
     mergePendingLocalPromptMessages(entry);
     mergePendingLocalSteerMessages(entry);
+    mergeLocalTranscriptMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     entry.sessionRefreshError = sessionRefreshError;
     return notify(sessionId, entry);
@@ -859,6 +867,23 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     if (!entry.replaying) {
       entry.hasLater = false;
       entry.latestCursor = undefined;
+      entry.adapter = createAdapterForEntry(entry);
+    }
+    return notify(sessionId, entry);
+  };
+
+  const appendLocalTranscriptMessage: AcpChatSessionActions['appendLocalTranscriptMessage'] = (
+    sessionId,
+    message
+  ) => {
+    const entry = getOrCreateEntry(sessionId);
+    const messageId = message.id;
+    if (!messageId || entry.messages.some((existing) => existing.id === messageId)) {
+      return notify(sessionId, entry);
+    }
+    entry.localTranscriptMessages.set(messageId, cloneMessage(message));
+    entry.messages = [...entry.messages, cloneMessage(message)];
+    if (!entry.replaying) {
       entry.adapter = createAdapterForEntry(entry);
     }
     return notify(sessionId, entry);
@@ -1354,6 +1379,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     failSessionRefresh,
     setSessionLoadError,
     setMessages,
+    appendLocalTranscriptMessage,
     addPendingLocalSteerMessage,
     markPendingLocalPromptMessage,
     clearPendingLocalPromptMessage,
@@ -1446,6 +1472,7 @@ function actionsFromStore(store: AcpChatSessionStoreInternal): AcpChatSessionAct
     failSessionRefresh: store.failSessionRefresh,
     setSessionLoadError: store.setSessionLoadError,
     setMessages: store.setMessages,
+    appendLocalTranscriptMessage: store.appendLocalTranscriptMessage,
     addPendingLocalSteerMessage: store.addPendingLocalSteerMessage,
     markPendingLocalPromptMessage: store.markPendingLocalPromptMessage,
     clearPendingLocalPromptMessage: store.clearPendingLocalPromptMessage,
@@ -1612,6 +1639,14 @@ function mergePendingLocalPromptMessages(entry: StoreEntry): void {
       continue;
     }
     entry.messages = [...entry.messages, cloneMessage(pending)];
+  }
+}
+
+function mergeLocalTranscriptMessages(entry: StoreEntry): void {
+  if (entry.localTranscriptMessages.size === 0) return;
+  for (const [messageId, local] of entry.localTranscriptMessages) {
+    if (entry.messages.some((message) => message.id === messageId)) continue;
+    entry.messages = [...entry.messages, cloneMessage(local)];
   }
 }
 

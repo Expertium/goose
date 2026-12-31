@@ -67,6 +67,8 @@ export interface AcpSubmitMessageOptions extends AcpSnapshotOptions {
   onFinish(outcome: PromptOutcome): void | Promise<void>;
   /** Keep a newly inserted optimistic message across replays until it dispatches. */
   preserveOptimisticMessage?: boolean;
+  /** Runs once after the replay barrier and client acquisition, before the prompt dispatches. */
+  preparePromptDispatch?: () => Promise<void>;
 }
 
 export interface AcpChatSessionController {
@@ -94,7 +96,7 @@ export interface AcpChatSessionController {
     editType: 'fork' | 'edit',
     retainedImages: ImageData[],
     options: AcpSubmitMessageOptions
-  ): Promise<void>;
+  ): Promise<boolean>;
 }
 
 function createAcpCreditsExhaustedMessage(error: AcpCreditsExhaustedError): Message {
@@ -693,6 +695,7 @@ async function submitMessage(
     // Keep the replay wait open across client acquisition: a recovery or background replay
     // may be enqueued during either wait, and the prompt must never dispatch during a replay.
     let clientAcquired = false;
+    let prepared = false;
     while (true) {
       const replayed = await waitForSessionReplay(sessionId, replayWait);
       if (!replayed) {
@@ -717,6 +720,11 @@ async function submitMessage(
           return false;
         }
         clientAcquired = true;
+      }
+      if (!prepared && options.preparePromptDispatch) {
+        await options.preparePromptDispatch();
+        prepared = true;
+        continue;
       }
       if (
         !replayWait.cancelled &&
@@ -790,11 +798,10 @@ async function submitMessage(
         return false;
       }
 
-      const messages = [
-        ...(options.getCurrentSnapshot()?.messages ?? []),
-        createAcpCreditsExhaustedMessage(creditsExhaustedError),
-      ];
-      acpChatSessionActions.setMessages(sessionId, messages);
+      acpChatSessionActions.appendLocalTranscriptMessage(
+        sessionId,
+        createAcpCreditsExhaustedMessage(creditsExhaustedError)
+      );
       if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
         void options.onFinish({ status: 'failed' });
       }
@@ -889,7 +896,7 @@ async function updateMessage(
   editType: 'fork' | 'edit',
   retainedImages: ImageData[],
   options: AcpSubmitMessageOptions
-): Promise<void> {
+): Promise<boolean> {
   assertNoPendingPromptCancellation(sessionId);
 
   const currentSnapshot = options.getCurrentSnapshot();
@@ -911,7 +918,7 @@ async function updateMessage(
 
   if (editType === 'fork') {
     await forkSessionWithEditedMessage(sessionId, message, newContent, retainedImages);
-    return;
+    return true;
   }
 
   const editSnapshot = currentSnapshot ?? storedSnapshot;
@@ -952,22 +959,29 @@ async function updateMessage(
     }
   }
 
+  const updatedUserMessage = createUserMessage(newContent, retainedImages);
+  const messagesForUI = [
+    ...currentMessages.filter((m) => m.created < message.created),
+    updatedUserMessage,
+  ];
   acpChatSessionActions.setChatState(sessionId, ChatState.Thinking);
+  acpChatSessionActions.setMessages(sessionId, messagesForUI);
 
   try {
-    await acpTruncateSessionConversation(sessionId, message.created);
-
-    const truncatedMessages = currentMessages.filter((m) => m.created < message.created);
-    const updatedUserMessage = createUserMessage(newContent, retainedImages);
-
-    const messagesForUI = [...truncatedMessages, updatedUserMessage];
-    acpChatSessionActions.setMessages(sessionId, messagesForUI);
-
-    await submitMessage(sessionId, updatedUserMessage, {
+    const sent = await submitMessage(sessionId, updatedUserMessage, {
       ...options,
       preserveOptimisticMessage: true,
+      preparePromptDispatch: async () => {
+        await acpTruncateSessionConversation(sessionId, message.created);
+      },
     });
+    if (!sent) {
+      acpChatSessionActions.setMessages(sessionId, currentMessages);
+      acpChatSessionActions.setChatState(sessionId, ChatState.Idle);
+    }
+    return sent;
   } catch (error) {
+    acpChatSessionActions.setMessages(sessionId, currentMessages);
     acpChatSessionActions.setChatState(sessionId, ChatState.Idle);
     throw error;
   }
