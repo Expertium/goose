@@ -1,8 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { RefreshCw, ScrollText } from 'lucide-react';
 import { defineMessages, useIntl } from '../../i18n';
 import { cn } from '../../utils';
-import { getContextReport, type ContextReport } from '../../acp/contextReport';
+import {
+  beginContextReportRequest,
+  cacheContextReport,
+  getContextReport,
+  getContextReportCacheVersion,
+  getContextReportFreshnessToken,
+  invalidateContextReportForTurnEnd,
+  isContextReportFresh,
+  readCachedContextReport,
+  subscribeContextReportCache,
+  type ContextReport,
+} from '../../acp/contextReport';
 import { formatPercent, formatTokenCount } from '../../utils/usageFormatting';
 import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog';
@@ -73,6 +84,16 @@ function ReportSkeleton() {
   );
 }
 
+function buildFetchKey(
+  sessionId: string,
+  totalTokens: number,
+  contextSignature: string,
+  isTurnRunning: boolean
+): string {
+  const token = getContextReportFreshnessToken(sessionId);
+  return [sessionId, totalTokens, contextSignature, isTurnRunning ? '1' : '0', token].join('|');
+}
+
 interface ContextXrayDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -81,6 +102,8 @@ interface ContextXrayDialogProps {
   totalTokens: number;
   /** While a turn is running, token updates must not restart the report fetch. */
   isTurnRunning: boolean;
+  /** Context-affecting settings (model, provider, working directory) at open time. */
+  contextSignature?: string;
   onCompact: () => void;
   compactDisabled: boolean;
 }
@@ -91,55 +114,134 @@ export function ContextXrayDialog({
   sessionId,
   totalTokens,
   isTurnRunning,
+  contextSignature = '',
   onCompact,
   compactDisabled,
 }: ContextXrayDialogProps) {
   const intl = useIntl();
-  const [report, setReport] = useState<ContextReport | null>(null);
+  const [report, setReport] = useState<ContextReport | null>(() => readCachedContextReport(sessionId));
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
   const requestIdRef = useRef(0);
+  const wasOpenRef = useRef(false);
+  const latestPropsRef = useRef({ open, isTurnRunning, totalTokens, contextSignature });
+  const fetchReportRef = useRef<(retryAfterStale?: boolean) => Promise<void>>(async () => {});
+  const fetchAttemptRef = useRef<{ key: string; status: 'in-flight' | 'done' | 'failed' } | null>(
+    null
+  );
+  const cacheVersion = useSyncExternalStore(
+    subscribeContextReportCache,
+    getContextReportCacheVersion,
+    getContextReportCacheVersion
+  );
 
-  const fetchReport = useCallback(async () => {
-    const requestId = ++requestIdRef.current;
-    setLoading(true);
-    try {
-      const result = await getContextReport(sessionId);
-      if (requestId !== requestIdRef.current) return;
-      setReport(result);
+  const fetchReport = useCallback(
+    async (retryAfterStale = false) => {
+      const requestId = ++requestIdRef.current;
+      const request = beginContextReportRequest(sessionId);
+      const key = buildFetchKey(sessionId, totalTokens, contextSignature, isTurnRunning);
+      fetchAttemptRef.current = { key, status: 'in-flight' };
+      setLoading(true);
       setError(false);
-    } catch (err) {
-      if (requestId !== requestIdRef.current) return;
-      console.error('Failed to load context report:', err);
-      setReport(null);
-      setError(true);
-    } finally {
-      if (requestId === requestIdRef.current) setLoading(false);
-    }
-  }, [sessionId]);
+      try {
+        const result = await getContextReport(sessionId);
+        if (requestId !== requestIdRef.current) return;
+        const cached = cacheContextReport(sessionId, result, {
+          isTurnRunning,
+          totalTokens,
+          signature: contextSignature,
+          request,
+        });
+        if (!cached) {
+          // The config, session or turn changed while this request was in flight; discard
+          // the superseded report and retry once so the dialog never shows stale data.
+          if (!latestPropsRef.current.open) return;
+          if (!retryAfterStale) {
+            void fetchReportRef.current(true);
+            return;
+          }
+          fetchAttemptRef.current = { key, status: 'failed' };
+          const fallback = readCachedContextReport(sessionId);
+          if (fallback) {
+            setReport(fallback);
+            setError(false);
+          } else {
+            setError(true);
+          }
+          return;
+        }
+        fetchAttemptRef.current = { key, status: 'done' };
+        setReport(result);
+        setError(false);
+      } catch (err) {
+        if (requestId !== requestIdRef.current) return;
+        fetchAttemptRef.current = { key, status: 'failed' };
+        console.error('Failed to load context report:', err);
+        setError(true);
+      } finally {
+        if (requestId === requestIdRef.current) setLoading(false);
+      }
+    },
+    [contextSignature, isTurnRunning, sessionId, totalTokens]
+  );
+  fetchReportRef.current = fetchReport;
+  latestPropsRef.current = { open, isTurnRunning, totalTokens, contextSignature };
 
-  const lastFetchRef = useRef<{ isTurnRunning: boolean; totalTokens: number } | null>(null);
+  const lastFetchRef = useRef<{
+    isTurnRunning: boolean;
+    totalTokens: number;
+    signature: string;
+  } | null>(null);
+  const previousTurnRef = useRef({ sessionId, running: isTurnRunning });
   useEffect(() => {
     requestIdRef.current += 1;
     lastFetchRef.current = null;
-    setReport(null);
+    setReport(readCachedContextReport(sessionId));
     setError(false);
     setLoading(false);
   }, [sessionId]);
 
   useEffect(() => {
-    if (!open) {
-      lastFetchRef.current = null;
+    const previousTurn = previousTurnRef.current;
+    previousTurnRef.current = { sessionId, running: isTurnRunning };
+    if (previousTurn.sessionId === sessionId && previousTurn.running && !isTurnRunning) {
+      // Retire the report even when the dialog is closed: a finished turn changes
+      // the transcript without necessarily changing the token total. The cache
+      // version bump re-runs this effect, which then decides whether to fetch.
+      invalidateContextReportForTurnEnd(sessionId);
+      wasOpenRef.current = open;
       return;
     }
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!open) {
+      return;
+    }
+    const cachedReport = readCachedContextReport(sessionId);
+    if (cachedReport) {
+      setReport(cachedReport);
+    }
+    if (justOpened) {
+      setError(false);
+    }
     const last = lastFetchRef.current;
+    const cachedFresh = isContextReportFresh(sessionId, {
+      isTurnRunning,
+      totalTokens,
+      signature: contextSignature,
+    });
+    const turnJustFinished = Boolean(last?.isTurnRunning) && !isTurnRunning;
     const shouldFetch =
-      !last ||
-      (last.isTurnRunning && !isTurnRunning) ||
-      (!isTurnRunning && last.totalTokens !== totalTokens);
-    lastFetchRef.current = { isTurnRunning, totalTokens };
-    if (shouldFetch) void fetchReport();
-  }, [open, isTurnRunning, totalTokens, fetchReport]);
+      turnJustFinished || (justOpened && !cachedFresh) || (!cachedFresh && (!last || !isTurnRunning));
+    lastFetchRef.current = { isTurnRunning, totalTokens, signature: contextSignature };
+    if (!shouldFetch) return;
+    const fetchKey = buildFetchKey(sessionId, totalTokens, contextSignature, isTurnRunning);
+    const attempt = fetchAttemptRef.current;
+    const alreadyAttempted =
+      attempt?.key === fetchKey && (attempt.status === 'in-flight' || attempt.status === 'failed');
+    if (!justOpened && !turnJustFinished && alreadyAttempted) return;
+    void fetchReport();
+  }, [cacheVersion, contextSignature, open, isTurnRunning, totalTokens, sessionId, fetchReport]);
 
   const handleCompact = () => {
     onCompact();

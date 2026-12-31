@@ -7,6 +7,7 @@ import {
   removeConfigExtension,
   setConfigExtensionEnabled,
 } from '../acp/extensions';
+import { invalidateContextReportsForConfigChange } from '../acp/contextReport';
 import { pruneDeprecatedBundledExtensions, syncBundledExtensions } from './settings/extensions';
 import { nameToKey } from './settings/extensions/utils';
 import type { ExtensionConfig } from '../types/extensions';
@@ -62,6 +63,8 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
   const upsert = useCallback(
     async (key: string, value: unknown, isSecret: boolean = false) => {
       await acpUpsertConfig(key, value, isSecret);
+      // Config values (for example GOOSE_MODE) can change the agent's system prompt.
+      invalidateContextReportsForConfigChange();
       await reloadConfig();
     },
     [reloadConfig]
@@ -84,6 +87,7 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
   const remove = useCallback(
     async (key: string, is_secret: boolean) => {
       await acpRemoveConfig(key, is_secret);
+      invalidateContextReportsForConfigChange();
       await reloadConfig();
     },
     [reloadConfig]
@@ -99,6 +103,8 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
   const addExtension = useCallback(
     async (_name: string, config: ExtensionConfig, enabled: boolean) => {
       await addConfigExtension(config, enabled);
+      // Context reports change as soon as the extension config is stored.
+      invalidateContextReportsForConfigChange();
       await reloadConfig();
       // Refresh extensions list after successful addition
       await refreshExtensions();
@@ -110,6 +116,7 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
     async (name: string) => {
       const entry = extensionsList.find((ext) => ext.name === name);
       await removeConfigExtension(entry?.configKey ?? nameToKey(name));
+      invalidateContextReportsForConfigChange();
       await reloadConfig();
       // Refresh extensions list after successful removal
       await refreshExtensions();
@@ -130,6 +137,7 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
   const setExtensionEnabled = useCallback(
     async (configKey: string, enabled: boolean) => {
       await setConfigExtensionEnabled(configKey, enabled);
+      invalidateContextReportsForConfigChange();
       await reloadConfig();
       await refreshExtensions();
     },

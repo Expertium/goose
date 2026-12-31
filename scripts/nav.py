@@ -38,6 +38,7 @@ TS_KEYWORDS = {
     "await", "super", "import", "export", "else", "do", "try", "throw", "case",
     "default", "delete", "void", "yield",
 }
+TS_GENERIC_START = re.compile(r"<[A-Za-z_$][\w$]*\s*(?:,|extends(?![=\w]))")
 REGEX_PREFIX_CHARS = set("([{:;,=!?&|+-*%^~<>")
 REGEX_PREFIX_WORDS = {
     "return", "case", "throw", "typeof", "instanceof", "in", "of", "yield",
@@ -149,6 +150,22 @@ def template_end_on_line(line: str, start: int) -> int | None:
             i += 1
     return None
 
+def template_open_expr(line: str, start: int) -> bool:
+    i = start
+    while i < len(line):
+        if line[i] == "\\":
+            i += 2
+        elif line[i] == "`":
+            return False
+        elif line.startswith("${", i):
+            end = skip_braced_expression(line, i + 2)
+            if end is None:
+                return True
+            i = end
+        else:
+            i += 1
+    return False
+
 def closes_control_header(text: str) -> bool:
     depth = 0
     for i in range(len(text) - 1, -1, -1):
@@ -203,7 +220,7 @@ def skip_regex_literal(line: str, start: int) -> int:
 
 def new_ts_state(jsx: bool = True) -> dict:
     return {"block_comment": False, "quote": None, "tpl_expr": [], "jsx_stack": [], "tag": None,
-            "jsx": jsx, "jsx_expr": 0}
+             "jsx": jsx, "jsx_expr": 0, "generic_angle": 0, "generic_braces": 0, "generic_lines": 0}
 
 def scan_js_expression(line: str, i: int, state: dict, depth: int) -> tuple[int, int]:
     """Scan a JS expression from inside its opening brace to the matching close."""
@@ -226,7 +243,10 @@ def scan_js_expression(line: str, i: int, state: dict, depth: int) -> tuple[int,
             i = end + 1; code.append(" "); continue
         if ch in "'\"":
             end = closing_quote_on_line(line, i + 1, ch)
-            i = n if end is None else end + 1; code.append(" "); continue
+            if end is None:
+                state["quote"] = ch
+                return n, depth
+            i = end + 1; code.append(" "); continue
         if ch == "/" and can_start_regex("".join(code)):
             i = skip_regex_literal(line, i + 1); code.append(" "); continue
         if ch == "{": depth += 1
@@ -273,12 +293,44 @@ def jsx_starts_after(cleaned: str, next_ch: str) -> bool:
         return text[j:] in {"return", "yield", "await", "case", "else", "do"}
     return False
 
-def is_generic_arrow(text: str, start: int) -> bool:
-    end = skip_angle_group(text, start)
-    if end < 0:
-        return False
-    rest = text[end:].lstrip()
-    return rest.startswith("(") or rest.startswith("=>")
+def scan_generic_angle(line: str, i: int, state: dict, out: list[str]) -> int:
+    depth, braces = state["generic_angle"], state["generic_braces"]
+    n = len(line)
+    while i < n and depth > 0:
+        if line.startswith("//", i):
+            out.append(" "); state["generic_angle"], state["generic_braces"] = depth, braces; return n
+        if line.startswith("/*", i):
+            end = line.find("*/", i + 2)
+            if end < 0:
+                state["block_comment"] = True; out.append(" ")
+                state["generic_angle"], state["generic_braces"] = depth, braces; return n
+            i = end + 2; out.append(" "); continue
+        if line.startswith("=>", i) or line.startswith("->", i):
+            out.append(line[i:i + 2]); i += 2; continue
+        ch = line[i]
+        if ch == "`" or ch in "'\"":
+            end = template_end_on_line(line, i + 1) if ch == "`" else closing_quote_on_line(line, i + 1, ch)
+            if end is None:
+                state["quote"] = None if ch == "`" and template_open_expr(line, i + 1) else ch
+                out.append(" ")
+                if ch == "`" and state["quote"] is None:
+                    state["tpl_expr"].append(1)
+                state["generic_angle"], state["generic_braces"] = depth, braces; return n
+            i = end + 1; out.append(" "); continue
+        if ch == "<" and braces == 0: depth += 1
+        elif ch == ">" and braces == 0:
+            depth -= 1
+            if depth == 0:
+                out.append(ch); state["generic_angle"] = 0; state["generic_braces"] = 0; state["generic_lines"] = 0
+                return i + 1
+        elif ch == "{": braces += 1
+        elif ch == "}": braces = max(0, braces - 1)
+        elif ch == ";" and braces == 0:
+            out.append(ch); state["generic_angle"] = 0; state["generic_braces"] = 0; state["generic_lines"] = 0
+            return i + 1
+        out.append(ch); i += 1
+    state["generic_angle"], state["generic_braces"] = depth, braces
+    return i
 
 def start_jsx_tag(line: str, index: int, closing: bool) -> tuple[int, dict]:
     start = index + (2 if closing else 1)
@@ -289,6 +341,9 @@ def start_jsx_tag(line: str, index: int, closing: bool) -> tuple[int, dict]:
 
 def strip_ts_line(line: str, state: dict) -> str:
     """Remove strings, regexes, comments and JSX text while preserving code braces."""
+    if not line.strip() and state["generic_angle"] and not (state["quote"] or state["block_comment"] or state["tpl_expr"]):
+        state["generic_lines"] += 1
+        return ""
     out: list[str] = []
     i, n = 0, len(line)
     while i < n:
@@ -304,20 +359,31 @@ def strip_ts_line(line: str, state: dict) -> str:
                     state["quote"] = None; out.append(" ")
                 i += 1
             continue
-        tag = state["tag"]
-        if state["tpl_expr"] and (state["jsx_expr"] > 0 or (tag is not None and tag["brace"] > 0)):
-            i, state["tpl_expr"][-1] = scan_js_expression(line, i, state, state["tpl_expr"][-1])
-            if state["tpl_expr"][-1] == 0:
-                state["tpl_expr"].pop(); state["quote"] = "`"
-            continue
-        if state["jsx_expr"] > 0:
-            i, state["jsx_expr"] = scan_js_expression(line, i, state, state["jsx_expr"])
-            continue
         if state["block_comment"]:
             if line.startswith("*/", i):
                 state["block_comment"] = False; out.append(" "); i += 2
             else:
                 i += 1
+            continue
+        tag = state["tag"]
+        if state["tpl_expr"] and (state["jsx_expr"] > 0 or state["generic_angle"] or (tag is not None and tag["brace"] > 0)):
+            i, state["tpl_expr"][-1] = scan_js_expression(line, i, state, state["tpl_expr"][-1])
+            if state["tpl_expr"][-1] == 0:
+                state["tpl_expr"].pop(); state["quote"] = "`"
+            continue
+        if state["generic_angle"]:
+            if state["generic_lines"] < 20:
+                state["generic_lines"] += 1
+                i = scan_generic_angle(line, i, state, out); continue
+            i = scan_generic_angle(line, i, state, out)
+            if state["generic_angle"]:
+                out.append("}" * state["generic_braces"])
+                state["generic_angle"] = 0; state["generic_braces"] = 0; state["generic_lines"] = 0
+            if i < n:
+                continue
+            break
+        if state["jsx_expr"] > 0:
+            i, state["jsx_expr"] = scan_js_expression(line, i, state, state["jsx_expr"])
             continue
         if tag is not None:
             if tag["quote"]:
@@ -369,9 +435,13 @@ def strip_ts_line(line: str, state: dict) -> str:
             state["block_comment"] = True; out.append(" "); i += 2; continue
         if ch == "/" and can_start_regex("".join(out)):
             i = skip_regex_literal(line, i + 1); out.append(" "); continue
-        if (state["jsx"] and ch == "<" and i + 1 < n and not is_generic_arrow(line, i)
-                and jsx_starts_after("".join(out), line[i + 1])):
-            i, state["tag"] = start_jsx_tag(line, i, False); continue
+        if ch == "<" and i + 1 < n and jsx_starts_after("".join(out), line[i + 1]):
+            end = skip_angle_group(line, i)
+            if end == -2 and TS_GENERIC_START.match(line, i):
+                out.append("<"); state["generic_angle"] = 1; state["generic_braces"] = 0; state["generic_lines"] = 0
+                i = scan_generic_angle(line, i + 1, state, out); continue
+            if state["jsx"] and (end < 0 or not line[end:].lstrip().startswith(("(", "=>"))):
+                i, state["tag"] = start_jsx_tag(line, i, False); continue
         if ch == "`":
             state["quote"] = ch; out.append(" "); i += 1; continue
         if ch in "'\"":
@@ -416,23 +486,26 @@ def skip_angle_group(text: str, start: int) -> int:
 
 def scan_angles(text: str, on_top_brace: str | None = None) -> tuple[int, int]:
     """Scan angle groups, optionally returning on a top-level brace or ' for '."""
-    depth, i = 0, 0
+    depth, braces, i = 0, 0, 0
     while i < len(text):
         if text.startswith("=>", i) or text.startswith("->", i):
             i += 2
             continue
         ch = text[i]
-        if ch == "<":
-            depth += 1
-        elif ch == ">":
-            depth = max(0, depth - 1)
-        elif depth == 0:
-            if on_top_brace == "brace" and ch == "{":
+        if ch == "{":
+            if depth == 0 and on_top_brace == "brace":
                 return -1, i
-            if on_top_brace == "for":
-                match = re.match(r"\s+for\s+", text[i:])
-                if match:
-                    return -1, i + match.end()
+            braces += 1
+        elif ch == "}":
+            braces = max(0, braces - 1)
+        elif braces == 0 and ch == "<":
+            depth += 1
+        elif braces == 0 and ch == ">":
+            depth = max(0, depth - 1)
+        elif depth == 0 and braces == 0 and on_top_brace == "for":
+            match = re.match(r"\s+for\s+", text[i:])
+            if match:
+                return -1, i + match.end()
         i += 1
     return depth, -1
 
@@ -446,6 +519,9 @@ def clean_impl_target(target: str) -> str:
         if target.startswith("mut "):
             target = target[4:].strip()
     return target.strip()
+
+def rust_impl_header_done(text: str) -> bool:
+    return ";" in text or scan_angles(text, "brace")[1] >= 0
 
 def parse_rust_impl(line: str) -> str | None:
     m = RUST_IMPL_HEAD.match(line)
@@ -571,11 +647,12 @@ def strip_python_line(line: str, state: dict) -> str:
             continue
         triple = state["triple"]
         if triple:
-            end = line.find(triple, i)
-            if end < 0:
-                i = n
+            while i < n and not line.startswith(triple, i):
+                i += 2 if line[i] == "\\" else 1
+            if i < n:
+                state["triple"] = None; out.append(" "); i += 3
             else:
-                state["triple"] = None; out.append(" "); i = end + 3
+                i = n
             continue
         ch = line[i]
         if ch == "#":
@@ -603,8 +680,9 @@ def outline_lines(path: str, lines: list[str]) -> list[tuple[int, str, str]]:
             code = strip_rust_line(line, state)
             if impl_lines is not None:
                 impl_lines.append(code.strip())
-                if "{" in code or ";" in code or len(impl_lines) >= 40:
-                    name = parse_rust_impl(" ".join(p for p in impl_lines if p))
+                joined = " ".join(p for p in impl_lines if p)
+                if rust_impl_header_done(joined) or len(impl_lines) >= 40:
+                    name = parse_rust_impl(joined)
                     if name:
                         symbols.append((impl_start, "impl", name))
                     impl_lines = None
@@ -627,7 +705,7 @@ def outline_lines(path: str, lines: list[str]) -> list[tuple[int, str, str]]:
                 symbols.append((no, m.group("kind").removeprefix("unsafe "), m.group("name").removeprefix("r#"))); continue
             if RUST_IMPL_HEAD.match(rest):
                 impl_start, impl_lines = no, [rest.strip()]
-                if "{" in rest or ";" in rest:
+                if rust_impl_header_done(rest):
                     name = parse_rust_impl(rest)
                     if name:
                         symbols.append((no, "impl", name))

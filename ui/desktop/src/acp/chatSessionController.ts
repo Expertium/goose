@@ -15,6 +15,7 @@ import {
   acpChatSessionStore,
   type AcpChatSessionSnapshot,
 } from './chatSessionStore';
+import { invalidateContextReportForTurnEnd } from './contextReport';
 import {
   cancelAcpElicitationRequests,
   pendingAcpElicitationRequestIds,
@@ -416,6 +417,7 @@ async function loadSessionFromServer(
         fullHistory
       );
     }
+    invalidateContextReportForTurnEnd(sessionId);
     if (meta.activeRunId === null) {
       acpChatSessionActions.confirmNoActiveRun(sessionId);
     }
@@ -764,6 +766,7 @@ async function submitMessage(
     );
     if (settledCancellation) {
       clearCancelRequestTimerIfFinished(sessionId, settledCancellation);
+      invalidateContextReportForTurnEnd(sessionId);
       return true;
     }
     if (outcome.kind === 'steered') {
@@ -785,11 +788,13 @@ async function submitMessage(
       await waitForActiveRunEnd(sessionId, outcome.runId);
       acpChatSessionActions.finishTrackedSteer(sessionId, outcome.runId);
       void options.onFinish({ status: 'completed' });
+      invalidateContextReportForTurnEnd(sessionId);
       return true;
     }
     const finished = acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId);
     if (finished) {
       void options.onFinish({ status: 'completed' });
+      invalidateContextReportForTurnEnd(sessionId);
     }
     return true;
   } catch (error) {
@@ -799,6 +804,7 @@ async function submitMessage(
     );
     if (settledCancellation) {
       clearCancelRequestTimerIfFinished(sessionId, settledCancellation);
+      invalidateContextReportForTurnEnd(sessionId);
       return true;
     }
 
@@ -814,6 +820,7 @@ async function submitMessage(
       );
       if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
         void options.onFinish({ status: 'failed' });
+        invalidateContextReportForTurnEnd(sessionId);
       }
       return true;
     }
@@ -821,6 +828,7 @@ async function submitMessage(
     const message = formatAcpError(error);
     if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
       void options.onFinish({ status: 'failed', message });
+      invalidateContextReportForTurnEnd(sessionId);
     }
     return !isAcpPromptRejectedError(error);
   }

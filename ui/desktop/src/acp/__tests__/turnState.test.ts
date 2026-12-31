@@ -2,16 +2,24 @@ import { describe, expect, it } from 'vitest';
 import {
   canAcceptPrompt,
   createInitialTurnState,
+  getQueueDrainCandidate,
   isPromptCancellationStalled,
   isQueueProcessingBlocked,
   isSubmissionBusy,
   turnStateReducer,
+  type QueuedTurnMessage,
   type TurnEvent,
   type TurnState,
 } from '../turnState';
 
 const reduce = (state: TurnState, ...events: TurnEvent[]) =>
   events.reduce(turnStateReducer, state);
+
+const queued = (id: string): QueuedTurnMessage => ({
+  id,
+  content: `content-${id}`,
+  timestamp: 1,
+});
 
 const submitting = (): TurnState =>
   reduce(createInitialTurnState(), {
@@ -139,6 +147,7 @@ describe('turnState submit lifecycle', () => {
     expect(next.phase).toBe('streaming');
     expect(next.attemptId).toBe('attempt-1');
     expect(next.runId).toBe('run-1');
+    expect(next.queued).toEqual([]);
     expect(next.lastRefusal).toEqual({ submissionId: 'sub-2', reason: 'busy' });
   });
 
@@ -448,13 +457,284 @@ describe('turnState cancellation', () => {
       runId: null,
     });
   });
+});
 
-  it('resetSession clears turn and pending draft restore', () => {
-    const withRestore = reduce(
-      reduce(submitting(), { type: 'submitRejected', submissionId: 'sub-1', reason: 'busy' }),
+describe('turnState queue and draft mechanics', () => {
+  it('allows queue additions during streaming and cancelling without changing phase', () => {
+    const busy = reduce(running(), { type: 'queueAdd', message: queued('m1') });
+    expect(busy).toMatchObject({ phase: 'streaming', queued: [{ id: 'm1' }] });
+    const cancelling = reduce(localCancelling(), { type: 'queueAdd', message: queued('m2') });
+    expect(cancelling).toMatchObject({
+      phase: 'cancelling',
+      cancellation: { requestId: 'request-1' },
+      queued: [{ id: 'm2' }],
+    });
+    expect(reduce(cancelling, { type: 'queueAdd', message: queued('m2') })).toBe(cancelling);
+
+    const pausedOnly = reduce(createInitialTurnState(), { type: 'queuePause', paused: true });
+    expect(reduce(pausedOnly, { type: 'queuePause', paused: true })).toBe(pausedOnly);
+    const fresh = createInitialTurnState();
+    expect(reduce(fresh, { type: 'queuePause', paused: false })).toBe(fresh);
+    const paused = reduce(pausedOnly, { type: 'queueAdd', message: queued('m1') });
+    expect(paused.queuePaused).toBe(false);
+  });
+
+  it('drains one message once, prioritizes send-after-stop, and requeues refusals at the front', () => {
+    let state = reduce(
+      createInitialTurnState(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'queueAdd', message: queued('m2') },
+      { type: 'queuePause', paused: true }
+    );
+    expect(getQueueDrainCandidate(state)).toBeNull();
+    expect(reduce(state, { type: 'queueDrain', id: 'm1' })).toBe(state);
+
+    state = reduce(state, { type: 'sendAfterStopRequested', id: 'm2' });
+    expect(state.queuePaused).toBe(true);
+    expect(getQueueDrainCandidate(state)?.id).toBe('m2');
+    const drained = reduce(state, { type: 'queueDrain', id: 'm2' });
+    expect(drained.queued.map((message) => message.id)).toEqual(['m1']);
+    expect(drained.sendingQueueMessage?.id).toBe('m2');
+    expect(drained.queuePaused).toBe(true);
+
+    const refused = reduce(drained, { type: 'queueSendRefused', id: 'm2' });
+    expect(refused.queued.map((message) => message.id)).toEqual(['m2', 'm1']);
+    expect(refused.requeuedIds).toEqual(['m2']);
+    expect(refused.sendingQueueMessage).toBeNull();
+    expect(refused.sendAfterStopId).toBeNull();
+    expect(getQueueDrainCandidate(refused)).toBeNull();
+    expect(reduce(refused, { type: 'queueSendRefused', id: 'm2' })).toBe(refused);
+
+    const requeueCleared = reduce(refused, { type: 'queueRequeueCleared' });
+    expect(getQueueDrainCandidate(requeueCleared)).toBeNull();
+    const resumed = reduce(requeueCleared, { type: 'queuePause', paused: false });
+    expect(getQueueDrainCandidate(resumed)?.id).toBe('m2');
+    const accepted = reduce(reduce(resumed, { type: 'queueDrain', id: 'm2' }), {
+      type: 'queueSendAccepted',
+      id: 'm2',
+    });
+    expect(accepted.sendingQueueMessage).toBeNull();
+    expect(accepted.sendAfterStopId).toBeNull();
+    expect(getQueueDrainCandidate(accepted)?.id).toBe('m1');
+  });
+
+  it('ignores duplicate queue additions while the same message id is sending', () => {
+    const ready = reduce(createInitialTurnState(), { type: 'queueAdd', message: queued('m1') });
+    const sending = reduce(ready, { type: 'queueDrain', id: 'm1' });
+    const duplicate = reduce(sending, { type: 'queueAdd', message: queued('m1') });
+    expect(duplicate).toBe(sending);
+    expect(duplicate.queued).toEqual([]);
+
+    const accepted = reduce(duplicate, { type: 'queueSendAccepted', id: 'm1' });
+    expect(accepted.sendingQueueMessage).toBeNull();
+    expect(accepted.queued).toEqual([]);
+
+    const refused = reduce(duplicate, { type: 'queueSendRefused', id: 'm1' });
+    expect(refused.sendingQueueMessage).toBeNull();
+    expect(refused.queued.map((message) => message.id)).toEqual(['m1']);
+    expect(refused.requeuedIds).toEqual(['m1']);
+  });
+
+  it('keeps prompt acceptance busy while a drained queue message is sending', () => {
+    const ready = reduce(createInitialTurnState(), { type: 'queueAdd', message: queued('m1') });
+    const drained = reduce(ready, { type: 'queueDrain', id: 'm1' });
+    expect(drained.phase).toBe('idle');
+    expect(drained.sendingQueueMessage?.id).toBe('m1');
+    expect(canAcceptPrompt(drained)).toBe(false);
+    expect(isSubmissionBusy(drained)).toBe(true);
+    const refused = reduce(drained, {
+      type: 'submitRequested',
+      submissionId: 'sub-2',
+      revision: 1,
+      draft: { text: 'other' },
+    });
+    expect(refused).toMatchObject({
+      phase: 'idle',
+      lastRefusal: { submissionId: 'sub-2', reason: 'busy' },
+    });
+    const accepted = reduce(drained, { type: 'queueSendAccepted', id: 'm1' });
+    expect(canAcceptPrompt(accepted)).toBe(true);
+    expect(isSubmissionBusy(accepted)).toBe(false);
+  });
+
+  it('removes, reorders, and clears send-after-stop state', () => {
+    const base = reduce(
+      createInitialTurnState(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'queueAdd', message: queued('m2') },
+      { type: 'sendAfterStopRequested', id: 'm1' }
+    );
+    expect(base.queuePaused).toBe(true);
+    expect(reduce(base, { type: 'queueReorder', ids: ['m2', 'm1'] }).queued.map((m) => m.id)).toEqual(['m2', 'm1']);
+    expect(reduce(base, { type: 'queueReorder', ids: ['m2'] })).toBe(base);
+    expect(reduce(base, { type: 'queueReorder', ids: ['m2', 'm2'] })).toBe(base);
+    expect(reduce(base, { type: 'queueRemove', id: 'm2' }).queued.map((m) => m.id)).toEqual(['m1']);
+    const removed = reduce(base, { type: 'queueRemove', id: 'm1' });
+    expect(removed).toMatchObject({ queued: [{ id: 'm2' }], sendAfterStopId: null });
+  });
+
+  it('ignores stale send-after-stop ids and falls back to the queue head', () => {
+    const base = reduce(
+      createInitialTurnState(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'queueAdd', message: queued('m2') }
+    );
+    expect(reduce(base, { type: 'sendAfterStopRequested', id: 'missing' })).toBe(base);
+    expect(getQueueDrainCandidate(base)?.id).toBe('m1');
+    const stale = { ...base, sendAfterStopId: 'missing' };
+    expect(getQueueDrainCandidate(stale)?.id).toBe('m1');
+    expect(reduce(stale, { type: 'queueDrain', id: 'm1' }).sendingQueueMessage?.id).toBe('m1');
+  });
+
+  it('drains queued messages while in error phase and clears the error', () => {
+    const errored = reduce(
+      reduce(createInitialTurnState(), { type: 'queueAdd', message: queued('m1') }),
       { type: 'error', message: 'boom' }
     );
-    expect(withRestore.draftRestore).not.toBeNull();
+    expect(errored.phase).toBe('error');
+    expect(canAcceptPrompt(errored)).toBe(true);
+    expect(getQueueDrainCandidate(errored)?.id).toBe('m1');
+
+    const added = reduce(errored, { type: 'queueAdd', message: queued('m2') });
+    expect(added.queued.map((message) => message.id)).toEqual(['m1', 'm2']);
+    expect(getQueueDrainCandidate(added)?.id).toBe('m1');
+
+    const drained = reduce(errored, { type: 'queueDrain', id: 'm1' });
+    expect(drained).toMatchObject({
+      phase: 'idle',
+      error: null,
+      sendingQueueMessage: { id: 'm1' },
+    });
+    const ignoredError = reduce(drained, { type: 'error', message: 'late error' });
+    expect(ignoredError).toBe(drained);
+    const accepted = reduce(ignoredError, { type: 'queueSendAccepted', id: 'm1' });
+    expect(accepted).toMatchObject({ phase: 'idle', error: null, sendingQueueMessage: null });
+  });
+
+  it('clears requeued suppression when the refused message is removed', () => {
+    const refused = reduce(
+      createInitialTurnState(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'queueDrain', id: 'm1' },
+      { type: 'queueSendRefused', id: 'm1' }
+    );
+    const removed = reduce(refused, { type: 'queueRemove', id: 'm1' });
+    expect(removed.requeuedIds).toEqual([]);
+    const readded = reduce(removed, { type: 'queueAdd', message: queued('m1') });
+    expect(getQueueDrainCandidate(readded)?.id).toBe('m1');
+  });
+
+  it('keeps requeue suppression scoped to the requeued message', () => {
+    const refused = reduce(
+      createInitialTurnState(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'queueAdd', message: queued('m2') },
+      { type: 'queueReorder', ids: ['m2', 'm1'] },
+      { type: 'queueDrain', id: 'm2' },
+      { type: 'queueSendRefused', id: 'm2' }
+    );
+    expect(getQueueDrainCandidate(refused)).toBeNull();
+    const reordered = reduce(refused, { type: 'queueReorder', ids: ['m1', 'm2'] });
+    expect(getQueueDrainCandidate(reordered)?.id).toBe('m1');
+    const drained = reduce(reordered, { type: 'queueDrain', id: 'm1' });
+    expect(drained.requeuedIds).toEqual(['m2']);
+    const accepted = reduce(drained, { type: 'queueSendAccepted', id: 'm1' });
+    expect(getQueueDrainCandidate(accepted)).toBeNull();
+    expect(getQueueDrainCandidate(reduce(accepted, { type: 'queueRequeueCleared' }))?.id).toBe('m2');
+  });
+
+  it('clears requeued suppression when send-after-stop or resume targets a refused message', () => {
+    const refused = reduce(
+      createInitialTurnState(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'queueDrain', id: 'm1' },
+      { type: 'queueSendRefused', id: 'm1' }
+    );
+    expect(getQueueDrainCandidate(refused)).toBeNull();
+    const afterStop = reduce(refused, { type: 'sendAfterStopRequested', id: 'm1' });
+    expect(afterStop.requeuedIds).toEqual([]);
+    expect(getQueueDrainCandidate(afterStop)?.id).toBe('m1');
+    const resumed = reduce(refused, { type: 'queuePause', paused: false });
+    expect(resumed.requeuedIds).toEqual([]);
+    expect(getQueueDrainCandidate(resumed)?.id).toBe('m1');
+  });
+
+  it('tracks multiple requeued message ids without losing earlier suppression', () => {
+    const refusedM2 = reduce(
+      createInitialTurnState(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'queueAdd', message: queued('m2') },
+      { type: 'queueReorder', ids: ['m2', 'm1'] },
+      { type: 'queueDrain', id: 'm2' },
+      { type: 'queueSendRefused', id: 'm2' }
+    );
+    expect(refusedM2.requeuedIds).toEqual(['m2']);
+    const refusedM1 = reduce(
+      reduce(refusedM2, { type: 'queueReorder', ids: ['m1', 'm2'] }),
+      { type: 'queueDrain', id: 'm1' },
+      { type: 'queueSendRefused', id: 'm1' }
+    );
+    expect(refusedM1.requeuedIds).toEqual(['m2', 'm1']);
+    expect(getQueueDrainCandidate(refusedM1)).toBeNull();
+
+    const removedM1 = reduce(refusedM1, { type: 'queueRemove', id: 'm1' });
+    expect(removedM1.requeuedIds).toEqual(['m2']);
+    expect(getQueueDrainCandidate(removedM1)).toBeNull();
+    const requeueCleared = reduce(refusedM1, { type: 'queueRequeueCleared' });
+    expect(requeueCleared.requeuedIds).toEqual([]);
+    expect(getQueueDrainCandidate(requeueCleared)?.id).toBe('m1');
+  });
+
+  it('recovers an in-flight queued send that fails', () => {
+    const sending = reduce(
+      createInitialTurnState(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'queueAdd', message: queued('m2') },
+      { type: 'queueDrain', id: 'm1' }
+    );
+    expect(reduce(sending, { type: 'queueSendFailed', id: 'missing' })).toBe(sending);
+    const failed = reduce(sending, { type: 'queueSendFailed', id: 'm1' });
+    expect(failed).toMatchObject({ sendingQueueMessage: null, requeuedIds: ['m1'] });
+    expect(failed.queued.map((message) => message.id)).toEqual(['m1', 'm2']);
+    expect(getQueueDrainCandidate(failed)).toBeNull();
+    const cleared = reduce(failed, { type: 'queueRequeueCleared' });
+    expect(getQueueDrainCandidate(cleared)?.id).toBe('m1');
+  });
+
+  it('keeps a pending rejected draft when a queued turn drains', () => {
+    const ready = reduce(createInitialTurnState(), { type: 'queueAdd', message: queued('m1') });
+    const rejected = reduce(
+      reduce(ready, {
+        type: 'submitRequested',
+        submissionId: 'sub-1',
+        revision: 4,
+        draft: { text: 'unsent' },
+      }),
+      { type: 'submitRejected', submissionId: 'sub-1', reason: 'x', fatal: true }
+    );
+    expect(rejected).toMatchObject({ phase: 'error', draftRestore: { submissionId: 'sub-1' } });
+    const drained = reduce(rejected, { type: 'queueDrain', id: 'm1' });
+    expect(drained).toMatchObject({
+      phase: 'idle',
+      error: null,
+      draftRestore: { submissionId: 'sub-1' },
+      sendingQueueMessage: { id: 'm1' },
+    });
+    expect(reduce(drained, { type: 'draftRestoreHandled', submissionId: 'sub-1' }).draftRestore).toBeNull();
+  });
+
+  it('resetSession clears turn, cancellation, queue, and pending draft restore', () => {
+    const dirty = reduce(
+      localCancelling(),
+      { type: 'queueAdd', message: queued('m1') },
+      { type: 'sendAfterStopRequested', id: 'm1' },
+      { type: 'error', message: 'ignored while cancelling' }
+    );
+    const withRestore = reduce(
+      reduce(submitting(), { type: 'submitRejected', submissionId: 'sub-1', reason: 'busy' }),
+      { type: 'queueAdd', message: queued('m2') }
+    );
+    expect(reduce(dirty, { type: 'resetSession' })).toEqual(createInitialTurnState());
     expect(reduce(withRestore, { type: 'resetSession' })).toEqual(createInitialTurnState());
   });
 });

@@ -9,6 +9,7 @@ import {
   acpChatSessionStore,
   type AcpChatSessionSnapshot,
 } from '../chatSessionStore';
+import { cacheContextReport, clearContextReportCache, readCachedContextReport } from '../contextReport';
 import {
   acquireAcpPromptClient,
   acpCancelPrompt,
@@ -563,6 +564,14 @@ describe('acpChatSessionController.loadSession', () => {
       true
     );
   });
+
+  it('invalidates the cached context report after reloading the transcript', async () => {
+    vi.mocked(isAcpSessionLoadInFlight).mockReturnValue(false);
+    clearContextReportCache();
+    cacheContextReport(SESSION_ID, {} as never, { isTurnRunning: false, totalTokens: 1 });
+    await acpChatSessionController.loadSession(SESSION_ID);
+    expect(readCachedContextReport(SESSION_ID)).toBeNull();
+  });
 });
 
 describe("acpChatSessionController.submitMessage into another client's run", () => {
@@ -935,11 +944,22 @@ describe('acpChatSessionController.submitMessage', () => {
     vi.mocked(pendingAcpElicitationRequestIds).mockReturnValue([]);
   });
 
-  const submit = (promptMessage: Message, getCurrentSnapshot: () => AcpChatSessionSnapshot) =>
+const submit = (promptMessage: Message, getCurrentSnapshot: () => AcpChatSessionSnapshot) =>
     acpChatSessionController.submitMessage(SESSION_ID, promptMessage, {
       getCurrentSnapshot,
       onFinish: vi.fn(),
     });
+
+  it('invalidates the cached context report when a prompt settles', async () => {
+    clearContextReportCache();
+    cacheContextReport(SESSION_ID, {} as never, { isTurnRunning: false, totalTokens: 1 });
+    const accepted = await acpChatSessionController.submitMessage(SESSION_ID, userMessage(), {
+      getCurrentSnapshot: () => snapshotWithActivePrompt(null),
+      onFinish: vi.fn(),
+    });
+    expect(accepted).toBe(true);
+    expect(readCachedContextReport(SESSION_ID)).toBeNull();
+  });
   it('settles a cancelled prompt when the original prompt resolves', async () => {
     vi.mocked(acpChatSessionActions.settlePromptCancellation).mockReturnValueOnce(
       snapshotWithActivePrompt(null)
