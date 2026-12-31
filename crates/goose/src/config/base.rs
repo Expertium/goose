@@ -2683,26 +2683,26 @@ mod tests {
         let local_file = NamedTempFile::new().unwrap();
         let secrets_file = NamedTempFile::new().unwrap();
 
-        // System config (lower priority) has developer extension enabled
+        // System config (lower priority) has memory extension enabled
         std::fs::write(
             base_file.path(),
             r#"
 extensions:
-  developer:
+  memory:
     enabled: true
     type: builtin
-    name: Developer
-    description: "Core developer tools"
+    name: Memory
+    description: "Core memory tools"
 "#,
         )
         .unwrap();
 
-        // User config (higher priority / write target) disables developer and adds a new extension
+        // User config (higher priority / write target) disables memory and adds a new extension
         std::fs::write(
             local_file.path(),
             r#"
 extensions:
-  developer:
+  memory:
     enabled: false
   my_custom_ext:
     enabled: true
@@ -2725,11 +2725,11 @@ extensions:
         let values = config.load()?;
         let extensions = values.get("extensions").unwrap().as_mapping().unwrap();
 
-        // developer should be disabled (user config overrides system)
-        let dev = extensions.get("developer").unwrap().as_mapping().unwrap();
-        assert!(!dev.get("enabled").unwrap().as_bool().unwrap());
+        // memory should be disabled (user config overrides system)
+        let memory = extensions.get("memory").unwrap().as_mapping().unwrap();
+        assert!(!memory.get("enabled").unwrap().as_bool().unwrap());
         // Fields from the system config should be preserved via merge
-        assert!(dev.get("name").is_some());
+        assert!(memory.get("name").is_some());
 
         // my_custom_ext should be present from user config
         let custom = extensions

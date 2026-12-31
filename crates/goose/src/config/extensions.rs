@@ -33,7 +33,7 @@ pub(crate) fn is_extension_available(config: &ExtensionConfig) -> bool {
     }
 }
 
-fn inject_name_if_missing(key: &str, value: serde_yaml::Value) -> serde_yaml::Value {
+pub(crate) fn inject_name_if_missing(key: &str, value: serde_yaml::Value) -> serde_yaml::Value {
     let name_key = serde_yaml::Value::String("name".to_string());
     if let serde_yaml::Value::Mapping(mut map) = value {
         if !map.contains_key(&name_key) {
