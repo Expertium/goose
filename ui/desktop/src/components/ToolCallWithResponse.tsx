@@ -4,7 +4,6 @@ import { getToolCallIcon } from '../utils/toolIconMapping';
 import React, { useEffect, useRef, useState } from 'react';
 import { Button } from './ui/button';
 import { ToolCallArguments, ToolCallArgumentValue } from './ToolCallArguments';
-import MarkdownContent from './MarkdownContent';
 import {
   ToolRequestMessageContent,
   ToolResponseMessageContent,
@@ -33,6 +32,7 @@ const i18n = defineMessages({
     id: 'toolCallWithResponse.toolDetails',
     defaultMessage: 'Tool Details',
   },
+  
   code: {
     id: 'toolCallWithResponse.code',
     defaultMessage: 'Code',
@@ -58,17 +58,6 @@ const i18n = defineMessages({
     defaultMessage: 'Loading spinner',
   },
 });
-
-interface ToolGraphNode {
-  tool: string;
-  description: string;
-  depends_on?: number[];
-}
-
-const formatToolGraphDependencies = (dependsOn: unknown): string => {
-  if (!Array.isArray(dependsOn) || dependsOn.length === 0) return '';
-  return ` (uses ${dependsOn.map((d) => d + 1).join(', ')})`;
-};
 
 type UiMeta = {
   ui?: {
@@ -434,7 +423,6 @@ interface SubagentToolRequestData {
   subagent_id: string;
   tool_call: {
     name: string;
-    arguments?: { tool_graph?: ToolGraphNode[] };
   };
 }
 
@@ -466,21 +454,6 @@ const formatSubagentToolCall = (data: SubagentToolRequestData): string => {
   const parts = toolCallName.split('__').reverse();
   const toolName = parts[0] || 'unknown';
   const extensionName = parts.slice(1).reverse().join('__') || '';
-  const toolGraph = toolCall.arguments?.tool_graph;
-
-  if (
-    ['execute_javascript', 'execute_typescript'].includes(toolName) &&
-    Array.isArray(toolGraph) &&
-    toolGraph.length > 0
-  ) {
-    const plural = toolGraph.length === 1 ? '' : 's';
-    const header = `[subagent:${shortId}] ${toolGraph.length} tool call${plural} | ${toolName}`;
-    const lines = toolGraph.map((node, idx) => {
-      const deps = formatToolGraphDependencies(node?.depends_on);
-      return `  ${idx + 1}. ${node?.tool}: ${node?.description}${deps}`;
-    });
-    return [header, ...lines].join('\n');
-  }
 
   return extensionName
     ? `[subagent:${shortId}] ${toolName} | ${extensionName}`
@@ -711,36 +684,11 @@ function ToolCallView({
         )
       }
     >
-      {(() => {
-        const code = toolCall.arguments?.code as unknown as string | undefined;
-        const toolGraph = toolCall.arguments?.tool_graph as unknown as ToolGraphNode[] | undefined;
-
-        if (
-          [
-            'execute_javascript',
-            'code_execution__execute_javascript',
-            'execute_typescript',
-            'code_execution__execute_typescript',
-          ].includes(toolCall.name) &&
-          (typeof code === 'string' || Array.isArray(toolGraph))
-        ) {
-          return (
-            <div className="border-t border-border-primary">
-              <CodeModeView toolGraph={toolGraph} code={code} />
-            </div>
-          );
-        }
-
-        if (isToolDetails) {
-          return (
-            <div className="border-t border-border-primary">
-              <ToolDetailsView toolCall={toolCall} isStartExpanded={isExpandToolDetails} />
-            </div>
-          );
-        }
-
-        return null;
-      })()}
+      {isToolDetails && (
+        <div className="border-t border-border-primary">
+          <ToolDetailsView toolCall={toolCall} isStartExpanded={isExpandToolDetails} />
+        </div>
+      )}
 
       {logs && logs.length > 0 && (
         <div className="border-t border-border-primary">
@@ -829,49 +777,6 @@ function ToolDetailsView({ toolCall, isStartExpanded }: ToolDetailsViewProps) {
         )}
       </div>
     </ToolCallExpandable>
-  );
-}
-
-interface CodeModeViewProps {
-  toolGraph?: ToolGraphNode[];
-  code?: string;
-}
-
-function CodeModeView({ toolGraph, code }: CodeModeViewProps) {
-  const intl = useIntl();
-  const renderGraph = () => {
-    const graph = Array.isArray(toolGraph) ? toolGraph : [];
-    if (graph.length === 0) return null;
-
-    const lines: string[] = [];
-
-    graph.forEach((node, index) => {
-      const deps = formatToolGraphDependencies(node?.depends_on);
-      lines.push(`${index + 1}. ${node?.tool}: ${node?.description}${deps}`);
-    });
-
-    return lines.join('\n');
-  };
-
-  return (
-    <div className="px-4 py-2">
-      {Array.isArray(toolGraph) && (
-        <pre className="font-mono text-xs text-textSubtle whitespace-pre-wrap">{renderGraph()}</pre>
-      )}
-      {code && (
-        <div className="border-t border-border-primary -mx-4 mt-2">
-          <ToolCallExpandable
-            label={<span className="pl-4 font-sans text-sm">{intl.formatMessage(i18n.code)}</span>}
-            isStartExpanded={false}
-          >
-            <MarkdownContent
-              content={'```javascript\n' + code + '\n```'}
-              className="whitespace-pre-wrap max-w-full overflow-x-auto"
-            />
-          </ToolCallExpandable>
-        </div>
-      )}
-    </div>
   );
 }
 
