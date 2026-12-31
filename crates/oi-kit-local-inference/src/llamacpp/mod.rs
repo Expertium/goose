@@ -27,8 +27,6 @@ use oi_kit_provider_types::formats::openai::format_tools;
 
 pub(super) const LLAMACPP_BACKEND_ID: &str = "llamacpp";
 
-const CODE_EXECUTION_TOOL: &str = "execute_javascript";
-
 pub(super) fn builtin_chat_template_names() -> Vec<String> {
     let count = unsafe { llama_cpp_sys_2::llama_chat_builtin_templates(std::ptr::null_mut(), 0) };
     if count <= 0 {
@@ -484,7 +482,6 @@ impl LocalInferenceBackend for LlamaCppBackend {
         let has_media = !images.is_empty();
         let effective_messages = vision_messages.as_deref().unwrap_or(request.messages);
 
-        let code_mode_enabled = request.tools.iter().any(|t| t.name == CODE_EXECUTION_TOOL);
         let (full_tools_json, compact_tools) = if !request.tools.is_empty() {
             let full = format_tools(request.tools)
                 .ok()
@@ -536,7 +533,7 @@ impl LocalInferenceBackend for LlamaCppBackend {
         );
         let use_emulator = !native_tool_calling && !request.tools.is_empty();
         let system_prompt = if use_emulator {
-            let tool_desc = build_emulator_tool_description(request.tools, code_mode_enabled);
+            let tool_desc = build_emulator_tool_description(request.tools);
             format!("{}{}", load_tiny_model_prompt(), tool_desc)
         } else {
             request.system.to_string()
@@ -586,7 +583,7 @@ impl LocalInferenceBackend for LlamaCppBackend {
         };
 
         if use_emulator {
-            generate_with_emulated_tools(&mut gen_ctx, code_mode_enabled, &oai_messages_json)
+            generate_with_emulated_tools(&mut gen_ctx, &oai_messages_json)
         } else {
             generate_with_native_tools(
                 &mut gen_ctx,

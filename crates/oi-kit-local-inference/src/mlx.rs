@@ -103,9 +103,11 @@ mod imp {
     use crate::thinking_output::ThinkingOutputFilter;
     use crate::tool_emulation::{
         build_emulator_tool_description, load_tiny_model_prompt, message_for_emulator_action,
-        StreamingEmulatorParser, CODE_EXECUTION_TOOL,
+        StreamingEmulatorParser,
     };
-    use crate::{extract_text_content, ResolvedModelPaths};
+    use crate::{
+        collect_dropped_tool_request_ids, extract_text_content_with_dropped, ResolvedModelPaths,
+    };
     use oi_kit_provider_types::conversation::message::{Message, MessageContent};
     use oi_kit_provider_types::conversation::token_usage::{
         DraftStats, ProviderStats, ProviderUsage, Usage,
@@ -198,12 +200,7 @@ mod imp {
             } else {
                 match request.settings.tool_calling {
                     ToolCallingMode::ForceNative => ToolMode::Native,
-                    ToolCallingMode::Auto | ToolCallingMode::ForceEmulated => ToolMode::Emulated {
-                        code_mode_enabled: request
-                            .tools
-                            .iter()
-                            .any(|t| t.name == CODE_EXECUTION_TOOL),
-                    },
+                    ToolCallingMode::Auto | ToolCallingMode::ForceEmulated => ToolMode::Emulated,
                 }
             };
             let prompt = build_prompt(
@@ -374,7 +371,7 @@ mod imp {
     enum ToolMode {
         None,
         Native,
-        Emulated { code_mode_enabled: bool },
+        Emulated,
     }
 
     struct MlxGeneration {
@@ -468,11 +465,11 @@ mod imp {
 
                 Ok(render_prompt(system, messages))
             }
-            ToolMode::Emulated { code_mode_enabled } => {
+            ToolMode::Emulated => {
                 let system_prompt = format!(
                     "{}{}",
                     load_tiny_model_prompt(),
-                    build_emulator_tool_description(tools, code_mode_enabled)
+                    build_emulator_tool_description(tools)
                 );
                 if is_gemma4(model) {
                     let conversations = gemma4_messages_with_system(&system_prompt, messages);
@@ -652,8 +649,9 @@ mod imp {
             }));
         }
 
+        let dropped = collect_dropped_tool_request_ids(messages);
         for message in messages.iter().filter(|message| message.is_agent_visible()) {
-            let text = extract_text_content(message);
+            let text = extract_text_content_with_dropped(message, &dropped);
             if text.trim().is_empty() {
                 continue;
             }
@@ -728,12 +726,13 @@ mod imp {
                 content: system.trim().to_string(),
             });
         }
+        let dropped = collect_dropped_tool_request_ids(messages);
         for message in messages.iter().filter(|message| message.is_agent_visible()) {
             let role = match message.role {
                 rmcp::model::Role::User => Role::User,
                 rmcp::model::Role::Assistant => Role::Assistant,
             };
-            let text = extract_text_content(message);
+            let text = extract_text_content_with_dropped(message, &dropped);
             if !text.trim().is_empty() {
                 conversations.push(Conversation {
                     role,
@@ -775,9 +774,9 @@ mod imp {
                     emit_assistant_message(message_id, &thinking, &content, tx)?;
                 }
             }
-            ToolMode::Emulated { code_mode_enabled } => {
+            ToolMode::Emulated => {
                 emit_assistant_message(message_id, &thinking, "", tx)?;
-                let mut parser = StreamingEmulatorParser::new(code_mode_enabled);
+                let mut parser = StreamingEmulatorParser::new();
                 let mut actions = parser.process_chunk(&content);
                 actions.extend(parser.flush());
 
@@ -814,9 +813,7 @@ mod imp {
             >,
         ) -> Self {
             let emulator_parser = match tool_mode {
-                ToolMode::Emulated { code_mode_enabled } => {
-                    Some(StreamingEmulatorParser::new(code_mode_enabled))
-                }
+                ToolMode::Emulated => Some(StreamingEmulatorParser::new()),
                 ToolMode::None | ToolMode::Native => None,
             };
             Self {
@@ -882,7 +879,7 @@ mod imp {
                     message.id = Some(self.message_id.to_string());
                     self.send(message)
                 }
-                ToolMode::Emulated { .. } => {
+                ToolMode::Emulated => {
                     let actions = self
                         .emulator_parser
                         .as_mut()
@@ -986,12 +983,13 @@ mod imp {
             prompt.push_str(system.trim());
             prompt.push('\n');
         }
+        let dropped = collect_dropped_tool_request_ids(messages);
         for message in messages.iter().filter(|message| message.is_agent_visible()) {
             let role = match message.role {
                 rmcp::model::Role::User => "User",
                 rmcp::model::Role::Assistant => "Assistant",
             };
-            let text = extract_text_content(message);
+            let text = extract_text_content_with_dropped(message, &dropped);
             if !text.trim().is_empty() {
                 prompt.push_str(role);
                 prompt.push_str(": ");

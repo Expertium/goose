@@ -495,8 +495,9 @@ fn build_openai_text_messages_json(
     media_marker: Option<&str>,
 ) -> String {
     let mut arr: Vec<Value> = vec![json!({"role": "system", "content": system})];
+    let dropped = collect_dropped_tool_request_ids(messages);
     arr.extend(messages.iter().filter_map(|m| {
-        let content = extract_text_content(m);
+        let content = extract_text_content_with_dropped(m, &dropped);
         if content.trim().is_empty() {
             return None;
         }
@@ -605,15 +606,38 @@ fn strip_image_parts_from_messages(messages: &mut [Value]) {
 /// the model:
 ///
 /// - `ToolRequest` with a `"command"` argument → `$ command`
-/// - `ToolRequest` with a `"code"` argument → `` ```execute_javascript\n…\n``` ``
-/// - Code-mode discovery requests → their named fences with JSON arguments
 /// - `ToolResponse` → `Command output:\n…`
 ///
-/// Shell, JavaScript, and code-mode discovery calls are recognized. Tool calls from other extensions
-/// (e.g. custom MCP tools made by a native-tool-calling model earlier in the
-/// conversation) are silently dropped, since the emulator path has no syntax to
-/// represent them.
+/// Shell calls are recognized. Other tool calls (e.g. custom MCP tools made by a
+/// native-tool-calling model earlier in the conversation) are silently dropped,
+/// since the emulator path has no syntax to represent them.
+fn collect_dropped_tool_request_ids(messages: &[Message]) -> HashSet<String> {
+    messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|content| match content {
+            MessageContent::ToolRequest(req) => {
+                let rendered = req
+                    .tool_call
+                    .as_ref()
+                    .ok()
+                    .and_then(|call| call.arguments.as_ref())
+                    .and_then(|a| a.get("command"))
+                    .and_then(|v| v.as_str())
+                    .is_some();
+                (!rendered).then(|| req.id.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn extract_text_content(msg: &Message) -> String {
+    extract_text_content_with_dropped(msg, &HashSet::new())
+}
+
+fn extract_text_content_with_dropped(msg: &Message, dropped: &HashSet<String>) -> String {
     let mut parts = Vec::new();
 
     for content in &msg.content {
@@ -626,45 +650,34 @@ fn extract_text_content(msg: &Message) -> String {
             }
             MessageContent::ToolRequest(req) => {
                 if let Ok(call) = &req.tool_call {
-                    if matches!(
-                        call.name.as_ref(),
-                        "list_functions" | "get_function_details"
-                    ) {
-                        let arguments = call.arguments.clone().unwrap_or_default();
-                        parts.push(format!("```{}\n{}\n```", call.name, json!(arguments)));
-                    } else if let Some(cmd) = call
+                    if let Some(cmd) = call
                         .arguments
                         .as_ref()
                         .and_then(|a| a.get("command"))
                         .and_then(|v| v.as_str())
                     {
                         parts.push(format!("$ {}", cmd));
-                    } else if let Some(code) = call
-                        .arguments
-                        .as_ref()
-                        .and_then(|a| a.get("code"))
-                        .and_then(|v| v.as_str())
-                    {
-                        parts.push(format!("```execute_javascript\n{}\n```", code));
                     }
                 }
             }
-            MessageContent::ToolResponse(response) => match &response.tool_result {
-                Ok(result) => {
-                    let mut output_parts = Vec::new();
-                    for content_item in &result.content {
-                        if let Some(text_content) = content_item.as_text() {
-                            output_parts.push(text_content.text.to_string());
+            MessageContent::ToolResponse(response) if !dropped.contains(&response.id) => {
+                match &response.tool_result {
+                    Ok(result) => {
+                        let mut output_parts = Vec::new();
+                        for content_item in &result.content {
+                            if let Some(text_content) = content_item.as_text() {
+                                output_parts.push(text_content.text.to_string());
+                            }
+                        }
+                        if !output_parts.is_empty() {
+                            parts.push(format!("Command output:\n{}", output_parts.join("\n")));
                         }
                     }
-                    if !output_parts.is_empty() {
-                        parts.push(format!("Command output:\n{}", output_parts.join("\n")));
+                    Err(error) => {
+                        parts.push(sanitize_unicode_tags(&format!("Command error: {error}")));
                     }
                 }
-                Err(error) => {
-                    parts.push(sanitize_unicode_tags(&format!("Command error: {error}")));
-                }
-            },
+            }
             MessageContent::Image(_) => {
                 parts.push(
                     "[Image attached — image input is not supported with the currently selected model]"
@@ -832,12 +845,13 @@ impl Provider for LocalInferenceProvider {
         let system = system.to_string();
         let messages = messages.to_vec();
         let tools = tools.to_vec();
+        let dropped_tool_requests = collect_dropped_tool_request_ids(&messages);
         let log_payload = serde_json::json!({
             "system": &system,
             "messages": messages.iter().map(|m| {
                 serde_json::json!({
                     "role": match m.role { rmcp::model::Role::User => "user", rmcp::model::Role::Assistant => "assistant" },
-                    "content": extract_text_content(m),
+                    "content": extract_text_content_with_dropped(m, &dropped_tool_requests),
                 })
             }).collect::<Vec<_>>(),
             "tools": tools.iter().map(|t| &t.name).collect::<Vec<_>>(),
@@ -1147,21 +1161,40 @@ mod tests {
     }
 
     #[test]
-    fn preserves_discovery_requests_in_emulated_history() {
-        for (name, arguments) in [
-            ("list_functions", json!({})),
-            (
-                "get_function_details",
-                json!({"functions": ["example__search"]}),
-            ),
-        ] {
-            let request = rmcp::model::CallToolRequestParams::new(name)
-                .with_arguments(arguments.as_object().unwrap().clone());
-            let message = Message::assistant().with_tool_request("discovery", Ok(request));
-            assert_eq!(
-                extract_text_content(&message),
-                format!("```{name}\n{arguments}\n```")
+    fn drops_removed_code_mode_requests_in_emulated_history() {
+        let request = rmcp::model::CallToolRequestParams::new("execute_javascript")
+            .with_arguments(json!({"code": "return 1"}).as_object().unwrap().clone());
+        let message = Message::assistant().with_tool_request("call", Ok(request));
+        assert_eq!(extract_text_content(&message), "");
+    }
+
+    #[test]
+    fn drops_code_mode_response_pair_but_keeps_shell_pair() {
+        let dropped_request = rmcp::model::CallToolRequestParams::new("execute_javascript")
+            .with_arguments(json!({"code": "return 1"}).as_object().unwrap().clone());
+        let shell_request = rmcp::model::CallToolRequestParams::new("shell")
+            .with_arguments(json!({"command": "echo hi"}).as_object().unwrap().clone());
+        let assistant = Message::assistant()
+            .with_tool_request("dropped", Ok(dropped_request))
+            .with_tool_request("shell", Ok(shell_request));
+        let responses = Message::user()
+            .with_tool_response(
+                "dropped",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("orphan"),
+                ])),
+            )
+            .with_tool_response(
+                "shell",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("hi"),
+                ])),
             );
-        }
+        let history = build_openai_text_messages_json("system", &[assistant, responses], None);
+        let value: Value = serde_json::from_str(&history).unwrap();
+        let messages = value.as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1]["content"], "$ echo hi");
+        assert_eq!(messages[2]["content"], "Command output:\nhi");
     }
 }
