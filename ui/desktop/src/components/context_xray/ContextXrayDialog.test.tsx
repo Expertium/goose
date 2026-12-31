@@ -332,4 +332,48 @@ describe('ContextXrayDialog', () => {
     expect(screen.getByText('1.8k')).toBeInTheDocument();
     expect(getContextReport).toHaveBeenCalledTimes(1);
   });
+
+  it('does not restart an in-flight fetch when the cache changes elsewhere', async () => {
+    const pending = deferred();
+    getContextReport.mockReturnValueOnce(pending.promise);
+    renderDialog();
+    await waitFor(() => expect(getContextReport).toHaveBeenCalledTimes(1));
+    act(() => {
+      cacheContextReport('other-session', report, {
+        isTurnRunning: false,
+        totalTokens: 900,
+        signature: 'other',
+      });
+    });
+    expect(getContextReport).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not auto-retry a failed fetch on unrelated cache writes', async () => {
+    getContextReport.mockRejectedValueOnce(new Error('boom')).mockResolvedValueOnce(report);
+    renderDialog();
+    await waitFor(() => expect(screen.getByText(loadError)).toBeInTheDocument());
+    act(() => {
+      cacheContextReport('other-session', report, {
+        isTurnRunning: false,
+        totalTokens: 900,
+        signature: 'other',
+      });
+    });
+    expect(getContextReport).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByLabelText('Refresh'));
+    await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry a turn-invalidated fetch after the dialog closes', async () => {
+    const pending = deferred();
+    getContextReport.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(updatedReport);
+    const { rerender } = renderDialog({ isTurnRunning: true });
+    await waitFor(() => expect(getContextReport).toHaveBeenCalledTimes(1));
+    rerender({ open: false });
+    rerender({ open: false, isTurnRunning: false });
+    await act(async () => pending.resolve(report));
+    expect(getContextReport).toHaveBeenCalledTimes(1);
+    expect(readCachedContextReport('session-1')).toBeNull();
+  });
 });
