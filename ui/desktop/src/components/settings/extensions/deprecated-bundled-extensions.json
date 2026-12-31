@@ -1,1 +1,4 @@
-[]
+[
+  { "id": "developer" },
+  { "id": "code_execution" }
+]

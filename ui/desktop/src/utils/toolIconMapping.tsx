@@ -27,11 +27,13 @@ export type ToolIconProps = {
  */
 export const getToolIcon = (toolName: string): React.ComponentType<ToolIconProps> => {
   switch (toolName) {
-    // Developer Extension Tools
+    // Native and developer tools
     case 'text_editor':
       return FileEdit;
     case 'shell':
       return Terminal;
+    case 'view_image':
+      return Eye;
 
     // Memory Extension Tools
     case 'remember_memory':
