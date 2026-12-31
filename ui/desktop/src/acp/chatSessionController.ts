@@ -694,9 +694,8 @@ async function submitMessage(
   };
 
   const replayWait = createReplayWaitHandle(sessionId);
-  let attemptStarted = false;
   try {
-    acpChatSessionActions.setChatState(sessionId, ChatState.Thinking);
+    acpChatSessionActions.beginPendingPromptDispatch(sessionId);
     if (preserveOptimistic) {
       acpChatSessionActions.markPendingLocalPromptMessage(sessionId, userMessage);
     }
@@ -760,7 +759,6 @@ async function submitMessage(
     }
 
     const promptAttemptId = uuidv7();
-    attemptStarted = true;
     acpChatSessionActions.startPromptAttempt(sessionId, promptAttemptId);
 
     try {
@@ -841,9 +839,7 @@ async function submitMessage(
     pendingPromptDispatches.delete(sessionId);
     releaseReplayWaitHandle(sessionId, replayWait);
     clearPendingPrompt();
-    if (!attemptStarted && !acpChatSessionStore.getSnapshot(sessionId)?.activePromptAttemptId) {
-      acpChatSessionActions.setChatState(sessionId, ChatState.Idle);
-    }
+    acpChatSessionActions.endPendingPromptDispatch(sessionId);
   }
 }
 
