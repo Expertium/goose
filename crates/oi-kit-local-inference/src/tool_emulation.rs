@@ -254,6 +254,7 @@ pub(crate) fn message_for_emulator_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oi_kit_provider_types::conversation::message::MessageContent;
 
     fn parse_chunks(chunks: &[&str]) -> Vec<EmulatorAction> {
         let mut parser = StreamingEmulatorParser::new();
@@ -296,6 +297,30 @@ mod tests {
 
         assert_eq!(text(&actions), input);
         assert!(shell_commands(&actions).is_empty());
+    }
+
+    #[test]
+    fn shell_action_emits_bare_native_shell_tool_request() {
+        let (message, emitted) =
+            message_for_emulator_action(&EmulatorAction::ShellCommand("echo hi".into()), "m1");
+        assert!(emitted);
+        let call = message
+            .content
+            .iter()
+            .find_map(|content| match content {
+                MessageContent::ToolRequest(request) => request.tool_call.as_ref().ok(),
+                _ => None,
+            })
+            .expect("tool request");
+        assert_eq!(call.name.as_ref(), "shell");
+        assert_eq!(
+            call.arguments
+                .as_ref()
+                .unwrap()
+                .get("command")
+                .and_then(|v| v.as_str()),
+            Some("echo hi")
+        );
     }
 
     #[test]
