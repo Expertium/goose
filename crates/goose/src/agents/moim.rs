@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::conversation::message::{Message, MessageMetadata};
 use crate::conversation::{CURRENT_TIME_TAG, TURN_CONTEXT_TAG, WORKING_DIRECTORY_TAG};
 use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
 
 const MIN_CONTEXT_FOR_MOIM: usize = 32_000;
 
@@ -103,8 +104,9 @@ pub(crate) fn turn_context_event(
     )
 }
 
+const MAX_BYTES: usize = 65_536;
+
 pub(crate) async fn env_moim_parts() -> Vec<String> {
-    const MAX_BYTES: usize = 65_536;
     let mut parts = Vec::new();
     if let Ok(text) = Config::global().get_param::<String>("GOOSE_MOIM_MESSAGE_TEXT") {
         if !text.trim().is_empty() {
@@ -113,14 +115,30 @@ pub(crate) async fn env_moim_parts() -> Vec<String> {
     }
     if let Ok(path) = Config::global().get_param::<String>("GOOSE_MOIM_MESSAGE_FILE") {
         let expanded = shellexpand::tilde(&path);
-        if let Ok(bytes) = tokio::fs::read(expanded.as_ref()).await {
-            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_BYTES)]).into_owned();
+        if let Some(text) = read_bounded(expanded.as_ref()).await {
             if !text.trim().is_empty() {
                 parts.push(truncate_utf8(text, MAX_BYTES));
             }
         }
     }
     parts
+}
+
+async fn read_bounded(path: &str) -> Option<String> {
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    if !file.metadata().await.ok()?.is_file() {
+        return None;
+    }
+    let mut buf = vec![0u8; MAX_BYTES];
+    let mut total = 0;
+    while total < buf.len() {
+        let read = file.read(&mut buf[total..]).await.ok()?;
+        if read == 0 {
+            break;
+        }
+        total += read;
+    }
+    Some(String::from_utf8_lossy(&buf[..total]).into_owned())
 }
 
 fn truncate_utf8(s: String, max_bytes: usize) -> String {
@@ -375,5 +393,14 @@ mod tests {
 
         chrono::DateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S %:z")
             .expect("current-time should include a numeric UTC offset");
+    }
+    #[tokio::test]
+    async fn env_moim_file_read_is_bounded_and_regular_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.txt");
+        std::fs::write(&path, "a".repeat(MAX_BYTES * 2 + 10)).unwrap();
+        let capped = read_bounded(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(capped.len(), MAX_BYTES);
+        assert!(read_bounded(dir.path().to_str().unwrap()).await.is_none());
     }
 }
