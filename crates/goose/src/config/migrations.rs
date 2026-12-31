@@ -55,7 +55,10 @@ fn read_enabled_field(value: &serde_yaml::Value) -> Option<bool> {
 /// A partial override entry (one without a `type`, e.g. `developer: { enabled:
 /// false }`) cannot be classified on its own; when `merged` is provided, it is
 /// classified by the entry it resolves to after merging all config layers.
-fn migrate_legacy_removed_extensions(config: &mut Mapping, merged: Option<&Mapping>) -> bool {
+pub(crate) fn migrate_legacy_removed_extensions(
+    config: &mut Mapping,
+    merged: Option<&Mapping>,
+) -> bool {
     let extensions_key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string());
     let Some(serde_yaml::Value::Mapping(mut extensions_map)) = config.get(&extensions_key).cloned()
     else {
@@ -93,11 +96,11 @@ fn migrate_legacy_removed_extensions(config: &mut Mapping, merged: Option<&Mappi
     true
 }
 
-fn parse_extension_entry(key: &str, value: serde_yaml::Value) -> Option<ExtensionEntry> {
+pub(crate) fn parse_extension_entry(key: &str, value: serde_yaml::Value) -> Option<ExtensionEntry> {
     serde_yaml::from_value::<ExtensionEntry>(inject_name_if_missing(key, value)).ok()
 }
 
-fn is_legacy_removed_entry(entry: &ExtensionEntry) -> bool {
+pub(crate) fn is_legacy_removed_entry(entry: &ExtensionEntry) -> bool {
     match &entry.config {
         ExtensionConfig::Builtin { name, .. } | ExtensionConfig::Platform { name, .. } => {
             is_legacy_removed_extension(name)

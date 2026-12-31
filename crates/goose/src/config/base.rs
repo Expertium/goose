@@ -527,7 +527,7 @@ impl Config {
         Ok(values)
     }
 
-    fn load_raw_merged(&self) -> Result<Mapping, ConfigError> {
+    pub(crate) fn load_raw_merged(&self) -> Result<Mapping, ConfigError> {
         let mut merged = Mapping::new();
 
         for path in &self.config_paths {
@@ -884,7 +884,7 @@ impl Config {
             Err(error) => return Err(error.into()),
         };
         let merged = self.load_raw_merged()?;
-        crate::config::migrations::run_write_migrations(&mut values, &merged);
+        crate::config::migrations::migrate_legacy_removed_extensions(&mut values, Some(&merged));
         update(&mut values)?;
         self.save_values(&values)?;
         Ok(())
