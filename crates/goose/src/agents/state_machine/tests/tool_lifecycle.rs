@@ -494,11 +494,7 @@ async fn native_shell_and_view_image_tools_are_advertised_and_handled() -> Resul
     let image_path = pipeline.working_dir().join("note.txt");
     std::fs::write(&image_path, b"not an image\n")?;
     api.on("use native tools").calls([
-        (
-            "run_shell",
-            "shell",
-            json!({ "command": "echo native-tools-ok" }),
-        ),
+        ("run_shell", "shell", json!({ "command": "echo $((6*7))" })),
         (
             "verbose_shell",
             "shell",
@@ -510,24 +506,25 @@ async fn native_shell_and_view_image_tools_are_advertised_and_handled() -> Resul
             json!({ "source": image_path.to_string_lossy() }),
         ),
     ]);
-    api.on("native-tools-ok").reply("done");
+    api.on("42").reply("done");
 
     let result = pipeline.run(["use native tools"]).await?;
     assert!(api.calls()[0].advertises_tool("shell"));
     assert!(api.calls()[0].advertises_tool("view_image"));
-    let persisted = result
-        .conversation()
-        .messages()
-        .iter()
-        .flat_map(|message| message.content.iter().map(|c| format!("{c:?}")))
-        .collect::<Vec<_>>()
-        .join("\n");
-    for expected in ["native-tools-ok", "text file, not an image", "was larger"] {
-        assert!(
-            persisted.contains(expected),
-            "{expected} missing from {persisted}"
-        );
-    }
+    let response_text = |id: &str| {
+        result
+            .conversation()
+            .messages()
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(MessageContent::as_tool_response)
+            .find(|response| response.id == id)
+            .map(|response| format!("{:?}", response.tool_result))
+            .unwrap_or_default()
+    };
+    assert!(response_text("run_shell").contains("42"));
+    assert!(response_text("verbose_shell").contains("was larger"));
+    assert!(response_text("inspect_image").contains("text file, not an image"));
     result.assert_message(-1, Agent, "done");
 
     Ok(())
