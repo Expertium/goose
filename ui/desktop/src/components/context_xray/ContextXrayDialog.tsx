@@ -7,6 +7,8 @@ import {
   cacheContextReport,
   getContextReport,
   getContextReportCacheVersion,
+  getContextReportFreshnessToken,
+  invalidateContextReportForTurnEnd,
   isContextReportFresh,
   readCachedContextReport,
   subscribeContextReportCache,
@@ -82,6 +84,16 @@ function ReportSkeleton() {
   );
 }
 
+function buildFetchKey(
+  sessionId: string,
+  totalTokens: number,
+  contextSignature: string,
+  isTurnRunning: boolean
+): string {
+  const token = getContextReportFreshnessToken(sessionId);
+  return [sessionId, totalTokens, contextSignature, isTurnRunning ? '1' : '0', token].join('|');
+}
+
 interface ContextXrayDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -112,6 +124,11 @@ export function ContextXrayDialog({
   const [error, setError] = useState(false);
   const requestIdRef = useRef(0);
   const wasOpenRef = useRef(false);
+  const latestPropsRef = useRef({ open, isTurnRunning, totalTokens, contextSignature });
+  const fetchReportRef = useRef<(retryAfterStale?: boolean) => Promise<void>>(async () => {});
+  const fetchAttemptRef = useRef<{ key: string; status: 'in-flight' | 'done' | 'failed' } | null>(
+    null
+  );
   const cacheVersion = useSyncExternalStore(
     subscribeContextReportCache,
     getContextReportCacheVersion,
@@ -122,6 +139,8 @@ export function ContextXrayDialog({
     async (retryAfterStale = false) => {
       const requestId = ++requestIdRef.current;
       const request = beginContextReportRequest(sessionId);
+      const key = buildFetchKey(sessionId, totalTokens, contextSignature, isTurnRunning);
+      fetchAttemptRef.current = { key, status: 'in-flight' };
       setLoading(true);
       setError(false);
       try {
@@ -134,12 +153,14 @@ export function ContextXrayDialog({
           request,
         });
         if (!cached) {
-          // The config or session changed while this request was in flight; discard
+          // The config, session or turn changed while this request was in flight; discard
           // the superseded report and retry once so the dialog never shows stale data.
+          if (!latestPropsRef.current.open) return;
           if (!retryAfterStale) {
-            void fetchReport(true);
+            void fetchReportRef.current(true);
             return;
           }
+          fetchAttemptRef.current = { key, status: 'failed' };
           const fallback = readCachedContextReport(sessionId);
           if (fallback) {
             setReport(fallback);
@@ -149,10 +170,12 @@ export function ContextXrayDialog({
           }
           return;
         }
+        fetchAttemptRef.current = { key, status: 'done' };
         setReport(result);
         setError(false);
       } catch (err) {
         if (requestId !== requestIdRef.current) return;
+        fetchAttemptRef.current = { key, status: 'failed' };
         console.error('Failed to load context report:', err);
         setError(true);
       } finally {
@@ -161,12 +184,15 @@ export function ContextXrayDialog({
     },
     [contextSignature, isTurnRunning, sessionId, totalTokens]
   );
+  fetchReportRef.current = fetchReport;
+  latestPropsRef.current = { open, isTurnRunning, totalTokens, contextSignature };
 
   const lastFetchRef = useRef<{
     isTurnRunning: boolean;
     totalTokens: number;
     signature: string;
   } | null>(null);
+  const previousTurnRef = useRef({ sessionId, running: isTurnRunning });
   useEffect(() => {
     requestIdRef.current += 1;
     lastFetchRef.current = null;
@@ -176,6 +202,16 @@ export function ContextXrayDialog({
   }, [sessionId]);
 
   useEffect(() => {
+    const previousTurn = previousTurnRef.current;
+    previousTurnRef.current = { sessionId, running: isTurnRunning };
+    if (previousTurn.sessionId === sessionId && previousTurn.running && !isTurnRunning) {
+      // Retire the report even when the dialog is closed: a finished turn changes
+      // the transcript without necessarily changing the token total. The cache
+      // version bump re-runs this effect, which then decides whether to fetch.
+      invalidateContextReportForTurnEnd(sessionId);
+      wasOpenRef.current = open;
+      return;
+    }
     const justOpened = open && !wasOpenRef.current;
     wasOpenRef.current = open;
     if (!open) {
@@ -195,11 +231,16 @@ export function ContextXrayDialog({
       signature: contextSignature,
     });
     const turnJustFinished = Boolean(last?.isTurnRunning) && !isTurnRunning;
-    const openedWithoutCachedReport = justOpened && !cachedReport;
     const shouldFetch =
-      turnJustFinished || openedWithoutCachedReport || (!cachedFresh && (!last || !isTurnRunning));
+      turnJustFinished || (justOpened && !cachedFresh) || (!cachedFresh && (!last || !isTurnRunning));
     lastFetchRef.current = { isTurnRunning, totalTokens, signature: contextSignature };
-    if (shouldFetch) void fetchReport();
+    if (!shouldFetch) return;
+    const fetchKey = buildFetchKey(sessionId, totalTokens, contextSignature, isTurnRunning);
+    const attempt = fetchAttemptRef.current;
+    const alreadyAttempted =
+      attempt?.key === fetchKey && (attempt.status === 'in-flight' || attempt.status === 'failed');
+    if (!justOpened && !turnJustFinished && alreadyAttempted) return;
+    void fetchReport();
   }, [cacheVersion, contextSignature, open, isTurnRunning, totalTokens, sessionId, fetchReport]);
 
   const handleCompact = () => {

@@ -6,6 +6,7 @@ import { ContextXrayDialog } from './ContextXrayDialog';
 import {
   cacheContextReport,
   clearContextReportCache,
+  invalidateContextReportForTurnEnd,
   invalidateContextReportsForConfigChange,
   readCachedContextReport,
   type ContextReport,
@@ -291,5 +292,90 @@ describe('ContextXrayDialog', () => {
   it('treats waiting for user input as not running a turn', () => {
     expect(isTurnRunning(ChatState.WaitingForUserInput)).toBe(false);
     expect(isTurnRunning(ChatState.Thinking)).toBe(true);
+  });
+
+  it('refreshes on reopen after a turn ends while closed with the same token total', async () => {
+    getContextReport.mockResolvedValueOnce(report).mockResolvedValueOnce(updatedReport);
+    const { rerender } = renderDialog();
+    await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+    rerender({ open: false, isTurnRunning: true });
+    rerender({ open: false, isTurnRunning: false });
+    expect(readCachedContextReport('session-1')).toBeNull();
+    rerender({ open: true, isTurnRunning: false });
+    await waitFor(() => expect(screen.getByText('2k')).toBeInTheDocument());
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+  });
+
+  it('refreshes a stale cache on reopen during a running turn without refetching on token updates', async () => {
+    getContextReport.mockResolvedValueOnce(report).mockResolvedValueOnce(updatedReport);
+    const { rerender } = renderDialog();
+    await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+    rerender({ open: false, isTurnRunning: true });
+    rerender({ open: true, isTurnRunning: true });
+    expect(screen.getByText('1.8k')).toBeInTheDocument();
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+    rerender({ open: true, isTurnRunning: true, totalTokens: 1_760 });
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(screen.getByText('2k')).toBeInTheDocument());
+  });
+
+  const cacheIdleReport = (sessionId: string, totalTokens = 1_750, signature = defaultSignature) =>
+    cacheContextReport(sessionId, report, { isTurnRunning: false, totalTokens, signature });
+
+  it('shows a report cached by another writer while the dialog is waiting', () => {
+    getContextReport.mockReturnValueOnce(new Promise(() => {}));
+    renderDialog();
+    expect(screen.getByTestId('context-report-loading')).toBeInTheDocument();
+    act(() => {
+      cacheIdleReport('session-1');
+    });
+    expect(screen.getByText('1.8k')).toBeInTheDocument();
+    expect(getContextReport).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not restart an in-flight fetch when the cache changes elsewhere', () => {
+    getContextReport.mockReturnValueOnce(deferred().promise);
+    renderDialog();
+    act(() => {
+      cacheIdleReport('other-session', 900, 'other');
+    });
+    expect(getContextReport).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not auto-retry a failed fetch on unrelated cache writes', async () => {
+    getContextReport.mockRejectedValueOnce(new Error('boom')).mockResolvedValueOnce(report);
+    renderDialog();
+    await waitFor(() => expect(screen.getByText(loadError)).toBeInTheDocument());
+    act(() => {
+      cacheIdleReport('other-session', 900, 'other');
+    });
+    expect(getContextReport).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByLabelText('Refresh'));
+    await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['config change', () => invalidateContextReportsForConfigChange()],
+    ['turn end', () => invalidateContextReportForTurnEnd('session-1')],
+  ])('retries a failed fetch after a same-session invalidation (%s)', async (_name, invalidate) => {
+    getContextReport.mockRejectedValueOnce(new Error('boom')).mockResolvedValueOnce(report);
+    renderDialog();
+    await waitFor(() => expect(screen.getByText(loadError)).toBeInTheDocument());
+    act(invalidate);
+    await waitFor(() => expect(screen.getByText('1.8k')).toBeInTheDocument());
+    expect(getContextReport).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry a turn-invalidated fetch after the dialog closes', async () => {
+    const pending = deferred();
+    getContextReport.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(updatedReport);
+    const { rerender } = renderDialog({ isTurnRunning: true });
+    await waitFor(() => expect(getContextReport).toHaveBeenCalledTimes(1));
+    rerender({ open: false });
+    rerender({ open: false, isTurnRunning: false });
+    await act(async () => pending.resolve(report));
+    expect(getContextReport).toHaveBeenCalledTimes(1);
+    expect(readCachedContextReport('session-1')).toBeNull();
   });
 });

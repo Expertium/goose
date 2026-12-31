@@ -10,6 +10,7 @@ export type ContextCategory = ContextSegment['category'];
 export interface ContextReportRequest {
   generation: number;
   sessionGeneration: number;
+  turnGeneration: number;
   sequence: number;
 }
 
@@ -29,6 +30,7 @@ interface ContextReportCacheEntry {
   signature: string;
   generation: number;
   sessionGeneration: number;
+  turnGeneration: number;
   requestSequence: number;
 }
 
@@ -37,6 +39,7 @@ export const CONTEXT_REPORT_CACHE_LIMIT = 50;
 const reportCache = new Map<string, ContextReportCacheEntry>();
 const prefetchesInFlight = new Set<string>();
 const sessionGenerations = new Map<string, number>();
+const turnGenerations = new Map<string, number>();
 const cacheListeners = new Set<() => void>();
 let configGeneration = 0;
 let requestSequence = 0;
@@ -44,6 +47,10 @@ let cacheVersion = 0;
 
 function sessionGenerationOf(sessionId: string): number {
   return sessionGenerations.get(sessionId) ?? 0;
+}
+
+function turnGenerationOf(sessionId: string): number {
+  return turnGenerations.get(sessionId) ?? 0;
 }
 
 function bumpCacheVersion(): void {
@@ -65,11 +72,17 @@ export function getContextReportCacheVersion(): number {
   return cacheVersion;
 }
 
+/** Session-relevant generation token; unrelated cache writes do not change it. */
+export function getContextReportFreshnessToken(sessionId: string): string {
+  return `${configGeneration}:${sessionGenerationOf(sessionId)}:${turnGenerationOf(sessionId)}`;
+}
+
 export function beginContextReportRequest(sessionId: string): ContextReportRequest {
   requestSequence += 1;
   return {
     generation: configGeneration,
     sessionGeneration: sessionGenerationOf(sessionId),
+    turnGeneration: turnGenerationOf(sessionId),
     sequence: requestSequence,
   };
 }
@@ -89,6 +102,13 @@ export function invalidateContextReportsForConfigChange(): void {
  */
 export function deleteCachedContextReport(sessionId: string): void {
   sessionGenerations.set(sessionId, sessionGenerationOf(sessionId) + 1);
+  reportCache.delete(sessionId);
+  bumpCacheVersion();
+}
+
+// A turn or transcript reload can stale an idle report even with an unchanged token total.
+export function invalidateContextReportForTurnEnd(sessionId: string): void {
+  turnGenerations.set(sessionId, turnGenerationOf(sessionId) + 1);
   reportCache.delete(sessionId);
   bumpCacheVersion();
 }
@@ -122,7 +142,8 @@ export function cacheContextReport(
   const request = meta.request ?? beginContextReportRequest(sessionId);
   if (
     request.generation !== configGeneration ||
-    request.sessionGeneration !== sessionGenerationOf(sessionId)
+    request.sessionGeneration !== sessionGenerationOf(sessionId) ||
+    request.turnGeneration !== turnGenerationOf(sessionId)
   ) {
     return false;
   }
@@ -137,6 +158,7 @@ export function cacheContextReport(
     signature: signatureOf(meta),
     generation: request.generation,
     sessionGeneration: request.sessionGeneration,
+    turnGeneration: request.turnGeneration,
     requestSequence: request.sequence,
   });
   if (reportCache.size > CONTEXT_REPORT_CACHE_LIMIT) {
@@ -145,6 +167,7 @@ export function cacheContextReport(
       reportCache.delete(oldest);
     }
   }
+  bumpCacheVersion();
   return true;
 }
 
@@ -159,7 +182,8 @@ export function isContextReportFresh(sessionId: string, meta: ContextReportCache
     entry.totalTokens === meta.totalTokens &&
     entry.signature === signatureOf(meta) &&
     entry.generation === configGeneration &&
-    entry.sessionGeneration === sessionGenerationOf(sessionId)
+    entry.sessionGeneration === sessionGenerationOf(sessionId) &&
+    entry.turnGeneration === turnGenerationOf(sessionId)
   );
 }
 
@@ -173,7 +197,7 @@ export function prefetchContextReport(
     return;
   }
   const request = beginContextReportRequest(sessionId);
-  const key = `${sessionId}:${totalTokens}:${signature}:${request.generation}:${request.sessionGeneration}`;
+  const key = `${sessionId}:${totalTokens}:${signature}:${request.generation}:${request.sessionGeneration}:${request.turnGeneration}`;
   if (prefetchesInFlight.has(key)) {
     return;
   }
@@ -188,6 +212,7 @@ export function clearContextReportCache(): void {
   reportCache.clear();
   prefetchesInFlight.clear();
   sessionGenerations.clear();
+  turnGenerations.clear();
   configGeneration = 0;
   requestSequence = 0;
   bumpCacheVersion();
