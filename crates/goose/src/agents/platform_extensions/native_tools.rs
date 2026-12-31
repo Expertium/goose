@@ -93,7 +93,7 @@ pub(crate) async fn call(
     }
 }
 
-fn validate_requested_effort_support(
+pub(crate) fn validate_requested_effort_support(
     provider_name: &str,
     model_config: &oi_kit_providers::model::ModelConfig,
     support: &ThinkingEffortSupport,

@@ -589,7 +589,6 @@ async fn native_set_thinking_effort_rejects_an_unsupported_model() -> Result<()>
         .call("set_thinking_effort", json!({ "effort": "medium" }));
     api.on("not supported by this provider")
         .reply("effort unchanged");
-
     let result = pipeline.run(["unsupported effort"]).await?;
 
     result.assert_message(-1, Agent, "effort unchanged");
@@ -623,7 +622,6 @@ async fn subagent_cannot_call_native_set_thinking_effort() -> Result<()> {
     api.on("subagent tries thinking")
         .unadvertised_call("set_thinking_effort", json!({ "effort": "high" }));
     api.on("set_thinking_effort").reply("subagent tool failed");
-
     let result = pipeline.run(["subagent tries thinking"]).await?;
 
     assert!(!api.calls()[0].advertises_tool("set_thinking_effort"));

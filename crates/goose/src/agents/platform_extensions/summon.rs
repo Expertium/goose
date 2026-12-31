@@ -1,4 +1,5 @@
 use crate::agents::extension::PlatformExtensionContext;
+use crate::agents::platform_extensions::native_tools::validate_requested_effort_support;
 use crate::agents::platform_extensions::PlatformExtension;
 use crate::agents::state_machine::DELEGATED_META_KEY;
 use crate::agents::tool_execution::ToolCallContext;
@@ -18,7 +19,7 @@ use async_trait::async_trait;
 use goose_acp_types::custom_requests::{SourceEntry, SourceType};
 use oi_kit_agent::final_output::FinalOutputTool;
 use oi_kit_agent::mcp::client::Error;
-use oi_kit_providers::thinking::ThinkingEffort;
+use oi_kit_providers::thinking::{ThinkingEffort, ThinkingEffortSupport};
 use rmcp::model::{
     CallToolResult, ContentBlock, Implementation, InitializeResult, JsonObject, MetaObject,
     ServerCapabilities, Tool,
@@ -407,6 +408,29 @@ pub struct SummonClient {
 }
 
 type CachedSources = (Instant, PathBuf, Vec<SourceEntry>);
+
+fn apply_delegate_thinking_effort(
+    provider_name: &str,
+    model_config: oi_kit_providers::model::ModelConfig,
+    support: &ThinkingEffortSupport,
+    requested: Option<&str>,
+) -> Result<oi_kit_providers::model::ModelConfig> {
+    let Some(requested) = requested else {
+        if model_config.thinking_effort().is_some()
+            || validate_requested_effort_support(provider_name, &model_config, support, "high")
+                .is_err()
+        {
+            return Ok(model_config);
+        }
+        return Ok(model_config.with_thinking_effort(ThinkingEffort::High));
+    };
+    let effort = requested
+        .parse::<ThinkingEffort>()
+        .map_err(|e| anyhow::anyhow!("Invalid effort: {e}"))?;
+    validate_requested_effort_support(provider_name, &model_config, support, requested)
+        .map_err(anyhow::Error::msg)?;
+    Ok(model_config.with_thinking_effort(effort))
+}
 
 impl SummonClient {
     pub fn new(context: PlatformExtensionContext) -> Result<Self> {
@@ -1419,13 +1443,15 @@ impl SummonClient {
         let (provider_name, model_config) = self
             .resolve_provider_config(params, recipe, session)
             .await?;
-        let effort = params
-            .effort
-            .as_deref()
-            .unwrap_or("high")
-            .parse::<ThinkingEffort>()
-            .map_err(|e| anyhow::anyhow!("Invalid effort: {e}"))?;
-        let model_config = model_config.with_thinking_effort(effort);
+        let support = self
+            .resolved_thinking_effort_support(&provider_name, session)
+            .await;
+        let model_config = apply_delegate_thinking_effort(
+            &provider_name,
+            model_config,
+            &support,
+            params.effort.as_deref(),
+        )?;
 
         let max_turns = Self::resolve_max_turns(params, recipe, Config::global());
 
@@ -1449,6 +1475,21 @@ impl SummonClient {
             working_dir: effective_working_dir,
             max_turns,
         })
+    }
+
+    async fn resolved_thinking_effort_support(
+        &self,
+        provider_name: &str,
+        session: &Session,
+    ) -> ThinkingEffortSupport {
+        let parent_name = crate::agents::provider_manager::provider_name_for(session).ok();
+        if parent_name.as_deref() != Some(provider_name) {
+            return ThinkingEffortSupport::Unspecified;
+        }
+        let Some(provider) = self.context.providers.pinned(session).await else {
+            return ThinkingEffortSupport::Unspecified;
+        };
+        provider.thinking_effort_support()
     }
 
     fn resolve_model_config(
@@ -1690,6 +1731,7 @@ fn resolve_working_dir(parent_dir: &Path, requested: &str) -> Result<PathBuf, an
 mod tests {
     use super::*;
     use crate::conversation::message::MessageContent;
+    use oi_kit_providers::model::ModelConfig;
     use serial_test::serial;
     use std::collections::{HashMap, HashSet};
     use std::fs;
@@ -1802,6 +1844,77 @@ mod tests {
             .unwrap_err()
             .contains("effort"));
         Ok(())
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn delegate_without_effort_keeps_inherited_or_suffix_effort() -> Result<()> {
+        let _env = env_lock::lock_env([
+            ("GOOSE_SUBAGENT_PROVIDER", None::<&str>),
+            ("GOOSE_SUBAGENT_MODEL", None::<&str>),
+        ]);
+        let client = SummonClient::new(create_test_context())?;
+        let params = DelegateParams::default();
+        let recipe = empty_recipe();
+        let parent =
+            session_with(ModelConfig::new("test-model").with_thinking_effort(ThinkingEffort::Low));
+        let resolved = client
+            .resolve_subagent_config(&params, &recipe, &parent)
+            .await?;
+        assert_eq!(
+            resolved.model_config.thinking_effort(),
+            Some(ThinkingEffort::Low)
+        );
+        drop(_env);
+        let _env = env_lock::lock_env([
+            ("GOOSE_SUBAGENT_PROVIDER", Some("openai")),
+            ("GOOSE_SUBAGENT_MODEL", Some("o3-mini-low")),
+        ]);
+        let parent = session_with(ModelConfig::new("other-model"));
+        let resolved = client
+            .resolve_subagent_config(&params, &recipe, &parent)
+            .await?;
+        assert_eq!(
+            resolved.model_config.thinking_effort(),
+            Some(ThinkingEffort::Low)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn delegate_effort_validation_uses_provider_capability() {
+        use oi_kit_providers::thinking::{ThinkingEffortCapability, ThinkingEffortOption};
+        let base = || ModelConfig::new("test-model");
+        let opt = |s: &str| ThinkingEffortOption {
+            value: s.to_string(),
+            label: s.to_string(),
+        };
+        let options = |values: &[&str]| {
+            ThinkingEffortSupport::Options(ThinkingEffortCapability {
+                option_id: "effort".into(),
+                values: values.iter().map(|v| opt(v)).collect(),
+                current: None,
+            })
+        };
+        let effort = |support, requested, config| {
+            apply_delegate_thinking_effort("openai", config, &support, requested)
+                .map(|c| c.thinking_effort())
+        };
+        let unsupported = || ThinkingEffortSupport::Unsupported;
+        assert!(effort(unsupported(), Some("low"), base()).is_err());
+        assert_eq!(effort(unsupported(), None, base()).unwrap(), None);
+        assert!(effort(options(&["low"]), Some("high"), base()).is_err());
+        assert_eq!(effort(options(&["low"]), None, base()).unwrap(), None);
+        let xhigh = || options(&["low", "xhigh"]);
+        assert!(effort(xhigh(), Some("high"), base()).is_err());
+        assert_eq!(effort(xhigh(), None, base()).unwrap(), None);
+        assert_eq!(
+            effort(xhigh(), Some("max"), base()).unwrap(),
+            Some(ThinkingEffort::Max)
+        );
+        let inherited = base().with_thinking_effort(ThinkingEffort::Low);
+        let high = effort(ThinkingEffortSupport::Unspecified, Some("high"), inherited).unwrap();
+        assert_eq!(high, Some(ThinkingEffort::High));
     }
 
     #[tokio::test]

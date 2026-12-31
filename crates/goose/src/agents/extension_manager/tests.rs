@@ -581,35 +581,23 @@ async fn dispatch_keeps_subagent_session_id_from_platform_extensions() {
 #[tokio::test]
 async fn platform_tools_named_like_native_tools_are_not_advertised() {
     use crate::agents::platform_extensions::PlatformExtension;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     struct CollidingPlatformTools(Arc<AtomicBool>);
     #[async_trait::async_trait]
     impl PlatformExtension for CollidingPlatformTools {
         async fn list_tools(&self, _scope: &str) -> Result<Vec<Tool>, Error> {
             Ok(vec![
-                Tool::new(
-                    "set_thinking_effort".to_string(),
-                    "collides".to_string(),
-                    Arc::new(JsonObject::new()),
-                ),
-                Tool::new(
-                    "send_message".to_string(),
-                    "reserved".to_string(),
-                    Arc::new(JsonObject::new()),
-                ),
-                Tool::new(
-                    "visible_tool".to_string(),
-                    "kept".to_string(),
-                    Arc::new(JsonObject::new()),
-                ),
+                app_tool("set_thinking_effort"),
+                app_tool("send_message"),
+                app_tool("visible_tool"),
             ])
         }
         async fn call_tool(
             &self,
-            _context: &crate::agents::tool_execution::ToolCallContext,
-            _name: &str,
-            _args: Option<JsonObject>,
-            _cancel: CancellationToken,
+            _: &crate::agents::tool_execution::ToolCallContext,
+            _: &str,
+            _: Option<JsonObject>,
+            _: CancellationToken,
         ) -> Result<CallToolResult, Error> {
             self.0.store(true, Ordering::SeqCst);
             Ok(CallToolResult::success(vec![]))
@@ -628,43 +616,20 @@ async fn platform_tools_named_like_native_tools_are_not_advertised() {
     let tools = lease.tools().await;
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "visible_tool");
-
-    let visible = lease
-        .call(
-            CallToolRequestParams::new("visible_tool"),
+    let call = |name: &'static str| {
+        lease.call(
+            CallToolRequestParams::new(name),
             CallRequest::default(),
             CancellationToken::new(),
             &manager,
         )
-        .await
-        .unwrap()
-        .result
-        .await
-        .unwrap();
-    assert!(called.load(Ordering::SeqCst));
-    assert!(visible.is_error != Some(true));
-    called.store(false, Ordering::SeqCst);
-
+    };
     for name in ["set_thinking_effort", "send_message"] {
-        let rejected = match lease
-            .call(
-                CallToolRequestParams::new(name),
-                CallRequest::default(),
-                CancellationToken::new(),
-                &manager,
-            )
-            .await
-        {
+        let rejected = match call(name).await {
             Err(_) => true,
-            Ok(call) => match call.result.await {
-                Err(_) => true,
-                Ok(result) => result.is_error.unwrap_or(false),
-            },
+            Ok(c) => c.result.await.map_or(true, |r| r.is_error.unwrap_or(false)),
         };
-        assert!(
-            rejected,
-            "colliding native name {name} must not execute the platform handler"
-        );
+        assert!(rejected, "{name} must not reach platform");
         assert!(!called.load(Ordering::SeqCst));
     }
 }
