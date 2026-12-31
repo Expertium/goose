@@ -1,4 +1,5 @@
 use crate::agents::extension::PLATFORM_EXTENSIONS;
+use crate::agents::platform_extensions::native_tools;
 use crate::agents::ExtensionConfig;
 use crate::config::extensions::ExtensionEntry;
 use crate::config::providers::ProviderEntry;
@@ -94,15 +95,21 @@ fn migrate_platform_extensions(config: &mut Mapping) -> bool {
                 _ => None,
             })
             .unwrap_or_default();
+        let mut enabled = existing
+            .and_then(read_enabled_field)
+            .unwrap_or(def.default_enabled);
+        let sentinel_reenabled = def.name == "developer"
+            && enabled
+            && available_tools
+                .iter()
+                .any(|tool| tool == native_tools::NO_NATIVE_TOOLS);
+        if sentinel_reenabled {
+            available_tools.clear();
+        }
         let tools_allowed_none = def.name == "developer"
-            && crate::agents::platform_extensions::native_tools::prune_native_available_tools(
-                &mut available_tools,
-            );
+            && native_tools::prune_native_available_tools(&mut available_tools);
 
-        if needs_migration || tools_allowed_none {
-            let mut enabled = existing
-                .and_then(read_enabled_field)
-                .unwrap_or(def.default_enabled);
+        if needs_migration || tools_allowed_none || sentinel_reenabled {
             if tools_allowed_none {
                 enabled = false;
             }
@@ -416,6 +423,9 @@ mod tests {
             serde_yaml::Value::Mapping(extensions),
         );
         run_migrations(&mut config);
+        let before = serde_yaml::to_string(&config).unwrap();
+        run_migrations(&mut config);
+        assert_eq!(before, serde_yaml::to_string(&config).unwrap());
         let key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string());
         let extensions = config.get(&key).unwrap().as_mapping().unwrap();
         serde_yaml::from_value(
@@ -480,6 +490,17 @@ mod tests {
                 } if available_tools == expected
             ));
             assert_eq!(developer.enabled, expected_enabled);
+            if !expected_enabled {
+                let reenabled = migrate_developer_entry(
+                    serde_yaml::to_value(platform(description, vec!["__no_native_tools__"]))
+                        .unwrap(),
+                );
+                assert!(reenabled.enabled);
+                assert!(matches!(
+                    reenabled.config,
+                    ExtensionConfig::Platform { available_tools, .. } if available_tools.is_empty()
+                ));
+            }
         }
     }
 
