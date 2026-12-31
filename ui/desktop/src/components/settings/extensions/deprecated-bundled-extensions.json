@@ -1,1 +1,4 @@
-[]
+[
+  { "id": "developer", "types": ["builtin", "platform"] },
+  { "id": "code_execution", "types": ["builtin", "platform"] }
+]

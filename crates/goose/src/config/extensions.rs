@@ -1,6 +1,7 @@
 use super::base::Config;
 use crate::agents::extension::PLATFORM_EXTENSIONS;
 use crate::agents::ExtensionConfig;
+use crate::config::migrations::{is_legacy_removed_entry, parse_extension_entry};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Mapping;
@@ -33,7 +34,7 @@ pub(crate) fn is_extension_available(config: &ExtensionConfig) -> bool {
     }
 }
 
-fn inject_name_if_missing(key: &str, value: serde_yaml::Value) -> serde_yaml::Value {
+pub(crate) fn inject_name_if_missing(key: &str, value: serde_yaml::Value) -> serde_yaml::Value {
     let name_key = serde_yaml::Value::String("name".to_string());
     if let serde_yaml::Value::Mapping(mut map) = value {
         if !map.contains_key(&name_key) {
@@ -172,15 +173,36 @@ pub(crate) fn add_extensions(config: &Config, entries: &[ExtensionEntry]) -> any
             .map(|extension| extension.key())
             .chain(PLATFORM_EXTENSIONS.keys().map(|name| name_to_key(name)))
             .collect();
+        let merged_extensions = config
+            .load_raw_merged()?
+            .get(EXTENSIONS_CONFIG_KEY)
+            .and_then(serde_yaml::Value::as_mapping)
+            .cloned()
+            .unwrap_or_default();
         for source in config.get_param_source_values::<Mapping>(EXTENSIONS_CONFIG_KEY)? {
             for (key, value) in source {
-                occupied.extend(key.as_str().map(name_to_key));
-                occupied.extend(
-                    value
-                        .get("name")
-                        .and_then(serde_yaml::Value::as_str)
-                        .map(name_to_key),
-                );
+                let raw_key = key.as_str().unwrap_or_default();
+                let classified = parse_extension_entry(raw_key, value.clone()).or_else(|| {
+                    merged_extensions
+                        .get(&key)
+                        .and_then(|merged| parse_extension_entry(raw_key, merged.clone()))
+                });
+                if classified.as_ref().is_some_and(is_legacy_removed_entry) {
+                    continue;
+                }
+                if let Some(key) = key.as_str() {
+                    occupied.insert(name_to_key(key));
+                }
+                match classified {
+                    Some(entry) => {
+                        occupied.insert(name_to_key(&entry.config.name()));
+                    }
+                    None => {
+                        if let Some(name) = value.get("name").and_then(serde_yaml::Value::as_str) {
+                            occupied.insert(name_to_key(name));
+                        }
+                    }
+                }
             }
         }
         let extension_key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.into());
@@ -403,6 +425,146 @@ mod tests {
         ];
         assert!(add_extensions(&config, &entries).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn import_replaces_stale_partial_legacy_override_in_layered_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let system_file = dir.path().join("system.yaml");
+        let user_file = dir.path().join("config.yaml");
+        std::fs::write(
+            &system_file,
+            "extensions:\n  developer: {enabled: true, type: builtin, name: developer}\n",
+        )
+        .unwrap();
+        std::fs::write(&user_file, "extensions:\n  developer: {enabled: false}\n").unwrap();
+        let config = Config::new_with_config_paths(
+            vec![system_file, user_file.clone()],
+            dir.path().join("secrets.yaml"),
+        )
+        .unwrap();
+
+        let entry = ExtensionEntry {
+            enabled: true,
+            config: ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
+                name: "developer".to_string(),
+                description: "Custom developer MCP".to_string(),
+                cmd: "my-developer-mcp".to_string(),
+                args: Vec::new(),
+                envs: Default::default(),
+                env_keys: Vec::new(),
+                timeout: None,
+                cwd: None,
+                bundled: None,
+                available_tools: Vec::new(),
+            }),
+        };
+
+        add_extensions(&config, &[entry]).unwrap();
+
+        let saved = read_extensions(&config);
+        let developer = saved.get("developer").unwrap().as_mapping().unwrap();
+        assert_eq!(developer.get("type").unwrap().as_str(), Some("stdio"));
+    }
+
+    #[test]
+    fn import_does_not_shadow_platform_extension_configured_in_lower_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower = dir.path().join("system.yaml");
+        let writable = dir.path().join("config.yaml");
+        std::fs::write(&lower, "extensions:\n  todo:\n    enabled: false\n").unwrap();
+        std::fs::write(&writable, "extensions: {}\n").unwrap();
+        let config =
+            Config::new_with_config_paths(vec![lower, writable], dir.path().join("secrets.yaml"))
+                .unwrap();
+
+        add_extensions(&config, &[builtin_entry("io.example/weather", true)]).unwrap();
+
+        let saved = read_extensions(&config);
+        assert!(!saved.contains_key("todo"));
+        assert!(saved.contains_key("io_example_weather"));
+
+        let merged: Mapping = config.get_param(EXTENSIONS_CONFIG_KEY).unwrap();
+        let todo = merged.get("todo").unwrap().as_mapping().unwrap();
+        assert_eq!(todo.get("enabled").unwrap().as_bool(), Some(false));
+    }
+
+    #[test]
+    fn import_rejects_collision_with_malformed_raw_entry() {
+        let (config, config_file, _secrets_file) = test_config(
+            r#"
+extensions:
+  foo:
+    enabled: true
+"#,
+        );
+        let before = std::fs::read_to_string(config_file.path()).unwrap();
+
+        let error = add_extensions(&config, &[builtin_entry("foo", true)]).unwrap_err();
+
+        assert!(error.to_string().contains("extension 'foo' already exists"));
+        assert_eq!(std::fs::read_to_string(config_file.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn import_rejects_collision_with_malformed_raw_entry_using_declared_name() {
+        let (config, config_file, _secrets_file) = test_config(
+            r#"
+extensions:
+  my_alias:
+    enabled: true
+    name: weather
+"#,
+        );
+        let before = std::fs::read_to_string(config_file.path()).unwrap();
+
+        let error = add_extensions(&config, &[builtin_entry("weather", true)]).unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("extension 'weather' already exists"));
+        assert_eq!(std::fs::read_to_string(config_file.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn import_replaces_stale_legacy_developer_entry_with_external_mcp() {
+        let (config, _config_file, _secrets_file) = test_config(
+            r#"
+extensions:
+  developer:
+    enabled: true
+    type: builtin
+    name: developer
+    description: Developer
+    display_name: Developer
+"#,
+        );
+
+        let entry = ExtensionEntry {
+            enabled: true,
+            config: ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
+                name: "developer".to_string(),
+                description: "Custom developer MCP".to_string(),
+                cmd: "my-developer-mcp".to_string(),
+                args: Vec::new(),
+                envs: Default::default(),
+                env_keys: Vec::new(),
+                timeout: None,
+                cwd: None,
+                bundled: None,
+                available_tools: Vec::new(),
+            }),
+        };
+
+        add_extensions(&config, &[entry]).unwrap();
+
+        let saved = read_extensions(&config);
+        let developer = saved.get("developer").unwrap().as_mapping().unwrap();
+        assert_eq!(developer.get("type").unwrap().as_str(), Some("stdio"));
+        assert_eq!(
+            developer.get("cmd").unwrap().as_str(),
+            Some("my-developer-mcp")
+        );
     }
 
     fn read_extensions(config: &Config) -> Mapping {

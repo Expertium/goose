@@ -5,10 +5,10 @@ import type { FixedExtensionEntry } from '../../ConfigContext';
 vi.mock('./bundled-extensions.json', () => ({
   default: [
     {
-      id: 'developer',
-      name: 'developer',
-      display_name: 'Developer',
-      description: 'General development tools.',
+      id: 'memory',
+      name: 'memory',
+      display_name: 'Memory',
+      description: 'Memory tools.',
       enabled: true,
       type: 'builtin',
       timeout: 300,
@@ -29,7 +29,12 @@ vi.mock('./bundled-extensions.json', () => ({
 }));
 
 vi.mock('./deprecated-bundled-extensions.json', () => ({
-  default: [{ id: 'googledrive' }, { id: 'old-bundled-extension' }],
+  default: [
+    { id: 'developer', types: ['builtin', 'platform'] },
+    { id: 'code_execution', types: ['builtin', 'platform'] },
+    { id: 'googledrive' },
+    { id: 'old-bundled-extension' },
+  ],
 }));
 
 describe('syncBundledExtensions', () => {
@@ -37,9 +42,9 @@ describe('syncBundledExtensions', () => {
     const addExtensionFn = vi.fn().mockResolvedValue(undefined);
     const existingExtensions = [
       {
-        name: 'developer',
+        name: 'memory',
         type: 'builtin',
-        description: 'Developer tools',
+        description: 'Memory tools',
         enabled: true,
         bundled: true,
         timeout: 300,
@@ -49,7 +54,7 @@ describe('syncBundledExtensions', () => {
     await syncBundledExtensions(existingExtensions, addExtensionFn);
 
     expect(addExtensionFn).not.toHaveBeenCalledWith(
-      'developer',
+      'memory',
       expect.anything(),
       expect.anything()
     );
@@ -97,6 +102,57 @@ describe('pruneDeprecatedBundledExtensions', () => {
 
     expect(removeExtensionFn).not.toHaveBeenCalled();
     expect(remainingExtensions).toEqual(existingExtensions);
+  });
+
+  it('prunes legacy builtin developer/code_execution but keeps an external MCP named developer', async () => {
+    const removeExtensionFn = vi.fn().mockResolvedValue(undefined);
+    const existingExtensions = [
+      { name: 'developer', type: 'builtin', description: 'Legacy', enabled: true, bundled: true },
+      { name: 'code_execution', type: 'builtin', description: 'Legacy', enabled: true, bundled: true },
+      { name: 'developer', type: 'stdio', description: 'External MCP', cmd: 'ext', enabled: true },
+    ] as FixedExtensionEntry[];
+
+    const remaining = await pruneDeprecatedBundledExtensions(
+      existingExtensions,
+      removeExtensionFn
+    );
+
+    expect(removeExtensionFn).toHaveBeenCalledWith('developer');
+    expect(removeExtensionFn).toHaveBeenCalledWith('code_execution');
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0].description).toBe('External MCP');
+  });
+
+  it('keeps bundled external MCP servers that reuse legacy developer/code_execution names', async () => {
+    const removeExtensionFn = vi.fn().mockResolvedValue(undefined);
+    const existingExtensions = [
+      {
+        name: 'developer',
+        type: 'stdio',
+        description: 'External developer MCP',
+        cmd: 'external-developer',
+        args: [],
+        env_keys: [],
+        enabled: true,
+        bundled: true,
+      },
+      {
+        name: 'code_execution',
+        type: 'streamable_http',
+        description: 'External code execution MCP',
+        uri: 'http://127.0.0.1:8080/mcp',
+        enabled: true,
+        bundled: true,
+      },
+    ] as FixedExtensionEntry[];
+
+    const remaining = await pruneDeprecatedBundledExtensions(
+      existingExtensions,
+      removeExtensionFn
+    );
+
+    expect(removeExtensionFn).not.toHaveBeenCalled();
+    expect(remaining).toEqual(existingExtensions);
   });
 
   it('allows same-id bundled extensions to be re-added after prune', async () => {

@@ -1,6 +1,7 @@
 use crate::agents::extension::PLATFORM_EXTENSIONS;
+use crate::agents::platform_extensions::is_legacy_removed_extension;
 use crate::agents::ExtensionConfig;
-use crate::config::extensions::ExtensionEntry;
+use crate::config::extensions::{inject_name_if_missing, ExtensionEntry};
 use crate::config::providers::ProviderEntry;
 use serde_yaml::Mapping;
 
@@ -8,8 +9,22 @@ const EXTENSIONS_CONFIG_KEY: &str = "extensions";
 const PROVIDERS_CONFIG_KEY: &str = "providers";
 const ACTIVE_PROVIDER_KEY: &str = "active_provider";
 
+#[cfg(test)]
 pub fn run_migrations(config: &mut Mapping) -> bool {
+    run_migrations_inner(config, None)
+}
+
+/// Write-path migrations that also receive the raw merged view of all config
+/// layers, so a partial override in the writable layer (for example
+/// `developer: { enabled: false }` alongside a lower-layer legacy entry) can
+/// be classified by what it resolves to after merging.
+pub fn run_write_migrations(config: &mut Mapping, merged: &Mapping) -> bool {
+    run_migrations_inner(config, Some(merged))
+}
+
+fn run_migrations_inner(config: &mut Mapping, merged: Option<&Mapping>) -> bool {
     let mut changed = false;
+    changed |= migrate_legacy_removed_extensions(config, merged);
     changed |= migrate_platform_extensions(config);
     changed |= migrate_provider_config(config);
     changed
@@ -19,6 +34,7 @@ pub fn run_migrations(config: &mut Mapping) -> bool {
 /// Provider migration is excluded because it removes flat keys that
 /// `get_param()` callers may still look up directly.
 pub fn run_read_migrations(config: &mut Mapping) {
+    migrate_legacy_removed_extensions(config, None);
     migrate_platform_extensions(config);
 }
 
@@ -27,6 +43,70 @@ fn read_enabled_field(value: &serde_yaml::Value) -> Option<bool> {
         .as_mapping()?
         .get(serde_yaml::Value::String("enabled".to_string()))?
         .as_bool()
+}
+
+/// Prune raw config entries for extensions that were removed from Goose.
+///
+/// `parse_extensions_map` hides legacy Builtin entries from runtime callers,
+/// so the stale raw entries would otherwise linger in config.yaml forever.
+/// Only Builtin/Platform entries are removed; External MCP servers that happen
+/// to use one of the legacy names are user configuration and are kept.
+///
+/// A partial override entry (one without a `type`, e.g. `developer: { enabled:
+/// false }`) cannot be classified on its own; when `merged` is provided, it is
+/// classified by the entry it resolves to after merging all config layers.
+pub(crate) fn migrate_legacy_removed_extensions(
+    config: &mut Mapping,
+    merged: Option<&Mapping>,
+) -> bool {
+    let extensions_key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string());
+    let Some(serde_yaml::Value::Mapping(mut extensions_map)) = config.get(&extensions_key).cloned()
+    else {
+        return false;
+    };
+
+    let merged_extensions = merged.and_then(|merged| {
+        merged
+            .get(&extensions_key)
+            .and_then(serde_yaml::Value::as_mapping)
+    });
+
+    let stale_keys: Vec<serde_yaml::Value> = extensions_map
+        .iter()
+        .filter_map(|(key, value)| {
+            let key_str = key.as_str()?;
+            let entry = parse_extension_entry(key_str, value.clone()).or_else(|| {
+                merged_extensions
+                    .and_then(|map| map.get(key))
+                    .and_then(|merged_value| parse_extension_entry(key_str, merged_value.clone()))
+            });
+            let is_stale = entry.as_ref().is_some_and(is_legacy_removed_entry);
+            is_stale.then(|| serde_yaml::Value::String(key_str.to_string()))
+        })
+        .collect();
+
+    if stale_keys.is_empty() {
+        return false;
+    }
+
+    for key in stale_keys {
+        extensions_map.shift_remove(&key);
+    }
+    config.insert(extensions_key, serde_yaml::Value::Mapping(extensions_map));
+    true
+}
+
+pub(crate) fn parse_extension_entry(key: &str, value: serde_yaml::Value) -> Option<ExtensionEntry> {
+    serde_yaml::from_value::<ExtensionEntry>(inject_name_if_missing(key, value)).ok()
+}
+
+pub(crate) fn is_legacy_removed_entry(entry: &ExtensionEntry) -> bool {
+    match &entry.config {
+        ExtensionConfig::Builtin { name, .. } | ExtensionConfig::Platform { name, .. } => {
+            is_legacy_removed_extension(name)
+        }
+        _ => false,
+    }
 }
 
 fn migrate_platform_extensions(config: &mut Mapping) -> bool {
@@ -282,6 +362,7 @@ fn migrate_provider_config(config: &mut Mapping) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
 
     #[test]
     fn test_migrate_platform_extensions_empty_config() {
@@ -609,5 +690,267 @@ mod tests {
                 .and_then(|v| v.as_str()),
             Some("lmstudio")
         );
+    }
+
+    #[test]
+    fn test_migrate_legacy_removed_extensions_prunes_builtin_and_platform() {
+        let mut config: Mapping = serde_yaml::from_str(
+            r#"
+extensions:
+  developer:
+    enabled: true
+    type: builtin
+    name: developer
+    description: Developer tools
+    display_name: Developer
+    timeout: 300
+    bundled: true
+  code_execution:
+    enabled: true
+    type: platform
+    name: code_execution
+    description: Code execution
+    display_name: Code Execution
+    bundled: true
+  developer_alias:
+    enabled: true
+    type: builtin
+    name: developer
+  memory:
+    enabled: true
+    type: builtin
+    name: memory
+    description: Memory
+    display_name: Memory
+"#,
+        )
+        .unwrap();
+
+        assert!(migrate_legacy_removed_extensions(&mut config, None));
+
+        let extensions_key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string());
+        let extensions = config.get(&extensions_key).unwrap().as_mapping().unwrap();
+        for removed in ["developer", "code_execution", "developer_alias"] {
+            assert!(!extensions.contains_key(serde_yaml::Value::String(removed.to_string())));
+        }
+        assert!(extensions.contains_key(serde_yaml::Value::String("memory".to_string())));
+
+        assert!(!migrate_legacy_removed_extensions(&mut config, None));
+    }
+
+    #[test]
+    fn test_migrate_legacy_removed_extensions_keeps_external_mcp() {
+        let mut config: Mapping = serde_yaml::from_str(
+            r#"
+extensions:
+  developer:
+    enabled: true
+    type: stdio
+    name: developer
+    description: My own developer MCP
+    cmd: my-developer-mcp
+    args: []
+    timeout: 300
+  code_execution:
+    enabled: true
+    type: streamable_http
+    name: code_execution
+    description: My own code execution MCP
+    uri: "http://127.0.0.1:8080/mcp"
+  broken: "not-a-mapping"
+"#,
+        )
+        .unwrap();
+
+        assert!(!migrate_legacy_removed_extensions(&mut config, None));
+
+        let extensions_key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string());
+        let extensions = config.get(&extensions_key).unwrap().as_mapping().unwrap();
+        for name in ["developer", "code_execution"] {
+            let entry: ExtensionEntry = serde_yaml::from_value(
+                extensions
+                    .get(serde_yaml::Value::String(name.to_string()))
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+            assert!(matches!(entry.config, ExtensionConfig::External(_)));
+            assert_eq!(entry.config.name(), name);
+        }
+        assert!(extensions.contains_key(serde_yaml::Value::String("broken".to_string())));
+    }
+
+    #[test]
+    fn test_config_load_prunes_legacy_removed_extensions_and_persists() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config_path = temp_dir.path().join("config.yaml");
+        let secrets_path = temp_dir.path().join("secrets.yaml");
+        let initial_config = r#"
+extensions:
+  developer:
+    enabled: true
+    type: builtin
+    name: developer
+    description: Developer tools
+    display_name: Developer
+    timeout: 300
+    bundled: true
+  code_execution_legacy:
+    enabled: true
+    type: platform
+    name: code_execution
+    description: Code execution
+    display_name: Code Execution
+    bundled: true
+  code_execution:
+    enabled: true
+    type: streamable_http
+    name: code_execution
+    description: External code MCP
+    uri: "http://127.0.0.1:8080/mcp"
+"#;
+        std::fs::write(&config_path, initial_config).unwrap();
+
+        let config = Config::new_with_file_secrets(&config_path, &secrets_path).unwrap();
+        let extensions_key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string());
+
+        // Read path: run_read_migrations cleans the in-memory view only.
+        let loaded: Mapping = config.get_param(EXTENSIONS_CONFIG_KEY).unwrap();
+        assert!(!loaded.contains_key(serde_yaml::Value::String("developer".to_string())));
+        assert!(!loaded.contains_key(serde_yaml::Value::String(
+            "code_execution_legacy".to_string()
+        )));
+        let loaded_external: ExtensionEntry = serde_yaml::from_value(
+            loaded
+                .get(serde_yaml::Value::String("code_execution".to_string()))
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert!(matches!(
+            loaded_external.config,
+            ExtensionConfig::External(_)
+        ));
+
+        // The file itself is untouched until a write occurs.
+        let on_disk: Mapping =
+            serde_yaml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let on_disk_extensions = on_disk.get(&extensions_key).unwrap().as_mapping().unwrap();
+        assert!(on_disk_extensions.contains_key(serde_yaml::Value::String("developer".to_string())));
+
+        // Write path: load_write_config runs run_migrations and persists the prune.
+        config.set_param("ui_test_marker", "seen").unwrap();
+
+        let persisted: Mapping =
+            serde_yaml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let persisted_extensions = persisted
+            .get(&extensions_key)
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        assert!(
+            !persisted_extensions.contains_key(serde_yaml::Value::String("developer".to_string()))
+        );
+        assert!(
+            !persisted_extensions.contains_key(serde_yaml::Value::String(
+                "code_execution_legacy".to_string()
+            ))
+        );
+        let external: ExtensionEntry = serde_yaml::from_value(
+            persisted_extensions
+                .get(serde_yaml::Value::String("code_execution".to_string()))
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert!(matches!(external.config, ExtensionConfig::External(_)));
+    }
+
+    #[test]
+    fn test_layered_write_migration_prunes_partial_legacy_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let system_path = dir.path().join("system.yaml");
+        let user_path = dir.path().join("config.yaml");
+        let secrets_path = dir.path().join("secrets.yaml");
+
+        std::fs::write(
+            &system_path,
+            r#"
+extensions:
+  developer:
+    enabled: true
+    type: builtin
+    name: developer
+    description: Developer
+    display_name: Developer
+  code_execution:
+    enabled: true
+    type: platform
+    name: code_execution
+    description: Code Execution
+    display_name: Code Execution
+  external_mcp:
+    enabled: true
+    type: stdio
+    name: external_mcp
+    cmd: external-mcp
+    args: []
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &user_path,
+            r#"
+extensions:
+  developer:
+    enabled: false
+  code_execution:
+    enabled: false
+  external_mcp:
+    enabled: false
+"#,
+        )
+        .unwrap();
+
+        let config = Config::new_with_config_paths(
+            vec![system_path.clone(), user_path.clone()],
+            &secrets_path,
+        )
+        .unwrap();
+
+        // Read path: the merged view already hides the legacy builtins and
+        // keeps the external MCP override.
+        let loaded: Mapping = config.get_param(EXTENSIONS_CONFIG_KEY).unwrap();
+        let key = |name: &str| serde_yaml::Value::String(name.to_string());
+        assert!(!loaded.contains_key(key("developer")));
+        assert!(!loaded.contains_key(key("code_execution")));
+        let external: ExtensionEntry =
+            serde_yaml::from_value(loaded.get(key("external_mcp")).unwrap().clone()).unwrap();
+        assert!(!external.enabled);
+        assert!(matches!(external.config, ExtensionConfig::External(_)));
+
+        // Write path: partial overrides whose merged entry is a legacy
+        // Builtin/Platform are pruned; the external MCP override is kept.
+        config.set_param("ui_test_marker", "seen").unwrap();
+
+        let persisted: Mapping =
+            serde_yaml::from_str(&std::fs::read_to_string(&user_path).unwrap()).unwrap();
+        let persisted_extensions = persisted
+            .get(key(EXTENSIONS_CONFIG_KEY))
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        assert!(!persisted_extensions.contains_key(key("developer")));
+        assert!(!persisted_extensions.contains_key(key("code_execution")));
+        let external_override = persisted_extensions
+            .get(key("external_mcp"))
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        assert_eq!(
+            external_override.get(key("enabled")).unwrap().as_bool(),
+            Some(false)
+        );
+        assert!(!external_override.contains_key(key("type")));
     }
 }
