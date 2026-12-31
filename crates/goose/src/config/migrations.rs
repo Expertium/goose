@@ -88,7 +88,7 @@ fn migrate_platform_extensions(config: &mut Mapping) -> bool {
                 .and_then(read_enabled_field)
                 .unwrap_or(def.default_enabled);
 
-            let available_tools = existing_entry
+            let mut available_tools = existing_entry
                 .as_ref()
                 .and_then(|entry| match &entry.config {
                     ExtensionConfig::Builtin {
@@ -100,6 +100,13 @@ fn migrate_platform_extensions(config: &mut Mapping) -> bool {
                     _ => None,
                 })
                 .unwrap_or_default();
+            if def.name == "developer" && !available_tools.is_empty() {
+                available_tools.retain(|tool| matches!(tool.as_str(), "shell" | "read_image"));
+                if available_tools.is_empty() {
+                    // Restrict to nothing rather than clearing the whitelist (empty means all tools).
+                    available_tools.push("__no_native_tools__".to_string());
+                }
+            }
 
             // If the extension already exists as type 'builtin', preserve that type
             let is_existing_builtin = existing_entry
@@ -427,6 +434,60 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(developer.config, ExtensionConfig::External(_)));
+    }
+
+    #[test]
+    fn test_migrate_developer_available_tools_intersects_native_tools() {
+        for (old_tools, expected) in [
+            (
+                vec!["write", "shell", "read_image"],
+                vec!["shell", "read_image"],
+            ),
+            (
+                vec!["write", "edit", "read_file"],
+                vec!["__no_native_tools__"],
+            ),
+        ] {
+            let mut config = Mapping::new();
+            let mut extensions = Mapping::new();
+            let developer_entry = ExtensionEntry {
+                config: ExtensionConfig::Platform {
+                    name: "developer".to_string(),
+                    description: "old description".to_string(),
+                    display_name: Some("Developer".to_string()),
+                    bundled: Some(true),
+                    available_tools: old_tools.iter().map(|t| t.to_string()).collect(),
+                },
+                enabled: true,
+            };
+            extensions.insert(
+                serde_yaml::Value::String("developer".to_string()),
+                serde_yaml::to_value(&developer_entry).unwrap(),
+            );
+            config.insert(
+                serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string()),
+                serde_yaml::Value::Mapping(extensions),
+            );
+
+            run_migrations(&mut config);
+
+            let extensions_key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string());
+            let extensions = config.get(&extensions_key).unwrap().as_mapping().unwrap();
+            let developer: ExtensionEntry = serde_yaml::from_value(
+                extensions
+                    .get(serde_yaml::Value::String("developer".to_string()))
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+            assert!(matches!(
+                developer.config,
+                ExtensionConfig::Platform {
+                    available_tools,
+                    ..
+                } if available_tools == expected
+            ));
+        }
     }
 
     // -----------------------------------------------------------------------
