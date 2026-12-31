@@ -865,6 +865,9 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     // finishSessionLoad materializes; replacing it would discard them and duplicate
     // or drop messages when the replay completes.
     if (!entry.replaying) {
+      for (const id of entry.localTranscriptMessages.keys()) {
+        if (!messages.some((m) => m.id === id)) entry.localTranscriptMessages.delete(id);
+      }
       entry.hasLater = false;
       entry.latestCursor = undefined;
       entry.adapter = createAdapterForEntry(entry);

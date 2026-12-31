@@ -972,6 +972,18 @@ describe('acpChatSessionStore', () => {
     expect(replayed.messages).toEqual([]);
   });
 
+  it('prunes a local-only notice removed by an explicit transcript update', () => {
+    const currentSessionId = sessionId('session-1');
+    acpChatSessionActions.appendLocalTranscriptMessage(
+      currentSessionId,
+      message('notice-1', 'Out of credits')
+    );
+    acpChatSessionActions.setMessages(currentSessionId, [message('kept-1', 'Kept')]);
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    const replayed = acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(replayed.messages).toEqual([]);
+  });
+
   it('keeps in-flight replay notifications when messages roll back during the replay', () => {
     const currentSessionId = sessionId('session-1');
     const question = message('question-1', 'Question');

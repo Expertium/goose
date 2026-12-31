@@ -69,6 +69,8 @@ export interface AcpSubmitMessageOptions extends AcpSnapshotOptions {
   preserveOptimisticMessage?: boolean;
   /** Runs once after the replay barrier and client acquisition, before the prompt dispatches. */
   preparePromptDispatch?: () => Promise<void>;
+  /** Reapplies the prepared local transcript after a replay completes while dispatch is pending. */
+  syncPromptTranscript?: () => void;
 }
 
 export interface AcpChatSessionController {
@@ -697,9 +699,14 @@ async function submitMessage(
     let clientAcquired = false;
     let prepared = false;
     while (true) {
+      const awaitingReplay =
+        acpChatSessionStore.getSnapshot(sessionId)?.replaying || replayLoadQueues.has(sessionId);
       const replayed = await waitForSessionReplay(sessionId, replayWait);
       if (!replayed) {
         return false;
+      }
+      if (prepared && awaitingReplay) {
+        options.syncPromptTranscript?.();
       }
       if (!clientAcquired) {
         let acquired: boolean;
@@ -722,6 +729,9 @@ async function submitMessage(
         clientAcquired = true;
       }
       if (!prepared && options.preparePromptDispatch) {
+        if (replayWait.cancelled) {
+          return false;
+        }
         await options.preparePromptDispatch();
         prepared = true;
         continue;
@@ -960,10 +970,8 @@ async function updateMessage(
   }
 
   const updatedUserMessage = createUserMessage(newContent, retainedImages);
-  const messagesForUI = [
-    ...currentMessages.filter((m) => m.created < message.created),
-    updatedUserMessage,
-  ];
+  const truncatedMessages = currentMessages.filter((m) => m.created < message.created);
+  const messagesForUI = [...truncatedMessages, updatedUserMessage];
   acpChatSessionActions.setChatState(sessionId, ChatState.Thinking);
   acpChatSessionActions.setMessages(sessionId, messagesForUI);
 
@@ -975,15 +983,17 @@ async function updateMessage(
       preparePromptDispatch: async () => {
         await acpTruncateSessionConversation(sessionId, message.created);
         truncated = true;
+        acpChatSessionActions.setMessages(sessionId, messagesForUI);
       },
+      syncPromptTranscript: () => acpChatSessionActions.setMessages(sessionId, messagesForUI),
     });
     if (!sent) {
-      if (!truncated) acpChatSessionActions.setMessages(sessionId, currentMessages);
+      acpChatSessionActions.setMessages(sessionId, truncated ? truncatedMessages : currentMessages);
       acpChatSessionActions.setChatState(sessionId, ChatState.Idle);
     }
     return sent;
   } catch (error) {
-    if (!truncated) acpChatSessionActions.setMessages(sessionId, currentMessages);
+    acpChatSessionActions.setMessages(sessionId, truncated ? truncatedMessages : currentMessages);
     acpChatSessionActions.setChatState(sessionId, ChatState.Idle);
     throw error;
   }
