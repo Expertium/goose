@@ -99,11 +99,10 @@ fn migrate_platform_extensions(config: &mut Mapping) -> bool {
             .and_then(read_enabled_field)
             .unwrap_or(def.default_enabled);
         let sentinel_reenabled = def.name == "developer"
-            && enabled
             && available_tools
                 .iter()
                 .any(|tool| tool == native_tools::NO_NATIVE_TOOLS);
-        if sentinel_reenabled {
+        if sentinel_reenabled && enabled {
             available_tools.clear();
         }
         let tools_allowed_none = def.name == "developer"
@@ -417,24 +416,19 @@ mod tests {
     fn migrate_developer_entry(value: serde_yaml::Value) -> ExtensionEntry {
         let mut config = Mapping::new();
         let mut extensions = Mapping::new();
-        extensions.insert(serde_yaml::Value::String("developer".to_string()), value);
-        config.insert(
-            serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string()),
-            serde_yaml::Value::Mapping(extensions),
-        );
+        extensions.insert("developer".into(), value);
+        config.insert(EXTENSIONS_CONFIG_KEY.into(), extensions.into());
         run_migrations(&mut config);
         let before = serde_yaml::to_string(&config).unwrap();
         run_migrations(&mut config);
         assert_eq!(before, serde_yaml::to_string(&config).unwrap());
-        let key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string());
-        let extensions = config.get(&key).unwrap().as_mapping().unwrap();
-        serde_yaml::from_value(
-            extensions
-                .get(serde_yaml::Value::String("developer".to_string()))
-                .unwrap()
-                .clone(),
-        )
-        .unwrap()
+        let entry = config
+            .get(EXTENSIONS_CONFIG_KEY)
+            .unwrap()
+            .get("developer")
+            .unwrap()
+            .clone();
+        serde_yaml::from_value(entry).unwrap()
     }
 
     #[test]
@@ -461,13 +455,13 @@ mod tests {
         };
         for (description, old_tools, expected, expected_enabled) in [
             (
-                "old description",
+                "old",
                 vec!["write", "shell", "read_image"],
                 vec!["shell", "read_image"],
                 true,
             ),
             (
-                "old description",
+                "old",
                 vec!["write", "edit", "read_file"],
                 vec!["__no_native_tools__"],
                 false,

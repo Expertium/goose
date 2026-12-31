@@ -115,10 +115,8 @@ mod tests {
         let platform = PlatformExtensions::default();
         let context = test_context();
 
-        assert!(platform
-            .select("scope", None, &[], &context)
-            .entries
-            .is_empty());
+        let selected = platform.select("scope", None, &[], &context);
+        assert!(selected.entries.is_empty());
 
         let config = developer_config(vec!["shell"]);
         let selected = platform.select("scope", None, &[config], &context);
@@ -138,9 +136,7 @@ mod tests {
         let first = platform.select("session-a", None, std::slice::from_ref(&config), &context);
         let second = platform.select("session-b", None, &[config], &context);
 
-        assert!(!std::sync::Arc::ptr_eq(
-            &first.entries[0].client,
-            &second.entries[0].client
-        ));
+        let shared = std::sync::Arc::ptr_eq(&first.entries[0].client, &second.entries[0].client);
+        assert!(!shared);
     }
 }

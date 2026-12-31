@@ -6,8 +6,7 @@ use oi_kit_agent::mcp::client::Error;
 use rmcp::model::{CallToolResult, InitializeResult, JsonObject, Tool};
 use tokio_util::sync::CancellationToken;
 
-/// Tool-owner key kept from the removed developer extension so existing tool
-/// labels and session metadata stay stable.
+/// Tool-owner key kept from the removed developer extension for stable labels.
 pub(crate) const EXTENSION_NAME: &str = "developer";
 
 const NATIVE_TOOLS: [&str; 2] = ["shell", "read_image"];
@@ -89,13 +88,11 @@ mod tests {
     #[tokio::test]
     async fn rejects_developer_tools_removed_from_the_native_set() {
         let client = NativeToolsClient::new().unwrap();
+        let ctx = ToolCallContext::new("session".to_string(), None, None);
+        let cancel = CancellationToken::new();
         for name in ["write", "edit", "read_file"] {
-            let ctx = ToolCallContext::new("session".to_string(), None, None);
-            let result = client
-                .call_tool(&ctx, name, None, CancellationToken::new())
-                .await
-                .unwrap();
-            assert!(format!("{:?}", result.content).contains("Unknown tool"));
+            let result = client.call_tool(&ctx, name, None, cancel.clone()).await;
+            assert!(format!("{:?}", result.unwrap().content).contains("Unknown tool"));
         }
     }
 }

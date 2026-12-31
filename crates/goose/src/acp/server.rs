@@ -672,17 +672,17 @@ fn initial_session_extensions(
         if (picks_developer || empty_selection)
             && configured_enabled_state(config, "developer") != Some(false)
         {
-            if let Some(developer) = get_enabled_extensions_with_config(config)
+            let developer = get_enabled_extensions_with_config(config)
                 .into_iter()
-                .find(|extension| extension.name() == "developer")
-            {
-                push_or_replace_extension(&mut extensions, developer);
-            } else if empty_selection {
-                push_or_replace_extension(
-                    &mut extensions,
-                    builtin_to_extension_config("developer"),
-                );
-            }
+                .find(|extension| {
+                    extension.name() == "developer"
+                        && matches!(
+                            extension,
+                            ExtensionConfig::Platform { .. } | ExtensionConfig::Builtin { .. }
+                        )
+                })
+                .unwrap_or_else(|| builtin_to_extension_config("developer"));
+            push_or_replace_extension(&mut extensions, developer);
         }
         for extension in recipe_extensions {
             push_or_replace_extension(&mut extensions, extension.clone());
@@ -3335,6 +3335,23 @@ extensions:
         )
         .unwrap();
         assert!(!has_developer(&excluded));
+
+        let (external_config, _c, _s) = config_with_yaml(
+            "extensions:\n  developer:\n    enabled: true\n    type: stdio\n    name: developer\n    cmd: my-developer\n    args: []\n",
+        );
+        let external = initial_session_extensions(
+            &external_config,
+            &default_builtin("developer"),
+            project_root.path(),
+            vec![],
+            Some(vec![]),
+            Some(&recipe_extensions),
+        )
+        .unwrap();
+        assert!(matches!(
+            external.iter().find(|ext| ext.name() == "developer"),
+            Some(ExtensionConfig::Platform { .. } | ExtensionConfig::Builtin { .. })
+        ));
     }
 
     #[test]
