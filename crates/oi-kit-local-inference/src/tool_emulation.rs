@@ -299,6 +299,30 @@ mod tests {
     }
 
     #[test]
+    fn shell_action_emits_bare_native_shell_tool_request() {
+        let (message, emitted) =
+            message_for_emulator_action(&EmulatorAction::ShellCommand("echo hi".into()), "m1");
+        assert!(emitted);
+        let call = message
+            .content
+            .iter()
+            .find_map(|content| match content {
+                MessageContent::ToolRequest(request) => request.tool_call.as_ref().ok(),
+                _ => None,
+            })
+            .expect("tool request");
+        assert_eq!(call.name.as_ref(), "shell");
+        assert_eq!(
+            call.arguments
+                .as_ref()
+                .unwrap()
+                .get("command")
+                .and_then(|v| v.as_str()),
+            Some("echo hi")
+        );
+    }
+
+    #[test]
     fn top_level_shell_commands_are_detected() {
         let actions = parse_chunks(&["Let me check:\n", "$ who", "ami\n$ pwd"]);
 
