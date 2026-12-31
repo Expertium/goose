@@ -156,13 +156,14 @@ export function useChatSession({
   );
 
   const submitToAcpSession = useCallback(
-    async (targetSessionId: string, userMessage: Message) =>
+    async (targetSessionId: string, userMessage: Message, preserveOptimisticMessage: boolean) =>
       acpChatSessionController.submitMessage(targetSessionId, userMessage, {
         getCurrentSnapshot: () =>
           targetSessionId === sessionId
             ? getCurrentSnapshot()
             : acpChatSessionStore.getSnapshot(targetSessionId),
         onFinish,
+        preserveOptimisticMessage,
       }),
     [getCurrentSnapshot, onFinish, sessionId]
   );
@@ -398,7 +399,10 @@ export function useChatSession({
         acpChatSessionActions.setMessages(sessionId, rollback);
       };
       try {
-        if (await submitToAcpSession(sessionId, newMessage)) return true;
+        if (
+          await submitToAcpSession(sessionId, newMessage, hasNewMessage && !clearsConversation)
+        )
+          return true;
         rollbackOptimistic();
       } catch (error) {
         rollbackOptimistic();

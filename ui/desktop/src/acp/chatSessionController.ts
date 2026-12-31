@@ -15,7 +15,6 @@ import {
   acpChatSessionStore,
   type AcpChatSessionSnapshot,
 } from './chatSessionStore';
-import { pendingPromptMatchesMessage } from './pendingPromptMessages';
 import {
   cancelAcpElicitationRequests,
   pendingAcpElicitationRequestIds,
@@ -66,6 +65,8 @@ export type PromptOutcome = { status: 'completed' } | { status: 'failed'; messag
 
 export interface AcpSubmitMessageOptions extends AcpSnapshotOptions {
   onFinish(outcome: PromptOutcome): void | Promise<void>;
+  /** Keep a newly inserted optimistic message across replays until it dispatches. */
+  preserveOptimisticMessage?: boolean;
 }
 
 export interface AcpChatSessionController {
@@ -649,24 +650,23 @@ async function submitMessage(
   userMessage: Message,
   options: AcpSubmitMessageOptions
 ): Promise<boolean> {
-  // While the transcript replay wait or client acquisition is pending the optimistic user
-  // message is kept in the store across replay completions. It is cleared right before the
-  // prompt request dispatches because after that the server transcript carries the message
-  // under its own id. Messages not in the transcript (a /clear submit) are never registered.
+  // While the replay wait or client acquisition is pending the optimistic user message is
+  // kept in the store strictly by its client id across replay completions. It is cleared just
+  // before the prompt dispatches, after which the server transcript owns the message.
   const initialSnapshot = acpChatSessionStore.getSnapshot(sessionId);
-  const promptInTranscript =
+  if (initialSnapshot?.activePromptAttemptId) {
+    return false;
+  }
+  const preserveOptimistic =
+    options.preserveOptimisticMessage !== false &&
     Boolean(userMessage.id) &&
-    Boolean(initialSnapshot?.messages.some((message) => message.id === userMessage.id)) &&
-    !initialSnapshot?.messages.some(
-      (message) =>
-        message.id !== userMessage.id && pendingPromptMatchesMessage(userMessage, message)
-    );
-  if (promptInTranscript) {
+    Boolean(initialSnapshot?.messages.some((message) => message.id === userMessage.id));
+  if (preserveOptimistic) {
     acpChatSessionActions.markPendingLocalPromptMessage(sessionId, userMessage);
   }
   let pendingCleared = false;
   const clearPendingPrompt = () => {
-    if (pendingCleared) {
+    if (!preserveOptimistic || pendingCleared) {
       return;
     }
     pendingCleared = true;
@@ -674,17 +674,37 @@ async function submitMessage(
   };
 
   const replayWait = createReplayWaitHandle(sessionId);
-  const replayed = await waitForSessionReplay(sessionId, replayWait).finally(() => {
-    releaseReplayWaitHandle(sessionId, replayWait);
-  });
-  if (!replayed) {
-    clearPendingPrompt();
-    return false;
-  }
-
   try {
-    assertNoPendingPromptCancellation(sessionId);
+    // Keep the replay wait open across client acquisition: a recovery or background replay
+    // may be enqueued during either wait, and the prompt must never dispatch during a replay.
+    let clientAcquired = false;
+    while (true) {
+      const replayed = await waitForSessionReplay(sessionId, replayWait);
+      if (!replayed) {
+        return false;
+      }
+      if (!clientAcquired) {
+        const acquired = await Promise.race([
+          acquireAcpPromptClient().then(() => true),
+          replayWait.cancelPromise.then(() => false),
+        ]);
+        if (!acquired) {
+          return false;
+        }
+        clientAcquired = true;
+      }
+      if (
+        !replayWait.cancelled &&
+        !acpChatSessionStore.getSnapshot(sessionId)?.replaying &&
+        !replayLoadQueues.has(sessionId)
+      ) {
+        break;
+      }
+    }
+    releaseReplayWaitHandle(sessionId, replayWait);
+    clearPendingPrompt();
 
+    assertNoPendingPromptCancellation(sessionId);
     const snapshot = acpChatSessionStore.getSnapshot(sessionId);
     if (snapshot?.activePromptAttemptId) {
       return false;
@@ -694,28 +714,6 @@ async function submitMessage(
     acpChatSessionActions.startPromptAttempt(sessionId, promptAttemptId);
 
     try {
-      // The client can take a while to acquire and a recovery replay may complete during
-      // that wait; only clear the pending marker once the prompt can actually be dispatched.
-      await acquireAcpPromptClient();
-      const cancelledDuringAcquire = acpChatSessionActions.settlePromptCancellation(
-        sessionId,
-        promptAttemptId
-      );
-      if (cancelledDuringAcquire) {
-        clearCancelRequestTimerIfFinished(sessionId, cancelledDuringAcquire);
-        return true;
-      }
-      const afterAcquire = acpChatSessionStore.getSnapshot(sessionId);
-      if (
-        !acpChatSessionActions.isCurrentPromptAttempt(sessionId, promptAttemptId) ||
-        afterAcquire?.pendingCancelPromptAttemptId === promptAttemptId ||
-        afterAcquire?.promptCancellation != null
-      ) {
-        // Stop was pressed while the client was still being acquired; there is no server
-        // prompt yet to cancel, so abort instead of dispatching after the Stop.
-        return true;
-      }
-      clearPendingPrompt();
       const outcome = await promptOrSteer(sessionId, userMessage);
     const settledCancellation = acpChatSessionActions.settlePromptCancellation(
       sessionId,
@@ -785,6 +783,7 @@ async function submitMessage(
     return !isAcpPromptRejectedError(error);
   }
   } finally {
+    releaseReplayWaitHandle(sessionId, replayWait);
     clearPendingPrompt();
   }
 }
@@ -939,7 +938,10 @@ async function updateMessage(
     const messagesForUI = [...truncatedMessages, updatedUserMessage];
     acpChatSessionActions.setMessages(sessionId, messagesForUI);
 
-    await submitMessage(sessionId, updatedUserMessage, options);
+    await submitMessage(sessionId, updatedUserMessage, {
+      ...options,
+      preserveOptimisticMessage: true,
+    });
   } catch (error) {
     acpChatSessionActions.setChatState(sessionId, ChatState.Idle);
     throw error;
