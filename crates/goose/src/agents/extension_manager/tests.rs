@@ -462,12 +462,15 @@ impl McpClientTrait for SubagentMetaClient {
         _next_cursor: Option<String>,
         _cancellation_token: CancellationToken,
     ) -> Result<ListToolsResult, Error> {
-        Ok(ListToolsResult {
-            tools: vec![Tool::new(
-                "delegate".to_string(),
+        let tool = |name: &str| {
+            Tool::new(
+                name.to_string(),
                 "test tool".to_string(),
                 Arc::new(serde_json::Map::new()),
-            )],
+            )
+        };
+        Ok(ListToolsResult {
+            tools: vec![tool("delegate"), tool("shell"), tool("view_image")],
             ..Default::default()
         })
     }
@@ -559,6 +562,9 @@ async fn dispatch_keeps_subagent_session_id_from_platform_extensions() {
         Arc::new(PlatformSubagentMeta),
     );
     assert!(lease.mcp.configs().is_empty());
+    let tools = lease.tools().await;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "delegate");
     let result = lease
         .call(
             CallToolRequestParams::new("delegate"),

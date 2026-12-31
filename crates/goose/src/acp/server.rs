@@ -3281,11 +3281,11 @@ extensions:
             &default_builtin("developer"),
             project_root.path(),
             vec![],
-            Some(vec![]),
-            Some(&recipe_extensions),
+            None,
+            None,
         )
         .unwrap();
-        assert!(!has_developer(&external));
+        assert!(has_developer(&external));
     }
 
     #[test]

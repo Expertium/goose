@@ -359,6 +359,10 @@ impl PlatformExtension for DeveloperClient {
 pub(crate) const SHELL_TOOL_NAME: &str = "shell";
 pub(crate) const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
 
+pub(crate) fn is_native_tool_name(name: &str) -> bool {
+    name == SHELL_TOOL_NAME || name == VIEW_IMAGE_TOOL_NAME
+}
+
 fn native_schema<T: JsonSchema>() -> JsonObject {
     serde_json::to_value(schema_for!(T))
         .expect("schema serialization should succeed")
@@ -389,12 +393,7 @@ pub(crate) fn native_tools() -> Vec<Tool> {
         ""
     };
     let shell_description = format!(
-        "Execute a shell command in the current dir. Commands run under `{shell}` \
-         (set GOOSE_SHELL to override) - write command strings in that shell's \
-         syntax.{newline_note} Returns an object with stdout and stderr as separate \
-         fields. The output of each stream is limited to up to 2000 lines, and \
-         longer outputs will be saved to a temporary file. timeouts default to \
-         GOOSE_DEFAULT_EXTENSION_TIMEOUT (300 seconds if unset) and clamp to 1..=3600 seconds.",
+        "Execute a shell command in the current dir. Commands run under `{shell}` (set GOOSE_SHELL to override) - write command strings in that shell's syntax.{newline_note} Returns an object with stdout and stderr as separate fields. The output of each stream is limited to up to 2000 lines, and longer outputs will be saved to a temporary file. timeouts default to GOOSE_DEFAULT_EXTENSION_TIMEOUT (300 seconds if unset) and clamp to 1..=3600 seconds.",
     );
     vec![
         Tool::new(

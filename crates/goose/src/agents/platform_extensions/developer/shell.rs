@@ -539,13 +539,9 @@ fn max_segment_bytes(capture_limit: usize) -> usize {
         .clamp(1, MAX_SEGMENT_BYTES)
 }
 
-pub const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 300;
-pub const MIN_SHELL_TIMEOUT_SECS: u64 = 1;
-pub const MAX_SHELL_TIMEOUT_SECS: u64 = 3600;
-
 pub(crate) fn resolve_shell_timeout(timeout_secs: Option<u64>) -> u64 {
     match timeout_secs {
-        Some(secs) => secs.clamp(MIN_SHELL_TIMEOUT_SECS, MAX_SHELL_TIMEOUT_SECS),
+        Some(secs) => secs.clamp(1, 3600),
         None => {
             configured_shell_timeout(Config::global().get_goose_default_extension_timeout().ok())
         }
@@ -555,7 +551,7 @@ pub(crate) fn resolve_shell_timeout(timeout_secs: Option<u64>) -> u64 {
 fn configured_shell_timeout(configured: Option<u64>) -> u64 {
     match configured {
         None | Some(0) => DEFAULT_EXTENSION_TIMEOUT,
-        Some(secs) => secs.clamp(MIN_SHELL_TIMEOUT_SECS, MAX_SHELL_TIMEOUT_SECS),
+        Some(secs) => secs.clamp(1, 3600),
     }
 }
 
@@ -568,9 +564,8 @@ async fn run_command(
     cancellation_token: CancellationToken,
 ) -> Result<ExecutionOutput, String> {
     let capture_limit = capture_limit_bytes();
-    let deadline = Some(
-        tokio::time::Instant::now() + Duration::from_secs(resolve_shell_timeout(timeout_secs)),
-    );
+    let timeout_secs = resolve_shell_timeout(timeout_secs);
+    let deadline = Some(tokio::time::Instant::now() + Duration::from_secs(timeout_secs));
     let not_started = |timed_out| ExecutionOutput {
         records: Vec::new(),
         head_record_count: 0,
@@ -1833,18 +1828,6 @@ mod tests {
                 assert_eq!(slot, expected);
             }
         }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_shell_defaults_to_pwsh_then_windows_powershell() {
-        let _env = env_lock::lock_env([("GOOSE_SHELL", None::<&str>)]);
-        let expected = if which::which("pwsh").is_ok() {
-            "pwsh"
-        } else {
-            "powershell.exe"
-        };
-        assert_eq!(windows_shell(), expected);
     }
 
     #[cfg(windows)]

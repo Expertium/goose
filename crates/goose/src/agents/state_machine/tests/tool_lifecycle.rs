@@ -488,6 +488,7 @@ async fn approvals_and_per_tool_permissions() -> Result<()> {
 
 #[tokio::test]
 async fn native_shell_and_view_image_tools_are_advertised_and_handled() -> Result<()> {
+    let _env = env_lock::lock_env([("GOOSE_MAX_TOOL_RESPONSE_SIZE", Some("200"))]);
     let (pipeline, api) = test_pipeline().await?;
     let pipeline = pipeline.with_goose_mode(GooseMode::Auto).await;
     let image_path = pipeline.working_dir().join("note.txt");
@@ -499,6 +500,11 @@ async fn native_shell_and_view_image_tools_are_advertised_and_handled() -> Resul
             json!({ "command": "echo native-tools-ok" }),
         ),
         (
+            "verbose_shell",
+            "shell",
+            json!({ "command": format!("echo {}", "x".repeat(250)) }),
+        ),
+        (
             "inspect_image",
             "view_image",
             json!({ "source": image_path.to_string_lossy() }),
@@ -507,8 +513,21 @@ async fn native_shell_and_view_image_tools_are_advertised_and_handled() -> Resul
     api.on("native-tools-ok").reply("done");
 
     let result = pipeline.run(["use native tools"]).await?;
-    result.assert_message(-3, ToolResponse, "native-tools-ok");
-    result.assert_message(-2, ToolResponse, "this is a text file, not an image");
+    assert!(api.calls()[0].advertises_tool("shell"));
+    assert!(api.calls()[0].advertises_tool("view_image"));
+    let persisted = result
+        .conversation()
+        .messages()
+        .iter()
+        .flat_map(|message| message.content.iter().map(|c| format!("{c:?}")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in ["native-tools-ok", "text file, not an image", "was larger"] {
+        assert!(
+            persisted.contains(expected),
+            "{expected} missing from {persisted}"
+        );
+    }
     result.assert_message(-1, Agent, "done");
 
     Ok(())
