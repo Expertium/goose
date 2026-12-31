@@ -1528,6 +1528,29 @@ describe('acpChatSessionController.updateMessage', () => {
     expect(acpPromptSession).not.toHaveBeenCalled();
   });
 
+  it('keeps the truncated transcript when the prompt is refused after truncation', async () => {
+    vi.mocked(acpPromptSession).mockRejectedValueOnce(new RequestError(-32602, 'Session not found'));
+    const existingMessage = userMessage();
+    const currentSnapshot: AcpChatSessionSnapshot = {
+      ...snapshotWithActivePrompt(null),
+      messages: [existingMessage],
+    };
+
+    const accepted = await acpChatSessionController.updateMessage(
+      SESSION_ID,
+      existingMessage.id,
+      'Updated',
+      'edit',
+      [],
+      { getCurrentSnapshot: () => currentSnapshot, onFinish: vi.fn() }
+    );
+
+    expect(accepted).toBe(false);
+    expect(acpTruncateSessionConversation).toHaveBeenCalled();
+    expect(acpChatSessionActions.setMessages).toHaveBeenCalledTimes(1);
+    expect(acpChatSessionActions.setChatState).toHaveBeenLastCalledWith(SESSION_ID, ChatState.Idle);
+  });
+
   it('waits for pending tool permission cancellation before truncating and rerunning', async () => {
     const existingMessage = userMessage();
     const permissionMessage = pendingToolPermissionMessage();

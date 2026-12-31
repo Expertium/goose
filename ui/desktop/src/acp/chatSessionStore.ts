@@ -545,7 +545,6 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     if (meta.hasLater) entry.pendingLocalSteerMessages.clear();
     mergePendingLocalPromptMessages(entry);
     mergePendingLocalSteerMessages(entry);
-    mergeLocalTranscriptMessages(entry);
     entry.adapter = createAdapterForEntry(entry);
     entry.notifications = windowNotifications;
     entry.progressMessage = undefined;
@@ -859,6 +858,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
   const setMessages: AcpChatSessionActions['setMessages'] = (sessionId, messages) => {
     const entry = getOrCreateEntry(sessionId);
     entry.messages = cloneMessages(messages);
+    if (messages.length === 0) entry.localTranscriptMessages.clear();
     mergePendingLocalPromptMessages(entry);
     mergePendingLocalSteerMessages(entry);
     // While a replay is running the adapter accumulates server notifications that
@@ -1644,10 +1644,14 @@ function mergePendingLocalPromptMessages(entry: StoreEntry): void {
 
 function mergeLocalTranscriptMessages(entry: StoreEntry): void {
   if (entry.localTranscriptMessages.size === 0) return;
+  const merged = [...entry.messages];
   for (const [messageId, local] of entry.localTranscriptMessages) {
-    if (entry.messages.some((message) => message.id === messageId)) continue;
-    entry.messages = [...entry.messages, cloneMessage(local)];
+    if (merged.some((message) => message.id === messageId)) continue;
+    merged.push(cloneMessage(local));
   }
+  // Materialized once: later reloads are authoritative and must not resurrect the notice.
+  entry.messages = merged.sort((a, b) => a.created - b.created);
+  entry.localTranscriptMessages.clear();
 }
 
 function mergePendingLocalSteerMessages(entry: StoreEntry): void {

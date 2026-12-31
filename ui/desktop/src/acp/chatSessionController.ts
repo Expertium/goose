@@ -967,21 +967,23 @@ async function updateMessage(
   acpChatSessionActions.setChatState(sessionId, ChatState.Thinking);
   acpChatSessionActions.setMessages(sessionId, messagesForUI);
 
+  let truncated = false;
   try {
     const sent = await submitMessage(sessionId, updatedUserMessage, {
       ...options,
       preserveOptimisticMessage: true,
       preparePromptDispatch: async () => {
         await acpTruncateSessionConversation(sessionId, message.created);
+        truncated = true;
       },
     });
     if (!sent) {
-      acpChatSessionActions.setMessages(sessionId, currentMessages);
+      if (!truncated) acpChatSessionActions.setMessages(sessionId, currentMessages);
       acpChatSessionActions.setChatState(sessionId, ChatState.Idle);
     }
     return sent;
   } catch (error) {
-    acpChatSessionActions.setMessages(sessionId, currentMessages);
+    if (!truncated) acpChatSessionActions.setMessages(sessionId, currentMessages);
     acpChatSessionActions.setChatState(sessionId, ChatState.Idle);
     throw error;
   }

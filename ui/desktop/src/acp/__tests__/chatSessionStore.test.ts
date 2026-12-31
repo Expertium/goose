@@ -951,7 +951,25 @@ describe('acpChatSessionStore', () => {
       agentMessageChunkNotification(currentSessionId, 'message-2', 'World')
     );
     const replayed = acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
-    expect(replayed.messages.map((item) => item.id)).toEqual(['message-2', 'notice-1']);
+    expect(replayed.messages.map((item) => item.id)).toEqual(['notice-1', 'message-2']);
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.applyAcpSessionNotification(
+      agentMessageChunkNotification(currentSessionId, 'message-2', 'World')
+    );
+    const reloaded = acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(reloaded.messages.map((item) => item.id)).toEqual(['message-2']);
+  });
+
+  it('drops local-only transcript messages when the transcript is cleared during a replay', () => {
+    const currentSessionId = sessionId('session-1');
+    acpChatSessionActions.startSessionLoad(currentSessionId);
+    acpChatSessionActions.appendLocalTranscriptMessage(
+      currentSessionId,
+      message('notice-1', 'Out of credits')
+    );
+    acpChatSessionActions.setMessages(currentSessionId, []);
+    const replayed = acpChatSessionActions.finishSessionLoad(currentSessionId, session(currentSessionId));
+    expect(replayed.messages).toEqual([]);
   });
 
   it('keeps in-flight replay notifications when messages roll back during the replay', () => {
