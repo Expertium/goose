@@ -23,6 +23,10 @@ type BundledExtension = {
 
 type DeprecatedBundledExtension = {
   id: string;
+  // When set, only prune entries of these legacy types. This keeps external
+  // MCP servers that reuse a legacy built-in name (matching the backend
+  // config migration, which only prunes Builtin/Platform entries).
+  types?: string[];
 };
 
 export function getDeprecatedBundledExtensions(): DeprecatedBundledExtension[] {
@@ -37,21 +41,26 @@ export async function pruneDeprecatedBundledExtensions(
   existingExtensions: FixedExtensionEntry[],
   removeExtensionFn: (id: string) => Promise<void>
 ): Promise<FixedExtensionEntry[]> {
-  const deprecatedExtensionIds = new Set(getDeprecatedBundledExtensions().map((ext) => ext.id));
+  const deprecatedById = new Map(getDeprecatedBundledExtensions().map((ext) => [ext.id, ext]));
   const remainingExtensions: FixedExtensionEntry[] = [];
 
   for (const existingExt of existingExtensions) {
-    if (!isBundledExtension(existingExt)) {
+    const extensionKey = nameToKey(existingExt.name);
+    const deprecatedExtension = deprecatedById.get(extensionKey);
+    if (!isBundledExtension(existingExt) || !deprecatedExtension) {
       remainingExtensions.push(existingExt);
       continue;
     }
 
-    if (!deprecatedExtensionIds.has(nameToKey(existingExt.name))) {
+    if (
+      deprecatedExtension.types &&
+      !deprecatedExtension.types.includes(existingExt.type)
+    ) {
       remainingExtensions.push(existingExt);
       continue;
     }
 
-    await removeExtensionFn(nameToKey(existingExt.name));
+    await removeExtensionFn(extensionKey);
   }
 
   return remainingExtensions;

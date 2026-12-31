@@ -172,17 +172,13 @@ pub(crate) fn add_extensions(config: &Config, entries: &[ExtensionEntry]) -> any
             .map(|extension| extension.key())
             .chain(PLATFORM_EXTENSIONS.keys().map(|name| name_to_key(name)))
             .collect();
-        for source in config.get_param_source_values::<Mapping>(EXTENSIONS_CONFIG_KEY)? {
-            for (key, value) in source {
-                occupied.extend(key.as_str().map(name_to_key));
-                occupied.extend(
-                    value
-                        .get("name")
-                        .and_then(serde_yaml::Value::as_str)
-                        .map(name_to_key),
-                );
-            }
-        }
+        let existing_extensions = get_extensions_map_with_config(config);
+        occupied.extend(existing_extensions.keys().cloned());
+        occupied.extend(
+            existing_extensions
+                .values()
+                .map(|entry| name_to_key(&entry.config.name())),
+        );
         let extension_key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.into());
         let extensions = values
             .entry(extension_key)
@@ -403,6 +399,46 @@ mod tests {
         ];
         assert!(add_extensions(&config, &entries).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn import_replaces_stale_partial_legacy_override_in_layered_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let system_file = dir.path().join("system.yaml");
+        let user_file = dir.path().join("config.yaml");
+        std::fs::write(
+            &system_file,
+            "extensions:\n  developer: {enabled: true, type: builtin, name: developer}\n",
+        )
+        .unwrap();
+        std::fs::write(&user_file, "extensions:\n  developer: {enabled: false}\n").unwrap();
+        let config = Config::new_with_config_paths(
+            vec![system_file, user_file.clone()],
+            dir.path().join("secrets.yaml"),
+        )
+        .unwrap();
+
+        let entry = ExtensionEntry {
+            enabled: true,
+            config: ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
+                name: "developer".to_string(),
+                description: "Custom developer MCP".to_string(),
+                cmd: "my-developer-mcp".to_string(),
+                args: Vec::new(),
+                envs: Default::default(),
+                env_keys: Vec::new(),
+                timeout: None,
+                cwd: None,
+                bundled: None,
+                available_tools: Vec::new(),
+            }),
+        };
+
+        add_extensions(&config, &[entry]).unwrap();
+
+        let saved = read_extensions(&config);
+        let developer = saved.get("developer").unwrap().as_mapping().unwrap();
+        assert_eq!(developer.get("type").unwrap().as_str(), Some("stdio"));
     }
 
     fn read_extensions(config: &Config) -> Mapping {

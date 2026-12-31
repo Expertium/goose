@@ -517,7 +517,8 @@ impl Config {
             Mapping::new()
         });
 
-        if crate::config::migrations::run_migrations(&mut values) {
+        let merged = self.load_raw_merged()?;
+        if crate::config::migrations::run_write_migrations(&mut values, &merged) {
             if let Err(e) = self.save_values(&values) {
                 tracing::warn!("Failed to save migrated config: {}", e);
             }
@@ -526,7 +527,7 @@ impl Config {
         Ok(values)
     }
 
-    fn load(&self) -> Result<Mapping, ConfigError> {
+    fn load_raw_merged(&self) -> Result<Mapping, ConfigError> {
         let mut merged = Mapping::new();
 
         for path in &self.config_paths {
@@ -546,6 +547,12 @@ impl Config {
                 }
             }
         }
+
+        Ok(merged)
+    }
+
+    fn load(&self) -> Result<Mapping, ConfigError> {
+        let mut merged = self.load_raw_merged()?;
 
         crate::config::migrations::run_read_migrations(&mut merged);
 
@@ -876,6 +883,8 @@ impl Config {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Mapping::new(),
             Err(error) => return Err(error.into()),
         };
+        let merged = self.load_raw_merged()?;
+        crate::config::migrations::run_write_migrations(&mut values, &merged);
         update(&mut values)?;
         self.save_values(&values)?;
         Ok(())
