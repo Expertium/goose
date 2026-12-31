@@ -18,6 +18,7 @@ use crate::agents::platform_extensions::developer::{
     self, image::ImageReadParams, image::ImageTool, parse_args, shell::ShellParams,
     SHELL_TOOL_NAME, VIEW_IMAGE_TOOL_NAME,
 };
+use crate::agents::platform_extensions::native_tools;
 use crate::agents::tool_execution::{ToolCallNotificationEmitter, ToolCallResult};
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::StateMachineServices;
@@ -98,6 +99,21 @@ impl PlatformExtensionOperation {
                 },
                 Err(message) => error_call(message),
             },
+            name if native_tools::is_native_tool_name(name) => {
+                let services = Arc::clone(&self.services);
+                let session = session.clone();
+                let name = name.to_string();
+                ToolCallResult {
+                    result: Box::new(
+                        async move {
+                            Ok(native_tools::call(services, &session, &name, arguments).await)
+                        }
+                        .boxed(),
+                    ),
+                    notification_stream: None,
+                    action_required_stream: None,
+                }
+            }
             name => error_call(format!("{name} is not a native tool")),
         }
     }
@@ -122,6 +138,7 @@ impl Operation<Session, GooseEffect> for PlatformExtensionOperation {
         let tools = ToolSnapshot::for_session(&self.tools, &self.services, &session.id).await?;
         let mut advertised = tools.platform_tools().await;
         advertised.extend(developer::native_tools());
+        advertised.extend(native_tools::tools(session));
         Ok(advertised)
     }
 
@@ -145,12 +162,12 @@ impl Operation<Session, GooseEffect> for PlatformExtensionOperation {
         session: &Session,
         _conversation: &Conversation,
     ) -> Result<Vec<String>> {
-        Ok(
-            ToolSnapshot::for_session(&self.tools, &self.services, &session.id)
-                .await?
-                .moim()
-                .await,
-        )
+        let mut parts = ToolSnapshot::for_session(&self.tools, &self.services, &session.id)
+            .await?
+            .moim()
+            .await;
+        parts.extend(crate::agents::moim::env_moim_parts().await);
+        Ok(parts)
     }
 
     async fn run(
@@ -193,7 +210,10 @@ impl Operation<Session, GooseEffect> for PlatformExtensionOperation {
             let is_native = disposition == ToolDisposition::Execute
                 && matches!(
                     &request.tool_call,
-                    Ok(call) if call.name == SHELL_TOOL_NAME || call.name == VIEW_IMAGE_TOOL_NAME
+                    Ok(call)
+                        if call.name == SHELL_TOOL_NAME
+                            || call.name == VIEW_IMAGE_TOOL_NAME
+                            || native_tools::is_native_tool_name(call.name.as_ref())
                 );
             if is_native {
                 let result = self.native_call(&session, &request, emit.cancel_token().clone());

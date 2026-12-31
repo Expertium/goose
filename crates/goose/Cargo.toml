@@ -94,11 +94,10 @@ portable-default = [
     "otel",
     "scheduler",
     "platform-apps",
-    "chat-recall",
     "acp-http",
 ]
 platform-apps = []
-chat-recall = []
+
 scheduler = ["dep:tokio-cron-scheduler"]
 acp-http = ["dep:agent-client-protocol-http"]
 

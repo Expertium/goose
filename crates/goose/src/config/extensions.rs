@@ -1056,34 +1056,17 @@ extensions:
     fn test_default_on_extension_enabled_when_config_empty() {
         let (config, _config_file, _secrets_file) = test_config("");
 
-        assert_eq!(
-            configured_enabled_state(&config, "agent_messages"),
-            Some(true)
-        );
+        assert_eq!(configured_enabled_state(&config, "analyze"), Some(true));
     }
 
     #[test]
     fn test_configured_enabled_state_tracks_changes() {
         let (config, _config_file, _secrets_file) = test_config("");
-        set_extension_with_config(&config, builtin_entry("agent_messages", false));
+        set_extension_with_config(&config, builtin_entry("analyze", false));
 
-        assert_eq!(
-            configured_enabled_state(&config, "agent_messages"),
-            Some(false)
-        );
+        assert_eq!(configured_enabled_state(&config, "analyze"), Some(false));
 
-        set_extension_enabled_with_config(&config, "agent_messages", true);
-        assert_eq!(
-            configured_enabled_state(&config, "agent_messages"),
-            Some(true)
-        );
-    }
-
-    #[cfg(feature = "chat-recall")]
-    #[test]
-    fn test_default_off_extension_disabled_when_config_empty() {
-        let (config, _config_file, _secrets_file) = test_config("");
-
-        assert_eq!(configured_enabled_state(&config, "chatrecall"), Some(false));
+        set_extension_enabled_with_config(&config, "analyze", true);
+        assert_eq!(configured_enabled_state(&config, "analyze"), Some(true));
     }
 }

@@ -1,5 +1,6 @@
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::StateMachineServices;
+use crate::config::Config;
 use crate::conversation::message::{Message, MessageMetadata};
 use crate::conversation::{CURRENT_TIME_TAG, TURN_CONTEXT_TAG, WORKING_DIRECTORY_TAG};
 use std::path::{Path, PathBuf};
@@ -78,6 +79,7 @@ pub async fn turn_context_message(
         .or_else(|| session.as_ref().map(|session| session.working_dir.clone()))
         .unwrap_or_else(|| PathBuf::from("."));
     let mut parts = lease.moim().await;
+    parts.extend(env_moim_parts().await);
     parts.extend(turn_budget_part(turns_taken, max_turns));
     turn_context_event(&working_dir, context_limit, parts, turn_start)
 }
@@ -99,6 +101,36 @@ pub(crate) fn turn_context_event(
             .with_text(compose_moim(working_dir, parts, turn_start))
             .with_metadata(MessageMetadata::agent_only().with_turn_context()),
     )
+}
+
+pub(crate) async fn env_moim_parts() -> Vec<String> {
+    const MAX_BYTES: usize = 65_536;
+    let mut parts = Vec::new();
+    if let Ok(text) = Config::global().get_param::<String>("GOOSE_MOIM_MESSAGE_TEXT") {
+        if !text.trim().is_empty() {
+            parts.push(truncate_utf8(text, MAX_BYTES));
+        }
+    }
+    if let Ok(path) = Config::global().get_param::<String>("GOOSE_MOIM_MESSAGE_FILE") {
+        let expanded = shellexpand::tilde(&path);
+        if let Ok(bytes) = tokio::fs::read(expanded.as_ref()).await {
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_BYTES)]).into_owned();
+            if !text.trim().is_empty() {
+                parts.push(truncate_utf8(text, MAX_BYTES));
+            }
+        }
+    }
+    parts
+}
+
+fn truncate_utf8(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    s.char_indices()
+        .take_while(|(i, c)| i + c.len_utf8() <= max_bytes)
+        .map(|(_, c)| c)
+        .collect()
 }
 
 fn should_skip_moim(context_limit: Option<usize>) -> bool {

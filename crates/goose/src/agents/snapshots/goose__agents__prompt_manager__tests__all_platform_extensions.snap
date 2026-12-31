@@ -53,10 +53,6 @@ to discover what extensions can help.
 Use manage_extensions to enable or disable specific extensions by name.
 Use list_resources and read_resource to work with extension data and resources.
 
-## agent_messages
-
-### Instructions
-Send messages to agents in other chats. A message wakes the recipient chat if it is idle. Use list_chats to find a chat title or session id.
 ## analyze
 
 ### Instructions
@@ -77,17 +73,6 @@ For large codebases, delegate analysis to a subagent and retain only the summary
 apps supports resources.
 ### Instructions
 Use this extension to create, manage, and iterate on custom HTML/CSS/JavaScript apps.
-## chatrecall
-
-### Instructions
-Chat Recall
-
-Search past conversations and load session summaries when the user expects some memory or context.
-
-Two modes:
-- Search mode: Use query with keywords/synonyms to find relevant messages
-- Load mode: Use session_id to get first and last messages of a specific session
-
 ## scheduler
 
 ### Instructions
@@ -108,9 +93,6 @@ Use it as brief planning notes for yourself:
 - Update it only if your plan changes
 - Items never need to be checked off, closed out, or verified
 - Never redo or re-verify completed work because of these notes
-
-## tom
-
 
 
 # Response Guidelines

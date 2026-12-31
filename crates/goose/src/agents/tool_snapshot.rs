@@ -126,7 +126,12 @@ impl ToolSnapshot {
             .await
             .iter()
             .map(|item| item.tool.clone())
-            .filter(|tool| !is_native_tool_name(&tool.name))
+            .filter(|tool| {
+                !is_native_tool_name(&tool.name)
+                    && !crate::agents::platform_extensions::native_tools::is_native_tool_name(
+                        &tool.name,
+                    )
+            })
             .collect()
     }
 

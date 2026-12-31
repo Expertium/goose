@@ -510,7 +510,6 @@ mod tests {
 
     // The snapshot lists every platform extension, so it needs every feature that adds one.
     #[cfg(all(
-        feature = "chat-recall",
         feature = "platform-apps",
         feature = "scheduler",
         feature = "tree-sitter"

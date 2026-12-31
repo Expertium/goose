@@ -3267,9 +3267,6 @@ extensions:
         .unwrap();
 
         assert!(!has_developer(&extensions));
-        assert!(!extensions
-            .iter()
-            .any(|extension| extension.name() == "agent_messages"));
         assert!(extensions
             .iter()
             .any(|extension| extension.name() == "memory"));
@@ -3350,9 +3347,9 @@ extensions:
     #[test]
     fn default_off_builtin_loads_when_explicitly_requested() {
         let (config, _c, _s) = config_with_yaml("");
-        let selected = selected_builtin_extensions(&config, &explicit_builtin("chatrecall"));
+        let selected = selected_builtin_extensions(&config, &explicit_builtin("summarize"));
         assert!(
-            selected.iter().any(|ext| ext.name() == "chatrecall"),
+            selected.iter().any(|ext| ext.name() == "summarize"),
             "default-off builtins must load when explicitly requested via builtins"
         );
     }

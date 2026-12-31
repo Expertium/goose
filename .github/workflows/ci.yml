@@ -214,9 +214,9 @@ jobs:
         run: |
           for feature in rustls-tls native-tls; do
             echo "::group::TLS backend: $feature"
-            cargo test -p goose --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,chat-recall,acp-http" || status=1
+            cargo test -p goose --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
             cargo test -p oi-kit-providers --no-default-features --features "$feature,live-websocket" || status=1
-            cargo test -p goose-cli --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,chat-recall,acp-http" || status=1
+            cargo test -p goose-cli --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
             echo "::endgroup::"
           done
           exit ${status:-0}
