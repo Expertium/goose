@@ -63,6 +63,8 @@ vi.mock('../chatSessionStore', () => ({
     reportPromptCancelRequest: vi.fn(),
     settlePromptCancellation: vi.fn(),
     confirmNoActiveRun: vi.fn(),
+    beginPendingPromptDispatch: vi.fn(),
+    endPendingPromptDispatch: vi.fn(),
     setChatState: vi.fn(),
     setSessionActiveRunId: vi.fn(),
     setSessionMetadata: vi.fn(),
@@ -959,6 +961,20 @@ const submit = (promptMessage: Message, getCurrentSnapshot: () => AcpChatSession
     });
     expect(accepted).toBe(true);
     expect(readCachedContextReport(SESSION_ID)).toBeNull();
+  });
+  it('marks the session thinking while the first prompt is parked and refuses a second submit', async () => {
+    const state = { replaying: true };
+    const promptMessage = userMessage();
+    const snapshot = promptSnapshot(promptMessage, state);
+    vi.mocked(acpChatSessionStore.getSnapshot).mockImplementation(snapshot);
+    const firstSubmit = submit(promptMessage, snapshot);
+    expect(acpChatSessionActions.beginPendingPromptDispatch).toHaveBeenCalledWith(SESSION_ID);
+    await expect(submit(userMessage(), snapshot)).resolves.toBe(false);
+    expect(acpChatSessionActions.markPendingLocalPromptMessage).toHaveBeenCalledTimes(1);
+    expect(acpPromptSession).not.toHaveBeenCalled();
+    acpChatSessionController.stop(SESSION_ID);
+    await expect(firstSubmit).resolves.toBe(false);
+    expect(acpChatSessionActions.endPendingPromptDispatch).toHaveBeenCalledWith(SESSION_ID);
   });
   it('settles a cancelled prompt when the original prompt resolves', async () => {
     vi.mocked(acpChatSessionActions.settlePromptCancellation).mockReturnValueOnce(

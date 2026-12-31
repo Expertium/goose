@@ -62,6 +62,9 @@ interface StoreEntry extends AcpChatSessionSnapshot {
   pendingLocalPromptMessages: Map<string, Message>;
   // Local-only transcript messages (e.g. credits notice) kept across replay materialization.
   localTranscriptMessages: Map<string, Message>;
+  // Set synchronously once a submit passes its initial checks until dispatch or refusal, so a
+  // replay that finishes while the prompt is parked cannot clear the busy state.
+  pendingPromptDispatch: boolean;
   replayFallback: {
     tokenState: TokenState;
     notifications: NotificationEvent[];
@@ -165,6 +168,8 @@ export interface AcpChatSessionActions {
   addPendingLocalSteerMessage(sessionId: string, message: Message): AcpChatSessionSnapshot;
   markPendingLocalPromptMessage(sessionId: string, message: Message): AcpChatSessionSnapshot;
   clearPendingLocalPromptMessage(sessionId: string, messageId: string): AcpChatSessionSnapshot;
+  beginPendingPromptDispatch(sessionId: string): AcpChatSessionSnapshot;
+  endPendingPromptDispatch(sessionId: string): AcpChatSessionSnapshot;
   setChatState(sessionId: string, chatState: ChatState): AcpChatSessionSnapshot;
   setSessionActiveRunId(sessionId: string, activeRunId: string | null): AcpChatSessionSnapshot;
   resolveUserInputRequest(
@@ -315,6 +320,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       pendingLocalSteerMessages: new Map(),
       pendingLocalPromptMessages: new Map(),
       localTranscriptMessages: new Map(),
+      pendingPromptDispatch: false,
       replayFallback: null,
       replaying: false,
       hasEarlier: false,
@@ -884,7 +890,9 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     if (!messageId || entry.messages.some((existing) => existing.id === messageId)) {
       return notify(sessionId, entry);
     }
-    entry.localTranscriptMessages.set(messageId, cloneMessage(message));
+    if (entry.replaying) {
+      entry.localTranscriptMessages.set(messageId, cloneMessage(message));
+    }
     entry.messages = [...entry.messages, cloneMessage(message)];
     if (!entry.replaying) {
       entry.adapter = createAdapterForEntry(entry);
@@ -930,6 +938,36 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       entry.pendingLocalPromptMessages.delete(messageId);
     }
     return snapshotFromEntry(entry);
+  };
+
+  const beginPendingPromptDispatch: AcpChatSessionActions['beginPendingPromptDispatch'] = (
+    sessionId
+  ) => {
+    const entry = getOrCreateEntry(sessionId);
+    entry.pendingPromptDispatch = true;
+    entry.chatState = ChatState.Thinking;
+    return notify(sessionId, entry);
+  };
+
+  const endPendingPromptDispatch: AcpChatSessionActions['endPendingPromptDispatch'] = (
+    sessionId
+  ) => {
+    const entry = getOrCreateEntry(sessionId);
+    if (!entry.pendingPromptDispatch) {
+      return snapshotFromEntry(entry);
+    }
+    entry.pendingPromptDispatch = false;
+    if (entry.chatState === ChatState.Thinking && !entry.activePromptAttemptId) {
+      if (entry.pendingUserInputRequestIds.size > 0) {
+        entry.chatState = ChatState.WaitingForUserInput;
+      } else if (entry.activeRunId) {
+        entry.chatState = ChatState.Streaming;
+      } else if (!entry.pendingCancelPromptAttemptId && !entry.promptCancellation) {
+        entry.chatState = ChatState.Idle;
+        entry.progressMessage = undefined;
+      }
+    }
+    return notify(sessionId, entry);
   };
 
   const setChatState: AcpChatSessionActions['setChatState'] = (sessionId, chatState) => {
@@ -1386,6 +1424,8 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     addPendingLocalSteerMessage,
     markPendingLocalPromptMessage,
     clearPendingLocalPromptMessage,
+    beginPendingPromptDispatch,
+    endPendingPromptDispatch,
     setChatState,
     setSessionActiveRunId,
     resolveUserInputRequest,
@@ -1479,6 +1519,8 @@ function actionsFromStore(store: AcpChatSessionStoreInternal): AcpChatSessionAct
     addPendingLocalSteerMessage: store.addPendingLocalSteerMessage,
     markPendingLocalPromptMessage: store.markPendingLocalPromptMessage,
     clearPendingLocalPromptMessage: store.clearPendingLocalPromptMessage,
+    beginPendingPromptDispatch: store.beginPendingPromptDispatch,
+    endPendingPromptDispatch: store.endPendingPromptDispatch,
     setChatState: store.setChatState,
     setSessionActiveRunId: store.setSessionActiveRunId,
     resolveUserInputRequest: store.resolveUserInputRequest,
@@ -1736,7 +1778,8 @@ const isGooseReplayNotification = (
 
 function pendingRequestChatState(entry: StoreEntry): ChatState {
   if (entry.pendingUserInputRequestIds.size > 0) return ChatState.WaitingForUserInput;
-  return entry.activePromptAttemptId || entry.activeRunId ? ChatState.Streaming : ChatState.Idle;
+  if (entry.activePromptAttemptId || entry.activeRunId) return ChatState.Streaming;
+  return entry.pendingPromptDispatch ? ChatState.Thinking : ChatState.Idle;
 }
 function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
   return {

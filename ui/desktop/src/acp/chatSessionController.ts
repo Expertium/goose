@@ -599,6 +599,7 @@ interface ReplayWaitHandle {
 }
 
 const replayWaitHandles = new Map<string, Set<ReplayWaitHandle>>();
+const pendingPromptDispatches = new Set<string>();
 
 function createReplayWaitHandle(sessionId: string): ReplayWaitHandle {
   let resolveCancel!: () => void;
@@ -675,16 +676,14 @@ async function submitMessage(
   // before the prompt dispatches, after which the server transcript owns the message.
   assertNoPendingPromptCancellation(sessionId);
   const initialSnapshot = acpChatSessionStore.getSnapshot(sessionId);
-  if (initialSnapshot?.activePromptAttemptId) {
+  if (initialSnapshot?.activePromptAttemptId || pendingPromptDispatches.has(sessionId)) {
     return false;
   }
+  pendingPromptDispatches.add(sessionId);
   const preserveOptimistic =
     options.preserveOptimisticMessage !== false &&
     Boolean(userMessage.id) &&
     Boolean(initialSnapshot?.messages.some((message) => message.id === userMessage.id));
-  if (preserveOptimistic) {
-    acpChatSessionActions.markPendingLocalPromptMessage(sessionId, userMessage);
-  }
   let pendingCleared = false;
   const clearPendingPrompt = () => {
     if (!preserveOptimistic || pendingCleared) {
@@ -696,6 +695,10 @@ async function submitMessage(
 
   const replayWait = createReplayWaitHandle(sessionId);
   try {
+    acpChatSessionActions.beginPendingPromptDispatch(sessionId);
+    if (preserveOptimistic) {
+      acpChatSessionActions.markPendingLocalPromptMessage(sessionId, userMessage);
+    }
     // Keep the replay wait open across client acquisition: a recovery or background replay
     // may be enqueued during either wait, and the prompt must never dispatch during a replay.
     let clientAcquired = false;
@@ -833,8 +836,10 @@ async function submitMessage(
     return !isAcpPromptRejectedError(error);
   }
   } finally {
+    pendingPromptDispatches.delete(sessionId);
     releaseReplayWaitHandle(sessionId, replayWait);
     clearPendingPrompt();
+    acpChatSessionActions.endPendingPromptDispatch(sessionId);
   }
 }
 
