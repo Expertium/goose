@@ -684,6 +684,15 @@ mod tests {
 
     const TODO_CONFIG: &str = "extensions:\n  todo:\n    type: platform\n    name: todo\n    description: Enable a todo list for goose so it can keep track of what it is doing\n    display_name: Todo\n    enabled: false\n";
 
+    const TODO_DESCRIPTION: &str =
+        "Enable a todo list for goose so it can keep track of what it is doing";
+
+    macro_rules! manage {
+        ($s:expr, $session:expr, $config:expr, $($arg:tt)*) => {
+            run_manage(&$s, &$session, &$config, json!($($arg)*)).await
+        };
+    }
+
     async fn test_setup(
         content: &str,
     ) -> (
