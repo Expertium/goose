@@ -325,6 +325,23 @@ mod tests {
         .is_none());
     }
 
+    #[tokio::test]
+    async fn removed_tom_settings_are_not_injected_into_the_turn_context() {
+        std::env::set_var("GOOSE_MOIM_MESSAGE_TEXT", "removed-guardrail-text");
+        std::env::set_var("GOOSE_MOIM_MESSAGE_FILE", "/tmp/removed-guardrail.md");
+        let (session_id, em, _tmp) = session_and_manager().await;
+        let lease = em.current_tools(&session_id).await.unwrap();
+        let message = turn_context_message(&session_id, &em, &lease, 0, 100, chrono::Local::now())
+            .await
+            .expect("turn context should be produced");
+        std::env::remove_var("GOOSE_MOIM_MESSAGE_TEXT");
+        std::env::remove_var("GOOSE_MOIM_MESSAGE_FILE");
+
+        let text = message.content[0].as_text().unwrap();
+        assert!(!text.contains("removed-guardrail-text"));
+        assert!(!text.contains("GOOSE_MOIM"));
+    }
+
     #[test]
     fn current_time_is_timezone_aware() {
         let block = compose_moim(

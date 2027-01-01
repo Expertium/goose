@@ -90,10 +90,32 @@ pub(crate) fn migrate_legacy_removed_extensions(
     }
 
     for key in stale_keys {
+        if merged.is_some() {
+            // The read path prunes stale entries in memory on every config read; the write
+            // path is where the removal is persisted, so only that path warns the user.
+            if let Some(name) = key.as_str() {
+                warn_removed_extension(name);
+            }
+        }
         extensions_map.shift_remove(&key);
     }
     config.insert(extensions_key, serde_yaml::Value::Mapping(extensions_map));
     true
+}
+
+/// Explains a removed extension entry that is being dropped from the config.
+fn warn_removed_extension(name: &str) {
+    if name == "tom" {
+        tracing::warn!(
+            "Removed the 'tom' extension from config: it was removed from Goose and \
+             GOOSE_MOIM_MESSAGE_TEXT / GOOSE_MOIM_MESSAGE_FILE are no longer read. Put \
+             persistent instructions in a .goosehints file or a recipe instead."
+        );
+    } else {
+        tracing::warn!(
+            "Removed the '{name}' extension from config: it was removed from Goose and is no longer loaded."
+        );
+    }
 }
 
 pub(crate) fn parse_extension_entry(key: &str, value: serde_yaml::Value) -> Option<ExtensionEntry> {
@@ -750,6 +772,77 @@ extensions:
         assert!(extensions.contains_key(serde_yaml::Value::String("memory".to_string())));
 
         assert!(!migrate_legacy_removed_extensions(&mut config, None));
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedWarnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedWarnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    self.0 = format!("{value:?}").trim_matches('"').to_string();
+                }
+                fn record_str(&mut self, _: &tracing::field::Field, value: &str) {
+                    self.0 = value.to_string();
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0.lock().unwrap().push(message.0);
+        }
+    }
+
+    fn migrate_with_captured_warnings(
+        config: &mut Mapping,
+        merged: Option<&Mapping>,
+    ) -> (bool, Vec<String>) {
+        let warnings = CapturedWarnings::default();
+        let subscriber = tracing_subscriber::layer::SubscriberExt::with(
+            tracing_subscriber::registry(),
+            warnings.clone(),
+        );
+        let mut removed = false;
+        tracing::subscriber::with_default(subscriber, || {
+            removed = migrate_legacy_removed_extensions(config, merged);
+        });
+        let captured = warnings.0.lock().unwrap().clone();
+        (removed, captured)
+    }
+
+    #[test]
+    fn test_persisting_removed_tom_entry_warns_about_moim() {
+        let mut config: Mapping = serde_yaml::from_str(
+            "extensions:\n  tom:\n    enabled: true\n    type: builtin\n    name: tom\n",
+        )
+        .unwrap();
+
+        let (removed, warnings) =
+            migrate_with_captured_warnings(&mut config, Some(&Mapping::new()));
+
+        assert!(removed);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("tom"));
+        assert!(warnings[0].contains("GOOSE_MOIM_MESSAGE_TEXT"));
+        assert!(warnings[0].contains(".goosehints"));
+    }
+
+    #[test]
+    fn test_in_memory_legacy_entry_prune_does_not_warn() {
+        let mut config: Mapping = serde_yaml::from_str(
+            "extensions:\n  tom:\n    enabled: true\n    type: builtin\n    name: tom\n",
+        )
+        .unwrap();
+
+        let (removed, warnings) = migrate_with_captured_warnings(&mut config, None);
+
+        assert!(removed);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

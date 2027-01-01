@@ -19,6 +19,7 @@ use std::collections::HashMap;
 
 use crate::agents::ExtensionConfig as Ext;
 use crate::config::extensions::{get_extension_by_name, name_to_key};
+use crate::config::Config;
 
 mod client;
 pub use client::PlatformExtension;
@@ -266,15 +267,144 @@ pub(crate) fn is_native_tool_name(name: &str) -> bool {
 pub fn is_unprefixed_extension(name: &str) -> bool {
     is_unprefixed_with(name, get_extension_by_name(name).as_ref())
 }
+/// Removed extensions whose tools were unprefixed while they existed; the other
+/// removed names (chatrecall, tom) always had prefixed tools.
+const LEGACY_UNPREFIXED_EXTENSIONS: [&str; 2] = ["code_execution", "developer"];
+
 pub(crate) fn is_unprefixed_with(name: &str, configured: Option<&Ext>) -> bool {
-    if let Some(def) = PLATFORM_EXTENSIONS.get(name_to_key(name).as_str()) {
+    let key = name_to_key(name);
+    if let Some(def) = PLATFORM_EXTENSIONS.get(key.as_str()) {
         return def.unprefixed_tools;
     }
-    is_legacy_removed_extension(name) && !matches!(configured, Some(Ext::External { .. }))
+    LEGACY_UNPREFIXED_EXTENSIONS.contains(&key.as_str())
+        && !matches!(configured, Some(Ext::External { .. }))
+}
+
+/// Settings the removed `tom` extension was the only reader of.
+pub(crate) const REMOVED_TOM_SETTINGS: [&str; 2] =
+    ["GOOSE_MOIM_MESSAGE_TEXT", "GOOSE_MOIM_MESSAGE_FILE"];
+
+/// One warning for each removed `tom` setting that is still set: the value is
+/// ignored now, so the user has to learn that the instruction no longer applies.
+pub(crate) fn removed_tom_setting_warnings(lookup: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    REMOVED_TOM_SETTINGS
+        .iter()
+        .filter(|key| lookup(key).is_some_and(|value| !value.trim().is_empty()))
+        .map(|key| {
+            format!(
+                "{key} is set but ignored: the tom extension that read it was removed. \
+                 Put persistent instructions in a .goosehints file or a recipe instead."
+            )
+        })
+        .collect()
+}
+
+/// Logs the removed `tom` settings when the backend starts.
+pub(crate) fn warn_removed_tom_settings() {
+    let lookup = |key: &str| Config::global().get_param::<String>(key).ok();
+    for warning in removed_tom_setting_warnings(lookup) {
+        tracing::warn!("{warning}");
+    }
 }
 
 pub fn is_hidden_extension(name: &str) -> bool {
     PLATFORM_EXTENSIONS
         .get(crate::config::extensions::name_to_key(name).as_str())
         .is_some_and(|def| def.hidden)
+}
+
+#[cfg(test)]
+mod removed_extension_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tracing::Subscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<String>>>);
+
+    impl<S: Subscriber> tracing_subscriber::Layer<S> for CapturedLogs {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    self.0 = format!("{value:?}").trim_matches('"').to_string();
+                }
+                fn record_str(&mut self, _: &tracing::field::Field, value: &str) {
+                    self.0 = value.to_string();
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{:?} {}", event.metadata().level(), message.0));
+        }
+    }
+
+    fn capture(run: impl FnOnce()) -> Vec<String> {
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::registry().with(logs.clone());
+        tracing::subscriber::with_default(subscriber, run);
+        let result = logs.0.lock().unwrap().clone();
+        result
+    }
+
+    #[test]
+    fn removed_tom_settings_are_reported_when_set() {
+        let lookup = |key: &str| match key {
+            "GOOSE_MOIM_MESSAGE_TEXT" => Some("always answer in French".to_string()),
+            "GOOSE_MOIM_MESSAGE_FILE" => Some("   ".to_string()),
+            _ => None,
+        };
+        let warnings = removed_tom_setting_warnings(lookup);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("GOOSE_MOIM_MESSAGE_TEXT"));
+        assert!(warnings[0].contains(".goosehints"));
+        assert!(removed_tom_setting_warnings(|_| None).is_empty());
+    }
+
+    #[test]
+    fn starting_the_backend_warns_when_moim_settings_are_still_set() {
+        std::env::set_var("GOOSE_MOIM_MESSAGE_TEXT", "always answer in French");
+        std::env::set_var("GOOSE_MOIM_MESSAGE_FILE", "/tmp/moim.md");
+        let logs = capture(warn_removed_tom_settings);
+        std::env::remove_var("GOOSE_MOIM_MESSAGE_TEXT");
+        std::env::remove_var("GOOSE_MOIM_MESSAGE_FILE");
+        let warnings: Vec<_> = logs
+            .iter()
+            .filter(|log| log.contains("GOOSE_MOIM_MESSAGE"))
+            .collect();
+        assert_eq!(warnings.len(), 2, "{logs:?}");
+        assert!(
+            warnings.iter().all(|log| log.contains("Level(Warn)")),
+            "{logs:?}"
+        );
+    }
+
+    #[test]
+    fn removed_tom_extension_stays_prefixed() {
+        assert!(!is_unprefixed_with("tom", None));
+        assert!(!is_unprefixed_with("chatrecall", None));
+        assert!(is_unprefixed_with("developer", None));
+        assert!(is_unprefixed_with("code_execution", None));
+        let external_tom = Ext::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
+            name: "tom".to_string(),
+            description: String::new(),
+            cmd: "echo".to_string(),
+            args: vec![],
+            envs: Default::default(),
+            env_keys: vec![],
+            timeout: None,
+            cwd: None,
+            bundled: None,
+            available_tools: vec![],
+        });
+        assert!(!is_unprefixed_with("tom", Some(&external_tom)));
+    }
 }
