@@ -1,5 +1,5 @@
 use crate::agents::platform_extensions::native_tools::{
-    is_read_only_manage_request, legacy_manage_tool_names,
+    changes_extension_selection, is_read_only_manage_request, legacy_manage_tool_names,
     MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME as MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
 };
 use crate::agents::provider_manager::ProviderManager;
@@ -62,6 +62,38 @@ fn legacy_manage_permission(
     }
 }
 
+/// Decision for a `manage_extensions_and_skills` call that changes the session's enabled
+/// extensions. Stored permissions on the combined tool and on the legacy `extensionmanager`
+/// names are combined with the most restrictive level winning. `AlwaysAllow` stored on the
+/// combined name is ignored: the approval UI saves it under the tool name for every action,
+/// including read-only ones, so it must not authorize enable/disable.
+fn mutating_manage_action(
+    permission_manager: &PermissionManager,
+    tool_name: &str,
+    arguments: Option<&JsonObject>,
+) -> InspectionAction {
+    let combined = permission_manager.get_user_permission(tool_name);
+    let legacy: Vec<PermissionLevel> = legacy_manage_tool_names(tool_name, arguments)
+        .iter()
+        .filter_map(|name| permission_manager.get_user_permission(name))
+        .collect();
+    let denied = |want: &PermissionLevel| {
+        combined.as_ref() == Some(want) || legacy.iter().any(|level| level == want)
+    };
+    if denied(&PermissionLevel::NeverAllow) {
+        return InspectionAction::Deny;
+    }
+    if denied(&PermissionLevel::AskBefore) {
+        return InspectionAction::RequireApproval(None);
+    }
+    if legacy.contains(&PermissionLevel::AlwaysAllow) {
+        return InspectionAction::Allow;
+    }
+    InspectionAction::RequireApproval(Some(
+        "Extension management requires approval for security".to_string(),
+    ))
+}
+
 impl PermissionInspector {
     pub fn new(
         permission_manager: Arc<PermissionManager>,
@@ -105,6 +137,9 @@ impl PermissionInspector {
         match goose_mode {
             GooseMode::Auto => InspectionAction::Allow,
             GooseMode::Approve | GooseMode::SmartApprove => {
+                if changes_extension_selection(tool_name, arguments) {
+                    return mutating_manage_action(&self.permission_manager, tool_name, arguments);
+                }
                 if let Some(level) = self.permission_manager.get_user_permission(tool_name) {
                     match level {
                         PermissionLevel::AlwaysAllow => InspectionAction::Allow,
@@ -223,8 +258,18 @@ impl ToolInspector for PermissionInspector {
                 let action = match goose_mode {
                     GooseMode::Auto => InspectionAction::Allow,
                     GooseMode::Approve | GooseMode::SmartApprove => {
+                        // Mutating extension management never reuses AlwaysAllow stored on
+                        // the combined tool name (it may come from a read-only action).
+                        if changes_extension_selection(tool_name, tool_call.arguments.as_ref()) {
+                            mutating_manage_action(
+                                permission_manager,
+                                tool_name,
+                                tool_call.arguments.as_ref(),
+                            )
                         // 1. Check user-defined permission first
-                        if let Some(level) = permission_manager.get_user_permission(tool_name) {
+                        } else if let Some(level) =
+                            permission_manager.get_user_permission(tool_name)
+                        {
                             match level {
                                 PermissionLevel::AlwaysAllow => InspectionAction::Allow,
                                 PermissionLevel::NeverAllow => InspectionAction::Deny,
@@ -503,31 +548,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_manage_permission_denies_read_resource_in_smart_approve_and_approve() {
+    async fn always_allow_on_manage_tool_does_not_authorize_mutations() {
         let pm = Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep()));
         pm.update_user_permission(
-            "extensionmanager__read_resource",
-            PermissionLevel::NeverAllow,
+            MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+            PermissionLevel::AlwaysAllow,
         );
         let sessions = Arc::new(crate::session::SessionManager::new(
             tempfile::tempdir().unwrap().keep(),
         ));
         let inspector = PermissionInspector::new(Arc::clone(&pm), Default::default(), sessions);
-        let args = object!({"action": "read_resource", "uri": "ui://x", "extension_name": "todo"});
+        let expected = InspectionAction::RequireApproval(Some(
+            "Extension management requires approval for security".to_string(),
+        ));
+        let enable = object!({"action": "enable", "name": "external"});
         for (label, mode) in [
             ("smart_approve", GooseMode::SmartApprove),
             ("approve", GooseMode::Approve),
         ] {
             assert_eq!(
-                inspector.action_for_tool(MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE, Some(&args), mode),
-                InspectionAction::Deny,
+                inspector.action_for_tool(
+                    MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                    Some(&enable),
+                    mode
+                ),
+                expected,
                 "action_for_tool {label}"
             );
             let req = ToolRequest {
                 id: "req".into(),
                 tool_call: Ok(
                     CallToolRequestParams::new(MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE)
-                        .with_arguments(args.clone()),
+                        .with_arguments(enable.clone()),
                 ),
                 metadata: None,
                 tool_meta: None,
@@ -536,7 +588,108 @@ mod tests {
                 .inspect(goose_test_support::TEST_SESSION_ID, &[req], &[], mode)
                 .await
                 .unwrap();
-            assert_eq!(results[0].action, InspectionAction::Deny, "inspect {label}");
+            assert_eq!(results[0].action, expected, "inspect {label}");
         }
+        let list = object!({"action": "list"});
+        assert_eq!(
+            inspector.action_for_tool(
+                MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                Some(&list),
+                GooseMode::Approve
+            ),
+            InspectionAction::Allow
+        );
+    }
+
+    #[test]
+    fn legacy_manage_permissions_win_over_combined_always_allow() {
+        let make = |legacy: PermissionLevel| {
+            let pm = Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep()));
+            pm.update_user_permission(
+                MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                PermissionLevel::AlwaysAllow,
+            );
+            pm.update_user_permission("extensionmanager__manage_extensions", legacy);
+            let sessions = Arc::new(crate::session::SessionManager::new(
+                tempfile::tempdir().unwrap().keep(),
+            ));
+            (
+                PermissionInspector::new(pm, Default::default(), sessions),
+                object!({"action": "enable", "name": "external"}),
+            )
+        };
+        let (denied, enable) = make(PermissionLevel::NeverAllow);
+        assert_eq!(
+            denied.action_for_tool(
+                MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                Some(&enable),
+                GooseMode::Approve
+            ),
+            InspectionAction::Deny
+        );
+        let (allowed, enable) = make(PermissionLevel::AlwaysAllow);
+        assert_eq!(
+            allowed.action_for_tool(
+                MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                Some(&enable),
+                GooseMode::Approve
+            ),
+            InspectionAction::Allow
+        );
+    }
+
+    async fn assert_mutating_manage_decision(
+        combined: PermissionLevel,
+        expected: InspectionAction,
+    ) {
+        let pm = Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep()));
+        pm.update_user_permission(
+            "extensionmanager__manage_extensions",
+            PermissionLevel::AlwaysAllow,
+        );
+        pm.update_user_permission(MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE, combined);
+        let sessions = Arc::new(crate::session::SessionManager::new(
+            tempfile::tempdir().unwrap().keep(),
+        ));
+        let inspector = PermissionInspector::new(Arc::clone(&pm), Default::default(), sessions);
+        let enable = object!({"action": "enable", "name": "external"});
+        for mode in [GooseMode::Approve, GooseMode::SmartApprove] {
+            assert_eq!(
+                inspector.action_for_tool(
+                    MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                    Some(&enable),
+                    mode
+                ),
+                expected
+            );
+            let req = ToolRequest {
+                id: "req".into(),
+                tool_call: Ok(
+                    CallToolRequestParams::new(MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE)
+                        .with_arguments(enable.clone()),
+                ),
+                metadata: None,
+                tool_meta: None,
+            };
+            let results = inspector
+                .inspect(goose_test_support::TEST_SESSION_ID, &[req], &[], mode)
+                .await
+                .unwrap();
+            assert_eq!(results[0].action, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn combined_never_allow_overrides_legacy_always_allow() {
+        assert_mutating_manage_decision(PermissionLevel::NeverAllow, InspectionAction::Deny).await;
+    }
+
+    #[tokio::test]
+    async fn combined_ask_before_overrides_legacy_always_allow() {
+        assert_mutating_manage_decision(
+            PermissionLevel::AskBefore,
+            InspectionAction::RequireApproval(None),
+        )
+        .await;
     }
 }

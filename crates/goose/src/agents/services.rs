@@ -588,21 +588,6 @@ impl StateMachineServices {
         ))
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_tool_tests_with_disabled(
-        data_dir: std::path::PathBuf,
-        disabled_extension_keys: Arc<HashSet<String>>,
-    ) -> Arc<Self> {
-        let config = StateMachineServicesConfig::new(
-            Arc::new(SessionManager::new(data_dir.clone())),
-            Arc::new(PermissionManager::new(data_dir)),
-            None,
-            true,
-            GoosePlatform::GooseCli,
-        );
-        Self::build(config, disabled_extension_keys)
-    }
-
     pub fn for_cli_resume() -> Arc<Self> {
         let disabled_extension_keys = Arc::new(
             crate::config::extensions::get_all_extensions()
