@@ -1779,52 +1779,48 @@ fn test_custom_context_report() {
 
 #[test]
 #[serial]
-#[ignore = "extensionmanager platform extension removed; deleted in follow-up 3c"]
-fn test_app_tool_call_applies_extension_mutation() {
+fn test_native_manage_tool_call_changes_session_extension_selection() {
     write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
     run_test(async move {
-        let openai = OpenAiFixture::new(vec![], Arc::new(IgnoreSessionId)).await;
+        let openai = OpenAiFixture::new(
+            vec![
+                (
+                    "disable the todo tool".to_string(),
+                    include_str!("acp_test_data/openai_manage_extensions_tool_call.txt"),
+                ),
+                (
+                    "is now disabled for this session".to_string(),
+                    include_str!("acp_test_data/openai_basic.txt"),
+                ),
+            ],
+            Arc::new(IgnoreSessionId),
+        )
+        .await;
         let mut conn = AcpServerConnection::new(TestConnectionConfig::default(), openai).await;
-        let SessionData { session, .. } = conn.new_session().await.unwrap();
+        let SessionData { mut session, .. } = conn.new_session().await.unwrap();
         let session_id = session.session_id().0.to_string();
         conn.set_mode(&session_id, "auto").await.unwrap();
 
-        let response = send_custom(
+        let add = send_custom(
             conn.cx(),
-            "_goose/unstable/tools/list",
+            "_goose/unstable/session/extensions/add",
             serde_json::json!({
                 "sessionId": session_id,
-                "extensionName": "analyze"
+                "extension": { "type": "platform", "name": "todo" }
             }),
         )
-        .await
-        .expect("tools should be listed");
-        assert!(!response["tools"].as_array().unwrap().is_empty());
+        .await;
+        assert!(add.is_ok(), "add failed: {add:?}");
 
-        let response = send_custom(
-            conn.cx(),
-            "_goose/unstable/tools/call",
-            serde_json::json!({
-                "sessionId": session_id,
-                "extensionName": "Extension Manager",
-                "name": "extensionmanager__manage_extensions",
-                "arguments": {
-                    "action": "disable",
-                    "extension_name": "analyze"
-                }
-            }),
-        )
-        .await
-        .expect("extension mutation should succeed");
-        assert_eq!(response["isError"], false);
+        session
+            .prompt("disable the todo tool", PermissionDecision::AllowOnce)
+            .await
+            .expect("prompt should succeed");
 
         let response = send_custom(
             conn.cx(),
             "_goose/unstable/tools/list",
-            serde_json::json!({
-                "sessionId": session_id,
-                "extensionName": "analyze"
-            }),
+            serde_json::json!({ "sessionId": session_id, "extensionName": "todo" }),
         )
         .await
         .expect("tools should be listed");

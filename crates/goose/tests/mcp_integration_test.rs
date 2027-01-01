@@ -605,7 +605,6 @@ async fn extension_lifecycle_across_real_transports(stdio_version: ProtocolVersi
 /// elicitation routed back to the originating call with and without the
 /// server echoing `_meta`.
 #[tokio::test]
-#[ignore = "extensionmanager platform extension removed; deleted in follow-up"]
 async fn extension_protocol_traffic_through_a_lease() {
     let http_server = McpFixture::new().await;
     let fx = fixture(true, None).await;
@@ -617,24 +616,27 @@ async fn extension_protocol_traffic_through_a_lease() {
         Some(ProtocolVersion::V_2025_11_25.as_str()),
         &["inspect_context", "elicit"],
     );
-    let manager_ext = platform("extensionmanager");
+    let todo_ext = platform("todo");
     let http = http_fixture("fixture_http", &http_server.url);
     fx.add(&user, &stdio).await;
     fx.add(&user, &discovery_2025).await;
-    fx.add(&user, &manager_ext).await;
+    fx.add(&user, &todo_ext).await;
     fx.add(&user, &http).await;
-    let configs = vec![stdio, manager_ext, http, discovery_2025];
+    let configs = vec![stdio, todo_ext, http, discovery_2025];
 
-    // The same server publishes different tools to different sessions, so a
-    // list fetched for one scope is not served to another. (Only the platform
-    // extension can be leased by two sessions: an McpClient is single-session
-    // by construction.)
+    // A platform extension can be leased by two sessions, but an McpClient is
+    // single-session by construction: the subagent lease sees the platform
+    // tools without the user session's stdio tools.
     let lease = fx.resolve(&user, &configs).await;
     let subagent_lease = fx.resolve(&subagent, &configs[1..2]).await;
-    let manage = "extensionmanager__manage_extensions".to_string();
-    assert!(tool_names(&lease.tools().await).contains(&manage));
-    assert!(!tool_names(&subagent_lease.tools().await).contains(&manage));
-    assert!(tool_names(&lease.tools().await).contains(&"fixture__get_code".to_string()));
+    let todo_tool = "todo__todo_write".to_string();
+    let lease_tools = tool_names(&lease.tools().await);
+    assert!(
+        lease_tools.contains(&todo_tool) && lease_tools.contains(&"fixture__get_code".to_string())
+    );
+    let subagent_tools = tool_names(&subagent_lease.tools().await);
+    assert!(subagent_tools.contains(&todo_tool));
+    assert!(!subagent_tools.contains(&"fixture__get_code".to_string()));
 
     let discovery_2025_context = inspect_context(
         &fx.manager,
