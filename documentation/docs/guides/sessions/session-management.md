@@ -224,15 +224,6 @@ Search allows you to find specific content within sessions or find specific sess
     Your specific terminal emulator may use a different keyboard shortcut. Check your terminal's documentation or settings for the search command.
     :::
 
-    #### Search Across All Session Content
-    
-    To search conversation content across all your sessions, start a goose session and ask directly:
-
-    - "Find my earlier conversation about React hooks from last week"
-    - "Show me sessions where I worked on database migrations"
-
-    goose will search your session history and show relevant conversations with context from matching sessions.
-    
     #### Search Session Data Directly
     
     The [`session list`](/docs/guides/goose-cli-commands#session-list-options) subcommand with supported options can be useful for some search operations.

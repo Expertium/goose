@@ -33,7 +33,7 @@ goose operates autonomously by default. Combined with the Developer extension's 
 
 ### Built-in Platform Extensions
 
-Platform extensions are built-in extensions that provide global features like code analysis, conversation search, task tracking, and extension management. They can be toggled on or off as needed.
+Platform extensions are built-in extensions that provide global features like code analysis, task tracking, and extension management. They can be toggled on or off as needed.
 
 - [Analyze](/docs/guides/codebase-analysis): Analyze code structure, file details, and symbol call graphs (enabled by default)
 - [Apps](/docs/mcp/apps-mcp): Create, manage, and launch custom HTML apps in standalone windows
