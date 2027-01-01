@@ -153,6 +153,27 @@ fn get_extension_by_name_with_config(config: &Config, name: &str) -> Option<Exte
         .find(|config| config.name() == name || config.key() == key)
 }
 
+/// Names of removed extensions that still have an entry in any config layer. Lower
+/// layers are pruned silently by the read migration, so the raw merged view is needed.
+pub(crate) fn removed_extensions_in_config_layers(config: &Config) -> Vec<String> {
+    let Ok(raw) = config.load_raw_merged() else {
+        return Vec::new();
+    };
+    let Some(extensions) = raw
+        .get(EXTENSIONS_CONFIG_KEY)
+        .and_then(|value| value.as_mapping())
+    else {
+        return Vec::new();
+    };
+    extensions
+        .iter()
+        .filter_map(|(raw_key, value)| {
+            let entry = parse_extension_entry(raw_key.as_str()?, value.clone())?;
+            is_legacy_removed_entry(&entry).then(|| entry.config.name())
+        })
+        .collect()
+}
+
 pub fn set_extension(entry: ExtensionEntry) {
     set_extension_with_config(Config::global(), entry);
 }
