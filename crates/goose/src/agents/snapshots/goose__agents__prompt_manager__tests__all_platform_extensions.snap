@@ -1,6 +1,5 @@
 ---
 source: crates/goose/src/agents/prompt_manager.rs
-assertion_line: 588
 expression: system_prompt
 ---
 You are a general-purpose AI agent called goose, created by AAIF (Agentic AI Foundation).
@@ -34,10 +33,6 @@ active extensions are below. Each of these extensions provides tools that are
 in your tool specification.
 
 
-## agent_messages
-
-### Instructions
-Send messages to agents in other chats. A message wakes the recipient chat if it is idle. Use list_chats to find a chat title or session id.
 ## analyze
 
 ### Instructions

@@ -48,6 +48,7 @@ impl ToolCallContext {
         self
     }
 
+    #[allow(dead_code)] // Platform extensions can read the services they were dispatched with.
     pub(crate) fn services(&self) -> Option<&Arc<StateMachineServices>> {
         self.services.as_ref()
     }

@@ -747,6 +747,13 @@ extensions:
     enabled: true
     type: builtin
     name: developer
+  agent_messages:
+    enabled: true
+    type: platform
+    name: agent_messages
+    description: Agent Messages
+    display_name: Agent Messages
+    bundled: true
   memory:
     enabled: true
     type: builtin
@@ -767,6 +774,7 @@ extensions:
             "developer_alias",
             "tom",
             "chatrecall",
+            "agent_messages",
         ] {
             assert!(!extensions.contains_key(serde_yaml::Value::String(removed.to_string())));
         }
@@ -865,6 +873,14 @@ extensions:
     name: code_execution
     description: My own code execution MCP
     uri: "http://127.0.0.1:8080/mcp"
+  agent_messages:
+    enabled: true
+    type: stdio
+    name: agent_messages
+    description: My own agent messages MCP
+    cmd: my-agent-messages-mcp
+    args: []
+    timeout: 300
   broken: "not-a-mapping"
 "#,
         )
@@ -874,7 +890,7 @@ extensions:
 
         let extensions_key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string());
         let extensions = config.get(&extensions_key).unwrap().as_mapping().unwrap();
-        for name in ["developer", "code_execution"] {
+        for name in ["developer", "code_execution", "agent_messages"] {
             let entry: ExtensionEntry = serde_yaml::from_value(
                 extensions
                     .get(serde_yaml::Value::String(name.to_string()))

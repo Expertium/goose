@@ -3269,7 +3269,7 @@ extensions:
         assert!(!has_developer(&extensions));
         assert!(!extensions
             .iter()
-            .any(|extension| extension.name() == "agent_messages"));
+            .any(|extension| extension.name() == "summon"));
         assert!(extensions
             .iter()
             .any(|extension| extension.name() == "memory"));

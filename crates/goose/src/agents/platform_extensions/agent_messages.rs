@@ -3,15 +3,10 @@
 use std::sync::Arc;
 
 use futures::StreamExt;
-use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, InitializeResult, JsonObject, ServerCapabilities,
-    Tool,
-};
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::agents::platform_extensions::{PlatformExtension, PlatformExtensionContext};
-use crate::agents::tool_execution::ToolCallContext;
 use crate::agents::{
     AgentEvent, SessionConfig, SessionLiveEvent, StartRunError, StateMachineServices,
 };
@@ -21,11 +16,8 @@ use crate::conversation::message::{
 use crate::permission::Permission;
 use crate::session::{Session, SessionType};
 use crate::utils::sanitize_unicode_tags;
-use oi_kit_agent::mcp::client::Error;
 
-pub const EXTENSION_NAME: &str = "agent_messages";
-pub const SEND_MESSAGE_TOOL_NAME: &str = "send_message";
-pub const LIST_CHATS_TOOL_NAME: &str = "list_chats";
+pub(crate) const SEND_MESSAGE_TOOL_NAME: &str = "send_message";
 
 const MAX_CHATS_SHOWN: usize = 40;
 const VISIBLE_CHAT_TYPES: &[SessionType] = &[
@@ -35,77 +27,35 @@ const VISIBLE_CHAT_TYPES: &[SessionType] = &[
     SessionType::Scheduled,
 ];
 
-pub struct AgentMessagesClient {
-    info: InitializeResult,
-    context: PlatformExtensionContext,
+pub(crate) fn send_message_tool() -> Tool {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "to": {
+                "type": "string",
+                "description": "Recipient chat title or session id. Omit both 'to' and 'message' to list the chats you can message."
+            },
+            "message": {
+                "type": "string",
+                "description": "Message text to deliver to the agent in the recipient chat."
+            }
+        },
+        "additionalProperties": false
+    });
+    Tool::new(
+        SEND_MESSAGE_TOOL_NAME.to_string(),
+        "Send a message to the agent in another chat, or list the chats you can message. Call with no arguments to list chats with their titles and session ids. With 'to' (chat title or session id) and 'message', the recipient chat sees the message as received from this chat and wakes up to process it if it is idle; the result confirms which chat the message was sent to.".to_string(),
+        schema.as_object().expect("send_message schema is an object").clone(),
+    )
 }
 
-impl AgentMessagesClient {
-    pub fn new(context: PlatformExtensionContext) -> Option<Self> {
-        let info = InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(
-                Implementation::new(EXTENSION_NAME, "1.0.0").with_title("Agent Messages"),
-            )
-            .with_instructions(
-                "Send messages to agents in other chats. A message wakes the recipient chat if \
-                 it is idle. Use list_chats to find a chat title or session id.",
-            );
-        Some(Self { info, context })
-    }
-
-    async fn visible_chats(&self) -> Vec<ChatSummary> {
-        let sessions = self
-            .context
-            .session_manager
-            .list_sessions_by_types(VISIBLE_CHAT_TYPES)
-            .await
-            .unwrap_or_default();
-        sessions
-            .into_iter()
-            .filter(|session| session.archived_at.is_none())
-            .map(|session| ChatSummary {
-                id: session.id.clone(),
-                title: display_title(&session),
-                updated_at: session.updated_at,
-            })
-            .collect()
-    }
-
-    async fn handle_list_chats(&self, current_session_id: &str) -> CallToolResult {
-        let mut chats = self.visible_chats().await;
-        chats.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
-        let total = chats.len();
-        chats.truncate(MAX_CHATS_SHOWN);
-
-        let mut lines = vec![
-            "Chats you can message (use the title or session id as the 'to' value):".to_string(),
-        ];
-        for chat in &chats {
-            let marker = if chat.id == current_session_id {
-                " (this chat)"
-            } else {
-                ""
-            };
-            lines.push(format!("- \"{}\" (id: {}){}", chat.title, chat.id, marker));
-        }
-        if total > chats.len() {
-            lines.push(format!(
-                "(Showing {} of {} chats; use a chat's session id if it is not listed.)",
-                chats.len(),
-                total
-            ));
-        }
-        CallToolResult::success(vec![ContentBlock::text(lines.join("\n"))])
-    }
-
-    async fn handle_send_message(
-        &self,
-        ctx: &ToolCallContext,
-        arguments: Option<JsonObject>,
-    ) -> CallToolResult {
-        let args: SendMessageArgs = match serde_json::from_value(serde_json::Value::Object(
-            arguments.unwrap_or_default(),
-        )) {
+pub(crate) async fn call(
+    services: Arc<StateMachineServices>,
+    session: &Session,
+    arguments: Option<JsonObject>,
+) -> CallToolResult {
+    let args: SendMessageArgs =
+        match serde_json::from_value(serde_json::Value::Object(arguments.unwrap_or_default())) {
             Ok(args) => args,
             Err(error) => {
                 return CallToolResult::error(vec![ContentBlock::text(format!(
@@ -113,142 +63,154 @@ impl AgentMessagesClient {
                 ))]);
             }
         };
-        let body = args.message.trim();
-        if body.is_empty() {
-            return CallToolResult::error(vec![ContentBlock::text(
-                "Message text must not be empty.",
-            )]);
-        }
-        let to = args.to.trim();
-        if to.is_empty() {
-            return CallToolResult::error(vec![ContentBlock::text(
-                "Recipient chat must not be empty.",
-            )]);
-        }
+    let to = args.to.as_deref().unwrap_or_default().trim();
+    let body = args.message.as_deref().unwrap_or_default().trim();
+    if to.is_empty() && body.is_empty() {
+        return list_chats(&services, &session.id).await;
+    }
+    if body.is_empty() {
+        return CallToolResult::error(vec![ContentBlock::text("Message text must not be empty.")]);
+    }
+    if to.is_empty() {
+        return CallToolResult::error(vec![ContentBlock::text(
+            "Recipient chat must not be empty.",
+        )]);
+    }
 
-        let Some(services) = ctx.services().cloned() else {
-            return CallToolResult::error(vec![ContentBlock::text(
-                "Sending messages is not available in this context.",
-            )]);
-        };
+    let from_title = match services
+        .session_manager
+        .get_session(&session.id, false)
+        .await
+    {
+        Ok(target) => display_title(&target),
+        Err(_) => session.id.clone(),
+    };
 
-        let from_title = match self
-            .context
-            .session_manager
-            .get_session(&ctx.session_id, false)
+    let chats = visible_chats(&services).await;
+    let recipient = match resolve_recipient(&chats, to, &session.id) {
+        Ok(chat) => chat,
+        Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
+    };
+
+    let message = build_agent_message(&session.id, &from_title, body);
+    let summary = format!("Sent a message to '{}'.", recipient.title);
+
+    let steered = services.session_is_busy(&recipient.id)
+        && match services
+            .steer_if_active(&recipient.id, message.clone())
             .await
         {
-            Ok(session) => display_title(&session),
-            Err(_) => ctx.session_id.clone(),
+            Ok(accepted) => accepted,
+            Err(error) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Could not deliver message to '{}': {error}",
+                    recipient.title
+                ))]);
+            }
         };
-
-        let chats = self.visible_chats().await;
-        let recipient = match resolve_recipient(&chats, to, &ctx.session_id) {
-            Ok(chat) => chat,
-            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
+    if !steered {
+        let target = match services
+            .session_manager
+            .get_session(&recipient.id, false)
+            .await
+        {
+            Ok(target) => target,
+            Err(error) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Could not open chat '{}': {error}",
+                    recipient.title
+                ))]);
+            }
         };
-
-        let message = build_agent_message(&ctx.session_id, &from_title, body);
-        let summary = format!("Sent a message to '{}'.", recipient.title);
-
-        let steered = services.session_is_busy(&recipient.id)
-            && match services
-                .steer_if_active(&recipient.id, message.clone())
-                .await
-            {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    return CallToolResult::error(vec![ContentBlock::text(format!(
-                        "Could not deliver message to '{}': {error}",
-                        recipient.title
-                    ))]);
-                }
-            };
-        if !steered {
-            let target = match self
-                .context
-                .session_manager
-                .get_session(&recipient.id, false)
-                .await
-            {
-                Ok(session) => session,
-                Err(error) => {
-                    return CallToolResult::error(vec![ContentBlock::text(format!(
-                        "Could not open chat '{}': {error}",
-                        recipient.title
-                    ))]);
-                }
-            };
-            services.touch_session(&recipient.id).await;
-            if let Err(error) = services.restore_provider_from_session(&target).await {
+        services.touch_session(&recipient.id).await;
+        if let Err(error) = services.restore_provider_from_session(&target).await {
+            return CallToolResult::error(vec![ContentBlock::text(format!(
+                "Could not wake chat '{}': {error}",
+                recipient.title
+            ))]);
+        }
+        let services_bg = Arc::clone(&services);
+        let target_id = recipient.id.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            run_background_reply(services_bg, target_id, message, Some(started_tx)).await;
+        });
+        match started_rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
                 return CallToolResult::error(vec![ContentBlock::text(format!(
                     "Could not wake chat '{}': {error}",
                     recipient.title
                 ))]);
             }
-            let services_bg = Arc::clone(&services);
-            let target_id = recipient.id.clone();
-            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                run_background_reply(services_bg, target_id, message, Some(started_tx)).await;
-            });
-            match started_rx.await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    return CallToolResult::error(vec![ContentBlock::text(format!(
-                        "Could not wake chat '{}': {error}",
-                        recipient.title
-                    ))]);
-                }
-                Err(_) => {
-                    return CallToolResult::error(vec![ContentBlock::text(format!(
-                        "Could not wake chat '{}'.",
-                        recipient.title
-                    ))]);
-                }
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Could not wake chat '{}'.",
+                    recipient.title
+                ))]);
             }
         }
-
-        let mut result = CallToolResult::success(vec![ContentBlock::text(summary)]);
-        result.structured_content = Some(serde_json::json!({
-            "status": "sent",
-            "recipient": recipient.title,
-            "recipientSessionId": recipient.id,
-            "message": body,
-        }));
-        result
     }
+
+    let mut result = CallToolResult::success(vec![ContentBlock::text(summary)]);
+    result.structured_content = Some(serde_json::json!({
+        "status": "sent",
+        "recipient": recipient.title,
+        "recipientSessionId": recipient.id,
+        "message": body,
+    }));
+    result
 }
 
-#[async_trait::async_trait]
-impl PlatformExtension for AgentMessagesClient {
-    async fn list_tools(&self, _session_id: &str) -> Result<Vec<Tool>, Error> {
-        Ok(vec![send_message_tool(), list_chats_tool()])
-    }
-
-    async fn call_tool(
-        &self,
-        ctx: &ToolCallContext,
-        name: &str,
-        arguments: Option<JsonObject>,
-        _cancellation_token: CancellationToken,
-    ) -> Result<CallToolResult, Error> {
-        Ok(match name {
-            SEND_MESSAGE_TOOL_NAME => self.handle_send_message(ctx, arguments).await,
-            LIST_CHATS_TOOL_NAME => self.handle_list_chats(&ctx.session_id).await,
-            _ => CallToolResult::error(vec![ContentBlock::text(format!("Unknown tool: {name}"))]),
+async fn visible_chats(services: &StateMachineServices) -> Vec<ChatSummary> {
+    let sessions = services
+        .session_manager
+        .list_sessions_by_types(VISIBLE_CHAT_TYPES)
+        .await
+        .unwrap_or_default();
+    sessions
+        .into_iter()
+        .filter(|session| session.archived_at.is_none())
+        .map(|session| ChatSummary {
+            id: session.id.clone(),
+            title: display_title(&session),
+            updated_at: session.updated_at,
         })
-    }
+        .collect()
+}
 
-    fn get_info(&self) -> Option<&InitializeResult> {
-        Some(&self.info)
+async fn list_chats(services: &StateMachineServices, current_session_id: &str) -> CallToolResult {
+    let mut chats = visible_chats(services).await;
+    chats.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+    let total = chats.len();
+    chats.truncate(MAX_CHATS_SHOWN);
+
+    let mut lines =
+        vec!["Chats you can message (use the title or session id as the 'to' value):".to_string()];
+    for chat in &chats {
+        let marker = if chat.id == current_session_id {
+            " (this chat)"
+        } else {
+            ""
+        };
+        lines.push(format!("- \"{}\" (id: {}){}", chat.title, chat.id, marker));
     }
+    if total > chats.len() {
+        lines.push(format!(
+            "(Showing {} of {} chats; use a chat's session id if it is not listed.)",
+            chats.len(),
+            total
+        ));
+    }
+    CallToolResult::success(vec![ContentBlock::text(lines.join("\n"))])
 }
 
 #[derive(Debug, Deserialize)]
 struct SendMessageArgs {
-    to: String,
-    message: String,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,42 +218,6 @@ struct ChatSummary {
     id: String,
     title: String,
     updated_at: chrono::DateTime<chrono::Utc>,
-}
-
-fn send_message_tool() -> Tool {
-    let schema = serde_json::json!({
-        "type": "object",
-        "properties": {
-            "to": {
-                "type": "string",
-                "description": "Recipient chat title or session id. Call list_chats to see available chats."
-            },
-            "message": {
-                "type": "string",
-                "description": "Message text to deliver to the agent in the recipient chat."
-            }
-        },
-        "required": ["to", "message"],
-        "additionalProperties": false
-    });
-    Tool::new(
-        SEND_MESSAGE_TOOL_NAME.to_string(),
-        "Send a message to the agent in another chat. The recipient chat sees the message as received from this chat and wakes up to process it if it is idle. The result confirms which chat the message was sent to.".to_string(),
-        schema.as_object().expect("send_message schema is an object").clone(),
-    )
-}
-
-fn list_chats_tool() -> Tool {
-    let schema = serde_json::json!({
-        "type": "object",
-        "properties": {},
-        "additionalProperties": false
-    });
-    Tool::new(
-        LIST_CHATS_TOOL_NAME.to_string(),
-        "List the chats (sessions) that can receive messages with send_message, including their titles and session ids.".to_string(),
-        schema.as_object().expect("list_chats schema is an object").clone(),
-    )
 }
 
 fn display_title(session: &Session) -> String {
@@ -346,7 +272,7 @@ fn resolve_recipient(
     }
 
     Err(format!(
-        "No chat matches '{query}'. Call list_chats to see available chats."
+        "No chat matches '{query}'. Call send_message with no arguments to see available chats."
     ))
 }
 

@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+use super::agent_messages;
 use crate::agents::extension::ExtensionConfig;
 use crate::agents::platform_extensions::{is_hidden_extension, PLATFORM_EXTENSIONS};
 use crate::agents::services::StateMachineServices;
@@ -22,15 +23,15 @@ use crate::session::{Session, SessionType};
 pub(crate) const SET_THINKING_EFFORT_TOOL_NAME: &str = "set_thinking_effort";
 pub(crate) const MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME: &str = "manage_extensions_and_skills";
 const MAX_ITEM_SUMMARY_CHARS: usize = 160;
-/// Reserved for the future native send_message tool so extension tools cannot claim the name.
-pub(crate) const RESERVED_SEND_MESSAGE_TOOL_NAME: &str = "send_message";
 
 pub(crate) fn is_native_tool_name(name: &str) -> bool {
-    is_dispatchable_native_tool_name(name) || name == RESERVED_SEND_MESSAGE_TOOL_NAME
+    is_dispatchable_native_tool_name(name)
 }
 
 pub(crate) fn is_dispatchable_native_tool_name(name: &str) -> bool {
-    name == SET_THINKING_EFFORT_TOOL_NAME || name == MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME
+    name == SET_THINKING_EFFORT_TOOL_NAME
+        || name == MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME
+        || name == agent_messages::SEND_MESSAGE_TOOL_NAME
 }
 
 /// Read-only management keeps the auto-allow of the read-only tools it replaced
@@ -110,6 +111,7 @@ fn tools_for_session_type(session_type: SessionType) -> Vec<Tool> {
         vec![
             set_thinking_effort_tool(),
             manage_extensions_and_skills_tool(),
+            agent_messages::send_message_tool(),
         ]
     }
 }
@@ -192,6 +194,12 @@ pub(crate) async fn call(
                 );
             }
             manage_items(&services, session, snapshot, arguments, cancel).await
+        }
+        agent_messages::SEND_MESSAGE_TOOL_NAME => {
+            if session.session_type == SessionType::SubAgent {
+                return tool_error("send_message is only available in the main session.");
+            }
+            agent_messages::call(services, session, arguments).await
         }
         _ => tool_error(format!("Unknown tool: {name}")),
     }
@@ -1375,6 +1383,89 @@ mod tests {
         assert_eq!(
             full_extension_description(&blank_ghost),
             "Built-in extension."
+        );
+    }
+
+    fn call_text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    async fn send_message_call(
+        services: &Arc<StateMachineServices>,
+        session: &Session,
+        arguments: Option<serde_json::Value>,
+    ) -> (bool, String) {
+        let arguments = arguments.and_then(|value| value.as_object().cloned());
+        let result = call(
+            Arc::clone(services),
+            session,
+            None,
+            agent_messages::SEND_MESSAGE_TOOL_NAME,
+            arguments,
+            CancellationToken::default(),
+        )
+        .await;
+        (!result.is_error.unwrap_or(false), call_text(&result))
+    }
+
+    #[tokio::test]
+    async fn send_message_is_always_advertised_in_main_sessions() {
+        let (_dir, _services, session, _) = test_setup(TODO_CONFIG).await;
+        let names: Vec<String> = tools(&session)
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert!(names.iter().any(|name| name == "send_message"), "{names:?}");
+        assert!(tools_for_session_type(SessionType::SubAgent).is_empty());
+        assert!(is_native_tool_name("send_message"));
+        assert!(is_dispatchable_native_tool_name("send_message"));
+        assert!(!PLATFORM_EXTENSIONS.contains_key("agent_messages"));
+    }
+
+    #[tokio::test]
+    async fn send_message_lists_chats_and_validates_arguments() {
+        let (dir, services, session, _) = test_setup(TODO_CONFIG).await;
+        let recipient = services
+            .platform_context()
+            .session_manager
+            .create_session(
+                dir.path().to_path_buf(),
+                "Recipient Chat".to_string(),
+                SessionType::User,
+                GooseMode::default(),
+            )
+            .await
+            .unwrap();
+        let (ok, text) = send_message_call(&services, &session, None).await;
+        assert!(
+            ok && text.contains("\"Recipient Chat\"") && text.contains(&recipient.id),
+            "{text}"
+        );
+        assert!(text.contains("(this chat)"), "{text}");
+        let (ok, text) = send_message_call(&services, &session, Some(json!({}))).await;
+        assert!(ok && text.contains("Recipient Chat"), "{text}");
+        let missing_text = json!({"to": recipient.id.clone()});
+        let (ok, text) = send_message_call(&services, &session, Some(missing_text)).await;
+        assert!(
+            !ok && text.contains("Message text must not be empty."),
+            "{text}"
+        );
+        let (ok, text) =
+            send_message_call(&services, &session, Some(json!({"message": "hi"}))).await;
+        assert!(
+            !ok && text.contains("Recipient chat must not be empty."),
+            "{text}"
+        );
+        let self_target = json!({"to": session.id.clone(), "message": "hi"});
+        let (ok, text) = send_message_call(&services, &session, Some(self_target)).await;
+        assert!(
+            !ok && text.contains("cannot send a message to the current chat"),
+            "{text}"
         );
     }
 }

@@ -1,7 +1,7 @@
 mod registry;
 pub(crate) use registry::is_platform;
 pub use registry::PlatformExtensions;
-pub mod agent_messages;
+mod agent_messages;
 #[cfg(feature = "tree-sitter")]
 pub mod analyze;
 #[cfg(feature = "platform-apps")]
@@ -27,23 +27,6 @@ use once_cell::sync::Lazy;
 pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>> = Lazy::new(
     || {
         let mut map = HashMap::new();
-
-        map.insert(
-            agent_messages::EXTENSION_NAME,
-            PlatformExtensionDef {
-                name: agent_messages::EXTENSION_NAME,
-                display_name: "Agent Messages",
-                description: "Send messages to agents in other chats and wake idle chats",
-                default_enabled: true,
-                unprefixed_tools: false,
-                hidden: false,
-                client_factory: |ctx| {
-                    Some(Box::new(
-                        agent_messages::AgentMessagesClient::new(ctx).unwrap(),
-                    ))
-                },
-            },
-        );
 
         #[cfg(feature = "tree-sitter")]
         map.insert(
@@ -228,12 +211,13 @@ pub struct PlatformExtensionDef {
 
 /// Extensions removed from the platform registry. Legacy configs for them are
 /// ignored instead of being treated as MCP extensions that cannot start.
-pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 5] = [
+pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 6] = [
     "code_execution",
     "developer",
     "chatrecall",
     "tom",
     "extensionmanager",
+    "agent_messages",
 ];
 
 pub(crate) fn is_legacy_removed_extension(name: &str) -> bool {
