@@ -85,8 +85,11 @@ impl TokenCounter {
         match self.tokenizer.encode(text, false) {
             Ok(encoding) => encoding.len(),
             Err(error) => {
-                tracing::warn!(%error, "DeepSeek V4.1 tokenizer failed to encode text");
-                text.len()
+                tracing::warn!(
+                    %error,
+                    "DeepSeek V4.1 tokenizer failed to encode text; using a character-based estimate"
+                );
+                fallback_token_estimate(text)
             }
         }
     }
@@ -224,6 +227,13 @@ impl TokenCounter {
             .expect("token cache mutex poisoned")
             .len()
     }
+}
+
+/// Fallback estimate for text the tokenizer could not encode: about four
+/// characters per token. Deliberately not a UTF-8 byte length, which would
+/// overstate the count several times over.
+fn fallback_token_estimate(text: &str) -> usize {
+    text.chars().count().div_ceil(4)
 }
 
 async fn get_tokenizer() -> Result<Arc<Tokenizer>, String> {
@@ -421,5 +431,14 @@ mod tests {
 
         assert_eq!(counter.count_tokens(""), 0);
         assert_eq!(counter.count_tokens("hello"), 1);
+    }
+
+    #[test]
+    fn test_fallback_token_estimate_uses_characters_not_bytes() {
+        assert_eq!(fallback_token_estimate(""), 0);
+        assert_eq!(fallback_token_estimate("a"), 1);
+        assert_eq!(fallback_token_estimate("hello"), 2);
+        // 10 characters but 30 UTF-8 bytes: 3 tokens, not 8.
+        assert_eq!(fallback_token_estimate("上下文窗口的令牌计数"), 3);
     }
 }
