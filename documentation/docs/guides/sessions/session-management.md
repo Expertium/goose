@@ -200,12 +200,6 @@ Search allows you to find specific content within sessions or find specific sess
 
     This searches the content of messages in your conversations. The search is limited to the 10 most recent matching messages across sessions. If your search term appears in many messages, the search will only return a subset of sessions.
 
-    :::tip Ask goose directly
-    You can also use the built-in [Chat Recall extension](/docs/mcp/chatrecall-mcp) to ask goose to search your conversation history:
-    - "Find my earlier conversation about React hooks from last week"
-    - "Show me sessions where I worked on database migrations"
-    :::
-
   </TabItem>
   <TabItem value="cli" label="goose CLI">
 
@@ -239,10 +233,6 @@ Search allows you to find specific content within sessions or find specific sess
 
     goose will search your session history and show relevant conversations with context from matching sessions.
     
-    :::info
-    This functionality requires the built-in [Chatrecall extension](/docs/mcp/chatrecall-mcp) to be enabled.
-    :::
-
     #### Search Session Data Directly
     
     The [`session list`](/docs/guides/goose-cli-commands#session-list-options) subcommand with supported options can be useful for some search operations.
