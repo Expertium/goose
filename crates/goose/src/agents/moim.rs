@@ -165,6 +165,7 @@ mod tests {
     use crate::agents::platform_extensions::PlatformExtension;
     use crate::agents::tool_execution::ToolCallContext;
     use crate::config::ExtensionConfig;
+    use crate::session::{EnabledExtensionsState, ExtensionState};
     use rmcp::model::{CallToolResult, InitializeResult, JsonObject, Tool};
     use rmcp::ServiceError;
     use std::sync::Arc;
@@ -327,15 +328,45 @@ mod tests {
 
     #[tokio::test]
     async fn removed_tom_settings_are_not_injected_into_the_turn_context() {
-        std::env::set_var("GOOSE_MOIM_MESSAGE_TEXT", "removed-guardrail-text");
-        std::env::set_var("GOOSE_MOIM_MESSAGE_FILE", "/tmp/removed-guardrail.md");
+        let _guard = env_lock::lock_env([
+            ("GOOSE_MOIM_MESSAGE_TEXT", Some("removed-guardrail-text")),
+            ("GOOSE_MOIM_MESSAGE_FILE", Some("/tmp/removed-guardrail.md")),
+        ]);
         let (session_id, em, _tmp) = session_and_manager().await;
+        let session_manager = em.platform_context().session_manager;
+        let session = session_manager
+            .get_session(&session_id, false)
+            .await
+            .unwrap();
+        let mut extension_data = session.extension_data.clone();
+        let platform = |name: &str| ExtensionConfig::Platform {
+            name: name.to_string(),
+            description: String::new(),
+            display_name: None,
+            bundled: None,
+            available_tools: Vec::new(),
+        };
+        EnabledExtensionsState::new(vec![platform("tom"), platform("todo")])
+            .to_extension_data(&mut extension_data)
+            .unwrap();
+        session_manager
+            .update(&session_id)
+            .extension_data(extension_data)
+            .apply()
+            .await
+            .unwrap();
         let lease = em.current_tools(&session_id).await.unwrap();
+        assert!(
+            lease
+                .platform_tools()
+                .await
+                .iter()
+                .any(|tool| tool.name.starts_with("todo__")),
+            "the platform extension MOIM path must be active"
+        );
         let message = turn_context_message(&session_id, &em, &lease, 0, 100, chrono::Local::now())
             .await
             .expect("turn context should be produced");
-        std::env::remove_var("GOOSE_MOIM_MESSAGE_TEXT");
-        std::env::remove_var("GOOSE_MOIM_MESSAGE_FILE");
 
         let text = message.content[0].as_text().unwrap();
         assert!(!text.contains("removed-guardrail-text"));

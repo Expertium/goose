@@ -299,6 +299,14 @@ pub(crate) fn removed_tom_setting_warnings(lookup: impl Fn(&str) -> Option<Strin
         .collect()
 }
 
+/// Logs entries for removed extensions in any config layer (read-only layers are
+/// pruned silently by the read migration) when the backend starts.
+pub(crate) fn warn_removed_extension_config(config: &Config) {
+    for name in crate::config::extensions::removed_extensions_in_config_layers(config) {
+        tracing::warn!("{}", crate::config::removed_extension_warning(&name));
+    }
+}
+
 /// Logs the removed `tom` settings when the backend starts.
 pub(crate) fn warn_removed_tom_settings() {
     let lookup = |key: &str| Config::global().get_param::<String>(key).ok();
@@ -371,11 +379,11 @@ mod removed_extension_tests {
 
     #[test]
     fn starting_the_backend_warns_when_moim_settings_are_still_set() {
-        std::env::set_var("GOOSE_MOIM_MESSAGE_TEXT", "always answer in French");
-        std::env::set_var("GOOSE_MOIM_MESSAGE_FILE", "/tmp/moim.md");
+        let _guard = env_lock::lock_env([
+            ("GOOSE_MOIM_MESSAGE_TEXT", Some("always answer in French")),
+            ("GOOSE_MOIM_MESSAGE_FILE", Some("/tmp/moim.md")),
+        ]);
         let logs = capture(warn_removed_tom_settings);
-        std::env::remove_var("GOOSE_MOIM_MESSAGE_TEXT");
-        std::env::remove_var("GOOSE_MOIM_MESSAGE_FILE");
         let warnings: Vec<_> = logs
             .iter()
             .filter(|log| log.contains("GOOSE_MOIM_MESSAGE"))
@@ -383,6 +391,28 @@ mod removed_extension_tests {
         assert_eq!(warnings.len(), 2, "{logs:?}");
         assert!(
             warnings.iter().all(|log| log.contains("Level(Warn)")),
+            "{logs:?}"
+        );
+    }
+
+    #[test]
+    fn startup_warns_about_removed_extension_in_a_lower_config_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower = dir.path().join("system.yaml");
+        let writable = dir.path().join("config.yaml");
+        std::fs::write(
+            &lower,
+            "extensions:\n  tom:\n    type: builtin\n    name: tom\n    enabled: false\n",
+        )
+        .unwrap();
+        std::fs::write(&writable, "extensions: {}\n").unwrap();
+        let config =
+            Config::new_with_config_paths(vec![lower, writable], dir.path().join("secrets.yaml"))
+                .unwrap();
+        let logs = capture(|| warn_removed_extension_config(&config));
+        assert!(
+            logs.iter()
+                .any(|log| log.contains("tom") && log.contains("GOOSE_MOIM")),
             "{logs:?}"
         );
     }

@@ -94,7 +94,7 @@ pub(crate) fn migrate_legacy_removed_extensions(
             // The read path prunes stale entries in memory on every config read; the write
             // path is where the removal is persisted, so only that path warns the user.
             if let Some(name) = key.as_str() {
-                warn_removed_extension(name);
+                tracing::warn!("{}", removed_extension_warning(name));
             }
         }
         extensions_map.shift_remove(&key);
@@ -103,18 +103,15 @@ pub(crate) fn migrate_legacy_removed_extensions(
     true
 }
 
-/// Explains a removed extension entry that is being dropped from the config.
-fn warn_removed_extension(name: &str) {
+/// Explains that an entry for a removed extension is ignored.
+pub(crate) fn removed_extension_warning(name: &str) -> String {
     if name == "tom" {
-        tracing::warn!(
-            "Removed the 'tom' extension from config: it was removed from Goose and \
-             GOOSE_MOIM_MESSAGE_TEXT / GOOSE_MOIM_MESSAGE_FILE are no longer read. Put \
-             persistent instructions in a .goosehints file or a recipe instead."
-        );
+        "The 'tom' extension was removed from Goose: GOOSE_MOIM_MESSAGE_TEXT and \
+         GOOSE_MOIM_MESSAGE_FILE are no longer read. Put persistent instructions in a \
+         .goosehints file or a recipe instead."
+            .to_string()
     } else {
-        tracing::warn!(
-            "Removed the '{name}' extension from config: it was removed from Goose and is no longer loaded."
-        );
+        format!("The '{name}' extension was removed from Goose and its config entry is ignored.")
     }
 }
 

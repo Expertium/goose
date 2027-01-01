@@ -30,6 +30,7 @@ pub use extensions::DEFAULT_DISPLAY_NAME;
 pub use extensions::DEFAULT_EXTENSION;
 pub use extensions::DEFAULT_EXTENSION_DESCRIPTION;
 pub use extensions::DEFAULT_EXTENSION_TIMEOUT;
+pub(crate) use migrations::removed_extension_warning;
 pub use providers::{
     clear_active_provider, get_active_model, get_active_provider, get_provider_entry,
     set_active_provider, set_provider_entry, ProviderEntry,

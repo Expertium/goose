@@ -613,6 +613,7 @@ impl StateMachineServices {
         config: StateMachineServicesConfig,
         disabled_extension_keys: Arc<HashSet<String>>,
     ) -> Arc<Self> {
+        crate::agents::platform_extensions::warn_removed_extension_config(Config::global());
         crate::agents::platform_extensions::warn_removed_tom_settings();
         let mut default_client = client_context(&config.goose_platform, None);
         default_client.capabilities.elicitation_handler = config.elicitation_handler;
