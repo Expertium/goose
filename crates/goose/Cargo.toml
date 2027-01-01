@@ -39,7 +39,6 @@ local-inference = [
     "dep:candle-nn",
     "dep:candle-transformers",
     "oi-kit-providers/local-inference-hf-hub",
-    "dep:tokenizers",
     "dep:symphonia",
     "dep:rubato",
     "dep:byteorder",
@@ -133,7 +132,8 @@ async-trait = { workspace = true }
 async-stream = { workspace = true }
 minijinja = { version = "2.18", default-features = false, features = ["loader", "multi_template", "serde", "builtins"] }
 include_dir = { workspace = true }
-tiktoken-rs = { version = "0.12", default-features = false }
+zstd = "0.14.3"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 chrono = { workspace = true }
 clap = { workspace = true }
 indoc = { workspace = true }
@@ -205,7 +205,6 @@ candle-core = { workspace = true, optional = true }
 candle-nn = { workspace = true, optional = true }
 candle-transformers = { version = "0.11", default-features = false, optional = true }
 byteorder = { version = "1.5", default-features = false, features = ["std"], optional = true }
-tokenizers = { version = "0.23", default-features = false, features = ["onig"], optional = true }
 symphonia = { version = "0.6", default-features = false, features = ["aac", "adpcm", "alac", "isomp4", "mkv", "mp3", "pcm", "vorbis", "wav"], optional = true }
 rubato = { version = "5.0", default-features = false, optional = true }
 sys-info = { version = "0.9", default-features = false }

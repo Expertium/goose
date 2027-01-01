@@ -4734,7 +4734,7 @@
     "defaultMessage": "上下文窗口"
   },
   "contextXray.tokenizerNote": {
-    "defaultMessage": "词元数量由 o200k 分词器估算。"
+    "defaultMessage": "词元数量由 DeepSeek V4.1 分词器估算。"
   },
   "contextXray.usage": {
     "defaultMessage": "/ {limit} 个词元 · 占上下文窗口的 {percent}"

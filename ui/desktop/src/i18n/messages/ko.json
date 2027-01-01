@@ -4734,7 +4734,7 @@
     "defaultMessage": "컨텍스트 창"
   },
   "contextXray.tokenizerNote": {
-    "defaultMessage": "토큰 수는 o200k 토크나이저로 추정됩니다."
+    "defaultMessage": "토큰 수는 DeepSeek V4.1 토크나이저로 추정됩니다."
   },
   "contextXray.usage": {
     "defaultMessage": "/ {limit} 토큰 · 컨텍스트 창의 {percent}"

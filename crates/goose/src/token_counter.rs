@@ -2,12 +2,16 @@ use lru::LruCache;
 use rmcp::model::Tool;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
-use tiktoken_rs::CoreBPE;
+use tokenizers::Tokenizer;
 use tokio::sync::OnceCell;
 
 use crate::conversation::message::Message;
 
-static TOKENIZER: OnceCell<Arc<CoreBPE>> = OnceCell::const_new();
+/// Zstd-compressed `tokenizer.json` from deepseek-ai/DeepSeek-V4.1-Flash-1214.
+const DEEPSEEK_V41_TOKENIZER_ZST: &[u8] =
+    include_bytes!("token_data/deepseek_v41_tokenizer.json.zst");
+
+static TOKENIZER: OnceCell<Arc<Tokenizer>> = OnceCell::const_new();
 static SHARED_COUNTER: OnceCell<Arc<TokenCounter>> = OnceCell::const_new();
 
 const MAX_TOKEN_CACHE_SIZE: usize = 1_024;
@@ -24,7 +28,7 @@ const ENUM_ITEM: usize = 3;
 const FUNC_END: usize = 12;
 
 pub struct TokenCounter {
-    tokenizer: Arc<CoreBPE>,
+    tokenizer: Arc<Tokenizer>,
     token_cache: Mutex<LruCache<TokenCacheKey, usize>>,
 }
 
@@ -66,14 +70,25 @@ impl TokenCounter {
             return count;
         }
 
-        let tokens = self.tokenizer.encode_with_special_tokens(text);
-        let count = tokens.len();
+        let count = self.count_text_tokens(text);
 
         self.token_cache
             .lock()
             .expect("token cache mutex poisoned")
             .put(cache_key, count);
         count
+    }
+
+    /// Counts tokens with the bundled DeepSeek V4.1 tokenizer, adding no
+    /// special tokens.
+    fn count_text_tokens(&self, text: &str) -> usize {
+        match self.tokenizer.encode(text, false) {
+            Ok(encoding) => encoding.len(),
+            Err(error) => {
+                tracing::warn!(%error, "DeepSeek V4.1 tokenizer failed to encode text");
+                text.len()
+            }
+        }
     }
 
     pub fn count_tokens_for_tools(&self, tools: &[Tool]) -> usize {
@@ -211,14 +226,18 @@ impl TokenCounter {
     }
 }
 
-async fn get_tokenizer() -> Result<Arc<CoreBPE>, String> {
-    Ok(TOKENIZER
-        .get_or_init(|| async {
-            let bpe = tiktoken_rs::o200k_base().expect("Failed to initialize o200k_base tokenizer");
-            Arc::new(bpe)
-        })
+async fn get_tokenizer() -> Result<Arc<Tokenizer>, String> {
+    TOKENIZER
+        .get_or_try_init(|| async { load_tokenizer().map(Arc::new) })
         .await
-        .clone())
+        .cloned()
+}
+
+fn load_tokenizer() -> Result<Tokenizer, String> {
+    let json = zstd::stream::decode_all(DEEPSEEK_V41_TOKENIZER_ZST)
+        .map_err(|error| format!("Failed to decompress the DeepSeek V4.1 tokenizer: {error}"))?;
+    Tokenizer::from_bytes(&json)
+        .map_err(|error| format!("Failed to load the DeepSeek V4.1 tokenizer: {error}"))
 }
 
 pub async fn create_token_counter() -> Result<TokenCounter, String> {
@@ -339,5 +358,68 @@ mod tests {
 
         assert!(counter.cache_size() > 0);
         assert!(counter.cache_size() <= MAX_TOKEN_CACHE_SIZE);
+    }
+
+    #[tokio::test]
+    async fn test_deepseek_v41_token_counts() {
+        let counter = create_token_counter().await.unwrap();
+
+        // Expected counts come from the DeepSeek V4.1 tokenizer.json with
+        // add_special_tokens=false; o200k counts are noted for contrast.
+        assert_eq!(
+            counter.count_tokens("The quick brown fox jumps over the lazy dog."),
+            10
+        );
+        assert_eq!(
+            counter.count_tokens(
+                "Token counts are estimated with the DeepSeek V4.1 tokenizer and scaled to the provider-reported total when available."
+            ),
+            25 // o200k: 24
+        );
+        assert_eq!(
+            counter.count_tokens("{\"query\":\"weather in San Francisco\"}"),
+            8
+        );
+    }
+
+    #[tokio::test]
+    async fn test_deepseek_v41_counts_cjk_and_emoji() {
+        let counter = create_token_counter().await.unwrap();
+
+        assert_eq!(
+            counter.count_tokens("上下文窗口的令牌计数使用 DeepSeek V4.1 分词器进行估算。"),
+            19 // o200k: 22
+        );
+        assert_eq!(
+            counter.count_tokens("トークン数は DeepSeek V4.1 トークナイザーで推定されます。"),
+            23 // o200k: 22
+        );
+        assert_eq!(counter.count_tokens("Hello 👋 world 🌍"), 6);
+    }
+
+    #[tokio::test]
+    async fn test_deepseek_v41_special_token_spellings() {
+        let counter = create_token_counter().await.unwrap();
+
+        // DeepSeek special tokens are each one token; o200k splits them apart.
+        assert_eq!(
+            counter.count_tokens("<｜begin▁of▁sentence｜>hello<｜end▁of▁sentence｜>"),
+            3 // o200k: 23
+        );
+        assert_eq!(counter.count_tokens("<｜▁pad▁｜>"), 1); // o200k: 9
+        assert_eq!(counter.count_tokens("<｜place▁holder▁no▁0｜>"), 1); // o200k: 14
+        assert_eq!(counter.count_tokens("<｜tool▁calls▁begin｜>"), 1); // o200k: 11
+        assert_eq!(
+            counter.count_tokens("Tool call placeholder: <｜tool▁calls▁begin｜>"),
+            6 // o200k: 15
+        );
+    }
+
+    #[tokio::test]
+    async fn test_count_tokens_does_not_add_special_tokens() {
+        let counter = create_token_counter().await.unwrap();
+
+        assert_eq!(counter.count_tokens(""), 0);
+        assert_eq!(counter.count_tokens("hello"), 1);
     }
 }

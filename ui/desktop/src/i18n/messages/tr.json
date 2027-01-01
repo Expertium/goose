@@ -4734,7 +4734,7 @@
     "defaultMessage": "Bağlam penceresi"
   },
   "contextXray.tokenizerNote": {
-    "defaultMessage": "Jeton sayıları o200k belirteçleyicisiyle tahmin edilir."
+    "defaultMessage": "Jeton sayıları DeepSeek V4.1 belirteçleyicisiyle tahmin edilir."
   },
   "contextXray.usage": {
     "defaultMessage": "/ {limit} jeton · bağlam penceresinin {percent} kadarı"

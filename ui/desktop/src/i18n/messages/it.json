@@ -4734,7 +4734,7 @@
     "defaultMessage": "Finestra di contesto"
   },
   "contextXray.tokenizerNote": {
-    "defaultMessage": "Il conteggio dei token è stimato con il tokenizer o200k."
+    "defaultMessage": "Il conteggio dei token è stimato con il tokenizer DeepSeek V4.1."
   },
   "contextXray.usage": {
     "defaultMessage": "di {limit} token · {percent} della finestra di contesto"

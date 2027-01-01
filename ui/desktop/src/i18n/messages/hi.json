@@ -4734,7 +4734,7 @@
     "defaultMessage": "कॉन्टेक्स्ट विंडो"
   },
   "contextXray.tokenizerNote": {
-    "defaultMessage": "टोकन गिनती o200k टोकनाइज़र से अनुमानित है।"
+    "defaultMessage": "टोकन गिनती DeepSeek V4.1 टोकनाइज़र से अनुमानित है।"
   },
   "contextXray.usage": {
     "defaultMessage": "{limit} टोकन में से · कॉन्टेक्स्ट विंडो का {percent}"

@@ -4734,7 +4734,7 @@
     "defaultMessage": "上下文視窗"
   },
   "contextXray.tokenizerNote": {
-    "defaultMessage": "token 數量由 o200k 分詞器估算。"
+    "defaultMessage": "token 數量由 DeepSeek V4.1 分詞器估算。"
   },
   "contextXray.usage": {
     "defaultMessage": "/ {limit} 個 token · 佔上下文視窗的 {percent}"

@@ -384,7 +384,7 @@
     "defaultMessage": "Contextvenster"
   },
   "contextXray.tokenizerNote": {
-    "defaultMessage": "Tokenaantallen zijn geschat met de o200k-tokenizer."
+    "defaultMessage": "Tokenaantallen zijn geschat met de DeepSeek V4.1-tokenizer."
   },
   "contextXray.usage": {
     "defaultMessage": "van {limit} tokens · {percent} van het contextvenster"
