@@ -409,6 +409,17 @@ pub struct SummonClient {
 
 type CachedSources = (Instant, PathBuf, Vec<SourceEntry>);
 
+fn delegate_effort_probe_session_id(
+    session: &Session,
+    provider_name: &str,
+    model_config: &oi_kit_providers::model::ModelConfig,
+) -> String {
+    format!(
+        "{}::delegate-effort[{}::{}]",
+        session.id, provider_name, model_config.model_name
+    )
+}
+
 fn apply_delegate_thinking_effort(
     provider_name: &str,
     model_config: oi_kit_providers::model::ModelConfig,
@@ -416,7 +427,9 @@ fn apply_delegate_thinking_effort(
     requested: Option<&str>,
 ) -> Result<oi_kit_providers::model::ModelConfig> {
     let Some(requested) = requested else {
-        if model_config.thinking_effort().is_some()
+        if model_config
+            .request_param::<String>("thinking_effort")
+            .is_some()
             || validate_requested_effort_support(provider_name, &model_config, support, "high")
                 .is_err()
         {
@@ -1444,7 +1457,7 @@ impl SummonClient {
             .resolve_provider_config(params, recipe, session)
             .await?;
         let support = self
-            .resolved_thinking_effort_support(&provider_name, session)
+            .resolved_thinking_effort_support(&provider_name, &model_config, session)
             .await;
         let model_config = apply_delegate_thinking_effort(
             &provider_name,
@@ -1480,16 +1493,29 @@ impl SummonClient {
     async fn resolved_thinking_effort_support(
         &self,
         provider_name: &str,
+        model_config: &oi_kit_providers::model::ModelConfig,
         session: &Session,
     ) -> ThinkingEffortSupport {
         let parent_name = crate::agents::provider_manager::provider_name_for(session).ok();
-        if parent_name.as_deref() != Some(provider_name) {
-            return ThinkingEffortSupport::Unspecified;
+        let parent_model = crate::agents::provider_manager::model_config_for(session).ok();
+        if parent_name.as_deref() == Some(provider_name)
+            && parent_model.as_ref().map(|m| &m.model_name) == Some(&model_config.model_name)
+        {
+            if let Some(provider) = self.context.providers.pinned(session).await {
+                return provider.thinking_effort_support();
+            }
         }
-        let Some(provider) = self.context.providers.pinned(session).await else {
-            return ThinkingEffortSupport::Unspecified;
+
+        let mut target = session.clone();
+        target.id = delegate_effort_probe_session_id(session, provider_name, model_config);
+        target.provider_name = Some(provider_name.to_string());
+        target.model_config = Some(model_config.clone());
+        let support = match self.context.providers.provider_for(&target).await {
+            Ok(provider) => provider.thinking_effort_support(),
+            Err(_) => ThinkingEffortSupport::Unspecified,
         };
-        provider.thinking_effort_support()
+        self.context.providers.release(&target.id);
+        support
     }
 
     fn resolve_model_config(
@@ -1915,6 +1941,21 @@ mod tests {
         let inherited = base().with_thinking_effort(ThinkingEffort::Low);
         let high = effort(ThinkingEffortSupport::Unspecified, Some("high"), inherited).unwrap();
         assert_eq!(high, Some(ThinkingEffort::High));
+        let raw_default = base().with_merged_request_params(std::collections::HashMap::from([(
+            "thinking_effort".to_string(),
+            serde_json::json!("default"),
+        )]));
+        let preserved = apply_delegate_thinking_effort(
+            "openai",
+            raw_default,
+            &ThinkingEffortSupport::Unspecified,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            preserved.request_param::<String>("thinking_effort"),
+            Some("default".to_string())
+        );
     }
 
     #[tokio::test]
@@ -3379,5 +3420,123 @@ You review code."#;
         assert!(error
             .to_string()
             .contains("No model configured for provider 'lmstudio'"));
+    }
+
+    struct CapabilityProvider {
+        name: &'static str,
+        values: Vec<&'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::base::Provider for CapabilityProvider {
+        fn get_name(&self) -> &str {
+            self.name
+        }
+
+        fn thinking_effort_support(&self) -> ThinkingEffortSupport {
+            ThinkingEffortSupport::Options(oi_kit_providers::thinking::ThinkingEffortCapability {
+                option_id: "effort".to_string(),
+                values: self
+                    .values
+                    .iter()
+                    .map(|v| oi_kit_providers::thinking::ThinkingEffortOption {
+                        value: v.to_string(),
+                        label: v.to_string(),
+                    })
+                    .collect(),
+                current: None,
+            })
+        }
+
+        async fn stream(
+            &self,
+            _: &ModelConfig,
+            _: &str,
+            _: &[Message],
+            _: &[Tool],
+        ) -> Result<crate::providers::base::MessageStream, oi_kit_providers::errors::ProviderError>
+        {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn delegate_effort_support_follows_target_model_and_provider() -> Result<()> {
+        let _env = env_lock::lock_env([
+            ("GOOSE_SUBAGENT_PROVIDER", None::<&str>),
+            ("GOOSE_SUBAGENT_MODEL", None::<&str>),
+            ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+            ("ANTHROPIC_API_KEY", Some("test-key")),
+        ]);
+        let context = create_test_context();
+        let mut parent = session_with(ModelConfig::new("parent-model"));
+        parent.id = "delegate-capability-parent".to_string();
+        context
+            .providers
+            .set_provider(
+                &parent.id,
+                Arc::new(CapabilityProvider {
+                    name: PROVIDER,
+                    values: vec!["low"],
+                }),
+            )
+            .await;
+        let client = SummonClient::new(context)?;
+        let params = DelegateParams {
+            model: Some("child-model".to_string()),
+            ..Default::default()
+        };
+        let (_, child_config) = client
+            .resolve_provider_config(&params, &empty_recipe(), &parent)
+            .await?;
+        let probe_id = delegate_effort_probe_session_id(&parent, PROVIDER, &child_config);
+        client
+            .context
+            .providers
+            .set_provider(
+                &probe_id,
+                Arc::new(CapabilityProvider {
+                    name: PROVIDER,
+                    values: vec!["high"],
+                }),
+            )
+            .await;
+        let resolved = client
+            .resolve_subagent_config(&params, &empty_recipe(), &parent)
+            .await?;
+        assert_eq!(
+            resolved.model_config.thinking_effort(),
+            Some(ThinkingEffort::High)
+        );
+
+        let switched = DelegateParams {
+            provider: Some("openai".to_string()),
+            model: Some("child-model".to_string()),
+            effort: Some("high".to_string()),
+            ..Default::default()
+        };
+        let (switched_name, switched_config) = client
+            .resolve_provider_config(&switched, &empty_recipe(), &parent)
+            .await?;
+        let switch_probe =
+            delegate_effort_probe_session_id(&parent, &switched_name, &switched_config);
+        client
+            .context
+            .providers
+            .set_provider(
+                &switch_probe,
+                Arc::new(CapabilityProvider {
+                    name: "openai",
+                    values: vec!["low"],
+                }),
+            )
+            .await;
+        assert!(client
+            .resolve_subagent_config(&switched, &empty_recipe(), &parent)
+            .await
+            .is_err());
+        Ok(())
     }
 }

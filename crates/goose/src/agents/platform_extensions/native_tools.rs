@@ -176,6 +176,12 @@ mod tests {
         assert!(is_dispatchable_native_tool_name(
             SET_THINKING_EFFORT_TOOL_NAME
         ));
+        assert!(crate::agents::platform_extensions::is_native_tool_name(
+            "send_message"
+        ));
+        assert!(!crate::agents::platform_extensions::is_native_tool_name(
+            "agent_messages__send_message"
+        ));
     }
 
     #[test]
