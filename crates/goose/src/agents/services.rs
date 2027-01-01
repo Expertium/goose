@@ -1899,7 +1899,7 @@ mod tests {
 
         use goose_test_support::mcp::McpFixtureServer;
         use rmcp::ServiceExt;
-        use tokio::sync::{mpsc::UnboundedReceiver, Barrier};
+        use tokio::sync::{mpsc::Receiver, Barrier};
         use tokio_util::sync::CancellationToken;
 
         use crate::agents::extension::ExtensionConfig;
@@ -2035,11 +2035,128 @@ mod tests {
             }
         }
 
-        fn live_attachment(name: &str) -> (Attachment, UnboundedReceiver<SessionLiveEvent>) {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        fn live_attachment(name: &str) -> (Attachment, Receiver<SessionLiveEvent>) {
+            live_attachment_with_buffer(name, 32)
+        }
+
+        fn live_attachment_with_buffer(
+            name: &str,
+            buffer: usize,
+        ) -> (Attachment, Receiver<SessionLiveEvent>) {
+            let (tx, rx) = tokio::sync::mpsc::channel(buffer);
             let mut attachment = attachment(name);
             attachment.live_events = Some(tx);
             (attachment, rx)
+        }
+
+        #[tokio::test]
+        async fn a_stalled_connection_drops_events_without_blocking_the_others() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 100);
+            let (stalled, mut stalled_rx) = live_attachment_with_buffer("stalled", 1);
+            let (live, mut live_rx) = live_attachment("live");
+            services.attach_session("s", 1, stalled).await;
+            services.attach_session("s", 2, live).await;
+
+            services.publish_live_event("s", SessionLiveEvent::ActiveRun(Some("run_1".into())));
+            services.publish_live_event("s", SessionLiveEvent::ActiveRun(None));
+
+            let events: Vec<_> = std::iter::from_fn(|| live_rx.try_recv().ok()).collect();
+            assert_eq!(events.len(), 2);
+            assert!(matches!(events[1], SessionLiveEvent::ActiveRun(None)));
+            assert!(
+                matches!(
+                    stalled_rx.try_recv(),
+                    Ok(SessionLiveEvent::ActiveRun(Some(_)))
+                ),
+                "the stalled connection keeps what fit in its buffer and loses the rest"
+            );
+            assert!(stalled_rx.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn finishing_a_prompt_run_announces_idle_to_the_requester_and_the_others() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 100);
+            let (requester, mut requester_rx) = live_attachment("requester");
+            let (watcher, mut watcher_rx) = live_attachment("watcher");
+            services
+                .start_prompt_run("s", 1, requester, "run-1".into(), CancellationToken::new())
+                .await
+                .unwrap();
+            services.attach_session("s", 2, watcher).await;
+
+            let mut requester_notified = false;
+            let finished = services
+                .runtime
+                .finish_run_announcing_idle("s", "run-1", 1, || {
+                    requester_notified = true;
+                });
+
+            assert!(finished);
+            assert!(
+                requester_notified,
+                "the prompting connection is told directly"
+            );
+            assert!(
+                requester_rx.try_recv().is_err(),
+                "the prompting connection must not get the idle a second time"
+            );
+            assert!(
+                matches!(watcher_rx.try_recv(), Ok(SessionLiveEvent::ActiveRun(None))),
+                "the other connection must be told the run ended"
+            );
+            assert!(watcher_rx.try_recv().is_err(), "exactly one idle event");
+            assert_eq!(services.runtime.runs.agent_run_id("s"), None);
+            assert!(!services
+                .runtime
+                .finish_run_announcing_idle("s", "run-1", 1, || {}));
+        }
+
+        #[tokio::test]
+        async fn a_newer_run_cannot_start_until_the_old_idle_is_published() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 100);
+            let (requester, _requester_rx) = live_attachment("requester");
+            let (watcher, mut watcher_rx) = live_attachment("watcher");
+            services
+                .start_prompt_run("s", 1, requester, "run-1".into(), CancellationToken::new())
+                .await
+                .unwrap();
+            services.attach_session("s", 2, watcher).await;
+
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let newer = Arc::clone(&services);
+            let finished = services
+                .runtime
+                .finish_run_announcing_idle("s", "run-1", 1, || {
+                    std::thread::spawn(move || {
+                        let started = newer.runtime.runs.start_prompt_run(
+                            "s",
+                            "run-2".into(),
+                            CancellationToken::new(),
+                        );
+                        let _ = started_tx.send(started.is_ok());
+                    });
+                    assert!(
+                        started_rx
+                            .recv_timeout(std::time::Duration::from_millis(200))
+                            .is_err(),
+                        "a newer run must not start before the old idle is published"
+                    );
+                });
+
+            assert!(finished);
+            assert!(
+                started_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap(),
+                "the newer run starts once the old idle has been published"
+            );
+            assert!(
+                matches!(watcher_rx.try_recv(), Ok(SessionLiveEvent::ActiveRun(None))),
+                "the old idle must be on its way to the other connection"
+            );
         }
 
         #[tokio::test]

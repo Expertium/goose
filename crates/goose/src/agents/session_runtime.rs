@@ -29,7 +29,10 @@ pub enum SessionLiveEvent {
 pub struct Attachment {
     pub client: ClientContext,
     pub session_names: Option<mpsc::UnboundedSender<SessionNameUpdate>>,
-    pub live_events: Option<mpsc::UnboundedSender<SessionLiveEvent>>,
+    /// Bounded per-connection queue of live session events. Publishing never blocks: a
+    /// connection that stops draining loses live updates (it catches up by reloading the
+    /// session) instead of growing a queue without limit.
+    pub live_events: Option<mpsc::Sender<SessionLiveEvent>>,
 }
 
 /// Everything goose keeps for a live session besides its record: which connections have it
@@ -202,7 +205,7 @@ impl SessionRuntime {
                 continue;
             }
             if let Some(sender) = &attachment.live_events {
-                let _ = sender.send(event.clone());
+                let _ = sender.try_send(event.clone());
             }
         }
     }
@@ -243,6 +246,29 @@ impl SessionRuntime {
             if publish_idle {
                 self.publish(session_id, SessionLiveEvent::ActiveRun(None));
             }
+        })
+    }
+
+    /// Finishes the run and announces the idle transition inside the run-transition lock:
+    /// `notify_requester` tells the connection that streamed the turn directly, and every
+    /// other attached connection receives a live `ActiveRun(None)` event. Because both
+    /// happen before the lock is released, a newer run's busy announcement can never
+    /// overtake this idle one.
+    pub(crate) fn finish_run_announcing_idle(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        requester_connection: u64,
+        notify_requester: impl FnOnce(),
+    ) -> bool {
+        self.runs.finish_agent_run(session_id, run_id, || {
+            self.discard_pending_steers(session_id);
+            notify_requester();
+            self.publish_except(
+                session_id,
+                requester_connection,
+                SessionLiveEvent::ActiveRun(None),
+            );
         })
     }
 

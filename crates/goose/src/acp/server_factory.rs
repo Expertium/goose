@@ -236,6 +236,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_a_prompt_future_tells_the_other_connections_it_is_idle() {
+        let root = tempfile::tempdir().unwrap();
+        let server = server(root.path().to_path_buf(), false);
+
+        let running = server.create_connection().await.unwrap();
+        let watcher = server.create_connection().await.unwrap();
+        running
+            .test_start_active_run("session-1", "run-1".to_string())
+            .await
+            .unwrap();
+        let mut watcher_events = watcher.test_attach_live_events("session-1").await;
+
+        running.test_drop_active_run_guard("session-1", "run-1");
+        tokio::task::yield_now().await;
+
+        let events: Vec<_> = std::iter::from_fn(|| watcher_events.try_recv().ok()).collect();
+        assert_eq!(
+            events.len(),
+            1,
+            "a dropped prompt future must publish exactly one idle event to the other \
+             connection"
+        );
+        assert!(
+            matches!(events[0], crate::agents::SessionLiveEvent::ActiveRun(None)),
+            "the other connection must learn that the run ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_busy_announcement_is_not_published_to_the_other_connections() {
+        let root = tempfile::tempdir().unwrap();
+        let server = server(root.path().to_path_buf(), false);
+
+        let running = server.create_connection().await.unwrap();
+        let watcher = server.create_connection().await.unwrap();
+        running
+            .test_start_active_run("session-1", "run-1".to_string())
+            .await
+            .unwrap();
+        let mut watcher_events = watcher.test_attach_live_events("session-1").await;
+
+        let failed = running.test_announce_busy_to_others_if_delivered(
+            "session-1",
+            "run-1",
+            Err(agent_client_protocol::Error::invalid_params()),
+        );
+        assert!(failed.is_err());
+        assert!(
+            watcher_events.try_recv().is_err(),
+            "a run whose prompting connection was never told must not be announced as busy"
+        );
+
+        let delivered =
+            running.test_announce_busy_to_others_if_delivered("session-1", "run-1", Ok(()));
+        assert!(delivered.is_ok());
+        assert!(matches!(
+            watcher_events.try_recv(),
+            Ok(crate::agents::SessionLiveEvent::ActiveRun(Some(run_id))) if run_id == "run-1"
+        ));
+    }
+
+    #[tokio::test]
     async fn start_scheduler_initializes_before_any_client_connects() {
         let root = tempfile::tempdir().unwrap();
         let server = server(root.path().to_path_buf(), true);

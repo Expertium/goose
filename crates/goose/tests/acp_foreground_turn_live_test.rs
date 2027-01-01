@@ -122,6 +122,22 @@ fn assert_one_live_turn(updates: &[SessionNotification], before: usize, label: &
         .position(|notification| matches!(active_run_id(&notification.update), Some(None)))
         .map(|offset| busy_index + offset)
         .unwrap_or_else(|| panic!("{label}: foreground run never became idle"));
+    let busy_announcements = updates
+        .iter()
+        .filter(|notification| matches!(active_run_id(&notification.update), Some(Some(_))))
+        .count();
+    assert_eq!(
+        busy_announcements, 1,
+        "{label}: busy must be announced exactly once"
+    );
+    let idle_announcements = updates
+        .iter()
+        .filter(|notification| matches!(active_run_id(&notification.update), Some(None)))
+        .count();
+    assert_eq!(
+        idle_announcements, 1,
+        "{label}: idle must be announced exactly once"
+    );
 
     let turn_chunks: Vec<_> = updates[..idle_index]
         .iter()

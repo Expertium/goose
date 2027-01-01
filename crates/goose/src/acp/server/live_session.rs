@@ -1,14 +1,19 @@
 use super::*;
 use crate::agents::SessionLiveEvent;
 
+/// Live events a connection may fall behind by before its queue is considered stalled.
+/// The queue is bounded so a connection that stops reading cannot grow the server's memory;
+/// events it misses are simply not part of its live view.
+const LIVE_SESSION_EVENT_BUFFER: usize = 1024;
+
 pub(super) fn spawn_live_session_forwarder(
     cx: ConnectionTo<Client>,
     services: Arc<StateMachineServices>,
     acp_session_id: SessionId,
     goose_session_id: String,
     supports_goose_custom_notifications: bool,
-) -> mpsc::UnboundedSender<SessionLiveEvent> {
-    let (tx, mut rx) = mpsc::unbounded_channel();
+) -> mpsc::Sender<SessionLiveEvent> {
+    let (tx, mut rx) = mpsc::channel(LIVE_SESSION_EVENT_BUFFER);
     tokio::spawn(async move {
         let mut forwarder = LiveSessionForwarder {
             cx,

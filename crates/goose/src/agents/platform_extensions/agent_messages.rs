@@ -660,7 +660,7 @@ mod tests {
     ) -> (
         Arc<StateMachineServices>,
         tempfile::TempDir,
-        tokio::sync::mpsc::UnboundedReceiver<SessionLiveEvent>,
+        tokio::sync::mpsc::Receiver<SessionLiveEvent>,
     ) {
         let temp_dir = tempfile::tempdir().unwrap();
         let config = crate::agents::StateMachineServicesConfig::new(
@@ -673,7 +673,7 @@ mod tests {
             crate::agents::GoosePlatform::GooseDesktop,
         );
         let services = StateMachineServices::with_config(config);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
         let client = crate::agents::extension_manager::client_context(
             &crate::agents::GoosePlatform::GooseDesktop,
             None,
