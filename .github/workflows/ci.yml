@@ -172,6 +172,9 @@ jobs:
           sudo apt update -y
           sudo apt install -y libdbus-1-dev libxcb1-dev
           rustup target add wasm32-unknown-unknown
+      # The cache key hashes every crate manifest (crates/*/Cargo.toml), and restore-keys stay
+      # inside that hash, so a feature-set change gets a fresh cache instead of stacking
+      # duplicate build artifacts on an old one.
       - name: Restore shared Rust cache
         id: shared-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -180,9 +183,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
+          key: rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
           restore-keys: |
-            rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-
+            rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-
       - name: Prepare Rust cache mtimes
         run: node .github/scripts/rust-cache-mtimes.mjs prepare
       - name: Restore pnpm dependencies
@@ -336,7 +339,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
+          key: rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
   prune-rust-cache:
     needs: rust-checks
     if: needs.rust-checks.result == 'success' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
@@ -380,8 +383,8 @@ jobs:
       - name: Delete superseded MSRV and lean Rust caches
         env:
           GH_TOKEN: ${{ github.token }}
-          LEAN_KEY: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
-          MSRV_KEY: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
+          LEAN_KEY: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
+          MSRV_KEY: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
         run: |
           set -euo pipefail
           # Only prune entries for a family after confirming the exact current cache key
@@ -437,8 +440,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
-          restore-keys: rust-ci-lean-v1-
+          key: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
+          restore-keys: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-
 
       - name: Prepare Rust cache mtimes
         run: node .github/scripts/rust-cache-mtimes.mjs prepare
@@ -463,7 +466,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
+          key: rust-ci-lean-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
 
   kotlin-oi-kit-smoke-test:
     name: Test Kotlin oi-kit package
@@ -534,8 +537,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
-          restore-keys: rust-ci-msrv-v1-
+          key: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
+          restore-keys: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-
 
       - name: Prepare Rust cache mtimes
         run: node .github/scripts/rust-cache-mtimes.mjs prepare
@@ -563,7 +566,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
+          key: rust-ci-msrv-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
 
   oi-kit-meta-checks:
     name: Check oi-kit Metadata
