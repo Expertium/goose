@@ -35,6 +35,11 @@ pub trait ProviderDef: ProviderDescriptor + Send + Sync {
     /// extensions and working directory, so they cannot be shared.
     const SESSION_BOUND: bool = false;
 
+    /// Thinking-effort support comes from a live provider session (for example
+    /// ACP session configuration options), so it cannot be validated from
+    /// model metadata before a session exists.
+    const EFFORT_FROM_SESSION_CONFIG: bool = false;
+
     /// Is handed the session's MCP servers and runs the tool loop itself, so
     /// goose does not start those servers.
     const RUNS_OWN_TOOL_LOOP: bool = false;

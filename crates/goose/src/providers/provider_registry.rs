@@ -35,6 +35,7 @@ pub struct ProviderEntry {
     tls_config: Option<TlsConfig>,
     toolshim: bool,
     session_bound: bool,
+    effort_from_session_config: bool,
     runs_own_tool_loop: bool,
 }
 
@@ -49,6 +50,10 @@ impl ProviderEntry {
 
     pub fn session_bound(&self) -> bool {
         self.session_bound
+    }
+
+    pub fn effort_from_session_config(&self) -> bool {
+        self.effort_from_session_config
     }
 
     pub fn runs_own_tool_loop(&self) -> bool {
@@ -176,6 +181,7 @@ impl ProviderRegistry {
                 tls_config: self.tls_config.clone(),
                 toolshim: false,
                 session_bound: F::SESSION_BOUND,
+                effort_from_session_config: F::EFFORT_FROM_SESSION_CONFIG,
                 runs_own_tool_loop: F::RUNS_OWN_TOOL_LOOP,
             },
         );
@@ -344,6 +350,7 @@ impl ProviderRegistry {
                 tls_config: self.tls_config.clone(),
                 toolshim: config.toolshim,
                 session_bound: false,
+                effort_from_session_config: false,
                 runs_own_tool_loop: false,
             },
         );

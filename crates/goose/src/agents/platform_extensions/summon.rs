@@ -409,10 +409,10 @@ pub struct SummonClient {
 
 type CachedSources = (Instant, PathBuf, Vec<SourceEntry>);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DelegateEffortCapability {
     Metadata,
-    SessionBound,
+    SessionConfig,
 }
 
 fn apply_delegate_thinking_effort(
@@ -425,7 +425,7 @@ fn apply_delegate_thinking_effort(
         if model_config
             .request_param::<String>("thinking_effort")
             .is_some()
-            || matches!(capability, DelegateEffortCapability::SessionBound)
+            || matches!(capability, DelegateEffortCapability::SessionConfig)
         {
             return Ok(model_config);
         }
@@ -444,9 +444,9 @@ fn apply_delegate_thinking_effort(
     let effort = requested
         .parse::<ThinkingEffort>()
         .map_err(|e| anyhow::anyhow!("Invalid effort: {e}"))?;
-    if matches!(capability, DelegateEffortCapability::SessionBound) {
+    if matches!(capability, DelegateEffortCapability::SessionConfig) {
         anyhow::bail!(
-            "Thinking effort '{requested}' cannot be validated for session-bound provider '{provider_name}'; omit effort to use the provider's default."
+            "Thinking effort '{requested}' cannot be validated for provider '{provider_name}' because its effort options come from the live ACP session; omit effort to use the provider's default."
         );
     }
     validate_requested_effort_support(
@@ -460,12 +460,12 @@ fn apply_delegate_thinking_effort(
 }
 
 async fn delegate_effort_capability(provider_name: &str) -> DelegateEffortCapability {
-    let session_bound = crate::providers::get_from_registry(provider_name)
+    let effort_from_session_config = crate::providers::get_from_registry(provider_name)
         .await
-        .map(|entry| entry.session_bound())
+        .map(|entry| entry.effort_from_session_config())
         .unwrap_or(false);
-    if session_bound {
-        DelegateEffortCapability::SessionBound
+    if effort_from_session_config {
+        DelegateEffortCapability::SessionConfig
     } else {
         DelegateEffortCapability::Metadata
     }
@@ -592,7 +592,7 @@ impl SummonClient {
                 "effort": {
                     "type": "string",
                     "enum": ["low", "medium", "high", "max"],
-                    "description": "Thinking effort for the delegate. Defaults to high when capability is verifiable (direct API providers); session-bound/ACP providers keep their own default and reject explicit effort."
+                    "description": "Thinking effort for the delegate. Defaults to high when model metadata supports it (direct API and CLI providers); ACP harness providers whose effort options come from the live session keep their own default and reject explicit effort."
                 },
                 "max_turns": {
                     "type": "integer",
@@ -627,8 +627,8 @@ impl SummonClient {
              - Delegates cannot coordinate. Same-file work = conflicts.\n\
              - You get a delegate's result back once it finishes.\n\n\
              Thinking effort:\n\
-             - `effort` defaults to high only when provider capability is verifiable (direct API providers).\n\
-             - Session-bound/ACP providers keep their own default and reject explicit `effort`.\n\
+             - `effort` defaults to high only when model metadata supports it (direct API and CLI providers).\n\
+             - ACP harness providers whose effort options come from the live session keep their own default and reject explicit `effort`.\n\
              - An effort inherited from the parent model or model suffix is preserved unless `effort` overrides it.\n\n\
              Research (read-only): delegates explore and report back.\n\
              Work (writes): partition files strictly - no two delegates touch the same file."
@@ -1908,7 +1908,7 @@ mod tests {
     }
 
     #[test]
-    fn delegate_effort_validation_uses_metadata_and_session_bound_rules() {
+    fn delegate_effort_validation_uses_metadata_and_session_config_rules() {
         let base = || ModelConfig::new("test-model");
         let unsupported = || {
             let mut config = base();
@@ -1938,18 +1938,18 @@ mod tests {
         )
         .is_err());
         assert_eq!(
-            effort(DelegateEffortCapability::SessionBound, None, base()).unwrap(),
+            effort(DelegateEffortCapability::SessionConfig, None, base()).unwrap(),
             None
         );
         let err = apply_delegate_thinking_effort(
             "claude-acp",
             base(),
-            DelegateEffortCapability::SessionBound,
+            DelegateEffortCapability::SessionConfig,
             Some("high"),
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("session-bound"), "{err}");
+        assert!(err.contains("live ACP session"), "{err}");
         assert!(err.contains("claude-acp"), "{err}");
         assert!(err.contains("omit effort"), "{err}");
         let inherited = base().with_thinking_effort(ThinkingEffort::Low);
@@ -3498,7 +3498,7 @@ You review code."#;
 
     #[tokio::test]
     #[serial]
-    async fn delegate_effort_session_bound_provider_defers_and_rejects_explicit() -> Result<()> {
+    async fn delegate_effort_session_config_provider_defers_and_rejects_explicit() -> Result<()> {
         let _env = env_lock::lock_env([
             ("GOOSE_SUBAGENT_PROVIDER", None::<&str>),
             ("GOOSE_SUBAGENT_MODEL", None::<&str>),
@@ -3516,6 +3516,10 @@ You review code."#;
             .set_provider(&parent.id, Arc::new(provider))
             .await;
         let client = SummonClient::new(context)?;
+        assert_eq!(
+            delegate_effort_capability("claude-acp").await,
+            DelegateEffortCapability::SessionConfig
+        );
 
         let resolved = client
             .resolve_subagent_config(&DelegateParams::default(), &empty_recipe(), &parent)
@@ -3540,9 +3544,9 @@ You review code."#;
             .await
         {
             Err(error) => error.to_string(),
-            Ok(_) => panic!("explicit effort must be rejected for session-bound providers"),
+            Ok(_) => panic!("explicit effort must be rejected for session-config providers"),
         };
-        assert!(err.contains("session-bound"), "{err}");
+        assert!(err.contains("live ACP session"), "{err}");
         assert!(err.contains("claude-acp"), "{err}");
         assert!(err.contains("omit effort"), "{err}");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -3551,7 +3555,7 @@ You review code."#;
 
     #[tokio::test]
     #[serial]
-    async fn delegate_effort_non_session_bound_metadata_allows_and_rejects() -> Result<()> {
+    async fn delegate_effort_metadata_provider_allows_and_rejects() -> Result<()> {
         let _env = env_lock::lock_env([
             ("GOOSE_SUBAGENT_PROVIDER", Some("openai")),
             ("GOOSE_SUBAGENT_MODEL", Some("test-model")),
@@ -3587,6 +3591,74 @@ You review code."#;
             ("GOOSE_CONTEXT_LIMIT", None::<&str>),
             ("GOOSE_MAX_TOKENS", None::<&str>),
             ("ANTHROPIC_API_KEY", Some("test-key")),
+        ]);
+        let parent = session_with(ModelConfig::new("test-model"));
+        let resolved = client
+            .resolve_subagent_config(&DelegateParams::default(), &empty_recipe(), &parent)
+            .await?;
+        assert_eq!(resolved.model_config.thinking_effort(), None);
+        let explicit = DelegateParams {
+            effort: Some("high".to_string()),
+            ..Default::default()
+        };
+        assert!(client
+            .resolve_subagent_config(&explicit, &empty_recipe(), &parent)
+            .await
+            .is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn delegate_effort_session_bound_cli_provider_uses_metadata_rules() -> Result<()> {
+        let entry = crate::providers::get_from_registry("codex").await?;
+        assert!(entry.session_bound());
+        assert!(!entry.effort_from_session_config());
+        assert_eq!(
+            delegate_effort_capability("codex").await,
+            DelegateEffortCapability::Metadata
+        );
+
+        let _env = env_lock::lock_env([
+            ("GOOSE_SUBAGENT_PROVIDER", Some("codex")),
+            ("GOOSE_SUBAGENT_MODEL", Some("gpt-5.2-codex")),
+            ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+        ]);
+        let client = SummonClient::new(create_test_context())?;
+        let parent = session_with(ModelConfig::new("parent-model"));
+        let resolved = client
+            .resolve_subagent_config(&DelegateParams::default(), &empty_recipe(), &parent)
+            .await?;
+        assert_eq!(
+            resolved.model_config.thinking_effort(),
+            Some(ThinkingEffort::High)
+        );
+        for (requested, expected) in [
+            ("low", ThinkingEffort::Low),
+            ("high", ThinkingEffort::High),
+            ("max", ThinkingEffort::Max),
+        ] {
+            let explicit = DelegateParams {
+                effort: Some(requested.to_string()),
+                ..Default::default()
+            };
+            let resolved = client
+                .resolve_subagent_config(&explicit, &empty_recipe(), &parent)
+                .await?;
+            assert_eq!(
+                resolved.model_config.thinking_effort(),
+                Some(expected),
+                "effort {requested}"
+            );
+        }
+        drop(_env);
+
+        let _env = env_lock::lock_env([
+            ("GOOSE_SUBAGENT_PROVIDER", Some("codex")),
+            ("GOOSE_SUBAGENT_MODEL", Some("gpt-4o")),
+            ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
         ]);
         let parent = session_with(ModelConfig::new("test-model"));
         let resolved = client

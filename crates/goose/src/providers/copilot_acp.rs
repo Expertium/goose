@@ -104,6 +104,7 @@ impl CopilotAcpProvider {
 impl ProviderDef for CopilotAcpProvider {
     type Provider = AcpProvider;
     const SESSION_BOUND: bool = true;
+    const EFFORT_FROM_SESSION_CONFIG: bool = true;
     const RUNS_OWN_TOOL_LOOP: bool = true;
 
     fn from_env(
