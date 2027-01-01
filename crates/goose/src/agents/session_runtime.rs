@@ -173,11 +173,34 @@ impl SessionRuntime {
     }
 
     pub(super) fn publish(&self, session_id: &str, event: SessionLiveEvent) {
+        self.send_to_attachments(session_id, None, event);
+    }
+
+    /// Publish to every attached connection except `connection`, so the connection that
+    /// reads the turn's own stream is not told about the turn a second time.
+    pub(super) fn publish_except(
+        &self,
+        session_id: &str,
+        connection: u64,
+        event: SessionLiveEvent,
+    ) {
+        self.send_to_attachments(session_id, Some(connection), event);
+    }
+
+    fn send_to_attachments(
+        &self,
+        session_id: &str,
+        excluded: Option<u64>,
+        event: SessionLiveEvent,
+    ) {
         let attachments = self.attachments.lock().expect("session runtime poisoned");
         let Some(connections) = attachments.get(session_id) else {
             return;
         };
-        for attachment in connections.values() {
+        for (connection, attachment) in connections {
+            if Some(*connection) == excluded {
+                continue;
+            }
             if let Some(sender) = &attachment.live_events {
                 let _ = sender.send(event.clone());
             }

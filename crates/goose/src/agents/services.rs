@@ -776,6 +776,17 @@ impl StateMachineServices {
         self.runtime.publish(session_id, event);
     }
 
+    /// Live updates for the connections that have the session open while `connection`
+    /// receives the same turn directly.
+    pub(crate) fn publish_live_event_except(
+        &self,
+        session_id: &str,
+        connection: u64,
+        event: SessionLiveEvent,
+    ) {
+        self.runtime.publish_except(session_id, connection, event);
+    }
+
     pub(crate) fn clear_background_run(&self, session_id: &str, run_id: &str) -> bool {
         self.runtime.finish_run(session_id, run_id, true)
     }
