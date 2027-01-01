@@ -274,8 +274,15 @@ const config: Config = {
             to: "/docs/guides/config-files",
           },
           {
-            from: "/docs/guides/using-persistent-instructions",
-            to: "/docs/guides/context-engineering/using-persistent-instructions",
+            from: [
+              "/docs/guides/using-persistent-instructions",
+              "/docs/guides/context-engineering/using-persistent-instructions",
+            ],
+            to: "/docs/guides/context-engineering/using-goosehints",
+          },
+          {
+            from: ["/docs/mcp/tom-mcp", "/docs/mcp/chatrecall-mcp"],
+            to: "/docs/getting-started/using-extensions",
           },
           {
             from: "/docs/guides/subagents",
