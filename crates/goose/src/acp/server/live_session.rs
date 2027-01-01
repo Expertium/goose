@@ -1,4 +1,5 @@
 use super::*;
+use crate::agents::live_events::{live_events_channel, LiveEventSender};
 use crate::agents::SessionLiveEvent;
 
 /// Live events a connection may fall behind by before its queue is considered stalled.
@@ -12,8 +13,8 @@ pub(super) fn spawn_live_session_forwarder(
     acp_session_id: SessionId,
     goose_session_id: String,
     supports_goose_custom_notifications: bool,
-) -> mpsc::Sender<SessionLiveEvent> {
-    let (tx, mut rx) = mpsc::channel(LIVE_SESSION_EVENT_BUFFER);
+) -> LiveEventSender {
+    let (tx, mut rx) = live_events_channel(LIVE_SESSION_EVENT_BUFFER);
     tokio::spawn(async move {
         let mut forwarder = LiveSessionForwarder {
             cx,

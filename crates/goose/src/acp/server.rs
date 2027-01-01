@@ -987,8 +987,8 @@ impl AcpConnection {
     pub(crate) async fn test_attach_live_events(
         &self,
         session_id: &str,
-    ) -> tokio::sync::mpsc::Receiver<SessionLiveEvent> {
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
+    ) -> crate::agents::live_events::LiveEventReceiver {
+        let (tx, rx) = crate::agents::live_events::live_events_channel(32);
         let mut client = client_context(&self.services.goose_platform, None);
         client.name = format!("observer-{}", self.connection_id);
         self.services

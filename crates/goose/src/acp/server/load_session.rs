@@ -701,8 +701,11 @@ impl AcpConnection {
             requests,
             Some(cancel_token.clone()),
         ) {
+            // The spawned turn owns the run: it stops at its next event and publishes idle
+            // itself, so no turn events can reach other connections after the idle
+            // announcement. Clearing the run here would announce idle while the turn task
+            // can still publish events.
             cancel_token.cancel();
-            let _ = self.clear_active_run(cx, &acp_session_id, &run_id).await;
             return Err(error);
         }
 

@@ -234,7 +234,8 @@ impl AcpConnection {
         run_id: String,
     ) -> String {
         let acp_session_id = SessionId::new(session_id.clone());
-        let _ = Self::send_active_run_update(&cx, &acp_session_id, Some(&run_id));
+        let announced = Self::send_active_run_update(&cx, &acp_session_id, Some(&run_id));
+        let _ = self.announce_busy_to_others_if_delivered(&session_id, &run_id, announced);
 
         let session_config = SessionConfig {
             id: session_id.clone(),

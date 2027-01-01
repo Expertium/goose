@@ -1899,10 +1899,11 @@ mod tests {
 
         use goose_test_support::mcp::McpFixtureServer;
         use rmcp::ServiceExt;
-        use tokio::sync::{mpsc::Receiver, Barrier};
+        use tokio::sync::Barrier;
         use tokio_util::sync::CancellationToken;
 
         use crate::agents::extension::ExtensionConfig;
+        use crate::agents::live_events::{live_events_channel, LiveEventReceiver};
         use crate::agents::{
             Attachment, GoosePlatform, SessionLiveEvent, StateMachineServices,
             StateMachineServicesConfig,
@@ -2035,43 +2036,51 @@ mod tests {
             }
         }
 
-        fn live_attachment(name: &str) -> (Attachment, Receiver<SessionLiveEvent>) {
+        fn live_attachment(name: &str) -> (Attachment, LiveEventReceiver) {
             live_attachment_with_buffer(name, 32)
         }
 
         fn live_attachment_with_buffer(
             name: &str,
             buffer: usize,
-        ) -> (Attachment, Receiver<SessionLiveEvent>) {
-            let (tx, rx) = tokio::sync::mpsc::channel(buffer);
+        ) -> (Attachment, LiveEventReceiver) {
+            let (tx, rx) = live_events_channel(buffer);
             let mut attachment = attachment(name);
             attachment.live_events = Some(tx);
             (attachment, rx)
         }
 
         #[tokio::test]
-        async fn a_stalled_connection_drops_events_without_blocking_the_others() {
+        async fn a_stalled_connection_drops_ordinary_events_but_keeps_the_latest_run_state() {
+            use crate::conversation::message::Message;
+
             let temp_dir = TempDir::new().unwrap();
             let services = test_services(&temp_dir, 100);
-            let (stalled, mut stalled_rx) = live_attachment_with_buffer("stalled", 1);
+            let (stalled, mut stalled_rx) = live_attachment_with_buffer("stalled", 2);
             let (live, mut live_rx) = live_attachment("live");
             services.attach_session("s", 1, stalled).await;
             services.attach_session("s", 2, live).await;
 
+            for text in ["one", "two", "three", "four"] {
+                services.publish_live_event(
+                    "s",
+                    SessionLiveEvent::Message(Arc::new(Message::assistant().with_text(text))),
+                );
+            }
             services.publish_live_event("s", SessionLiveEvent::ActiveRun(Some("run_1".into())));
             services.publish_live_event("s", SessionLiveEvent::ActiveRun(None));
 
             let events: Vec<_> = std::iter::from_fn(|| live_rx.try_recv().ok()).collect();
-            assert_eq!(events.len(), 2);
-            assert!(matches!(events[1], SessionLiveEvent::ActiveRun(None)));
+            assert_eq!(events.len(), 6, "the reading connection gets every event");
+            assert!(matches!(events[5], SessionLiveEvent::ActiveRun(None)));
+
+            let kept: Vec<_> = std::iter::from_fn(|| stalled_rx.try_recv().ok()).collect();
+            assert_eq!(kept.len(), 2, "the stalled connection keeps only what fits");
+            assert!(matches!(kept[0], SessionLiveEvent::Message(_)));
             assert!(
-                matches!(
-                    stalled_rx.try_recv(),
-                    Ok(SessionLiveEvent::ActiveRun(Some(_)))
-                ),
-                "the stalled connection keeps what fit in its buffer and loses the rest"
+                matches!(kept[1], SessionLiveEvent::ActiveRun(None)),
+                "the stalled connection still ends on the latest run state"
             );
-            assert!(stalled_rx.try_recv().is_err());
         }
 
         #[tokio::test]

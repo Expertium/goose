@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 
 use super::active_run::ActiveRunRegistry;
 use super::extension_manager::ClientContext;
+use super::live_events::LiveEventSender;
 use super::tool_confirmation_coordinator::ToolConfirmationCoordinator;
 use crate::conversation::message::{Message, MessageUsage};
 use crate::session::SessionNameUpdate;
@@ -30,9 +31,9 @@ pub struct Attachment {
     pub client: ClientContext,
     pub session_names: Option<mpsc::UnboundedSender<SessionNameUpdate>>,
     /// Bounded per-connection queue of live session events. Publishing never blocks: a
-    /// connection that stops draining loses live updates (it catches up by reloading the
-    /// session) instead of growing a queue without limit.
-    pub live_events: Option<mpsc::Sender<SessionLiveEvent>>,
+    /// connection that stops draining loses ordinary live updates instead of growing a
+    /// queue without limit, but the latest run state (busy/idle) is always kept.
+    pub(crate) live_events: Option<LiveEventSender>,
 }
 
 /// Everything goose keeps for a live session besides its record: which connections have it
@@ -205,7 +206,7 @@ impl SessionRuntime {
                 continue;
             }
             if let Some(sender) = &attachment.live_events {
-                let _ = sender.try_send(event.clone());
+                sender.send(event.clone());
             }
         }
     }
