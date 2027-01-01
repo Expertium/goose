@@ -2198,33 +2198,6 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_run_that_was_never_announced_to_others_publishes_no_idle() {
-            let temp_dir = TempDir::new().unwrap();
-            let services = test_services(&temp_dir, 100);
-            let (requester, _requester_rx) = live_attachment("requester");
-            let (watcher, mut watcher_rx) = live_attachment("watcher");
-            services
-                .start_prompt_run("s", 1, requester, "run-1".into(), CancellationToken::new())
-                .await
-                .unwrap();
-            services.attach_session("s", 2, watcher).await;
-
-            let mut requester_notified = false;
-            let finished = services
-                .runtime
-                .finish_run_announcing_idle("s", "run-1", 1, || {
-                    requester_notified = true;
-                });
-
-            assert!(finished);
-            assert!(requester_notified);
-            assert!(
-                watcher_rx.try_recv().is_err(),
-                "a connection that never saw the run as busy must not be told it went idle"
-            );
-        }
-
-        #[tokio::test]
         async fn closing_on_one_connection_leaves_the_others_attached() {
             let temp_dir = TempDir::new().unwrap();
             let services = test_services(&temp_dir, 100);

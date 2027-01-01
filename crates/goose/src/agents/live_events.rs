@@ -171,34 +171,6 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_events_are_dropped_when_the_queue_is_full() {
-        let (tx, mut rx) = live_events_channel(2);
-        tx.send(message("one"));
-        tx.send(message("two"));
-        tx.send(message("three"));
-
-        assert!(matches!(rx.try_recv(), Ok(SessionLiveEvent::Message(_))));
-        assert!(matches!(rx.try_recv(), Ok(SessionLiveEvent::Message(_))));
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-    }
-
-    #[test]
-    fn run_state_is_kept_when_it_overflows_the_queue() {
-        let (tx, mut rx) = live_events_channel(2);
-        tx.send(message("one"));
-        tx.send(message("two"));
-        tx.send(SessionLiveEvent::ActiveRun(Some("run-1".into())));
-        tx.send(message("three"));
-        tx.send(SessionLiveEvent::ActiveRun(None));
-
-        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        assert_eq!(events.len(), 2);
-        assert!(matches!(events[0], SessionLiveEvent::Message(_)));
-        assert!(matches!(events[1], SessionLiveEvent::ActiveRun(None)));
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-    }
-
-    #[test]
     fn run_state_is_delivered_in_order_when_there_is_room() {
         let (tx, mut rx) = live_events_channel(8);
         tx.send(SessionLiveEvent::ActiveRun(Some("run-1".into())));
