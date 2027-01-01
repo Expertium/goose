@@ -196,6 +196,40 @@ describe('useChatSearch full-history search', () => {
     expect(searchSpy).toHaveBeenCalledTimes(2);
     expect(applySpy.mock.calls.at(-1)?.[1]).toMatchObject({ currentLocalIndex: 0 });
   });
+  it('shows loaded-window matches while the full-history search is still loading', async () => {
+    let resolveSearch!: (value: {
+      matches: { messageId: string; snippet: string; matchStart: number; matchLength: number }[];
+      totalMatches: number;
+      hasMore: boolean;
+    }) => void;
+    searchSpy.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveSearch = resolve;
+      })
+    );
+    render(
+      <Harness
+        items={[
+          message('loaded', 'assistant', 'alpha visible alpha', 1),
+          message('loaded2', 'assistant', 'another alpha', 2),
+        ]}
+        hasHiddenHistory
+      />
+    );
+    fireEvent.click(screen.getByText('search'));
+    expect(results()).toBe('1/2');
+    expect(focus()).toBe('0');
+    await act(async () => {
+      resolveSearch({
+        matches: [
+          { messageId: 'loaded', snippet: 'alpha visible alpha', matchStart: 0, matchLength: 5 },
+        ],
+        totalMatches: 1,
+        hasMore: false,
+      });
+    });
+    await waitFor(() => expect(results()).toBe('1/1'));
+  });
   it('loads around a hidden remote match and suppresses stale window reloads', async () => {
     loadSpy.mockReturnValueOnce(new Promise(() => {}));
     searchSpy.mockResolvedValueOnce({
@@ -214,7 +248,11 @@ describe('useChatSearch full-history search', () => {
     rerender(<Harness items={tail} hasHiddenHistory windowed={false} />);
     expect(isCurrent()).toBe(false);
     rerender(
-      <Harness items={[message('remote', 'assistant', 'alpha', 5)]} hasHiddenHistory windowed={false} />
+      <Harness
+        items={[message('remote', 'assistant', 'alpha', 5)]}
+        hasHiddenHistory
+        windowed={false}
+      />
     );
     expect(focus()).toBe('0');
     expect(applySpy.mock.calls.at(-1)?.[1]).toMatchObject({ currentMessageIndex: 0 });

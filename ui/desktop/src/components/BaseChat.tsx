@@ -601,7 +601,7 @@ export default function BaseChat({
 
             {messages.length > 0 || recipe ? (
               <>
-                <SearchView key={sessionId} {...searchViewProps}>
+                <SearchView key={sessionId} active={isActiveSession} {...searchViewProps}>
                   <div ref={conversationRef}>
                     <MessageList
                       messages={messages}

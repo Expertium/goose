@@ -27,6 +27,9 @@ interface SearchViewProps {
   /** Highlight matches in the content via the find-in-page highlighter (default: true).
    * Set false when the search acts as a list filter, so the term only drives onSearch. */
   highlightMatches?: boolean;
+  /** Only the active view handles the global find shortcuts and menu commands
+   * (default: true). Inactive views keep their own search state untouched. */
+  active?: boolean;
 }
 
 interface SearchContainerElement extends HTMLDivElement {
@@ -48,6 +51,7 @@ export const SearchView: React.FC<PropsWithChildren<SearchViewProps>> = ({
   showCaseSensitive = true,
   showNavigation = true,
   highlightMatches = true,
+  active = true,
 }) => {
   const [isSearchVisible, setIsSearchVisible] = useState(false);
   const [initialSearchTerm, setInitialSearchTerm] = useState('');
@@ -309,8 +313,9 @@ export const SearchView: React.FC<PropsWithChildren<SearchViewProps>> = ({
     };
   }, []);
 
-  // Listen for keyboard events
+  // Listen for keyboard events (only while this view is the active session)
   useEffect(() => {
+    if (!active) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       const isMac = window.electron.platform === 'darwin';
 
@@ -357,10 +362,11 @@ export const SearchView: React.FC<PropsWithChildren<SearchViewProps>> = ({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [isSearchVisible, handleNavigate, handleSearch, handleUseSelectionFind]);
+  }, [active, isSearchVisible, handleNavigate, handleSearch, handleUseSelectionFind]);
 
-  // Listen for Find menu commands
+  // Listen for Find menu commands (only while this view is the active session)
   useEffect(() => {
+    if (!active) return;
     const unsubscribeFind = window.electron.on('find-command', handleFindCommand);
     const unsubscribeNext = window.electron.on('find-next', handleFindNext);
     const unsubscribePrevious = window.electron.on('find-previous', handleFindPrevious);
@@ -375,8 +381,9 @@ export const SearchView: React.FC<PropsWithChildren<SearchViewProps>> = ({
       unsubscribePrevious();
       unsubscribeSelectionFind();
     };
+    // Handlers are stable via useCallback/useRef; re-subscribe only when the active view changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []); // Empty dependency array - handlers are stable due to useCallback and useRef
+  }, [active]);
 
   return (
     <div

@@ -69,6 +69,7 @@ export function useChatSearch({
       : '';
   const remoteFailed = remoteKey !== '' && remote?.key === remoteKey && remote.status === 'error';
   const useRemote = remoteKey !== '' && !remoteFailed;
+  const remoteReady = useRemote && remote?.key === remoteKey && remote.status === 'ready';
   const deferredMatchesSession = deferredSessionRef.current === sessionId;
   const indexMessages = active && deferredMatchesSession ? deferredMessages : messages;
   const lastFocus = useRef<Focus>({ sessionId, messageIndex: null, messageId: null });
@@ -111,15 +112,16 @@ export function useChatSearch({
       if (remoteRequestRef.current === requestId) remoteRequestRef.current += 1;
     };
   }, [remoteKey, sessionId, term, caseSensitive]);
+  // While the full-history search runs, keep showing matches from the loaded window so the
+  // find bar answers immediately; the remote result replaces them when it arrives.
   const index = useMemo(
-    () => (active && !useRemote ? chatSearch.buildChatSearchIndex(indexMessages) : null),
-    [active, useRemote, indexMessages]
+    () => (active && !remoteReady ? chatSearch.buildChatSearchIndex(indexMessages) : null),
+    [active, remoteReady, indexMessages]
   );
   const results = useMemo(
     () => (index ? chatSearch.searchChatIndex(index, term, caseSensitive) : null),
     [index, term, caseSensitive]
   );
-  const remoteReady = useRemote && remote?.key === remoteKey && remote.status === 'ready';
   const remoteTotal = remoteReady && remote ? remote.total : 0;
   const remoteEffectiveOrdinal =
     remoteTotal > 0 ? ((currentOrdinal % remoteTotal) + remoteTotal) % remoteTotal : 0;
@@ -160,17 +162,17 @@ export function useChatSearch({
       });
   }, [remoteReady, remote, remoteEffectiveOrdinal, remoteKey, sessionId, term, caseSensitive]);
   const localTotal = results?.total ?? 0;
-  const total = useRemote ? remoteTotal : localTotal;
+  const total = remoteReady ? remoteTotal : localTotal;
   const loadedTotal =
-    useRemote && remote?.hasMore ? Math.min(remoteTotal, remote.matches.length) : total;
-  const effectiveOrdinal = useRemote
+    remoteReady && remote?.hasMore ? Math.min(remoteTotal, remote.matches.length) : total;
+  const effectiveOrdinal = remoteReady
     ? remoteEffectiveOrdinal
     : Math.min(currentOrdinal, Math.max(localTotal - 1, 0));
   const localMatch = useMemo(
-    () => (!useRemote && results ? chatSearch.resolveChatMatch(results, effectiveOrdinal) : null),
-    [useRemote, results, effectiveOrdinal]
+    () => (!remoteReady && results ? chatSearch.resolveChatMatch(results, effectiveOrdinal) : null),
+    [remoteReady, results, effectiveOrdinal]
   );
-  const remoteAnchorId = useRemote ? remoteMatch?.messageId : undefined;
+  const remoteAnchorId = remoteReady ? remoteMatch?.messageId : undefined;
   const remoteAnchorIndex = remoteAnchorId
     ? messages.findIndex((message) => message.id === remoteAnchorId)
     : -1;
@@ -180,7 +182,7 @@ export function useChatSearch({
     previousWindowedRef.current = windowed;
     if (leavingWindow) suppressedAnchorRef.current = true;
     else if (remoteAnchorIndex !== -1) suppressedAnchorRef.current = false;
-    if (!isActiveSession || !useRemote || !remoteAnchorId || remoteAnchorIndex !== -1)
+    if (!isActiveSession || !remoteReady || !remoteAnchorId || remoteAnchorIndex !== -1)
       return invalidateWindowRequest;
     if (suppressedAnchorRef.current) return invalidateWindowRequest;
     const requestId = windowRequestRef.current;
@@ -200,7 +202,7 @@ export function useChatSearch({
   }, [
     invalidateWindowRequest,
     isActiveSession,
-    useRemote,
+    remoteReady,
     remoteAnchorId,
     remoteAnchorIndex,
     sessionId,
@@ -208,8 +210,8 @@ export function useChatSearch({
     navigationNonce,
   ]);
   const remoteIndex = remoteAnchorIndex === -1 ? null : remoteAnchorIndex;
-  const currentMessageIndex = useRemote ? remoteIndex : (localMatch?.messageIndex ?? null);
-  const currentLocalIndex = useRemote
+  const currentMessageIndex = remoteReady ? remoteIndex : (localMatch?.messageIndex ?? null);
+  const currentLocalIndex = remoteReady
     ? remoteIndex === null
       ? null
       : 0
@@ -325,8 +327,8 @@ export function useChatSearch({
 
   const resultOf = (show: boolean, count: number, ordinal: number) =>
     show ? { count, currentIndex: count ? ordinal + 1 : 0 } : undefined;
-  const searchResults = useRemote
-    ? resultOf(remoteReady, remoteTotal, remoteEffectiveOrdinal)
+  const searchResults = remoteReady
+    ? resultOf(true, remoteTotal, remoteEffectiveOrdinal)
     : resultOf(active && !!results, localTotal, effectiveOrdinal);
   const searchViewProps = useMemo<ChatSearchViewProps>(
     () => ({
@@ -343,7 +345,7 @@ export function useChatSearch({
     return { searchViewProps, focusMessageIndex: null, refreshHighlights };
   }
   if (currentMessageIndex != null) {
-    const messageId = (useRemote ? messages : indexMessages)[currentMessageIndex]?.id ?? null;
+    const messageId = (remoteReady ? messages : indexMessages)[currentMessageIndex]?.id ?? null;
     if (lastFocus.current.messageId !== messageId) {
       lastFocus.current = { sessionId, messageIndex: currentMessageIndex, messageId };
     }
