@@ -674,3 +674,122 @@ async fn manage_items(
     )
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::extension_manager::tests::{builtin_config, ResourceClient};
+    use crate::config::GooseMode;
+    use std::sync::Arc;
+
+    const TODO_CONFIG: &str = "extensions:\n  todo:\n    type: platform\n    name: todo\n    description: Enable a todo list for goose so it can keep track of what it is doing\n    display_name: Todo\n    enabled: false\n";
+
+    async fn test_setup(
+        content: &str,
+    ) -> (
+        tempfile::TempDir,
+        Arc<StateMachineServices>,
+        Session,
+        Config,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let services = StateMachineServices::for_tool_tests(dir.path().to_path_buf());
+        let session = services
+            .platform_context()
+            .session_manager
+            .create_session(
+                dir.path().to_path_buf(),
+                "test".to_string(),
+                SessionType::User,
+                GooseMode::default(),
+            )
+            .await
+            .unwrap();
+        let config = config_in(dir.path(), content).2;
+        (dir, services, session, config)
+    }
+
+    fn config_in(
+        dir: &std::path::Path,
+        content: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, Config) {
+        let config_file = dir.join("config.yaml");
+        let secrets_file = dir.join("secrets.yaml");
+        std::fs::write(&config_file, content).unwrap();
+        let config = Config::new_with_file_secrets(&config_file, &secrets_file).unwrap();
+        (config_file, secrets_file, config)
+    }
+
+    async fn call_manage(
+        services: &Arc<StateMachineServices>,
+        session: &Session,
+        snapshot: Option<Arc<ToolSnapshot>>,
+        arguments: serde_json::Value,
+    ) -> (bool, String) {
+        let result = call(
+            services.clone(),
+            session,
+            snapshot,
+            MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME,
+            arguments.as_object().cloned(),
+            CancellationToken::default(),
+        )
+        .await;
+        let text = result
+            .content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|text| text.text.clone())
+            .unwrap_or_default();
+        (result.is_error == Some(false), text)
+    }
+
+    #[tokio::test]
+    async fn manage_lists_and_reads_resources_from_the_calling_snapshot() {
+        let (_dir, services, session, _config) = test_setup("extensions:\n").await;
+        let info = rmcp::model::InitializeResult::new(
+            rmcp::model::ServerCapabilities::builder()
+                .enable_resources()
+                .build(),
+        );
+        services
+            .extension_manager
+            .add_test_client(
+                &session.id,
+                builtin_config("resources", vec![]),
+                Arc::new(ResourceClient { label: "old" }),
+                Some(info),
+            )
+            .await;
+        let snapshot = Arc::new(services.current_tools(&session.id).await.unwrap());
+        services
+            .extension_manager
+            .disable(&session.id, "resources")
+            .await
+            .unwrap();
+        let (ok, text) = call_manage(
+            &services,
+            &session,
+            Some(snapshot.clone()),
+            serde_json::json!({"action": "list_resources", "extension_name": "resources"}),
+        )
+        .await;
+        assert!(ok && text.contains("old resource"), "{text}");
+        let (ok, text) = call_manage(
+            &services,
+            &session,
+            Some(snapshot),
+            serde_json::json!({"action": "read_resource", "extension_name": "resources", "uri": "resource://snapshot"}),
+        )
+        .await;
+        assert!(ok && text.ends_with("\n\nold"), "{text}");
+        let (ok, text) = call_manage(
+            &services,
+            &session,
+            None,
+            serde_json::json!({"action": "list_resources", "extension_name": "resources"}),
+        )
+        .await;
+        assert!(!ok && text.contains("Failed to list resources"), "{text}");
+    }
+}
