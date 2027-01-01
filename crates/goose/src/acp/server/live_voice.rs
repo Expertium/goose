@@ -322,23 +322,38 @@ impl AcpConnection {
                             }
                         }
                     }
+                    self.publish_live_event_to_other_connections(
+                        &session_id,
+                        SessionLiveEvent::Message(Arc::new(message)),
+                    );
                 }
                 Ok(crate::agents::AgentEvent::McpNotification((request_id, notification))) => {
+                    let other_request_id = request_id.clone();
+                    let other_notification = notification.clone();
                     if let Some(update) =
                         tool_notifications::tool_notification_update(request_id, notification)
                     {
                         let _ = ToolCallNotifier::new(&cx, &acp_session_id).send_update(update);
                     }
+                    self.publish_live_event_to_other_connections(
+                        &session_id,
+                        SessionLiveEvent::McpNotification((other_request_id, other_notification)),
+                    );
                 }
                 Ok(crate::agents::AgentEvent::MessageUsage { message_id, usage }) => {
                     if self.supports_goose_custom_notifications() {
                         let _ = cx.send_notification(GooseSessionNotification {
                             session_id: session_id.clone(),
                             update: GooseSessionUpdate::MessageUsage(message_usage_update(
-                                message_id, &usage,
+                                message_id.clone(),
+                                &usage,
                             )),
                         });
                     }
+                    self.publish_live_event_to_other_connections(
+                        &session_id,
+                        SessionLiveEvent::MessageUsage { message_id, usage },
+                    );
                 }
                 Ok(_) => {}
                 Err(_) => {

@@ -248,18 +248,26 @@ mod tests {
             .unwrap();
         let mut watcher_events = watcher.test_attach_live_events("session-1").await;
 
+        let announced =
+            running.test_announce_busy_to_others_if_delivered("session-1", "run-1", Ok(()));
+        assert!(announced.is_ok());
+
         running.test_drop_active_run_guard("session-1", "run-1");
         tokio::task::yield_now().await;
 
         let events: Vec<_> = std::iter::from_fn(|| watcher_events.try_recv().ok()).collect();
         assert_eq!(
             events.len(),
-            1,
-            "a dropped prompt future must publish exactly one idle event to the other \
-             connection"
+            2,
+            "a dropped prompt future must publish exactly one busy and one idle event to the \
+             other connection"
         );
+        assert!(matches!(
+            events[0],
+            crate::agents::SessionLiveEvent::ActiveRun(Some(ref run_id)) if run_id == "run-1"
+        ));
         assert!(
-            matches!(events[0], crate::agents::SessionLiveEvent::ActiveRun(None)),
+            matches!(events[1], crate::agents::SessionLiveEvent::ActiveRun(None)),
             "the other connection must learn that the run ended"
         );
     }
@@ -288,13 +296,33 @@ mod tests {
             "a run whose prompting connection was never told must not be announced as busy"
         );
 
+        running.test_drop_active_run_guard("session-1", "run-1");
+        tokio::task::yield_now().await;
+        assert!(
+            watcher_events.try_recv().is_err(),
+            "a run that was never announced as busy must not be announced as idle either"
+        );
+
+        running
+            .test_start_active_run("session-1", "run-2".to_string())
+            .await
+            .unwrap();
         let delivered =
-            running.test_announce_busy_to_others_if_delivered("session-1", "run-1", Ok(()));
+            running.test_announce_busy_to_others_if_delivered("session-1", "run-2", Ok(()));
         assert!(delivered.is_ok());
         assert!(matches!(
             watcher_events.try_recv(),
-            Ok(crate::agents::SessionLiveEvent::ActiveRun(Some(run_id))) if run_id == "run-1"
+            Ok(crate::agents::SessionLiveEvent::ActiveRun(Some(run_id))) if run_id == "run-2"
         ));
+        running.test_drop_active_run_guard("session-1", "run-2");
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(
+                watcher_events.try_recv(),
+                Ok(crate::agents::SessionLiveEvent::ActiveRun(None))
+            ),
+            "a run announced as busy publishes idle to the other connection when it ends"
+        );
     }
 
     #[tokio::test]

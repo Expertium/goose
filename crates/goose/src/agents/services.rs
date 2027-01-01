@@ -2094,6 +2094,11 @@ mod tests {
                 .await
                 .unwrap();
             services.attach_session("s", 2, watcher).await;
+            services.publish_live_event_except(
+                "s",
+                1,
+                SessionLiveEvent::ActiveRun(Some("run-1".into())),
+            );
 
             let mut requester_notified = false;
             let finished = services
@@ -2111,6 +2116,10 @@ mod tests {
                 requester_rx.try_recv().is_err(),
                 "the prompting connection must not get the idle a second time"
             );
+            assert!(matches!(
+                watcher_rx.try_recv(),
+                Ok(SessionLiveEvent::ActiveRun(Some(ref id))) if id == "run-1"
+            ));
             assert!(
                 matches!(watcher_rx.try_recv(), Ok(SessionLiveEvent::ActiveRun(None))),
                 "the other connection must be told the run ended"
@@ -2133,13 +2142,21 @@ mod tests {
                 .await
                 .unwrap();
             services.attach_session("s", 2, watcher).await;
+            services.publish_live_event_except(
+                "s",
+                1,
+                SessionLiveEvent::ActiveRun(Some("run-1".into())),
+            );
 
+            let attempting = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let newer = Arc::clone(&services);
+            let thread_attempting = Arc::clone(&attempting);
             let finished = services
                 .runtime
                 .finish_run_announcing_idle("s", "run-1", 1, || {
                     std::thread::spawn(move || {
+                        thread_attempting.store(true, std::sync::atomic::Ordering::SeqCst);
                         let started = newer.runtime.runs.start_prompt_run(
                             "s",
                             "run-2".into(),
@@ -2147,6 +2164,14 @@ mod tests {
                         );
                         let _ = started_tx.send(started.is_ok());
                     });
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !attempting.load(std::sync::atomic::Ordering::SeqCst) {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the newer run never attempted to start"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                     assert!(
                         started_rx
                             .recv_timeout(std::time::Duration::from_millis(200))
@@ -2162,9 +2187,40 @@ mod tests {
                     .unwrap(),
                 "the newer run starts once the old idle has been published"
             );
+            assert!(matches!(
+                watcher_rx.try_recv(),
+                Ok(SessionLiveEvent::ActiveRun(Some(ref id))) if id == "run-1"
+            ));
             assert!(
                 matches!(watcher_rx.try_recv(), Ok(SessionLiveEvent::ActiveRun(None))),
                 "the old idle must be on its way to the other connection"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_run_that_was_never_announced_to_others_publishes_no_idle() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 100);
+            let (requester, _requester_rx) = live_attachment("requester");
+            let (watcher, mut watcher_rx) = live_attachment("watcher");
+            services
+                .start_prompt_run("s", 1, requester, "run-1".into(), CancellationToken::new())
+                .await
+                .unwrap();
+            services.attach_session("s", 2, watcher).await;
+
+            let mut requester_notified = false;
+            let finished = services
+                .runtime
+                .finish_run_announcing_idle("s", "run-1", 1, || {
+                    requester_notified = true;
+                });
+
+            assert!(finished);
+            assert!(requester_notified);
+            assert!(
+                watcher_rx.try_recv().is_err(),
+                "a connection that never saw the run as busy must not be told it went idle"
             );
         }
 
@@ -2363,6 +2419,7 @@ mod tests {
                 .start_background_run("s", "run_1".to_string(), CancellationToken::new())
                 .await
                 .unwrap();
+            services.publish_live_event("s", SessionLiveEvent::ActiveRun(Some("run_1".into())));
             assert!(services.clear_background_run("s", "run_1"));
             services
                 .start_background_run("s", "run_2".to_string(), CancellationToken::new())
@@ -2372,8 +2429,12 @@ mod tests {
             assert!(services.session_is_busy("s"));
             let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
 
-            assert_eq!(events.len(), 1, "a stale clear must not publish idle");
-            assert!(matches!(events[0], SessionLiveEvent::ActiveRun(None)));
+            assert_eq!(events.len(), 2, "a stale clear must not publish idle");
+            assert!(matches!(
+                events[0],
+                SessionLiveEvent::ActiveRun(Some(ref id)) if id == "run_1"
+            ));
+            assert!(matches!(events[1], SessionLiveEvent::ActiveRun(None)));
         }
 
         #[tokio::test]

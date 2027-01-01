@@ -730,6 +730,11 @@ mod tests {
             .await
             .unwrap();
         assert!(services.session_is_busy("s"));
+        services.publish_live_event("s", SessionLiveEvent::ActiveRun(Some("run_1".into())));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            SessionLiveEvent::ActiveRun(Some(_))
+        ));
         drop(BackgroundRunGuard {
             services: Arc::clone(&services),
             session_id: "s".into(),
@@ -745,6 +750,11 @@ mod tests {
             .start_background_run("s", "run_2".into(), CancellationToken::new())
             .await
             .unwrap();
+        services.publish_live_event("s", SessionLiveEvent::ActiveRun(Some("run_2".into())));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            SessionLiveEvent::ActiveRun(Some(_))
+        ));
         BackgroundRunGuard {
             services: Arc::clone(&services),
             session_id: "s".into(),

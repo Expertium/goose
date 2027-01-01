@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
@@ -45,6 +45,9 @@ pub struct SessionRuntime {
     attachments: Mutex<HashMap<String, IndexMap<u64, Attachment>>>,
     steer_queues: Mutex<HashMap<String, SteerQueue>>,
     lifetimes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Runs whose busy state was published to the attached connections, as
+    /// `(session_id, run_id)`: their idle state is announced to those connections too.
+    announced_runs: Mutex<HashSet<(String, String)>>,
     pub(super) confirmations: ToolConfirmationCoordinator,
     pub runs: Arc<ActiveRunRegistry>,
 }
@@ -57,6 +60,7 @@ impl SessionRuntime {
             attachments: Mutex::new(HashMap::new()),
             steer_queues: Mutex::new(HashMap::new()),
             lifetimes: Mutex::new(HashMap::new()),
+            announced_runs: Mutex::new(HashSet::new()),
             confirmations: ToolConfirmationCoordinator::new(),
             runs: Arc::new(ActiveRunRegistry::default()),
         }
@@ -177,6 +181,7 @@ impl SessionRuntime {
     }
 
     pub(super) fn publish(&self, session_id: &str, event: SessionLiveEvent) {
+        self.record_announced_run(session_id, &event);
         self.send_to_attachments(session_id, None, event);
     }
 
@@ -188,7 +193,26 @@ impl SessionRuntime {
         connection: u64,
         event: SessionLiveEvent,
     ) {
+        self.record_announced_run(session_id, &event);
         self.send_to_attachments(session_id, Some(connection), event);
+    }
+
+    /// Remembers that a run's busy state went out to the attached connections, so its idle
+    /// state is only announced to them when they could have seen the busy state.
+    fn record_announced_run(&self, session_id: &str, event: &SessionLiveEvent) {
+        if let SessionLiveEvent::ActiveRun(Some(run_id)) = event {
+            self.announced_runs
+                .lock()
+                .expect("session runtime poisoned")
+                .insert((session_id.to_string(), run_id.clone()));
+        }
+    }
+
+    fn take_announced_run(&self, session_id: &str, run_id: &str) -> bool {
+        self.announced_runs
+            .lock()
+            .expect("session runtime poisoned")
+            .remove(&(session_id.to_string(), run_id.to_string()))
     }
 
     fn send_to_attachments(
@@ -244,7 +268,8 @@ impl SessionRuntime {
     pub(crate) fn finish_run(&self, session_id: &str, run_id: &str, publish_idle: bool) -> bool {
         self.runs.finish_agent_run(session_id, run_id, || {
             self.discard_pending_steers(session_id);
-            if publish_idle {
+            let announced = self.take_announced_run(session_id, run_id);
+            if publish_idle && announced {
                 self.publish(session_id, SessionLiveEvent::ActiveRun(None));
             }
         })
@@ -265,11 +290,13 @@ impl SessionRuntime {
         self.runs.finish_agent_run(session_id, run_id, || {
             self.discard_pending_steers(session_id);
             notify_requester();
-            self.publish_except(
-                session_id,
-                requester_connection,
-                SessionLiveEvent::ActiveRun(None),
-            );
+            if self.take_announced_run(session_id, run_id) {
+                self.publish_except(
+                    session_id,
+                    requester_connection,
+                    SessionLiveEvent::ActiveRun(None),
+                );
+            }
         })
     }
 
@@ -312,6 +339,10 @@ impl SessionRuntime {
             .expect("session runtime poisoned")
             .remove(session_id);
         self.discard_pending_steers(session_id);
+        self.announced_runs
+            .lock()
+            .expect("session runtime poisoned")
+            .retain(|(announced_session, _)| announced_session != session_id);
         self.confirmations.release(session_id);
         self.runs.cancel_agent_run(session_id);
     }
