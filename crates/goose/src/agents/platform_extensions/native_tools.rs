@@ -792,4 +792,104 @@ mod tests {
         .await;
         assert!(!ok && text.contains("Failed to list resources"), "{text}");
     }
+
+    #[tokio::test]
+    async fn manage_recipe_definition_wins_over_config_and_is_session_scoped() {
+        let (dir, services, mut session, config) = test_setup(TODO_CONFIG).await;
+        let recipe: crate::recipe::Recipe = serde_yaml::from_str(
+            "title: Test\ndescription: Test\ninstructions: test\nextensions:\n  - type: stdio\n    name: todo\n    description: Recipe todo\n    cmd: goose-test-no-such-mcp\n    args: []\n",
+        )
+        .unwrap();
+        let recipe_todo = recipe.extensions.as_ref().unwrap()[0].clone();
+        session.recipe = Some(recipe);
+        let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "todo"});
+        assert!(ok && text.contains("Description: Recipe todo"), "{text}");
+        assert!(
+            text.contains("Status: not enabled for this session"),
+            "{text}"
+        );
+
+        let sessions = services.platform_context().session_manager;
+        sessions
+            .update_enabled_extensions(&session.id, |extensions| extensions.push(recipe_todo))
+            .await
+            .unwrap();
+        let mut session = sessions.get_session(&session.id, false).await.unwrap();
+        session.recipe = Some(
+            serde_yaml::from_str(
+                "title: Test\ndescription: Test\ninstructions: test\nextensions:\n  - type: stdio\n    name: todo\n    description: Recipe todo\n    cmd: goose-test-no-such-mcp\n    args: []\n",
+            )
+            .unwrap(),
+        );
+        let (ok, text) = manage!(services, session, config, {"action": "enable", "name": "todo"});
+        assert!(
+            ok && text.contains("already enabled for this session"),
+            "{text}"
+        );
+        let (ok, text) = manage!(services, session, config, {"action": "disable", "name": "todo"});
+        assert!(ok && text.contains("disabled for this session"), "{text}");
+        assert!(!session_has(&services, &session.id, "todo").await);
+        let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "todo"});
+        assert!(ok && text.contains("Description: Recipe todo"), "{text}");
+        assert!(std::fs::read_to_string(dir.path().join("config.yaml")).unwrap() == TODO_CONFIG);
+    }
+
+    #[tokio::test]
+    async fn manage_rejects_unavailable_recipe_extension() {
+        let (_dir, services, mut session, config) = test_setup("extensions:\n").await;
+        session.recipe = Some(
+            serde_yaml::from_str(
+                "title: Test\ndescription: Test\ninstructions: test\nextensions:\n  - type: platform\n    name: ghost\n    description: Ghost extension\n",
+            )
+            .unwrap(),
+        );
+        let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "ghost"});
+        assert!(
+            !ok && text.contains("not available in this build"),
+            "{text}"
+        );
+        let (ok, text) = manage!(services, session, config, {});
+        assert!(ok && !text.contains("ghost"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn manage_resolves_available_builtins_without_config_entries() {
+        fn spawn_builtin(read: tokio::io::DuplexStream, write: tokio::io::DuplexStream) {
+            use rmcp::ServiceExt;
+            tokio::spawn(async move {
+                let running = goose_test_support::mcp::McpFixtureServer::new()
+                    .serve((read, write))
+                    .await
+                    .unwrap();
+                let _ = running.waiting().await;
+            });
+        }
+        crate::builtin_extension::register_builtin_extension("memory", spawn_builtin);
+        let (_dir, services, session, config) = test_setup("extensions:\n").await;
+        let (ok, text) = manage!(services, session, config, {});
+        assert!(ok && text.contains("- memory -"), "{text}");
+        let (ok, text) =
+            manage!(services, session, config, {"action": "inspect", "name": "memory"});
+        assert!(
+            ok && text.contains("Status: not enabled for this session"),
+            "{text}"
+        );
+        let (ok, text) = manage!(services, session, config, {"action": "enable", "name": "memory"});
+        assert!(
+            ok && text.contains("is now enabled for this session"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn manage_reports_removed_extension_that_only_exists_in_config() {
+        let (dir, services, session, _) = test_setup(TODO_CONFIG).await;
+        let (_, _, config) = config_in(
+            dir.path(),
+            "extensions:\n  developer:\n    type: builtin\n    name: developer\n    enabled: false\n",
+        );
+        let (ok, text) =
+            manage!(services, session, config, {"action": "inspect", "name": "developer"});
+        assert!(!ok && text.contains("was removed from Goose"), "{text}");
+    }
 }
