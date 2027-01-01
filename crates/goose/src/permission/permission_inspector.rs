@@ -836,5 +836,84 @@ mod tests {
             ),
             InspectionAction::Deny
         );
+    #[tokio::test]
+    async fn manage_extension_read_only_actions_skip_smart_approve_prompt() {
+        let pm = Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep()));
+        let sessions = Arc::new(crate::session::SessionManager::new(
+            tempfile::tempdir().unwrap().keep(),
+        ));
+        let inspector = PermissionInspector::new(pm, Default::default(), sessions);
+        let approval = InspectionAction::RequireApproval(Some(
+            "Extension management requires approval for security".to_string(),
+        ));
+        for (action, expected) in [
+            ("list", InspectionAction::Allow),
+            ("read_resource", InspectionAction::Allow),
+            ("enable", approval.clone()),
+            ("disable", approval),
+        ] {
+            let args = object!({"action": action});
+            assert_eq!(
+                inspector.action_for_tool(
+                    MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                    Some(&args),
+                    GooseMode::SmartApprove,
+                ),
+                expected,
+                "action_for_tool for {action}"
+            );
+            let req = ToolRequest {
+                id: "req".into(),
+                tool_call: Ok(
+                    CallToolRequestParams::new(MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE)
+                        .with_arguments(args),
+                ),
+                metadata: None,
+                tool_meta: None,
+            };
+            let results = inspector
+                .inspect(
+                    goose_test_support::TEST_SESSION_ID,
+                    &[req],
+                    &[],
+                    GooseMode::SmartApprove,
+                )
+                .await
+                .unwrap();
+            assert_eq!(results[0].action, expected, "{action}");
+        }
+    }
+
+    #[test]
+    fn legacy_manage_permissions_apply_to_the_matching_action_only() {
+        let pm = Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep()));
+        pm.update_user_permission(
+            "extensionmanager__search_available_extensions",
+            PermissionLevel::AskBefore,
+        );
+        pm.update_user_permission(
+            "extensionmanager__manage_extensions",
+            PermissionLevel::AlwaysAllow,
+        );
+        let inspector = PermissionInspector::new(
+            Arc::clone(&pm),
+            Default::default(),
+            Arc::new(crate::session::SessionManager::new(
+                tempfile::tempdir().unwrap().keep(),
+            )),
+        );
+        let list = object!({"action": "list"});
+        let enable = object!({"action": "enable", "name": "todo"});
+        let read = object!({"action": "read_resource", "uri": "ui://x", "extension_name": "todo"});
+        let action = |args: &JsonObject| {
+            inspector.action_for_tool(
+                MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                Some(args),
+                GooseMode::SmartApprove,
+            )
+        };
+        assert_eq!(action(&list), InspectionAction::RequireApproval(None));
+        assert_eq!(action(&enable), InspectionAction::Allow);
+        assert_eq!(action(&read), InspectionAction::Allow);
     }
 }

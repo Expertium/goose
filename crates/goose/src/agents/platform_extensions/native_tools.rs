@@ -892,4 +892,172 @@ mod tests {
             manage!(services, session, config, {"action": "inspect", "name": "developer"});
         assert!(!ok && text.contains("was removed from Goose"), "{text}");
     }
+
+    async fn session_has(services: &StateMachineServices, session_id: &str, key: &str) -> bool {
+        services
+            .extension_manager
+            .list_extensions(session_id)
+            .await
+            .unwrap()
+            .contains(&key.to_string())
+    }
+
+    async fn session_tools_include(
+        services: &StateMachineServices,
+        session_id: &str,
+        needle: &str,
+    ) -> bool {
+        let snapshot = services.current_tools(session_id).await.unwrap();
+        snapshot
+            .platform_tools()
+            .await
+            .iter()
+            .any(|tool| tool.name.contains(needle))
+    }
+
+    #[tokio::test]
+    async fn manage_extensions_lifecycle_updates_session_only() {
+        let (dir, services, session, config) = test_setup(TODO_CONFIG).await;
+        let config_path = dir.path().join("config.yaml");
+        let (ok, text) = manage!(services, session, config, {});
+        assert!(ok && text.contains("- todo - Enable a todo list"), "{text}");
+        assert!(!text.contains("extensionmanager"));
+
+        let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "todo"});
+        assert!(
+            ok && text.contains("Status: not enabled for this session"),
+            "{text}"
+        );
+        assert!(text.contains(TODO_DESCRIPTION), "{text}");
+
+        let (ok, text) = manage!(services, session, config, {"action": "enable", "name": "todo"});
+        assert!(ok && text.contains("enabled for this session"), "{text}");
+        assert!(session_has(&services, &session.id, "todo").await);
+        assert!(session_tools_include(&services, &session.id, "todo").await);
+
+        let (ok, text) = manage!(services, session, config, {"action": "enable", "name": "todo"});
+        assert!(ok && text.contains("already enabled"), "{text}");
+
+        let (ok, text) = manage!(services, session, config, {"action": "disable", "name": "todo"});
+        assert!(ok && text.contains("disabled for this session"), "{text}");
+        assert!(!session_has(&services, &session.id, "todo").await);
+        assert!(!session_tools_include(&services, &session.id, "todo").await);
+
+        let (ok, text) = manage!(services, session, config, {});
+        assert!(ok && text.contains("- todo - Enable a todo list"), "{text}");
+        let (ok, text) = manage!(services, session, config, {"action": "inspect"});
+        assert!(!ok && text.contains("Missing required argument"), "{text}");
+        let (ok, text) = manage!(services, session, config, {"action": "bogus"});
+        assert!(!ok && text.contains("Invalid action"), "{text}");
+        let (ok, text) =
+            manage!(services, session, config, {"action": "enable", "name": "no_such"});
+        assert!(!ok && text.contains("not found"), "{text}");
+        assert!(std::fs::read_to_string(&config_path).unwrap() == TODO_CONFIG);
+    }
+
+    #[tokio::test]
+    async fn manage_filters_only_builtin_and_platform_legacy_or_hidden_entries() {
+        let external = "  {name}:\n    type: stdio\n    name: {name}\n    description: External {name} server\n    cmd: echo\n    args: []\n    enabled: false\n";
+        let mut yaml = String::from("extensions:\n");
+        for name in ["developer", "extensionmanager", "scheduler"] {
+            yaml.push_str(&external.replace("{name}", name));
+        }
+        yaml.push_str("  todo_ext:\n    type: stdio\n    name: todo\n    cmd: echo\n    args: []\n    enabled: false\n");
+        let (dir, services, mut session, config) = test_setup(&yaml).await;
+        session.recipe = Some(
+            serde_yaml::from_str(
+                "title: Test\ndescription: Test\ninstructions: test\nextensions:\n  - type: platform\n    name: developer\n    description: Legacy developer\n  - type: platform\n    name: scheduler\n    description: Legacy scheduler\n",
+            )
+            .unwrap(),
+        );
+        services
+            .extension_manager
+            .disable(&session.id, "scheduler")
+            .await
+            .unwrap();
+        let external_todo = get_all_extensions_with_config(&config)
+            .into_iter()
+            .find(|entry| entry.config.name() == "todo")
+            .expect("external todo config");
+        assert!(matches!(external_todo.config, ExtensionConfig::External(_)));
+        assert!(full_extension_description(&external_todo.config).is_empty());
+        let (ok, text) = manage!(services, session, config, {});
+        assert!(ok, "{text}");
+        for name in ["developer", "extensionmanager", "scheduler"] {
+            let description = format!("- {name} - External {name} server");
+            assert!(text.contains(&description), "{text}");
+            let (ok, inspect) =
+                manage!(services, session, config, {"action": "inspect", "name": name});
+            assert!(
+                ok && inspect.contains(&format!("External {name} server")),
+                "{inspect}"
+            );
+            assert!(find_known_extension(&config, name).is_some(), "{name}");
+        }
+
+        let (_, _, config) = config_in(
+            dir.path(),
+            "extensions:\n  extensionmanager:\n    type: platform\n    name: extensionmanager\n    enabled: false\n  scheduler:\n    type: platform\n    name: scheduler\n    enabled: false\n",
+        );
+        let (ok, text) = manage!(services, session, config, {});
+        assert!(ok && !text.contains("extensionmanager") && !text.contains("- scheduler -"));
+        let (ok, text) = manage!(
+            services, session, config, {"action": "inspect", "name": "extensionmanager"}
+        );
+        assert!(!ok && text.contains("was removed from Goose"), "{text}");
+        let (ok, text) =
+            manage!(services, session, config, {"action": "inspect", "name": "developer"});
+        assert!(!ok && text.contains("was removed from Goose"), "{text}");
+    }
+
+    #[cfg(feature = "scheduler")]
+    #[tokio::test]
+    async fn manage_rejects_hidden_scheduler_whether_platform_or_builtin() {
+        let (dir, services, session, _) = test_setup(TODO_CONFIG).await;
+        for kind in ["platform", "builtin"] {
+            let (_, _, config) = config_in(
+                dir.path(),
+                &format!(
+                    "extensions:\n  scheduler:\n    type: {kind}\n    name: scheduler\n    enabled: false\n"
+                ),
+            );
+            let (ok, text) = manage!(services, session, config, {});
+            assert!(ok && !text.contains("- scheduler -"), "{text}");
+            for action in ["inspect", "enable"] {
+                let (ok, text) =
+                    manage!(services, session, config, {"action": action, "name": "scheduler"});
+                assert!(
+                    !ok && text.contains("internal to Goose"),
+                    "{action}: {text}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn manage_uses_effective_selection_when_config_disables_extension() {
+        let (dir, _services, session, config) = test_setup(TODO_CONFIG).await;
+        let services = StateMachineServices::for_tool_tests_with_disabled(
+            dir.path().to_path_buf(),
+            Arc::new(["todo".to_string()].into_iter().collect()),
+        );
+        let todo = get_all_extensions_with_config(&config)
+            .into_iter()
+            .find(|entry| entry.config.key() == "todo")
+            .unwrap()
+            .config;
+        services
+            .extension_manager
+            .select(&session.id, todo)
+            .await
+            .unwrap();
+        assert!(session_has(&services, &session.id, "todo").await);
+        let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "todo"});
+        assert!(
+            ok && text.contains("Status: not enabled for this session"),
+            "{text}"
+        );
+        let (ok, text) = manage!(services, session, config, {});
+        assert!(ok && !text.contains("- todo -"), "{text}");
+    }
 }
