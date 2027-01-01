@@ -317,15 +317,17 @@ impl AcpConnection {
                             {
                                 outcome.push_str(&text);
                             } else {
-                                outcome_message_id = projected_message.id;
+                                outcome_message_id = projected_message.id.clone();
                                 outcome = text;
                             }
                         }
                     }
-                    self.publish_live_event_to_other_connections(
-                        &session_id,
-                        SessionLiveEvent::Message(Arc::new(message)),
-                    );
+                    if is_user_visible {
+                        self.publish_live_event_to_other_connections(
+                            &session_id,
+                            SessionLiveEvent::Message(Arc::new(projected_message)),
+                        );
+                    }
                 }
                 Ok(crate::agents::AgentEvent::McpNotification((request_id, notification))) => {
                     let other_request_id = request_id.clone();
