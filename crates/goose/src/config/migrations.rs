@@ -712,6 +712,14 @@ extensions:
     description: Code execution
     display_name: Code Execution
     bundled: true
+  tom:
+    enabled: true
+    type: builtin
+    name: tom
+  chatrecall:
+    enabled: true
+    type: builtin
+    name: chatrecall
   developer_alias:
     enabled: true
     type: builtin
@@ -730,7 +738,13 @@ extensions:
 
         let extensions_key = serde_yaml::Value::String(EXTENSIONS_CONFIG_KEY.to_string());
         let extensions = config.get(&extensions_key).unwrap().as_mapping().unwrap();
-        for removed in ["developer", "code_execution", "developer_alias"] {
+        for removed in [
+            "developer",
+            "code_execution",
+            "developer_alias",
+            "tom",
+            "chatrecall",
+        ] {
             assert!(!extensions.contains_key(serde_yaml::Value::String(removed.to_string())));
         }
         assert!(extensions.contains_key(serde_yaml::Value::String("memory".to_string())));

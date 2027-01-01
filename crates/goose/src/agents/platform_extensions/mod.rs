@@ -14,7 +14,6 @@ pub mod scheduler;
 pub mod summarize;
 pub mod summon;
 pub mod todo;
-pub mod tom;
 
 use std::collections::HashMap;
 
@@ -154,20 +153,6 @@ pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>
             },
         );
 
-        map.insert(
-            tom::EXTENSION_NAME,
-            PlatformExtensionDef {
-                name: tom::EXTENSION_NAME,
-                display_name: "Top Of Mind",
-                description:
-                    "Inject custom context into every turn via GOOSE_MOIM_MESSAGE_TEXT and GOOSE_MOIM_MESSAGE_FILE environment variables",
-                default_enabled: true,
-                unprefixed_tools: false,
-                hidden: false,
-                client_factory: |ctx| Some(Box::new(tom::TomClient::new(ctx).unwrap())),
-            },
-        );
-
         map
     },
 );
@@ -265,8 +250,8 @@ pub struct PlatformExtensionDef {
 
 /// Extensions removed from the platform registry. Legacy configs for them are
 /// ignored instead of being treated as MCP extensions that cannot start.
-pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 3] =
-    ["code_execution", "developer", "chatrecall"];
+pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 4] =
+    ["code_execution", "developer", "chatrecall", "tom"];
 
 pub(crate) fn is_legacy_removed_extension(name: &str) -> bool {
     let key = crate::config::extensions::name_to_key(name);
