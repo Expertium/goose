@@ -113,7 +113,6 @@ default = [
     "bundled-mcp",
     "scheduler",
     "platform-apps",
-    "chat-recall",
     "acp-http",
     "online-model-meta",
 ]
@@ -134,7 +133,7 @@ update = ["dep:sigstore-verify", "sigstore-verify/aws-lc-rs", "dep:snap"]
 bundled-mcp = ["dep:goose-mcp", "goose-mcp/bundled-mcp"]
 scheduler = ["goose/scheduler"]
 platform-apps = ["goose/platform-apps"]
-chat-recall = ["goose/chat-recall"]
+
 acp-http = ["goose/acp-http"]
 portable-default = [
     "legacy-charsets",
@@ -147,7 +146,6 @@ portable-default = [
     "bundled-mcp",
     "scheduler",
     "platform-apps",
-    "chat-recall",
     "acp-http",
 ]
 # disables the update command

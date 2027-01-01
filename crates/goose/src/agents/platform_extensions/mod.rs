@@ -6,10 +6,9 @@ pub mod agent_messages;
 pub mod analyze;
 #[cfg(feature = "platform-apps")]
 pub mod apps;
-#[cfg(feature = "chat-recall")]
-pub mod chatrecall;
 pub mod developer;
 pub mod ext_manager;
+pub(crate) mod native_tools;
 #[cfg(feature = "scheduler")]
 pub mod scheduler;
 pub mod summarize;
@@ -99,23 +98,6 @@ pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>
             },
         );
 
-        #[cfg(feature = "chat-recall")]
-        map.insert(
-            chatrecall::EXTENSION_NAME,
-            PlatformExtensionDef {
-                name: chatrecall::EXTENSION_NAME,
-                display_name: "Chat Recall",
-                description:
-                    "Search past conversations and load session summaries for contextual memory",
-                default_enabled: false,
-                unprefixed_tools: false,
-                hidden: false,
-                client_factory: |ctx| {
-                    Some(Box::new(chatrecall::ChatRecallClient::new(ctx).unwrap()))
-                },
-            },
-        );
-
         map.insert(
             "extensionmanager",
             PlatformExtensionDef {
@@ -151,8 +133,7 @@ pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>
             PlatformExtensionDef {
                 name: summon::EXTENSION_NAME,
                 display_name: "Summon",
-                description:
-                    "Load knowledge, adjust thinking effort, and delegate tasks to subagents",
+                description: "Load knowledge and delegate tasks to subagents",
                 default_enabled: true,
                 unprefixed_tools: true,
                 hidden: false,
@@ -284,7 +265,8 @@ pub struct PlatformExtensionDef {
 
 /// Extensions removed from the platform registry. Legacy configs for them are
 /// ignored instead of being treated as MCP extensions that cannot start.
-pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 2] = ["code_execution", "developer"];
+pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 3] =
+    ["code_execution", "developer", "chatrecall"];
 
 pub(crate) fn is_legacy_removed_extension(name: &str) -> bool {
     let key = crate::config::extensions::name_to_key(name);
@@ -292,6 +274,10 @@ pub(crate) fn is_legacy_removed_extension(name: &str) -> bool {
 }
 
 /// Returns true if the named extension's tools are exposed unprefixed in code execution mode.
+pub(crate) fn is_native_tool_name(name: &str) -> bool {
+    developer::is_native_tool_name(name) || native_tools::is_native_tool_name(name)
+}
+
 pub fn is_unprefixed_extension(name: &str) -> bool {
     is_unprefixed_with(name, get_extension_by_name(name).as_ref())
 }

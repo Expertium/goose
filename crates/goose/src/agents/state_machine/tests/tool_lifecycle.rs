@@ -18,7 +18,9 @@ use crate::config::permission::PermissionLevel;
 use crate::config::GooseMode;
 use crate::conversation::message::{Message, MessageContent};
 use crate::permission::Permission;
+use crate::session::SessionType;
 use oi_kit_agent::max_turns::MAX_TURNS_MESSAGE;
+use oi_kit_providers::thinking::ThinkingEffort;
 
 async fn pipeline_with_gated_add() -> Result<(TestPipeline, Arc<DummyApi>)> {
     let (pipeline, api) = test_pipeline().await?;
@@ -545,6 +547,103 @@ async fn native_shell_and_view_image_tools_are_advertised_and_handled() -> Resul
     assert!(shell_output.contains("native-shell-probe"));
     assert!(response_text("verbose_shell").contains("was larger"));
     assert!(response_text("inspect_image").contains("text file, not an image"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_set_thinking_effort_persists_for_next_turn() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline
+        .with_goose_mode(GooseMode::Auto)
+        .await
+        .record_model_configs();
+    api.on("raise thinking effort")
+        .call("set_thinking_effort", json!({ "effort": "high" }));
+    api.on("Thinking effort set to 'high'")
+        .reply("effort raised");
+
+    let result = pipeline.run(["raise thinking effort"]).await?;
+
+    assert!(api.calls()[0].advertises_tool("set_thinking_effort"));
+    result.assert_message(-1, Agent, "effort raised");
+    assert_eq!(
+        pipeline.recorded_efforts().last().copied().flatten(),
+        Some(ThinkingEffort::High)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_set_thinking_effort_rejects_an_unsupported_model() -> Result<()> {
+    let mut model_config = oi_kit_providers::model::ModelConfig::new("unsupported-effort-model")
+        .with_canonical_limits("openai");
+    model_config.reasoning = Some(false);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline
+        .with_goose_mode(GooseMode::Auto)
+        .await
+        .with_model_config(model_config)
+        .await
+        .record_model_configs();
+    api.on("unsupported effort")
+        .call("set_thinking_effort", json!({ "effort": "medium" }));
+    api.on("not supported by this provider")
+        .reply("effort unchanged");
+    let result = pipeline.run(["unsupported effort"]).await?;
+
+    result.assert_message(-1, Agent, "effort unchanged");
+    assert!(result.conversation().messages().iter().any(|message| {
+        message.content.iter().any(|content| {
+            content.as_tool_response().is_some_and(|response| {
+                format!("{:?}", response.tool_result).contains("not supported by this provider")
+            })
+        })
+    }));
+    assert!(pipeline
+        .recorded_efforts()
+        .iter()
+        .all(|effort| *effort != Some(ThinkingEffort::Medium)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn subagent_cannot_call_native_set_thinking_effort() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline
+        .with_goose_mode(GooseMode::Auto)
+        .await
+        .record_model_configs();
+    pipeline
+        .session_manager
+        .update(&pipeline.session_id)
+        .session_type(SessionType::SubAgent)
+        .apply()
+        .await?;
+    api.on("subagent tries thinking")
+        .unadvertised_call("set_thinking_effort", json!({ "effort": "high" }));
+    api.on("set_thinking_effort").reply("subagent tool failed");
+    let result = pipeline.run(["subagent tries thinking"]).await?;
+
+    assert!(!api.calls()[0].advertises_tool("set_thinking_effort"));
+    result.assert_message(-1, Agent, "subagent tool failed");
+    let responses = result
+        .conversation()
+        .messages()
+        .iter()
+        .flat_map(|message| {
+            message.content.iter().filter_map(|content| {
+                content
+                    .as_tool_response()
+                    .map(|response| format!("{:?}", response.tool_result))
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!responses.contains("Thinking effort set to"), "{responses}");
+    assert!(
+        responses.contains("was not available in this request"),
+        "{responses}"
+    );
     Ok(())
 }
 

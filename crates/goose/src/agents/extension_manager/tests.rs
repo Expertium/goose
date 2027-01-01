@@ -578,6 +578,62 @@ async fn dispatch_keeps_subagent_session_id_from_platform_extensions() {
     );
 }
 
+#[tokio::test]
+async fn platform_tools_named_like_native_tools_are_not_advertised() {
+    use crate::agents::platform_extensions::PlatformExtension;
+    use std::sync::atomic::AtomicBool;
+    struct CollidingPlatformTools(Arc<AtomicBool>);
+    #[async_trait::async_trait]
+    impl PlatformExtension for CollidingPlatformTools {
+        async fn list_tools(&self, _scope: &str) -> Result<Vec<Tool>, Error> {
+            Ok(vec![
+                app_tool("set_thinking_effort"),
+                app_tool("send_message"),
+                app_tool("visible_tool"),
+            ])
+        }
+        async fn call_tool(
+            &self,
+            _: &crate::agents::tool_execution::ToolCallContext,
+            _: &str,
+            _: Option<JsonObject>,
+            _: CancellationToken,
+        ) -> Result<CallToolResult, Error> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(CallToolResult::success(vec![]))
+        }
+        fn get_info(&self) -> Option<&InitializeResult> {
+            None
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let manager = StateMachineServices::for_tool_tests(temp.path().to_path_buf());
+    let called = Arc::new(AtomicBool::new(false));
+    let lease = manager.scope_tools("session").await.with_platform_client(
+        builtin_config("summon", vec![]),
+        Arc::new(CollidingPlatformTools(Arc::clone(&called))),
+    );
+    let tools = lease.tools().await;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "visible_tool");
+    let call = |name: &'static str| {
+        lease.call(
+            CallToolRequestParams::new(name),
+            CallRequest::default(),
+            CancellationToken::new(),
+            &manager,
+        )
+    };
+    for name in ["set_thinking_effort", "send_message"] {
+        let rejected = match call(name).await {
+            Err(_) => true,
+            Ok(c) => c.result.await.map_or(true, |r| r.is_error.unwrap_or(false)),
+        };
+        assert!(rejected, "{name} must not reach platform");
+        assert!(!called.load(Ordering::SeqCst));
+    }
+}
+
 fn app_tool(name: &str) -> Tool {
     let mut tool = Tool::new(
         name.to_string(),

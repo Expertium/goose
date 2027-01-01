@@ -224,7 +224,10 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
             .tools()
             .await
             .into_iter()
-            .filter(|tool| !platform_names.contains(tool.name.as_ref()))
+            .filter(|tool| {
+                !platform_names.contains(tool.name.as_ref())
+                    && !crate::agents::platform_extensions::is_native_tool_name(tool.name.as_ref())
+            })
             .collect();
         if self.deferral.applies() {
             let enabled = session
@@ -320,7 +323,9 @@ impl ToolDeferral {
     }
 
     fn defers(&self, tool: &Tool) -> bool {
-        is_tool_visible_to_model(tool) && !self.always_load_tools.contains(tool.name.as_ref())
+        !crate::agents::platform_extensions::is_native_tool_name(tool.name.as_ref())
+            && is_tool_visible_to_model(tool)
+            && !self.always_load_tools.contains(tool.name.as_ref())
     }
 
     async fn deferred(&self, lease: &McpLease) -> Vec<Tool> {
@@ -361,7 +366,10 @@ impl ToolDeferralOperation {
             .tools()
             .await
             .into_iter()
-            .filter(is_tool_visible_to_model)
+            .filter(|tool| {
+                !crate::agents::platform_extensions::is_native_tool_name(tool.name.as_ref())
+                    && is_tool_visible_to_model(tool)
+            })
             .collect();
         if let Some(name) = params
             .tool_names

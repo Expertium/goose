@@ -77,17 +77,6 @@ For large codebases, delegate analysis to a subagent and retain only the summary
 apps supports resources.
 ### Instructions
 Use this extension to create, manage, and iterate on custom HTML/CSS/JavaScript apps.
-## chatrecall
-
-### Instructions
-Chat Recall
-
-Search past conversations and load session summaries when the user expects some memory or context.
-
-Two modes:
-- Search mode: Use query with keywords/synonyms to find relevant messages
-- Load mode: Use session_id to get first and last messages of a specific session
-
 ## scheduler
 
 ### Instructions

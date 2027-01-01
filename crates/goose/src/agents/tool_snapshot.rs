@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agents::extension::{ExtensionConfig, ExtensionInfo};
 use crate::agents::extension_manager::{get_tool_owner, recover_mangled_tool_name};
 use crate::agents::extension_manager::{CallRequest, ExtensionLoadResult};
-use crate::agents::platform_extensions::developer::is_native_tool_name;
+use crate::agents::platform_extensions::is_native_tool_name;
 use crate::agents::platform_extensions::PlatformExtension;
 #[cfg(test)]
 use crate::agents::platform_extensions::PLATFORM_EXTENSIONS;
@@ -134,13 +134,9 @@ impl ToolSnapshot {
         let mut tools = self.platform_tools().await;
         let mut names: std::collections::HashSet<_> =
             tools.iter().map(|tool| tool.name.to_string()).collect();
-        tools.extend(
-            self.mcp
-                .tools()
-                .await
-                .into_iter()
-                .filter(|tool| names.insert(tool.name.to_string())),
-        );
+        tools.extend(self.mcp.tools().await.into_iter().filter(|tool| {
+            !is_native_tool_name(&tool.name) && names.insert(tool.name.to_string())
+        }));
         tools
     }
 
@@ -231,17 +227,22 @@ impl ToolSnapshot {
         let catalog = self.platform_catalog().await;
         let item = catalog
             .iter()
+            .filter(|item| !is_native_tool_name(&item.tool.name))
             .find(|item| item.tool.name == tool_call.name)
             .or_else(|| {
                 let owners: Vec<_> = catalog
                     .iter()
+                    .filter(|item| !is_native_tool_name(&item.tool.name))
                     .map(|item| (item.tool.name.as_ref(), get_tool_owner(&item.tool)))
                     .collect();
                 let name = recover_mangled_tool_name(
                     &tool_call.name,
                     owners.iter().map(|(name, owner)| (*name, owner.as_deref())),
                 )?;
-                catalog.iter().find(|item| item.tool.name.as_ref() == name)
+                catalog
+                    .iter()
+                    .filter(|item| !is_native_tool_name(&item.tool.name))
+                    .find(|item| item.tool.name.as_ref() == name)
             });
         let result = match item {
             Some(item) => self.platform.call(
@@ -562,7 +563,10 @@ impl PlatformTools {
             .into_iter()
             .filter_map(|request| {
                 let call = request.tool_call.as_ref().ok()?;
-                let item = catalog.iter().find(|item| item.tool.name == call.name)?;
+                let item = catalog
+                    .iter()
+                    .filter(|item| !is_native_tool_name(&item.tool.name))
+                    .find(|item| item.tool.name == call.name)?;
                 let result = self.call(
                     item,
                     call.clone(),
