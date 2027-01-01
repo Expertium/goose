@@ -916,4 +916,42 @@ mod tests {
         assert_eq!(action(&enable), InspectionAction::Allow);
         assert_eq!(action(&read), InspectionAction::Allow);
     }
+
+    #[tokio::test]
+    async fn legacy_manage_permission_denies_read_resource_in_smart_approve_and_approve() {
+        let pm = Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep()));
+        pm.update_user_permission(
+            "extensionmanager__read_resource",
+            PermissionLevel::NeverAllow,
+        );
+        let sessions = Arc::new(crate::session::SessionManager::new(
+            tempfile::tempdir().unwrap().keep(),
+        ));
+        let inspector = PermissionInspector::new(Arc::clone(&pm), Default::default(), sessions);
+        let args = object!({"action": "read_resource", "uri": "ui://x", "extension_name": "todo"});
+        for (label, mode) in [
+            ("smart_approve", GooseMode::SmartApprove),
+            ("approve", GooseMode::Approve),
+        ] {
+            assert_eq!(
+                inspector.action_for_tool(MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE, Some(&args), mode),
+                InspectionAction::Deny,
+                "action_for_tool {label}"
+            );
+            let req = ToolRequest {
+                id: "req".into(),
+                tool_call: Ok(
+                    CallToolRequestParams::new(MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE)
+                        .with_arguments(args.clone()),
+                ),
+                metadata: None,
+                tool_meta: None,
+            };
+            let results = inspector
+                .inspect(goose_test_support::TEST_SESSION_ID, &[req], &[], mode)
+                .await
+                .unwrap();
+            assert_eq!(results[0].action, InspectionAction::Deny, "inspect {label}");
+        }
+    }
 }
