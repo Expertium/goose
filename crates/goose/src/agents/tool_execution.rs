@@ -57,6 +57,7 @@ impl ToolCallContext {
         self
     }
 
+    #[allow(dead_code)] // Read only by the removed extension-manager platform extension.
     pub(crate) fn tool_snapshot(&self) -> Option<&Arc<ToolSnapshot>> {
         self.tool_snapshot.as_ref()
     }

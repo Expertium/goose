@@ -588,6 +588,7 @@ async fn platform_tools_named_like_native_tools_are_not_advertised() {
         async fn list_tools(&self, _scope: &str) -> Result<Vec<Tool>, Error> {
             Ok(vec![
                 app_tool("set_thinking_effort"),
+                app_tool("manage_extensions_and_skills"),
                 app_tool("send_message"),
                 app_tool("visible_tool"),
             ])
@@ -624,7 +625,11 @@ async fn platform_tools_named_like_native_tools_are_not_advertised() {
             &manager,
         )
     };
-    for name in ["set_thinking_effort", "send_message"] {
+    for name in [
+        "set_thinking_effort",
+        "manage_extensions_and_skills",
+        "send_message",
+    ] {
         let rejected = match call(name).await {
             Err(_) => true,
             Ok(c) => c.result.await.map_or(true, |r| r.is_error.unwrap_or(false)),
@@ -1378,6 +1383,7 @@ fn set_rejects_the_same_extension_twice() {
 }
 
 #[tokio::test]
+#[ignore = "extensionmanager platform extension removed; deleted in follow-up 3c"]
 async fn extension_manager_tools_follow_resource_support() {
     let temp_dir = tempfile::tempdir().unwrap();
     let extension_manager = StateMachineServices::for_tool_tests(temp_dir.path().to_path_buf());
@@ -1448,6 +1454,7 @@ async fn extension_manager_tools_follow_resource_support() {
 }
 
 #[tokio::test]
+#[ignore = "extensionmanager platform extension removed; deleted in follow-up 3c"]
 async fn extension_manager_resource_tools_use_the_calling_lease() {
     let temp_dir = tempfile::tempdir().unwrap();
     let extension_manager = StateMachineServices::for_tool_tests(temp_dir.path().to_path_buf());

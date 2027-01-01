@@ -1,4 +1,7 @@
-use crate::agents::platform_extensions::MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE;
+use crate::agents::platform_extensions::native_tools::{
+    is_read_only_manage_request, legacy_manage_tool_names,
+    MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME as MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+};
 use crate::agents::provider_manager::ProviderManager;
 use crate::config::permission::PermissionLevel;
 use crate::config::{GooseMode, PermissionManager};
@@ -7,7 +10,7 @@ use crate::permission::permission_judge::{detect_read_only_requests, PermissionC
 use crate::tool_inspection::{InspectionAction, InspectionResult, ToolInspector};
 use anyhow::Result;
 use async_trait::async_trait;
-use rmcp::model::Tool;
+use rmcp::model::{JsonObject, Tool};
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
@@ -30,6 +33,32 @@ fn cache_non_readonly_decision(
     if let Ok(tool_call) = &candidate.tool_call {
         permission_manager
             .update_smart_approve_permission(&tool_call.name, PermissionLevel::AskBefore);
+    }
+}
+
+/// User permissions stored against the legacy `extensionmanager` tools that the
+/// requested manage action replaces. The most restrictive stored level wins.
+fn legacy_manage_permission(
+    permission_manager: &PermissionManager,
+    tool_name: &str,
+    arguments: Option<&JsonObject>,
+) -> Option<InspectionAction> {
+    let mut allowed = false;
+    let mut ask = false;
+    for name in legacy_manage_tool_names(tool_name, arguments) {
+        match permission_manager.get_user_permission(name) {
+            Some(PermissionLevel::NeverAllow) => return Some(InspectionAction::Deny),
+            Some(PermissionLevel::AskBefore) => ask = true,
+            Some(PermissionLevel::AlwaysAllow) => allowed = true,
+            None => {}
+        }
+    }
+    if ask {
+        Some(InspectionAction::RequireApproval(None))
+    } else if allowed {
+        Some(InspectionAction::Allow)
+    } else {
+        None
     }
 }
 
@@ -67,7 +96,12 @@ impl PermissionInspector {
         self.readonly_tools.read().unwrap().contains(tool_name)
     }
 
-    pub fn action_for_tool(&self, tool_name: &str, goose_mode: GooseMode) -> InspectionAction {
+    pub fn action_for_tool(
+        &self,
+        tool_name: &str,
+        arguments: Option<&JsonObject>,
+        goose_mode: GooseMode,
+    ) -> InspectionAction {
         match goose_mode {
             GooseMode::Auto => InspectionAction::Allow,
             GooseMode::Approve | GooseMode::SmartApprove => {
@@ -77,8 +111,13 @@ impl PermissionInspector {
                         PermissionLevel::NeverAllow => InspectionAction::Deny,
                         PermissionLevel::AskBefore => InspectionAction::RequireApproval(None),
                     }
+                } else if let Some(action) =
+                    legacy_manage_permission(&self.permission_manager, tool_name, arguments)
+                {
+                    action
                 } else if goose_mode == GooseMode::SmartApprove
-                    && self.is_readonly_annotated_tool(tool_name)
+                    && (self.is_readonly_annotated_tool(tool_name)
+                        || is_read_only_manage_request(tool_name, arguments))
                 {
                     InspectionAction::Allow
                 } else if tool_name == MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE {
@@ -193,9 +232,19 @@ impl ToolInspector for PermissionInspector {
                                     InspectionAction::RequireApproval(None)
                                 }
                             }
+                        } else if let Some(action) = legacy_manage_permission(
+                            permission_manager,
+                            tool_name,
+                            tool_call.arguments.as_ref(),
+                        ) {
+                            action
                         // 2. Check for a read-only annotation in SmartApprove mode
                         } else if goose_mode == GooseMode::SmartApprove
-                            && self.is_readonly_annotated_tool(tool_name)
+                            && (self.is_readonly_annotated_tool(tool_name)
+                                || is_read_only_manage_request(
+                                    tool_name,
+                                    tool_call.arguments.as_ref(),
+                                ))
                         {
                             InspectionAction::Allow
                         // 3. Special case for extension management
@@ -223,7 +272,9 @@ impl ToolInspector for PermissionInspector {
                     InspectionAction::Allow => {
                         if goose_mode == GooseMode::Auto {
                             "Auto mode - all tools approved".to_string()
-                        } else if self.is_readonly_annotated_tool(tool_name) {
+                        } else if self.is_readonly_annotated_tool(tool_name)
+                            || is_read_only_manage_request(tool_name, tool_call.arguments.as_ref())
+                        {
                             "Tool annotated as read-only".to_string()
                         } else {
                             "User permission allows this tool".to_string()
@@ -406,23 +457,23 @@ mod tests {
             PermissionInspector::new(Arc::clone(&pm), Default::default(), session_manager);
 
         assert_eq!(
-            inspector.action_for_tool("tree", GooseMode::Auto),
+            inspector.action_for_tool("tree", None, GooseMode::Auto),
             InspectionAction::Allow
         );
         assert_eq!(
-            inspector.action_for_tool("tree", GooseMode::Approve),
+            inspector.action_for_tool("tree", None, GooseMode::Approve),
             InspectionAction::RequireApproval(None)
         );
 
         pm.update_user_permission("tree", PermissionLevel::NeverAllow);
         assert_eq!(
-            inspector.action_for_tool("tree", GooseMode::Approve),
+            inspector.action_for_tool("tree", None, GooseMode::Approve),
             InspectionAction::Deny
         );
 
         pm.update_user_permission("tree", PermissionLevel::AlwaysAllow);
         assert_eq!(
-            inspector.action_for_tool("tree", GooseMode::Approve),
+            inspector.action_for_tool("tree", None, GooseMode::Approve),
             InspectionAction::Allow
         );
     }
@@ -449,5 +500,43 @@ mod tests {
             pm.get_smart_approve_permission("multipurpose"),
             Some(PermissionLevel::AskBefore)
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_manage_permission_denies_read_resource_in_smart_approve_and_approve() {
+        let pm = Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep()));
+        pm.update_user_permission(
+            "extensionmanager__read_resource",
+            PermissionLevel::NeverAllow,
+        );
+        let sessions = Arc::new(crate::session::SessionManager::new(
+            tempfile::tempdir().unwrap().keep(),
+        ));
+        let inspector = PermissionInspector::new(Arc::clone(&pm), Default::default(), sessions);
+        let args = object!({"action": "read_resource", "uri": "ui://x", "extension_name": "todo"});
+        for (label, mode) in [
+            ("smart_approve", GooseMode::SmartApprove),
+            ("approve", GooseMode::Approve),
+        ] {
+            assert_eq!(
+                inspector.action_for_tool(MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE, Some(&args), mode),
+                InspectionAction::Deny,
+                "action_for_tool {label}"
+            );
+            let req = ToolRequest {
+                id: "req".into(),
+                tool_call: Ok(
+                    CallToolRequestParams::new(MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE)
+                        .with_arguments(args.clone()),
+                ),
+                metadata: None,
+                tool_meta: None,
+            };
+            let results = inspector
+                .inspect(goose_test_support::TEST_SESSION_ID, &[req], &[], mode)
+                .await
+                .unwrap();
+            assert_eq!(results[0].action, InspectionAction::Deny, "inspect {label}");
+        }
     }
 }

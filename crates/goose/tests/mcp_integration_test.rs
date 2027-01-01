@@ -605,6 +605,7 @@ async fn extension_lifecycle_across_real_transports(stdio_version: ProtocolVersi
 /// elicitation routed back to the originating call with and without the
 /// server echoing `_meta`.
 #[tokio::test]
+#[ignore = "extensionmanager platform extension removed; deleted in follow-up"]
 async fn extension_protocol_traffic_through_a_lease() {
     let http_server = McpFixture::new().await;
     let fx = fixture(true, None).await;

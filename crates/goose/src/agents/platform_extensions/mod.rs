@@ -7,7 +7,6 @@ pub mod analyze;
 #[cfg(feature = "platform-apps")]
 pub mod apps;
 pub mod developer;
-pub mod ext_manager;
 pub(crate) mod native_tools;
 #[cfg(feature = "scheduler")]
 pub mod scheduler;
@@ -24,14 +23,6 @@ use crate::config::Config;
 mod client;
 pub use client::PlatformExtension;
 use once_cell::sync::Lazy;
-
-pub use ext_manager::MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE;
-
-// These are used by integration tests in crates/goose/tests/
-#[allow(unused_imports)]
-pub use ext_manager::MANAGE_EXTENSIONS_TOOL_NAME;
-#[allow(unused_imports)]
-pub use ext_manager::SEARCH_AVAILABLE_EXTENSIONS_TOOL_NAME;
 
 pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>> = Lazy::new(
     || {
@@ -95,20 +86,6 @@ pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>
                 unprefixed_tools: false,
                 hidden: false,
                 client_factory: |ctx| Some(Box::new(apps::AppsManagerClient::new(ctx).unwrap())),
-            },
-        );
-
-        map.insert(
-            "extensionmanager",
-            PlatformExtensionDef {
-                name: ext_manager::EXTENSION_NAME,
-                display_name: "Extension Manager",
-                description:
-                    "Enable extension management tools for discovering, enabling, and disabling extensions",
-                default_enabled: true,
-                unprefixed_tools: false,
-                hidden: false,
-                client_factory: |ctx| Some(Box::new(ext_manager::ExtensionManagerClient::new(ctx).unwrap())),
             },
         );
 
@@ -251,8 +228,13 @@ pub struct PlatformExtensionDef {
 
 /// Extensions removed from the platform registry. Legacy configs for them are
 /// ignored instead of being treated as MCP extensions that cannot start.
-pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 4] =
-    ["code_execution", "developer", "chatrecall", "tom"];
+pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 5] = [
+    "code_execution",
+    "developer",
+    "chatrecall",
+    "tom",
+    "extensionmanager",
+];
 
 pub(crate) fn is_legacy_removed_extension(name: &str) -> bool {
     let key = crate::config::extensions::name_to_key(name);

@@ -139,10 +139,11 @@ impl ToolInspectionManager {
     pub fn permission_action_for_tool(
         &self,
         tool_name: &str,
+        arguments: Option<&rmcp::model::JsonObject>,
         goose_mode: GooseMode,
     ) -> Option<InspectionAction> {
         self.get_permission_inspector()
-            .map(|inspector| inspector.action_for_tool(tool_name, goose_mode))
+            .map(|inspector| inspector.action_for_tool(tool_name, arguments, goose_mode))
     }
 
     pub async fn update_permission_manager(

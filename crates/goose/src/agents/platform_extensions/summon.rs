@@ -1794,12 +1794,12 @@ mod tests {
         )?.extensions.unwrap();
         EnabledExtensionsState::new(inherited).to_extension_data(&mut parent.extension_data)?;
         let declared = Recipe::from_content(
-            "title: Child\ndescription: Child\nprompt: Run\nextensions:\n  - type: platform\n    name: todo\n  - type: platform\n    name: extensionmanager\n",
+            "title: Child\ndescription: Child\nprompt: Run\nextensions:\n  - type: platform\n    name: todo\n  - type: platform\n    name: summon\n",
         )?.extensions;
         for (extensions, filter, expected) in [
             (None, None, vec!["summon"]),
             (Some(vec![]), None, vec![]),
-            (declared.clone(), None, vec!["todo", "extensionmanager"]),
+            (declared.clone(), None, vec!["todo", "summon"]),
             (declared, Some(vec!["todo".to_string()]), vec!["todo"]),
         ] {
             let mut recipe = empty_recipe();

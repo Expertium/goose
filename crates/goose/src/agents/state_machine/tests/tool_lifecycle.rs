@@ -800,13 +800,13 @@ async fn tool_availability_tracks_extension_removal() -> Result<()> {
     #[cfg(feature = "tree-sitter")]
     {
         api.on("install the extra extension").call(
-            crate::agents::platform_extensions::MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+            crate::agents::platform_extensions::native_tools::MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME,
             json!({
                 "action": "enable",
-                "extension_name": "analyze"
+                "name": "analyze"
             }),
         );
-        api.on("installed successfully").reply("extension ready");
+        api.on("enabled for this session").reply("extension ready");
         let result = pipeline.run(["install the extra extension"]).await?;
         result.assert_message(-1, Agent, "extension ready");
         assert!(api.calls().last().unwrap().advertises_tool("analyze"));

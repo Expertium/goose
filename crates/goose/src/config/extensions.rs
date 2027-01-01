@@ -93,6 +93,12 @@ fn get_extensions_map() -> IndexMap<String, ExtensionEntry> {
     get_extensions_map_with_config(Config::global())
 }
 
+pub(crate) fn get_all_extensions_with_config(config: &Config) -> Vec<ExtensionEntry> {
+    get_extensions_map_with_config(config)
+        .into_values()
+        .collect()
+}
+
 enum ExtensionMutation {
     Upsert(String, Box<ExtensionEntry>),
     Remove(String),
@@ -136,7 +142,10 @@ pub fn get_extension_by_name(name: &str) -> Option<ExtensionConfig> {
     get_extension_by_name_with_config(Config::global(), name)
 }
 
-fn get_extension_by_name_with_config(config: &Config, name: &str) -> Option<ExtensionConfig> {
+pub(crate) fn get_extension_by_name_with_config(
+    config: &Config,
+    name: &str,
+) -> Option<ExtensionConfig> {
     let extensions = get_extensions_map_with_config(config);
     let key = name_to_key(name);
 
@@ -172,6 +181,22 @@ pub(crate) fn removed_extensions_in_config_layers(config: &Config) -> Vec<String
             is_legacy_removed_entry(&entry).then(|| entry.config.name())
         })
         .collect()
+}
+
+/// Looks up an extension the way it is written in config.yaml, before
+/// `parse_extensions_map` drops entries that are no longer available. Used only to
+/// explain why a requested extension is rejected.
+pub(crate) fn get_raw_extension_with_config(
+    config: &Config,
+    name: &str,
+) -> Option<ExtensionConfig> {
+    let key = name_to_key(name);
+    let raw = config.load_raw_merged().ok()?;
+    let extensions = raw.get(EXTENSIONS_CONFIG_KEY)?.as_mapping()?;
+    extensions.iter().find_map(|(raw_key, value)| {
+        let entry = parse_extension_entry(raw_key.as_str()?, value.clone())?;
+        (entry.config.name() == name || entry.config.key() == key).then_some(entry.config)
+    })
 }
 
 pub fn set_extension(entry: ExtensionEntry) {

@@ -102,12 +102,26 @@ impl PlatformExtensionOperation {
             },
             name if native_tools::is_dispatchable_native_tool_name(name) => {
                 let services = Arc::clone(&self.services);
+                let tools = Arc::clone(&self.tools);
                 let session = session.clone();
+                let selection_changed =
+                    native_tools::changes_extension_selection(name, arguments.as_ref());
                 let name = name.to_string();
                 ToolCallResult {
                     result: Box::new(
                         async move {
-                            Ok(native_tools::call(services, &session, &name, arguments).await)
+                            let snapshot =
+                                ToolSnapshot::for_session(&tools, &services, &session.id)
+                                    .await
+                                    .ok();
+                            let result = native_tools::call(
+                                services, &session, snapshot, &name, arguments, cancel,
+                            )
+                            .await;
+                            if selection_changed && result.is_error != Some(true) {
+                                *tools.lock().expect("tool snapshot unavailable") = None;
+                            }
+                            Ok(result)
                         }
                         .boxed(),
                     ),
