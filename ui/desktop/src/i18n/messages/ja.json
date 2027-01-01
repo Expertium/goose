@@ -4734,7 +4734,7 @@
     "defaultMessage": "コンテキストウィンドウ"
   },
   "contextXray.tokenizerNote": {
-    "defaultMessage": "トークン数は o200k トークナイザーによる推定値です。"
+    "defaultMessage": "トークン数は DeepSeek V4.1 トークナイザーによる推定値です。"
   },
   "contextXray.usage": {
     "defaultMessage": "/ {limit} トークン · コンテキストウィンドウの {percent}"

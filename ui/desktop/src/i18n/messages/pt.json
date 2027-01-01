@@ -4734,7 +4734,7 @@
     "defaultMessage": "Janela de contexto"
   },
   "contextXray.tokenizerNote": {
-    "defaultMessage": "A contagem de tokens é estimada com o tokenizador o200k."
+    "defaultMessage": "A contagem de tokens é estimada com o tokenizador DeepSeek V4.1."
   },
   "contextXray.usage": {
     "defaultMessage": "de {limit} tokens · {percent} da janela de contexto"

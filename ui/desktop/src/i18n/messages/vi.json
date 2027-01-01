@@ -4734,7 +4734,7 @@
     "defaultMessage": "Cửa sổ ngữ cảnh"
   },
   "contextXray.tokenizerNote": {
-    "defaultMessage": "Số token được ước tính bằng tokenizer o200k."
+    "defaultMessage": "Số token được ước tính bằng tokenizer DeepSeek V4.1."
   },
   "contextXray.usage": {
     "defaultMessage": "trong {limit} token · {percent} cửa sổ ngữ cảnh"

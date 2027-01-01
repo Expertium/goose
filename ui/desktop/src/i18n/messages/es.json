@@ -4734,7 +4734,7 @@
     "defaultMessage": "Ventana de contexto"
   },
   "contextXray.tokenizerNote": {
-    "defaultMessage": "El recuento de tokens se estima con el tokenizador o200k."
+    "defaultMessage": "El recuento de tokens se estima con el tokenizador DeepSeek V4.1."
   },
   "contextXray.usage": {
     "defaultMessage": "de {limit} tokens · {percent} de la ventana de contexto"

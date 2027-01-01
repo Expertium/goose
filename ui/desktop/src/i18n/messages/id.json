@@ -4734,7 +4734,7 @@
     "defaultMessage": "Jendela konteks"
   },
   "contextXray.tokenizerNote": {
-    "defaultMessage": "Jumlah token diperkirakan dengan tokenizer o200k."
+    "defaultMessage": "Jumlah token diperkirakan dengan tokenizer DeepSeek V4.1."
   },
   "contextXray.usage": {
     "defaultMessage": "dari {limit} token · {percent} dari jendela konteks"

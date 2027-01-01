@@ -3931,7 +3931,6 @@ dependencies = [
  "tempfile",
  "test-case",
  "thiserror 2.0.21",
- "tiktoken-rs",
  "tokenizers",
  "tokio",
  "tokio-cron-scheduler",
@@ -3963,6 +3962,7 @@ dependencies = [
  "which 8.0.6",
  "winapi",
  "wiremock",
+ "zstd",
 ]
 
 [[package]]
@@ -9792,20 +9792,6 @@ dependencies = [
  "quick-error",
  "weezl 0.1.12",
  "zune-jpeg",
-]
-
-[[package]]
-name = "tiktoken-rs"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2aeff724640cfe13037336ddf35befdffd2909cbdb65cf041cc8a4cf8c584cfa"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "bstr",
- "fancy-regex 0.19.2",
- "regex",
- "rustc-hash",
 ]
 
 [[package]]
