@@ -1511,6 +1511,45 @@ mod tests {
         assert_mcp_apps_result(&result.unwrap(), "ui://autovisualiser/mermaid", "mermaid");
     }
 
+    fn inner_html_assignments(template: &str) -> Vec<&str> {
+        template
+            .match_indices("innerHTML")
+            .map(|(index, _)| {
+                let start = template[..index]
+                    .rfind(|c| c == ';' || c == '\n')
+                    .map_or(0, |position| position + 1);
+                let end = template[index..]
+                    .find(';')
+                    .map_or(template.len(), |offset| index + offset);
+                template[start..end].trim()
+            })
+            .collect()
+    }
+
+    fn assert_no_html_sinks(template: &str, template_name: &str) {
+        for sink in [
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            ".html(",
+        ] {
+            assert!(
+                !template.contains(sink),
+                "{template_name} template must not use {sink}"
+            );
+        }
+    }
+
+    fn assert_inner_html_only_clears(template: &str, template_name: &str) {
+        for assignment in inner_html_assignments(template) {
+            let clears = assignment.contains("= \"\"") || assignment.contains("= ''");
+            assert!(
+                clears,
+                "{template_name} template writes non-empty content through innerHTML: {assignment}"
+            );
+        }
+    }
+
     #[test]
     fn donut_legend_renders_dynamic_values_as_text() {
         let html = AutoVisualiserRouter::new()
@@ -1519,6 +1558,14 @@ mod tests {
 
         assert!(!html.is_empty());
         assert!(!html.contains("legendEl.innerHTML"));
+
+        let template = include_str!("templates/donut_template.html");
+        assert_no_html_sinks(template, "donut");
+        assert_inner_html_only_clears(template, "donut");
+        assert!(
+            template.contains("labelEl.textContent") && template.contains("valueEl.textContent"),
+            "donut legend labels and values must be assigned through textContent"
+        );
     }
 
     #[test]
@@ -1529,6 +1576,18 @@ mod tests {
 
         assert!(!html.is_empty());
         assert!(!html.contains(".html("));
+
+        let template = include_str!("templates/chord_template.html");
+        assert_no_html_sinks(template, "chord");
+        assert_inner_html_only_clears(template, "chord");
+        assert!(
+            template.matches(".text(").count() >= 2,
+            "chord labels and tooltips must be rendered through d3 text()"
+        );
+        assert!(
+            template.contains(".text(line)"),
+            "chord tooltips must render dynamic lines as text"
+        );
     }
 
     #[test]
@@ -1539,6 +1598,34 @@ mod tests {
 
         assert!(!html.is_empty());
         assert!(!html.contains("'<div class=\"mermaid-error\">' +"));
+
+        let template = include_str!("templates/mermaid_template.html");
+        assert_no_html_sinks(template, "mermaid");
+        let assignments = inner_html_assignments(template);
+        let clears =
+            |assignment: &&str| assignment.contains("= \"\"") || assignment.contains("= ''");
+        let renders_svg = |assignment: &&str| {
+            assignment.contains("output.innerHTML") && assignment.contains("result.svg")
+        };
+        assert!(
+            assignments.iter().any(renders_svg),
+            "mermaid SVG success path must still render result.svg: {assignments:?}"
+        );
+        for assignment in &assignments {
+            assert!(
+                clears(assignment) || renders_svg(assignment),
+                "mermaid template writes unexpected content through innerHTML: {assignment}"
+            );
+        }
+        assert!(
+            template.contains("errorEl.textContent"),
+            "mermaid errors must be rendered as text"
+        );
+        assert!(
+            template.contains("replaceChildren(errorEl)")
+                || template.contains("appendChild(errorEl)"),
+            "mermaid error node must be mounted with a DOM API"
+        );
     }
 
     #[test]
@@ -1549,6 +1636,18 @@ mod tests {
 
         assert!(!html.is_empty());
         assert!(!html.contains(".html("));
+
+        let template = include_str!("templates/sankey_template.html");
+        assert_no_html_sinks(template, "sankey");
+        assert_inner_html_only_clears(template, "sankey");
+        assert!(
+            template.matches(".text(").count() >= 3,
+            "sankey labels, tooltips and errors must be rendered through d3 text()"
+        );
+        assert!(
+            template.contains(".text(line)"),
+            "sankey tooltips must render dynamic lines as text"
+        );
     }
 
     #[test]
@@ -1559,6 +1658,23 @@ mod tests {
 
         assert!(!html.is_empty());
         assert!(!html.contains("tt.innerHTML"));
+
+        let template = include_str!("templates/treemap_template.html");
+        assert_no_html_sinks(template, "treemap");
+        assert_inner_html_only_clears(template, "treemap");
+        assert!(
+            template.contains("name.textContent"),
+            "treemap tooltip names must be rendered as text"
+        );
+        assert!(
+            template.contains("document.createTextNode(")
+                && template.contains("tt.replaceChildren("),
+            "treemap tooltip values must be built from text nodes and mounted with replaceChildren"
+        );
+        assert!(
+            template.matches(".text(").count() >= 3,
+            "treemap labels must be rendered through d3 text()"
+        );
     }
 
     #[test]

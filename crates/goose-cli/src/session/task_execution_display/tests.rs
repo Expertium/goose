@@ -130,6 +130,11 @@ fn test_format_tasks_update_from_event() {
     let event = TaskExecutionNotificationEvent::TasksUpdate { stats, tasks };
     let result = format_tasks_update_from_event(&event);
 
+    assert!(result.contains("3 total"), "{result}");
+    assert!(result.contains("1 pending"), "{result}");
+    assert!(result.contains("1 running"), "{result}");
+    assert!(result.contains("1 completed"), "{result}");
+    assert!(result.contains("0 failed"), "{result}");
     assert!(result.contains("test-task"));
     assert!(result.contains("another-task"));
     assert!(result.contains("sub_recipe"));
