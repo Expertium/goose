@@ -495,8 +495,8 @@ mod tests {
     }
 
     #[test]
-    fn recipe_mapped_to_skills_is_not_runnable() {
-        assert!(!is_runnable_command_name("skills"));
+    fn recipe_mapped_to_skills_is_runnable() {
+        assert!(is_runnable_command_name("skills"));
         assert!(!is_runnable_command_name("summarize"));
         assert!(is_runnable_command_name("review"));
     }

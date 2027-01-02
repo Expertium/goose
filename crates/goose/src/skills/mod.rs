@@ -119,11 +119,14 @@ fn resolve_docs_root_placeholder(skill: &SourceEntry, content: &str, docs_root: 
     content.replace(GOOSE_DOCS_ROOT_PLACEHOLDER, docs_root)
 }
 
-pub fn skills_for_session(working_dir: &Path) -> Result<Vec<SourceEntry>> {
-    let docs_root = Config::global()
+pub(crate) fn skills_for_session_with_config(
+    working_dir: &Path,
+    config: &Config,
+) -> Result<Vec<SourceEntry>> {
+    let docs_root = config
         .get_goose_docs_root()?
         .unwrap_or_else(|| DEFAULT_GOOSE_DOCS_ROOT.to_string());
-    Ok(discover_skills(Some(working_dir))
+    Ok(discover_skills_with_config(Some(working_dir), config)
         .into_iter()
         .filter(|skill| {
             matches!(
@@ -136,6 +139,10 @@ pub fn skills_for_session(working_dir: &Path) -> Result<Vec<SourceEntry>> {
             skill
         })
         .collect())
+}
+
+pub fn skills_for_session(working_dir: &Path) -> Result<Vec<SourceEntry>> {
+    skills_for_session_with_config(working_dir, Config::global())
 }
 
 pub fn skill_argument_hint(skill: &SourceEntry) -> Option<String> {

@@ -10,7 +10,9 @@ use crate::providers;
 use crate::recipe::build_recipe::build_recipe_from_template;
 use crate::recipe::local_recipes::load_local_recipe_file;
 use crate::recipe::{Recipe, RecipeParameter, Response, Settings, RECIPE_FILE_EXTENSIONS};
-use crate::session::extension_data::{EnabledExtensionsState, ExtensionData, ExtensionState};
+use crate::session::extension_data::{
+    EnabledExtensionsState, EnabledSkillsState, ExtensionData, ExtensionState,
+};
 use crate::session::{Session, SessionType};
 use crate::sources::parse_frontmatter;
 use crate::utils::safe_truncate;
@@ -545,11 +547,11 @@ impl SummonClient {
             "Load knowledge into your current context or discover available sources.\n\n\
              Call with no arguments to list available sources (subrecipes, recipes, agents) and skills.\n\
              Call with a source name to load its content into your context. A skill name also works; \
-             load_skill(name) is the dedicated tool for skills and their supporting files.\n\n\
+             manage_extensions_and_skills (inspect or enable) is the dedicated tool for skills and their supporting files.\n\n\
              Examples:\n\
              - load() → Lists available sources and skills\n\
              - load(source: \"deploy\") → Loads the deploy recipe\n\
-             - load(source: \"web-search\") → Loads the web-search skill (or call load_skill(\"web-search\"))"
+             - load(source: \"web-search\") → Loads the web-search skill (or inspect it with manage_extensions_and_skills)"
                 .to_string(),
             schema.as_object().unwrap().clone(),
         )
@@ -895,7 +897,7 @@ impl SummonClient {
 
         if !skills.is_empty() {
             output.push_str(
-                "\nSkills (use load_skill(name), or load(source: name) without arguments):\n",
+                "\nSkills (inspect or enable with manage_extensions_and_skills, or load(source: name) without arguments):\n",
             );
             for skill in &skills {
                 output.push_str(&format!(
@@ -908,7 +910,7 @@ impl SummonClient {
 
         output.push_str("\nUse load(source: \"name\") to load a source into context.\n");
         output.push_str("Use delegate(source: \"name\") to run a source as a subagent.\n");
-        output.push_str("Use load_skill(\"skill-name\") for skills (and load_skill(\"skill-name/file\") for supporting files).");
+        output.push_str("Use manage_extensions_and_skills(action: \"inspect\", name: \"skill-name\") for skills (and name: \"skill-name/file\" for supporting files).");
 
         Ok(vec![ContentBlock::text(output)])
     }
@@ -936,7 +938,7 @@ impl SummonClient {
         if let Some(mut source) = source {
             if args.is_some() {
                 return Err(format!(
-                    "`args` is only supported when loading a skill; '{}' is a {}. Remove `args`, or call load_skill for skills.",
+                    "`args` is only supported when loading a skill; '{}' is a {}. Remove `args`, or use manage_extensions_and_skills for skills.",
                     source.name, source.source_type
                 ));
             }
@@ -1025,11 +1027,11 @@ impl SummonClient {
 
         if suggestions.is_empty() {
             Err(format!(
-                "Source '{name}' not found. Use load() to see available sources and skills. If '{name}' is a skill, call load_skill('{name}') — skills such as web-search are loaded with load_skill."
+                "Source '{name}' not found. Use load() to see available sources and skills. If '{name}' is a skill, inspect or enable it with manage_extensions_and_skills."
             ))
         } else {
             let skill_hint = if skills.iter().any(|skill| suggestions.contains(&skill.name)) {
-                " (skills can also be loaded with load_skill)"
+                " (skills can also be inspected with manage_extensions_and_skills)"
             } else {
                 ""
             };
@@ -1180,6 +1182,11 @@ impl SummonClient {
         EnabledExtensionsState::new(subagent_config.extensions)
             .to_extension_data(&mut extension_data)
             .map_err(|e| format!("Failed to save delegate extensions: {e}"))?;
+        if let Some(skills) = EnabledSkillsState::from_extension_data(&parent.extension_data) {
+            skills
+                .to_extension_data(&mut extension_data)
+                .map_err(|e| format!("Failed to save delegate skills: {e}"))?;
+        }
 
         let child = self
             .create_subagent_session(
@@ -1757,6 +1764,7 @@ fn resolve_working_dir(parent_dir: &Path, requested: &str) -> Result<PathBuf, an
 mod tests {
     use super::*;
     use crate::conversation::message::MessageContent;
+    use crate::session::extension_data::EnabledSkill;
     use oi_kit_providers::model::ModelConfig;
     use serial_test::serial;
     use std::collections::{HashMap, HashSet};
@@ -2001,6 +2009,12 @@ mod tests {
             .apply()
             .await
             .unwrap();
+        manager
+            .update_enabled_skills(&parent.id, Vec::new(), |skills| {
+                skills.push(EnabledSkill::global("goose-doc-guide"));
+            })
+            .await
+            .unwrap();
         let client =
             SummonClient::new(create_test_context_with_session_manager(manager.clone())).unwrap();
         let args = serde_json::json!({
@@ -2064,6 +2078,11 @@ mod tests {
                 .extensions
                 .is_empty()
         );
+        let skills = EnabledSkillsState::from_extension_data(&child.extension_data).unwrap();
+        assert!(skills
+            .skills
+            .iter()
+            .any(|skill| skill.name == "goose-doc-guide"));
         assert!(child.conversation.as_ref().unwrap().iter().any(|message| {
             message.content.iter().any(|content| {
                 matches!(content,
@@ -2878,7 +2897,7 @@ You review code."#;
     }
 
     #[tokio::test]
-    async fn test_unknown_load_mentions_load_skill() {
+    async fn test_unknown_load_mentions_manage_skills() {
         let temp_dir = TempDir::new().unwrap();
         let client = SummonClient::new(create_test_context()).unwrap();
         let err = client
@@ -2886,7 +2905,7 @@ You review code."#;
             .await
             .unwrap_err();
         assert!(err.contains("not found"), "{err}");
-        assert!(err.contains("load_skill"), "{err}");
+        assert!(err.contains("manage_extensions_and_skills"), "{err}");
     }
 
     #[tokio::test]

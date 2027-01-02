@@ -1267,10 +1267,9 @@ impl TestRun {
     }
 }
 
-const TOOL_OPERATIONS: [&str; 8] = [
+const TOOL_OPERATIONS: [&str; 7] = [
     "final_output",
     "tool_approval",
-    "skills",
     "expired_tools",
     "extensions",
     "tool_deferral",

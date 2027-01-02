@@ -3,6 +3,7 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::json;
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -16,9 +17,12 @@ use crate::config::extensions::{
     get_raw_extension_with_config, is_extension_available, name_to_key,
 };
 use crate::config::is_legacy_removed_config;
+use crate::config::skills::persist_skill_enabled;
 use crate::config::Config;
-use crate::session::extension_data::EnabledExtensionsState;
+use crate::session::extension_data::{EnabledExtensionsState, EnabledSkill, EnabledSkillsState};
 use crate::session::{Session, SessionType};
+use crate::skills::{load_supporting_file, skills_for_session_with_config};
+use goose_acp_types::custom_requests::SourceEntry;
 
 pub(crate) const SET_THINKING_EFFORT_TOOL_NAME: &str = "set_thinking_effort";
 pub(crate) const MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME: &str = "manage_extensions_and_skills";
@@ -173,10 +177,10 @@ fn set_thinking_effort_tool() -> Tool {
 }
 
 fn manage_extensions_and_skills_tool() -> Tool {
-    let schema = json!({"type":"object","properties":{"action":{"type":"string","enum":["list","inspect","enable","disable","list_resources","read_resource"],"description":"Action to perform. Defaults to list. Use list_resources or read_resource for extension MCP resources."},"name":{"type":"string","description":"Extension name for inspect, enable, or disable."},"extension_name":{"type":"string","description":"Extension that owns the resource. Required for read_resource; optional filter for list_resources."},"uri":{"type":"string","description":"Resource URI for read_resource. Required for read_resource."}},"additionalProperties":false});
+    let schema = json!({"type":"object","properties":{"action":{"type":"string","enum":["list","inspect","enable","disable","list_resources","read_resource"],"description":"Action to perform. Defaults to list. Use list_resources or read_resource for extension MCP resources."},"name":{"type":"string","description":"Extension or skill name for inspect, enable, or disable. inspect also accepts 'skill/file' for a skill supporting file."},"extension_name":{"type":"string","description":"Extension that owns the resource. Required for read_resource; optional filter for list_resources."},"uri":{"type":"string","description":"Resource URI for read_resource. Required for read_resource."}},"additionalProperties":false});
     Tool::new(
         MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME,
-        "Manage extensions: list unloaded extensions with one-sentence descriptions, inspect one extension, enable/disable an extension for this session, or list/read extension MCP resources. Enabling and disabling only change this session's extension selection; other sessions and the config stay unchanged.",
+        "Manage extensions and skills: list unloaded extensions and skills with one-sentence descriptions, inspect one extension or skill (a skill returns its SKILL.md instructions), enable/disable one for this session, or list/read extension MCP resources. Extension enable/disable only changes this session's selection (config stays unchanged); skill enable/disable updates this session; global/builtin skills also persist to the enabled_skills config list, project-scoped skills stay session-only. If a name matches both an extension and a skill, qualify it as 'extension:<name>' or 'skill:<name>'.",
         schema.as_object().expect("schema is an object").clone(),
     )
 }
@@ -502,12 +506,12 @@ async fn loaded_extension_keys(
     }
 }
 
-async fn list_unloaded_extensions(
+async fn unloaded_extension_lines(
     services: &StateMachineServices,
     session: &Session,
     snapshot: &ToolSnapshot,
     config: &Config,
-) -> Result<String, String> {
+) -> Vec<String> {
     let loaded = loaded_extension_keys(services, session, snapshot).await;
     let mut seen = HashSet::new();
     let mut items: Vec<_> = session
@@ -537,14 +541,414 @@ async fn list_unloaded_extensions(
         })
         .collect();
     items.sort();
-    if items.is_empty() {
-        return Ok("All extensions are already enabled.".to_string());
+    items
+}
+
+fn skill_summary(skill: &SourceEntry) -> String {
+    match skill.description.trim() {
+        "" => "No description.".to_string(),
+        text => one_sentence_summary(text),
+    }
+}
+
+fn find_skill<'a>(skills: &'a [SourceEntry], name: &str) -> Option<&'a SourceEntry> {
+    skills
+        .iter()
+        .find(|skill| skill.name.eq_ignore_ascii_case(name.trim()))
+}
+
+fn skill_identity(skill: &SourceEntry) -> EnabledSkill {
+    if skill.global {
+        EnabledSkill::global(&skill.name)
+    } else {
+        let path = Path::new(&skill.path)
+            .canonicalize()
+            .unwrap_or_else(|_| Path::new(&skill.path).to_path_buf());
+        EnabledSkill::project(&skill.name, path.to_string_lossy())
+    }
+}
+
+fn is_skill_enabled(skill: &SourceEntry, enabled: &[EnabledSkill]) -> bool {
+    let identity = skill_identity(skill);
+    enabled.iter().any(|entry| entry.matches(&identity))
+}
+
+async fn enabled_skills(
+    services: &StateMachineServices,
+    session: &Session,
+    config: &Config,
+) -> Vec<EnabledSkill> {
+    let latest = services
+        .platform_context()
+        .session_manager
+        .get_session(&session.id, false)
+        .await
+        .ok();
+    let extension_data = latest
+        .as_ref()
+        .map(|session| &session.extension_data)
+        .unwrap_or(&session.extension_data);
+    EnabledSkillsState::skills_or_default(Some(extension_data), config)
+}
+
+fn unloaded_skill_lines(skills: &[SourceEntry], enabled: &[EnabledSkill]) -> Vec<String> {
+    let mut items: Vec<_> = skills
+        .iter()
+        .filter(|skill| !is_skill_enabled(skill, enabled))
+        .map(|skill| format!("- {} - {}", skill.name, skill_summary(skill)))
+        .collect();
+    items.sort();
+    items
+}
+
+fn unloaded_section(label: &str, items: &[String]) -> Option<String> {
+    (!items.is_empty())
+        .then(|| format!("Unloaded {label} ({}):\n{}", items.len(), items.join("\n")))
+}
+
+async fn list_unloaded_items(
+    services: &StateMachineServices,
+    session: &Session,
+    snapshot: &ToolSnapshot,
+    config: &Config,
+) -> Result<String, String> {
+    let extensions = unloaded_extension_lines(services, session, snapshot, config).await;
+    let skills = skills_for_session_with_config(&session.working_dir, config).unwrap_or_default();
+    let enabled = enabled_skills(services, session, config).await;
+    let unloaded_skills = unloaded_skill_lines(&skills, &enabled);
+    let sections: Vec<_> = [
+        unloaded_section("extensions", &extensions),
+        unloaded_section("skills", &unloaded_skills),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if sections.is_empty() {
+        return Ok("All extensions and skills are already enabled.".to_string());
+    }
+    Ok(sections.join("\n\n"))
+}
+
+pub(crate) async fn skills_prompt_parts(
+    services: &StateMachineServices,
+    session: &Session,
+    snapshot: &ToolSnapshot,
+    config: &Config,
+) -> Vec<(String, String)> {
+    let skills = skills_for_session_with_config(&session.working_dir, config).unwrap_or_default();
+    let enabled = enabled_skills(services, session, config).await;
+    let mut parts = Vec::new();
+    let mut loaded: Vec<_> = skills
+        .iter()
+        .filter(|skill| is_skill_enabled(skill, &enabled))
+        .collect();
+    loaded.sort_by(|left, right| left.name.cmp(&right.name));
+    if !loaded.is_empty() {
+        let mut text = String::from(
+            "# Skills\n\nThe following skills are loaded for this session. Follow their instructions when they apply:\n",
+        );
+        for skill in loaded {
+            text.push_str(&format!("\n## {}\n\n", skill.name));
+            let content = skill.content.trim();
+            if content.is_empty() {
+                text.push_str(&skill_summary(skill));
+            } else {
+                text.push_str(content);
+            }
+            text.push('\n');
+            if !skill.supporting_files.is_empty() {
+                let directory = Path::new(&skill.path)
+                    .canonicalize()
+                    .unwrap_or_else(|_| Path::new(&skill.path).to_path_buf());
+                text.push_str(&format!("\nSkill directory: {}\n", directory.display()));
+            }
+        }
+        parts.push(("skills".to_string(), text));
+    }
+    let unloaded_extensions = unloaded_extension_lines(services, session, snapshot, config).await;
+    let unloaded_skills = unloaded_skill_lines(&skills, &enabled);
+    let sections: Vec<_> = [
+        unloaded_section("extensions", &unloaded_extensions),
+        unloaded_section("skills", &unloaded_skills),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if session.session_type != SessionType::SubAgent && !sections.is_empty() {
+        let header = "# Unloaded extensions and skills\n\nThese are installed but not loaded. Use the manage_extensions_and_skills tool to inspect or enable one.";
+        let body: String = sections.iter().map(|s| format!("\n\n{s}")).collect();
+        parts.push(("unloaded_items".to_string(), format!("{header}{body}")));
+    }
+    parts
+}
+
+fn skill_not_found(skills: &[SourceEntry], name: &str) -> String {
+    let mut available: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+    available.sort_unstable();
+    if available.is_empty() {
+        format!("Skill '{name}' was not found.")
+    } else {
+        format!(
+            "Skill '{name}' was not found. Available skills: {}.",
+            available.join(", ")
+        )
+    }
+}
+
+fn skill_status(enabled: &[EnabledSkill], skill: &SourceEntry) -> &'static str {
+    if is_skill_enabled(skill, enabled) {
+        "enabled"
+    } else {
+        "not enabled"
+    }
+}
+
+fn skill_supporting_files(skill: &SourceEntry) -> Vec<String> {
+    let base = Path::new(&skill.path)
+        .canonicalize()
+        .unwrap_or_else(|_| Path::new(&skill.path).to_path_buf());
+    let mut files: Vec<String> = skill
+        .supporting_files
+        .iter()
+        .map(|file| {
+            let path = Path::new(file);
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            canonical
+                .strip_prefix(&base)
+                .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| file.to_string())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+async fn inspect_skill_item(
+    services: &StateMachineServices,
+    session: &Session,
+    config: &Config,
+    name: &str,
+) -> Result<String, String> {
+    let (skill_name, supporting) = match name.split_once('/') {
+        Some((skill, file)) if !file.trim().is_empty() => (skill.trim(), Some(file.trim())),
+        _ => (name, None),
+    };
+    let skills = skills_for_session_with_config(&session.working_dir, config)
+        .map_err(|error| format!("Failed to load skills: {error}"))?;
+    let skill =
+        find_skill(&skills, skill_name).ok_or_else(|| skill_not_found(&skills, skill_name))?;
+    if let Some(relative) = supporting {
+        let files = skill_supporting_files(skill);
+        let normalized = relative.replace('\\', "/");
+        if !files.iter().any(|file| file == &normalized) {
+            return Err(format!(
+                "Skill '{}' has no supporting file '{}'. Available files: {}.",
+                skill.name,
+                relative,
+                if files.is_empty() {
+                    "none".to_string()
+                } else {
+                    files.join(", ")
+                }
+            ));
+        }
+        let directory = Path::new(&skill.path)
+            .canonicalize()
+            .map_err(|error| format!("Skill '{}' has no accessible files: {error}", skill.name))?;
+        let display = format!("{}/{}", skill.name, normalized);
+        return load_supporting_file(&directory, Path::new(&normalized), &display)
+            .map_err(|error| format!("Failed to load '{display}': {error}"));
+    }
+    let enabled = enabled_skills(services, session, config).await;
+    let description = match skill.description.trim() {
+        "" => "No description.",
+        text => text,
+    };
+    let content = skill.content.trim();
+    let mut text = format!(
+        "Name: {}\nKind: skill\nStatus: {} for this session\nDescription: {description}\nInstructions:\n{content}",
+        skill.name,
+        skill_status(&enabled, skill)
+    );
+    let files = skill_supporting_files(skill);
+    if !files.is_empty() {
+        text.push_str("\nSupporting files:\n");
+        for file in files {
+            text.push_str(&format!(
+                "- {file} (inspect name \"{}/{file}\")\n",
+                skill.name
+            ));
+        }
+    }
+    Ok(text)
+}
+
+async fn enable_skill_item(
+    services: &StateMachineServices,
+    session: &Session,
+    config: &Config,
+    name: &str,
+) -> Result<String, String> {
+    let skills = skills_for_session_with_config(&session.working_dir, config)
+        .map_err(|error| format!("Failed to load skills: {error}"))?;
+    let skill = find_skill(&skills, name).ok_or_else(|| skill_not_found(&skills, name))?;
+    let identity = skill_identity(skill);
+    let fallback = EnabledSkillsState::skills_or_default(None, config);
+    if identity.path.is_none() {
+        persist_skill_enabled(config, &skill.name, true)
+            .map_err(|error| format!("Failed to enable skill '{}': {error}", skill.name))?;
+    }
+    let already_enabled = services
+        .platform_context()
+        .session_manager
+        .update_enabled_skills(&session.id, fallback, |enabled| {
+            if enabled.iter().any(|entry| entry.matches(&identity)) {
+                true
+            } else {
+                enabled.push(identity.clone());
+                false
+            }
+        })
+        .await
+        .map_err(|error| format!("Failed to enable skill '{}': {error}", skill.name))?;
+    if already_enabled {
+        return Ok(format!(
+            "The skill '{}' is already enabled for this session.",
+            skill.name
+        ));
     }
     Ok(format!(
-        "Unloaded extensions ({}):\n{}",
-        items.len(),
-        items.join("\n")
+        "The skill '{}' is now enabled for this session.",
+        skill.name
     ))
+}
+
+async fn disable_skill_item(
+    services: &StateMachineServices,
+    session: &Session,
+    config: &Config,
+    name: &str,
+) -> Result<String, String> {
+    let skills = skills_for_session_with_config(&session.working_dir, config)
+        .map_err(|error| format!("Failed to load skills: {error}"))?;
+    let skill = find_skill(&skills, name).ok_or_else(|| skill_not_found(&skills, name))?;
+    let identity = skill_identity(skill);
+    let fallback = EnabledSkillsState::skills_or_default(None, config);
+    if identity.path.is_none() {
+        persist_skill_enabled(config, &skill.name, false)
+            .map_err(|error| format!("Failed to disable skill '{}': {error}", skill.name))?;
+    }
+    let was_enabled = services
+        .platform_context()
+        .session_manager
+        .update_enabled_skills(&session.id, fallback, |enabled| {
+            let before = enabled.len();
+            enabled.retain(|entry| !entry.matches(&identity));
+            before != enabled.len()
+        })
+        .await
+        .map_err(|error| format!("Failed to disable skill '{}': {error}", skill.name))?;
+    if !was_enabled {
+        return Ok(format!(
+            "The skill '{}' is not enabled for this session.",
+            skill.name
+        ));
+    }
+    Ok(format!(
+        "The skill '{}' is now disabled for this session.",
+        skill.name
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum ManagedKind {
+    Extension,
+    Skill,
+}
+
+fn parse_managed_name(name: &str) -> (Option<ManagedKind>, &str) {
+    if let Some(rest) = name.strip_prefix("skill:") {
+        (Some(ManagedKind::Skill), rest.trim())
+    } else if let Some(rest) = name.strip_prefix("extension:") {
+        (Some(ManagedKind::Extension), rest.trim())
+    } else {
+        (None, name.trim())
+    }
+}
+
+fn resolve_managed_target(
+    config: &Config,
+    session: &Session,
+    name: &str,
+) -> Result<(ManagedKind, String), String> {
+    let (kind, inner) = parse_managed_name(name);
+    let extension = resolve_extension(config, session, inner);
+    let skills = skills_for_session_with_config(&session.working_dir, config).unwrap_or_default();
+    let skill_name = inner
+        .split_once('/')
+        .map(|(skill, _)| skill.trim())
+        .unwrap_or(inner);
+    let has_skill = find_skill(&skills, skill_name).is_some();
+    let inner = inner.to_string();
+    match (kind, extension, has_skill) {
+        (Some(ManagedKind::Extension), Ok(_), _) => Ok((ManagedKind::Extension, inner)),
+        (Some(ManagedKind::Extension), Err(error), _) => Err(error),
+        (Some(ManagedKind::Skill), _, true) => Ok((ManagedKind::Skill, inner)),
+        (Some(ManagedKind::Skill), _, false) => Err(skill_not_found(&skills, skill_name)),
+        (None, Ok(_), true) => Err(format!(
+            "'{inner}' matches both an extension and a skill; use 'extension:{inner}' or 'skill:{inner}'."
+        )),
+        (None, Ok(_), false) => Ok((ManagedKind::Extension, inner)),
+        (None, Err(_), true) => Ok((ManagedKind::Skill, inner)),
+        (None, Err(error), false) => {
+            Err(format!("{error} {}", skill_not_found(&skills, skill_name)))
+        }
+    }
+}
+
+async fn inspect_managed_item(
+    services: &StateMachineServices,
+    session: &Session,
+    snapshot: &ToolSnapshot,
+    config: &Config,
+    name: &str,
+) -> Result<String, String> {
+    let (kind, inner) = resolve_managed_target(config, session, name)?;
+    match kind {
+        ManagedKind::Extension => {
+            inspect_extension(services, session, snapshot, config, &inner).await
+        }
+        ManagedKind::Skill => inspect_skill_item(services, session, config, &inner).await,
+    }
+}
+
+async fn enable_managed_item(
+    services: &StateMachineServices,
+    session: &Session,
+    snapshot: &ToolSnapshot,
+    config: &Config,
+    name: &str,
+) -> Result<String, String> {
+    let (kind, inner) = resolve_managed_target(config, session, name)?;
+    match kind {
+        ManagedKind::Extension => {
+            enable_extension_item(services, session, snapshot, config, &inner).await
+        }
+        ManagedKind::Skill => enable_skill_item(services, session, config, &inner).await,
+    }
+}
+
+async fn disable_managed_item(
+    services: &StateMachineServices,
+    session: &Session,
+    config: &Config,
+    name: &str,
+) -> Result<String, String> {
+    let (kind, inner) = resolve_managed_target(config, session, name)?;
+    match kind {
+        ManagedKind::Extension => disable_extension_item(services, session, config, &inner).await,
+        ManagedKind::Skill => disable_skill_item(services, session, config, &inner).await,
+    }
 }
 
 async fn inspect_extension(
@@ -680,7 +1084,7 @@ async fn manage_items_with_snapshot(
         .map(str::trim)
         .filter(|name| !name.is_empty());
     let result = match action {
-        "list" => list_unloaded_extensions(services, session, snapshot, config).await,
+        "list" => list_unloaded_items(services, session, snapshot, config).await,
         "list_resources" => return list_resources_action(snapshot, arguments, cancel).await,
         "read_resource" => return read_resource_action(snapshot, arguments, cancel).await,
         "inspect" | "enable" | "disable" => {
@@ -688,9 +1092,9 @@ async fn manage_items_with_snapshot(
                 return tool_error("Missing required argument: name.");
             };
             match action {
-                "inspect" => inspect_extension(services, session, snapshot, config, name).await,
-                "enable" => enable_extension_item(services, session, snapshot, config, name).await,
-                _ => disable_extension_item(services, session, config, name).await,
+                "inspect" => inspect_managed_item(services, session, snapshot, config, name).await,
+                "enable" => enable_managed_item(services, session, snapshot, config, name).await,
+                _ => disable_managed_item(services, session, config, name).await,
             }
         }
         other => {
@@ -1529,5 +1933,36 @@ mod tests {
             &["extensionmanager__manage_extensions", "manage_extensions"]
         );
         assert!(legacy_manage_tool_names("set_thinking_effort", None).is_empty());
+    }
+
+    fn write_test_skill(dir: &std::path::Path, name: &str, body: &str) {
+        let skill_dir = dir.join(".agents/skills").join(name);
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let content = format!("---\nname: {name}\ndescription: {name} helper.\n---\n{body}\n");
+        std::fs::write(skill_dir.join("SKILL.md"), content).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manage_name_collision_requires_qualification() {
+        let (dir, services, session, config) = test_setup("extensions:\n").await;
+        write_test_skill(dir.path(), "todo", "TODO_SKILL_BODY");
+        let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "todo"});
+        assert!(!ok && text.contains("matches both"), "{text}");
+        let (ok, text) =
+            manage!(services, session, config, {"action": "inspect", "name": "skill:todo"});
+        assert!(ok && text.contains("TODO_SKILL_BODY"), "{text}");
+        let (ok, text) =
+            manage!(services, session, config, {"action": "inspect", "name": "extension:todo"});
+        assert!(ok && !text.contains("TODO_SKILL_BODY"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn inspect_skill_file_must_be_a_listed_supporting_file() {
+        let (dir, services, session, config) = test_setup("extensions:\n").await;
+        write_test_skill(dir.path(), "review", "REVIEW_BODY");
+        std::fs::write(dir.path().join(".agents/secret.txt"), "SECRET_TOKEN").unwrap();
+        let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "review/../secret.txt"});
+        assert!(!ok && text.contains("no supporting file"), "{text}");
+        assert!(!text.contains("SECRET_TOKEN"));
     }
 }

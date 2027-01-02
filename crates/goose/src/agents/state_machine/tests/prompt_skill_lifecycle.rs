@@ -58,27 +58,23 @@ async fn prompt_and_skill_lifecycle() -> Result<()> {
     std::fs::write(skill_dir.join("guide.txt"), "SUPPORTING_FILE_CONTENT")?;
 
     let provider_calls = api.call_count();
-    let listed = pipeline.run(["/skills"]).await?;
-    assert_eq!(api.call_count(), provider_calls);
-    listed.assert_message(-1, Agent, "review");
-
-    api.on("use the new skill")
-        .call("load_skill", json!({ "name": "review" }));
-    api.on("HOT_SKILL_INSTRUCTION")
-        .call("load_skill", json!({ "name": "review/guide.txt" }));
+    api.on("use the new skill").call(
+        "manage_extensions_and_skills",
+        json!({ "action": "inspect", "name": "review" }),
+    );
+    api.on("HOT_SKILL_INSTRUCTION").call(
+        "manage_extensions_and_skills",
+        json!({ "action": "inspect", "name": "review/guide.txt" }),
+    );
     api.on("SUPPORTING_FILE_CONTENT").reply("skill loaded");
 
     let result = pipeline.run(["use the new skill"]).await?;
     let calls = api.calls();
-    assert!(calls[provider_calls].system_contains("Review newly added code"));
+    assert!(calls[provider_calls].system_contains("review - Review newly added code"));
     assert!(!calls[provider_calls].system_contains("HOT_SKILL_INSTRUCTION"));
     result.assert_message(-4, ToolResponse, "HOT_SKILL_INSTRUCTION");
     result.assert_message(-2, ToolResponse, "SUPPORTING_FILE_CONTENT");
     result.assert_message(-1, Agent, "skill loaded");
-
-    api.on("Review src/lib.rs carefully.").reply("reviewed");
-    let result = pipeline.run(["/review src/lib.rs"]).await?;
-    result.assert_message(-1, Agent, "reviewed");
 
     let provider_calls = api.call_count();
     let result = pipeline.run(["/prompts calculator"]).await?;

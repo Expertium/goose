@@ -197,24 +197,10 @@ async fn auto_effort_is_scoped_to_each_turn_and_reused_across_inferences() -> Re
     use crate::agents::state_machine::AutoEffortOperation;
 
     let (pipeline, api) = test_pipeline().await?;
-    let skill_dir = pipeline
-        .working_dir()
-        .join(".agents/skills/auto-effort-review");
-    std::fs::create_dir_all(&skill_dir)?;
-    std::fs::write(
-        skill_dir.join("SKILL.md"),
-        "---\nname: auto-effort-review\ndescription: Review helper\n---\nReview the expanded request carefully.\n",
-    )?;
-    let skill = crate::skills::list_installed_skills(Some(pipeline.working_dir()))
-        .into_iter()
-        .find(|skill| skill.name == "auto-effort-review")
-        .expect("project skill should be installed");
-    let expanded_skill_prompt = oi_kit_agent::skills::loaded_skill_context(&skill, &skill.content);
-
     let jev = MockServer::start().await;
     for (request, effort) in [
         ("add one", "high"),
-        (expanded_skill_prompt.as_str(), "high"),
+        ("Review the expanded request carefully", "high"),
         ("hello", "off"),
     ] {
         let probabilities = std::collections::HashMap::from([(effort, 0.9)]);
@@ -327,7 +313,12 @@ async fn auto_effort_is_scoped_to_each_turn_and_reused_across_inferences() -> Re
     api.on("fallback").reply("using configured effort");
 
     let result = pipeline
-        .run(["add one", "/auto-effort-review", "hello", "fallback"])
+        .run([
+            "add one",
+            "Review the expanded request carefully",
+            "hello",
+            "fallback",
+        ])
         .await?;
 
     let requests = jev

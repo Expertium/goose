@@ -170,6 +170,68 @@ impl EnabledExtensionsState {
     }
 }
 
+/// Identity of a skill loaded for a session. Global/builtin skills match by name;
+/// project-scoped skills also carry their canonical directory so another checkout's
+/// skill with the same name cannot be auto-loaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnabledSkill {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl EnabledSkill {
+    pub fn global(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            path: None,
+        }
+    }
+
+    pub fn project(name: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            path: Some(path.into()),
+        }
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        self.name.eq_ignore_ascii_case(&other.name) && self.path == other.path
+    }
+}
+
+/// Enabled skills state implementation for storing which skills are loaded in a session
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnabledSkillsState {
+    pub skills: Vec<EnabledSkill>,
+}
+
+impl ExtensionState for EnabledSkillsState {
+    const EXTENSION_NAME: &'static str = "enabled_skills";
+    const VERSION: &'static str = "v0";
+}
+
+impl EnabledSkillsState {
+    pub fn new(skills: Vec<EnabledSkill>) -> Self {
+        Self { skills }
+    }
+
+    pub fn skills_or_default(
+        extension_data: Option<&ExtensionData>,
+        config: &Config,
+    ) -> Vec<EnabledSkill> {
+        extension_data
+            .and_then(Self::from_extension_data)
+            .map(|state| state.skills)
+            .unwrap_or_else(|| {
+                crate::config::skills::enabled_skills_with_config(config)
+                    .into_iter()
+                    .map(EnabledSkill::global)
+                    .collect()
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
