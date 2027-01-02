@@ -57,14 +57,17 @@ pub fn set_recipe_slash_command(recipe_path: PathBuf, command: Option<String>) -
     save_slash_commands(commands)
 }
 
+pub(super) fn is_runnable_command_name(name: &str) -> bool {
+    !name.is_empty() && !is_builtin_command(name)
+}
+
 pub fn runnable_recipes() -> Vec<(String, PathBuf)> {
     list_commands()
         .into_iter()
         .filter_map(|mapping| {
             let name = normalize_command_name(&mapping.command);
             let recipe_path = PathBuf::from(mapping.recipe_path);
-            (!name.is_empty() && !is_builtin_command(&name) && recipe_path.exists())
-                .then_some((name, recipe_path))
+            (is_runnable_command_name(&name) && recipe_path.exists()).then_some((name, recipe_path))
         })
         .collect()
 }
@@ -489,6 +492,13 @@ mod tests {
         let err = parse_recipe_args("Button --unknown value", &required, &[]).unwrap_err();
 
         assert!(err.to_string().contains("Unknown parameter: --unknown"));
+    }
+
+    #[test]
+    fn recipe_mapped_to_skills_is_not_runnable() {
+        assert!(!is_runnable_command_name("skills"));
+        assert!(!is_runnable_command_name("summarize"));
+        assert!(is_runnable_command_name("review"));
     }
 
     #[test]

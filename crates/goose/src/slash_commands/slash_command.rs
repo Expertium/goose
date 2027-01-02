@@ -29,8 +29,10 @@ pub fn list_acp_commands(_working_dir: Option<&Path>) -> Vec<SlashCommandEntry> 
 
 pub fn is_builtin_command(command: &str) -> bool {
     let command = normalize_command_name(command);
-    // The static list leaves out aliases, and `summarize` is an alias of `compact`.
+    // The static list leaves out aliases, retired commands, and `skills` stays reserved
+    // while SkillOperation is still live so a recipe cannot shadow it.
     command == "summarize"
+        || command == "skills"
         || execute_commands::list_commands()
             .iter()
             .any(|builtin| builtin.name == command)
@@ -47,7 +49,8 @@ pub(super) fn merge_command_sources(
         .collect();
 
     for command in recipes {
-        if reserved_names.insert(normalize_command_name(&command.name)) {
+        let name = normalize_command_name(&command.name);
+        if !is_builtin_command(&name) && reserved_names.insert(name) {
             commands.push(command);
         }
     }
@@ -94,6 +97,36 @@ mod tests {
 
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].source, SlashCommandSource::Builtin);
+    }
+
+    #[test]
+    fn list_acp_commands_omits_installed_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join(".agents/skills/review");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: review\ndescription: Review code\n---\nReview instructions",
+        )
+        .unwrap();
+
+        let commands = list_acp_commands(Some(dir.path()));
+        assert!(commands.iter().all(|command| command.name != "review"));
+    }
+
+    #[test]
+    fn skills_stays_reserved_so_a_recipe_cannot_shadow_it() {
+        assert!(!list_builtin_commands()
+            .iter()
+            .any(|command| command.name == "skills"));
+        assert!(is_builtin_command("skills"));
+        assert!(is_builtin_command("/SKILLS"));
+
+        let merged = merge_command_sources(
+            list_builtin_commands(),
+            vec![entry("skills", SlashCommandSource::Recipe)],
+        );
+        assert!(merged.iter().all(|command| command.name != "skills"));
     }
 
     #[test]
