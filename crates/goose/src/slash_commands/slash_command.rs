@@ -8,6 +8,7 @@ use crate::agents::execute_commands;
 pub fn list_builtin_commands() -> Vec<SlashCommandEntry> {
     crate::agents::execute_commands::list_commands()
         .iter()
+        .filter(|command| command.name != "skills")
         .map(|command| SlashCommandEntry {
             name: command.name.to_string(),
             description: command.description.to_string(),
@@ -29,10 +30,8 @@ pub fn list_acp_commands(_working_dir: Option<&Path>) -> Vec<SlashCommandEntry> 
 
 pub fn is_builtin_command(command: &str) -> bool {
     let command = normalize_command_name(command);
-    // The static list leaves out aliases, retired commands, and `skills` stays reserved
-    // while SkillOperation is still live so a recipe cannot shadow it.
+    // The static list leaves out aliases, and `summarize` is an alias of `compact`.
     command == "summarize"
-        || command == "skills"
         || execute_commands::list_commands()
             .iter()
             .any(|builtin| builtin.name == command)
@@ -101,6 +100,7 @@ mod tests {
 
     #[test]
     fn list_acp_commands_omits_installed_skills() {
+        let _guard = env_lock::lock_env([("SLASH_COMMANDS", Some("[]"))]);
         let dir = tempfile::tempdir().unwrap();
         let skill_dir = dir.path().join(".agents/skills/review");
         std::fs::create_dir_all(&skill_dir).unwrap();
@@ -111,14 +111,23 @@ mod tests {
         .unwrap();
 
         let commands = list_acp_commands(Some(dir.path()));
+        for builtin in ["compact", "clear", "doctor"] {
+            assert!(
+                commands.iter().any(|command| command.name == builtin),
+                "missing builtin {builtin}"
+            );
+        }
         assert!(commands.iter().all(|command| command.name != "review"));
     }
 
     #[test]
     fn skills_stays_reserved_so_a_recipe_cannot_shadow_it() {
-        assert!(!list_builtin_commands()
+        assert!(crate::agents::execute_commands::list_commands()
             .iter()
             .any(|command| command.name == "skills"));
+        assert!(list_builtin_commands()
+            .iter()
+            .all(|command| command.name != "skills"));
         assert!(is_builtin_command("skills"));
         assert!(is_builtin_command("/SKILLS"));
 

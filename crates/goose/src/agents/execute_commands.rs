@@ -44,6 +44,10 @@ static COMMANDS: &[CommandDef] = &[
             "Set a goal the agent pursues relentlessly until max_turns, or clear with /grind off",
     },
     CommandDef {
+        name: "skills",
+        description: "List available skills",
+    },
+    CommandDef {
         name: "status",
         description: "Show session status: session ID, model, provider, mode, and token usage",
     },
