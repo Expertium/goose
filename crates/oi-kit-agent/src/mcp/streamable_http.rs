@@ -329,7 +329,23 @@ impl OAuthStepUpClient {
         tokio::spawn(async move {
             while let Some(notification) = receiver.recv().await {
                 let mut subscribers = subscribers.lock().await;
-                subscribers.retain(|subscriber| subscriber.try_send(notification.clone()).is_ok());
+                subscribers.retain(
+                    |subscriber| match subscriber.try_send(notification.clone()) {
+                        Ok(()) => true,
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            tracing::debug!(
+                                target: "goose::metrics",
+                                {
+                                    monotonic_counter.goose.mcp_notification_dropped = 1,
+                                    path = "streamable_http"
+                                },
+                                "MCP notification dropped for slow subscriber"
+                            );
+                            false
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => false,
+                    },
+                );
             }
         });
     }

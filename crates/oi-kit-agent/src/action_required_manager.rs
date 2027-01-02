@@ -256,8 +256,28 @@ impl ActionRequiredManager {
         if let Err(error) = sender.try_send(action_required_message) {
             self.pending.write().await.remove(&id);
             let message = match error {
-                mpsc::error::TrySendError::Full(_) => "stream is full",
-                mpsc::error::TrySendError::Closed(_) => "stream closed",
+                mpsc::error::TrySendError::Full(_) => {
+                    tracing::debug!(
+                        target: "goose::metrics",
+                        {
+                            monotonic_counter.goose.action_required_rejected = 1,
+                            reason = "stream_full"
+                        },
+                        "action-required request rejected"
+                    );
+                    "stream is full"
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    tracing::debug!(
+                        target: "goose::metrics",
+                        {
+                            monotonic_counter.goose.action_required_rejected = 1,
+                            reason = "stream_closed"
+                        },
+                        "action-required request rejected"
+                    );
+                    "stream closed"
+                }
             };
             return Err(anyhow::anyhow!(
                 "Tool call action-required {message}: {tool_call_request_id}"

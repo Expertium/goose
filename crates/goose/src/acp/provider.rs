@@ -1266,14 +1266,18 @@ impl AcpClientLoop {
                             .and_then(|g| g.as_ref())
                         {
                             if let Some(update) = prompt_text_update(&notification.update) {
-                                let _ = tx.try_send(update);
+                                if tx.try_send(update).is_err() {
+                                    crate::metrics::record_acp_update_dropped("text");
+                                }
                             }
                             match notification.update {
                                 SessionUpdate::AgentThoughtChunk(ContentChunk {
                                     content: ContentBlock::Text(TextContent { text, .. }),
                                     ..
                                 }) => {
-                                    let _ = tx.try_send(AcpUpdate::Thought(text));
+                                    if tx.try_send(AcpUpdate::Thought(text)).is_err() {
+                                        crate::metrics::record_acp_update_dropped("thought");
+                                    }
                                 }
                                 SessionUpdate::ToolCall(tool_call) => {
                                     let id = tool_call.tool_call_id.0.to_string();
@@ -1305,27 +1309,41 @@ impl AcpClientLoop {
                                     // tool_meta for stable categorization, and the
                                     // goose.external_dispatch marker keeps `name` off the
                                     // agent loop's routing/auth paths.
-                                    let _ = tx.try_send(AcpUpdate::ToolCallStart {
-                                        id: id.clone(),
-                                        name: tool_call.title.clone(),
-                                        kind: tool_call.kind,
-                                        raw_input: tool_call.raw_input.clone(),
-                                    });
+                                    if tx
+                                        .try_send(AcpUpdate::ToolCallStart {
+                                            id: id.clone(),
+                                            name: tool_call.title.clone(),
+                                            kind: tool_call.kind,
+                                            raw_input: tool_call.raw_input.clone(),
+                                        })
+                                        .is_err()
+                                    {
+                                        crate::metrics::record_acp_update_dropped(
+                                            "tool_call_start",
+                                        );
+                                    }
                                     if let Some(accumulated) = synchronous_accumulated {
                                         let content = if accumulated.content.is_empty() {
                                             None
                                         } else {
                                             Some(accumulated.content)
                                         };
-                                        let _ = tx.try_send(AcpUpdate::ToolCallComplete {
-                                            id,
-                                            raw_output: accumulated.raw_output,
-                                            content,
-                                            is_error: matches!(
-                                                initial_status,
-                                                ToolCallStatus::Failed
-                                            ),
-                                        });
+                                        if tx
+                                            .try_send(AcpUpdate::ToolCallComplete {
+                                                id,
+                                                raw_output: accumulated.raw_output,
+                                                content,
+                                                is_error: matches!(
+                                                    initial_status,
+                                                    ToolCallStatus::Failed
+                                                ),
+                                            })
+                                            .is_err()
+                                        {
+                                            crate::metrics::record_acp_update_dropped(
+                                                "tool_call_complete",
+                                            );
+                                        }
                                     }
                                 }
                                 SessionUpdate::ToolCallUpdate(update) => {
@@ -1363,12 +1381,19 @@ impl AcpClientLoop {
                                         } else {
                                             Some(accumulated.content)
                                         };
-                                        let _ = tx.try_send(AcpUpdate::ToolCallComplete {
-                                            id,
-                                            raw_output: accumulated.raw_output,
-                                            content,
-                                            is_error: matches!(status, ToolCallStatus::Failed),
-                                        });
+                                        if tx
+                                            .try_send(AcpUpdate::ToolCallComplete {
+                                                id,
+                                                raw_output: accumulated.raw_output,
+                                                content,
+                                                is_error: matches!(status, ToolCallStatus::Failed),
+                                            })
+                                            .is_err()
+                                        {
+                                            crate::metrics::record_acp_update_dropped(
+                                                "tool_call_complete",
+                                            );
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -1397,11 +1422,16 @@ impl AcpClientLoop {
                             return Err(agent_client_protocol::Error::internal_error());
                         }
 
-                        tx.try_send(AcpUpdate::PermissionRequest {
-                            request: Box::new(request),
-                            response_tx,
-                        })
-                        .map_err(|_| agent_client_protocol::Error::internal_error())?;
+                        if tx
+                            .try_send(AcpUpdate::PermissionRequest {
+                                request: Box::new(request),
+                                response_tx,
+                            })
+                            .is_err()
+                        {
+                            crate::metrics::record_acp_update_dropped("permission_request");
+                            return Err(agent_client_protocol::Error::internal_error());
+                        }
 
                         let response = response_rx.await.unwrap_or_else(|_| {
                             RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
@@ -1704,16 +1734,19 @@ async fn handle_requests(
 
                 match response {
                     Ok(r) => {
-                        log_undelivered(
-                            response_tx.try_send(AcpUpdate::Complete(r.stop_reason, r.usage)),
-                            AGENT_METHOD_NAMES.session_prompt,
-                        );
+                        let sent =
+                            response_tx.try_send(AcpUpdate::Complete(r.stop_reason, r.usage));
+                        if sent.is_err() {
+                            crate::metrics::record_acp_update_dropped("complete");
+                        }
+                        log_undelivered(sent, AGENT_METHOD_NAMES.session_prompt);
                     }
                     Err(e) => {
-                        log_undelivered(
-                            response_tx.try_send(AcpUpdate::Error(e)),
-                            AGENT_METHOD_NAMES.session_prompt,
-                        );
+                        let sent = response_tx.try_send(AcpUpdate::Error(e));
+                        if sent.is_err() {
+                            crate::metrics::record_acp_update_dropped("error");
+                        }
+                        log_undelivered(sent, AGENT_METHOD_NAMES.session_prompt);
                     }
                 }
 

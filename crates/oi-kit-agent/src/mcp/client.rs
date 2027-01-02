@@ -358,7 +358,17 @@ fn fan_out_notification(
 ) {
     handlers.retain(|handler| match handler.try_send(notification.clone()) {
         Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full(_)) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::debug!(
+                target: "goose::metrics",
+                {
+                    monotonic_counter.goose.mcp_notification_dropped = 1,
+                    path = "client"
+                },
+                "MCP notification dropped for slow subscriber"
+            );
+            true
+        }
         Err(mpsc::error::TrySendError::Closed(_)) => false,
     });
 }

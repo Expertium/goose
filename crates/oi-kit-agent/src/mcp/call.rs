@@ -20,7 +20,16 @@ impl ToolCallNotificationEmitter {
 
     pub fn emit_best_effort(&self, notification: ServerNotification) {
         // Do not let a slow notification consumer delay tool execution.
-        let _ = self.sender.try_send(notification);
+        if self.sender.try_send(notification).is_err() {
+            tracing::debug!(
+                target: "goose::metrics",
+                {
+                    monotonic_counter.goose.mcp_notification_dropped = 1,
+                    path = "tool_call"
+                },
+                "MCP notification dropped"
+            );
+        }
     }
 }
 
