@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::process;
 use std::sync::Arc;
 use tokio_util::task::AbortOnDropHandle;
+use tracing::Instrument;
 
 const EXTENSION_HINT_MAX_LEN: usize = 5;
 
@@ -662,6 +663,19 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
 }
 
 pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::Result<CliSession> {
+    let _phase = goose::metrics::StartupPhase::start("cli_session_resolve");
+    let span = tracing::info_span!(
+        "goose.startup.session_resolve",
+        resume = session_config.resume
+    );
+    async move { try_build_session_inner(session_config).await }
+        .instrument(span)
+        .await
+}
+
+async fn try_build_session_inner(
+    session_config: SessionBuilderConfig,
+) -> anyhow::Result<CliSession> {
     #[cfg(feature = "telemetry")]
     goose::posthog::set_session_context("cli", session_config.resume);
 
@@ -872,7 +886,12 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
     let loading_handle = AbortOnDropHandle::new(tokio::spawn({
         let services = agent_ptr.clone();
         let sid = session_id.clone();
-        async move { load_extensions(services, &sid).await }
+        let span = tracing::info_span!("goose.startup.extension_load");
+        async move {
+            let _phase = goose::metrics::StartupPhase::start("cli_extension_load");
+            load_extensions(services, &sid).await
+        }
+        .instrument(span)
     }));
 
     let edit_mode = config

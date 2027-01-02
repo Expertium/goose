@@ -50,41 +50,44 @@ impl AcpServer {
 
     async fn services(&self) -> Result<Arc<StateMachineServices>> {
         self.services
-            .get_or_try_init(|| async {
-                let session_manager = Arc::new(SessionManager::new(self.data_dir.clone()));
-                #[cfg(feature = "scheduler")]
-                let scheduler: Option<
-                    Arc<dyn crate::scheduler_trait::SchedulerTrait>,
-                > = if self.config.enable_scheduler {
-                    Some(
-                        crate::scheduler::Scheduler::new(
-                            self.data_dir.join("schedule.json"),
-                            session_manager.clone(),
-                        )
-                        .await?,
-                    )
-                } else {
-                    None
-                };
-                #[cfg(not(feature = "scheduler"))]
-                let scheduler = None;
-                let config = acp_services_config(
-                    session_manager,
-                    self.config.config_dir.clone(),
-                    crate::config::Config::global()
-                        .get_goose_disable_session_naming()
-                        .unwrap_or(false),
-                    self.config.goose_platform.clone(),
-                );
-                anyhow::Ok(StateMachineServices::with_config(
-                    crate::agents::StateMachineServicesConfig {
-                        scheduler_service: scheduler,
-                        ..config
-                    },
-                ))
-            })
+            .get_or_try_init(|| async { self.build_services().await })
             .await
             .cloned()
+    }
+
+    #[tracing::instrument(skip_all, name = "goose.acp.services_init")]
+    async fn build_services(&self) -> Result<Arc<StateMachineServices>> {
+        let _phase = crate::metrics::StartupPhase::start("acp_services_init");
+        let session_manager = Arc::new(SessionManager::new(self.data_dir.clone()));
+        #[cfg(feature = "scheduler")]
+        let scheduler: Option<Arc<dyn crate::scheduler_trait::SchedulerTrait>> =
+            if self.config.enable_scheduler {
+                Some(
+                    crate::scheduler::Scheduler::new(
+                        self.data_dir.join("schedule.json"),
+                        session_manager.clone(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+        #[cfg(not(feature = "scheduler"))]
+        let scheduler = None;
+        let config = acp_services_config(
+            session_manager,
+            self.config.config_dir.clone(),
+            crate::config::Config::global()
+                .get_goose_disable_session_naming()
+                .unwrap_or(false),
+            self.config.goose_platform.clone(),
+        );
+        anyhow::Ok(StateMachineServices::with_config(
+            crate::agents::StateMachineServicesConfig {
+                scheduler_service: scheduler,
+                ..config
+            },
+        ))
     }
 
     pub async fn create_connection(&self) -> Result<Arc<AcpConnection>> {

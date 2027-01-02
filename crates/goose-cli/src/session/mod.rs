@@ -1744,9 +1744,18 @@ impl CliSession {
             if interactive && was_in_progress {
                 output::show_waiting_for_extensions();
             }
-            let failures = handle
-                .await
-                .map_err(|e| anyhow::anyhow!("Extension loading task failed: {}", e))??;
+            let failures = if was_in_progress {
+                let _phase = goose::metrics::StartupPhase::start("cli_extensions_wait");
+                let span =
+                    tracing::info_span!("goose.cli.extensions_wait", interactive = interactive);
+                tracing::Instrument::instrument(handle, span)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Extension loading task failed: {}", e))??
+            } else {
+                handle
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Extension loading task failed: {}", e))??
+            };
             output::show_extension_failures(&failures);
 
             if interactive && (was_in_progress || self.loading_announced) {

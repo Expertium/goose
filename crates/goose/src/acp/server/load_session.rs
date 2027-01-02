@@ -644,6 +644,7 @@ impl AcpConnection {
                     &task_session_id,
                     &task_cancel_token,
                     stream,
+                    None,
                 )
                 .await;
             let usage_result = server
