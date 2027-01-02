@@ -868,6 +868,7 @@ mod tests {
         session.recipe = Some(recipe);
         let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "todo"});
         assert!(ok, "{text}");
+        assert!(text.contains("Recipe todo"), "{text}");
 
         let sessions = services.platform_context().session_manager;
         sessions
@@ -888,6 +889,7 @@ mod tests {
         assert!(!session_has(&services, &session.id, "todo").await);
         let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "todo"});
         assert!(ok, "{text}");
+        assert!(text.contains("Recipe todo"), "{text}");
         assert!(std::fs::read_to_string(dir.path().join("config.yaml")).unwrap() == TODO_CONFIG);
     }
 

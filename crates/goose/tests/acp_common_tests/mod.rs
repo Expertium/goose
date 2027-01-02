@@ -84,6 +84,7 @@ pub async fn run_list_sessions<C: Connection>() {
     assert_eq!(response.sessions.len(), 1);
     let listed = &response.sessions[0];
     assert_eq!(listed.session_id, session.session_id().clone());
+    assert_eq!(listed.cwd, session.work_dir());
     assert!(listed
         .title
         .as_deref()
