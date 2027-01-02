@@ -496,7 +496,6 @@ fn slash_command_meta(entry: &SlashCommandEntry) -> serde_json::Map<String, serd
     let command_type = match entry.source {
         SlashCommandSource::Builtin => "Builtin",
         SlashCommandSource::Recipe => "Recipe",
-        SlashCommandSource::Skill => "Skill",
     };
     meta.insert(
         "commandType".to_string(),
@@ -700,7 +699,6 @@ mod tests {
                 "Recipe",
                 Some("/tmp/release.yaml".to_string()),
             ),
-            (SlashCommandSource::Skill, "Skill", None),
         ];
 
         for (source, expected_command_type, expected_source_path) in cases {

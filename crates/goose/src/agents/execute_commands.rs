@@ -31,10 +31,6 @@ static COMMANDS: &[CommandDef] = &[
         description: "Clear the conversation history",
     },
     CommandDef {
-        name: "skills",
-        description: "List installed skills and other available sources",
-    },
-    CommandDef {
         name: "doctor",
         description: "Check that your Goose setup is working",
     },
