@@ -61,6 +61,13 @@ pub(crate) fn is_read_only_manage_request(tool_name: &str, arguments: Option<&Js
     )
 }
 
+/// Native read-only calls: read-only management actions or the no-argument `send_message` listing.
+pub(crate) fn is_read_only_native_request(tool_name: &str, arguments: Option<&JsonObject>) -> bool {
+    is_read_only_manage_request(tool_name, arguments)
+        || (tool_name == agent_messages::SEND_MESSAGE_TOOL_NAME
+            && is_send_message_listing(arguments))
+}
+
 fn send_message_argument<'a>(arguments: Option<&'a JsonObject>, key: &str) -> &'a str {
     arguments
         .and_then(|args| args.get(key))

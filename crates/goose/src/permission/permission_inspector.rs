@@ -1,5 +1,5 @@
 use crate::agents::platform_extensions::native_tools::{
-    is_mutating_request, is_read_only_manage_request, legacy_manage_tool_names,
+    is_mutating_request, is_read_only_native_request, legacy_manage_tool_names,
     legacy_send_message_restrictive_names, permission_storage_key,
     MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME as MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
 };
@@ -32,8 +32,8 @@ fn cache_non_readonly_decision(
         return;
     }
     if let Ok(tool_call) = &candidate.tool_call {
-        permission_manager
-            .update_smart_approve_permission(&tool_call.name, PermissionLevel::AskBefore);
+        let key = permission_storage_key(&tool_call.name, tool_call.arguments.as_ref());
+        permission_manager.update_smart_approve_permission(&key, PermissionLevel::AskBefore);
     }
 }
 
@@ -119,6 +119,13 @@ impl PermissionInspector {
         self.readonly_tools.read().unwrap().contains(tool_name)
     }
 
+    /// SmartApprove auto-allow: read-only annotation or native read-only request, never mutating.
+    fn smart_approve_read_only(&self, tool_name: &str, arguments: Option<&JsonObject>) -> bool {
+        !is_mutating_request(tool_name, arguments)
+            && (self.is_readonly_annotated_tool(tool_name)
+                || is_read_only_native_request(tool_name, arguments))
+    }
+
     pub fn action_for_tool(
         &self,
         tool_name: &str,
@@ -133,9 +140,7 @@ impl PermissionInspector {
                 {
                     action
                 } else if goose_mode == GooseMode::SmartApprove
-                    && !is_mutating_request(tool_name, arguments)
-                    && (self.is_readonly_annotated_tool(tool_name)
-                        || is_read_only_manage_request(tool_name, arguments))
+                    && self.smart_approve_read_only(tool_name, arguments)
                 {
                     InspectionAction::Allow
                 } else if tool_name == MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE {
@@ -249,12 +254,7 @@ impl ToolInspector for PermissionInspector {
                             action
                         // Check for a read-only annotation in SmartApprove mode
                         } else if goose_mode == GooseMode::SmartApprove
-                            && !is_mutating_request(tool_name, tool_call.arguments.as_ref())
-                            && (self.is_readonly_annotated_tool(tool_name)
-                                || is_read_only_manage_request(
-                                    tool_name,
-                                    tool_call.arguments.as_ref(),
-                                ))
+                            && self.smart_approve_read_only(tool_name, tool_call.arguments.as_ref())
                         {
                             InspectionAction::Allow
                         // Special case for extension management
@@ -262,10 +262,15 @@ impl ToolInspector for PermissionInspector {
                             InspectionAction::RequireApproval(Some(
                                 "Extension management requires approval for security".to_string(),
                             ))
-                        // Defer to LLM detection (SmartApprove, uncached or legacy cached allow)
                         } else if goose_mode == GooseMode::SmartApprove
+                            && !is_mutating_request(tool_name, tool_call.arguments.as_ref())
                             && matches!(
-                                permission_manager.get_smart_approve_permission(tool_name),
+                                permission_manager.get_smart_approve_permission(
+                                    &permission_storage_key(
+                                        tool_name,
+                                        tool_call.arguments.as_ref()
+                                    )
+                                ),
                                 None | Some(PermissionLevel::AlwaysAllow)
                             )
                         {
@@ -282,8 +287,8 @@ impl ToolInspector for PermissionInspector {
                     InspectionAction::Allow => {
                         if goose_mode == GooseMode::Auto {
                             "Auto mode - all tools approved".to_string()
-                        } else if self.is_readonly_annotated_tool(tool_name)
-                            || is_read_only_manage_request(tool_name, tool_call.arguments.as_ref())
+                        } else if self
+                            .smart_approve_read_only(tool_name, tool_call.arguments.as_ref())
                         {
                             "Tool annotated as read-only".to_string()
                         } else {
@@ -361,8 +366,17 @@ impl ToolInspector for PermissionInspector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conversation::message::MessageContent;
+    use crate::providers::base::{
+        stream_from_single_message, MessageStream, Provider, ProviderUsage, Usage,
+    };
+    use crate::session::SessionType;
+    use goose_test_support::TEST_SESSION_ID;
+    use oi_kit_providers::errors::ProviderError;
+    use oi_kit_providers::model::ModelConfig;
     use rmcp::model::CallToolRequestParams;
     use rmcp::object;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use test_case::test_case;
 
@@ -1058,5 +1072,100 @@ mod tests {
             stored_send_action(&allow_ask_legacy, &send, GooseMode::Approve),
             InspectionAction::RequireApproval(None)
         );
+    }
+
+    static STUB_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    struct ReadOnlyStubProvider;
+
+    #[async_trait]
+    impl Provider for ReadOnlyStubProvider {
+        fn get_name(&self) -> &str {
+            "read-only-stub"
+        }
+        async fn stream(
+            &self,
+            _: &ModelConfig,
+            _: &str,
+            _: &[Message],
+            _: &[Tool],
+        ) -> Result<MessageStream, ProviderError> {
+            STUB_CALLS.fetch_add(1, Ordering::SeqCst);
+            let call = CallToolRequestParams::new("platform__tool_by_tool_permission")
+                .with_arguments(object!({"read_only_request_ids": ["req"]}));
+            let content = MessageContent::tool_request("stub", Ok(call));
+            let message = Message::new(rmcp::model::Role::Assistant, 0, vec![content]);
+            let usage = ProviderUsage::new("stub".into(), Usage::default());
+            Ok(stream_from_single_message(message, usage))
+        }
+    }
+
+    async fn inspector_with_stub() -> PermissionInspector {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let sessions = Arc::new(crate::session::SessionManager::new(dir.clone()));
+        let created = sessions.create_session_with_id(
+            TEST_SESSION_ID,
+            dir.clone(),
+            "stub".into(),
+            SessionType::User,
+            GooseMode::SmartApprove,
+        );
+        created.await.unwrap();
+        let model = ModelConfig::new("stub-model");
+        let updated = sessions.update_model_config_and_extension_data(
+            TEST_SESSION_ID,
+            Some("read-only-stub"),
+            &model,
+            |_| {},
+        );
+        updated.await.unwrap();
+        let providers = Arc::new(ProviderManager::default());
+        providers
+            .set_provider(TEST_SESSION_ID, Arc::new(ReadOnlyStubProvider))
+            .await;
+        let pm = Arc::new(PermissionManager::new(dir));
+        PermissionInspector::new(pm, providers, sessions)
+    }
+
+    fn call(tool: &'static str, arguments: JsonObject) -> ToolRequest {
+        ToolRequest {
+            id: "req".into(),
+            tool_call: Ok(CallToolRequestParams::new(tool).with_arguments(arguments)),
+            metadata: None,
+            tool_meta: None,
+        }
+    }
+
+    async fn check(insp: &PermissionInspector, req: ToolRequest) -> InspectionAction {
+        insp.inspect(TEST_SESSION_ID, &[req], &[], GooseMode::SmartApprove)
+            .await
+            .unwrap()
+            .remove(0)
+            .action
+    }
+
+    #[tokio::test]
+    async fn smart_approve_judge_excludes_sends_and_allows_listings() {
+        let insp = inspector_with_stub().await;
+        let send = call("send_message", object!({"to": "Planner", "message": "hi"}));
+        let listing = call("send_message", object!({}));
+        let manage_args = object!({"action": "enable"});
+        let manage = call(MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE, manage_args);
+        let blocked = InspectionAction::RequireApproval(Some(
+            "Extension management requires approval for security".to_string(),
+        ));
+        let approval = InspectionAction::RequireApproval(None);
+        let allowed = InspectionAction::Allow;
+        assert_eq!(check(&insp, manage).await, blocked);
+        assert_eq!(check(&insp, send.clone()).await, approval);
+        assert_eq!(check(&insp, listing.clone()).await, allowed);
+        assert_eq!(STUB_CALLS.load(Ordering::SeqCst), 0);
+
+        cache_non_readonly_decision(&insp.permission_manager, &send, false);
+        let pm = &insp.permission_manager;
+        let stored = pm.get_smart_approve_permission("send_message:send");
+        assert_eq!(stored, Some(PermissionLevel::AskBefore));
+        assert_eq!(pm.get_smart_approve_permission("send_message"), None);
+        assert_eq!(check(&insp, listing).await, allowed);
     }
 }
