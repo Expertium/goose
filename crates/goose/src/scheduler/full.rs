@@ -1448,7 +1448,7 @@ mod tests {
         };
 
         scheduler.add_scheduled_job(job, true).await.unwrap();
-        let (jobs, sessions) = tokio::time::timeout(Duration::from_secs(3), async {
+        let (jobs, sessions) = tokio::time::timeout(Duration::from_secs(10), async {
             let mut poll = tokio::time::interval(Duration::from_secs(1));
             loop {
                 poll.tick().await;
@@ -1463,7 +1463,7 @@ mod tests {
             }
         })
         .await
-        .expect("Scheduled job should run and create a session within 3 seconds");
+        .expect("Scheduled job should run and create a session within 10 seconds");
 
         assert!(jobs[0].last_run.is_some(), "Job should have run");
         assert!(

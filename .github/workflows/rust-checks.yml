@@ -85,7 +85,7 @@ jobs:
           # nextest runs test binaries in parallel. mcp_extension uses harness = false and
           # does not speak nextest's listing protocol, so it runs through cargo test, and
           # doctests also still run through cargo test.
-          cargo nextest run --locked -E 'not binary(mcp_extension)' || status=1
+          cargo nextest run --no-fail-fast --locked -E 'not binary(mcp_extension)' || status=1
           cargo test --locked --doc || status=1
           cargo test --locked --workspace --test mcp_extension || status=1
           exit ${status:-0}
@@ -101,10 +101,10 @@ jobs:
           fi
           for feature in $features; do
             echo "::group::TLS backend: $feature"
-            cargo nextest run -p goose --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
+            cargo nextest run --no-fail-fast -p goose --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
             cargo test -p goose --doc --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
-            cargo nextest run -p oi-kit-providers --no-default-features --features "$feature,live-websocket" || status=1
-            cargo nextest run -p goose-cli --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
+            cargo nextest run --no-fail-fast -p oi-kit-providers --no-default-features --features "$feature,live-websocket" || status=1
+            cargo nextest run --no-fail-fast -p goose-cli --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
             cargo test -p goose-cli --doc --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
             echo "::endgroup::"
           done
@@ -114,10 +114,10 @@ jobs:
         if: inputs.slice == 'all' || inputs.slice == 'tests'
         continue-on-error: true
         run: |
-          cargo nextest run -p goose-roaming || status=1
+          cargo nextest run --no-fail-fast -p goose-roaming || status=1
           cargo test -p goose-roaming --doc || status=1
           cargo build -p goose-cli --features roaming || status=1
-          cargo nextest run -p goose-cli --features roaming --test roam_acp_client || status=1
+          cargo nextest run --no-fail-fast -p goose-cli --features roaming --test roam_acp_client || status=1
           exit ${status:-0}
       - name: Check UniFFI feature
         id: uniffi
