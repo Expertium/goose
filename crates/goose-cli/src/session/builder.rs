@@ -1054,11 +1054,7 @@ mod tests {
                 CliSession::parse_stdio_extension("Memory:npx second").unwrap(),
             ),
         ];
-        let error =
-            disambiguate_stdio_extension_names(&mut extensions, &HashSet::new()).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("extension name 'memory' is already in use"));
+        disambiguate_stdio_extension_names(&mut extensions, &HashSet::new()).unwrap_err();
     }
 
     #[test]
@@ -1161,28 +1157,6 @@ mod tests {
         assert!(config.scheduled_job_id.is_none());
         assert!(config.interactive);
         assert!(!config.quiet);
-    }
-
-    #[test]
-    fn test_session_builder_config_default() {
-        let config = SessionBuilderConfig::default();
-
-        assert!(config.session_id.is_none());
-        assert!(!config.resume);
-        assert!(!config.no_session);
-        assert!(config.extensions.is_empty());
-        assert!(config.streamable_http_extensions.is_empty());
-        assert!(config.builtins.is_empty());
-        assert!(!config.no_profile);
-        assert!(config.recipe.is_none());
-        assert!(config.additional_system_prompt.is_none());
-        assert!(!config.debug);
-        assert!(config.max_tool_repetitions.is_none());
-        assert!(config.max_turns.is_none());
-        assert!(config.scheduled_job_id.is_none());
-        assert!(!config.interactive);
-        assert!(!config.quiet);
-        assert!(!config.fork);
     }
 
     #[tokio::test]

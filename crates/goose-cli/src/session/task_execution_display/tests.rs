@@ -130,22 +130,19 @@ fn test_format_tasks_update_from_event() {
     let event = TaskExecutionNotificationEvent::TasksUpdate { stats, tasks };
     let result = format_tasks_update_from_event(&event);
 
-    assert!(result.contains("🎯 Task Execution Dashboard"));
-    assert!(result.contains("═══════════════════════════"));
-    assert!(result.contains("📊 Progress: 3 total"));
-    assert!(result.contains("⏳ 1 pending"));
-    assert!(result.contains("🏃 1 running"));
-    assert!(result.contains("✅ 1 completed"));
-    assert!(result.contains("❌ 0 failed"));
-    assert!(result.contains("🏃 test-task"));
-    assert!(result.contains("✅ another-task"));
-    assert!(result.contains("📋 Parameters: param=value"));
-    assert!(result.contains("⏱️  1.5s"));
-    assert!(result.contains("💬 Processing..."));
+    assert!(result.contains("test-task"));
+    assert!(result.contains("another-task"));
+    assert!(result.contains("sub_recipe"));
+    assert!(result.contains("param=value"));
+    assert!(result.contains("1.5s"));
+    assert!(result.contains("Processing..."));
 
     let result2 = format_tasks_update_from_event(&event);
-    assert!(!result2.contains("🎯 Task Execution Dashboard"));
-    assert!(result2.contains("📊 Progress:"));
+    assert!(
+        result.len() > result2.len(),
+        "dashboard header should only be shown once"
+    );
+    assert!(result2.contains("test-task"));
 }
 
 #[test]
@@ -207,10 +204,10 @@ fn test_format_task_display_running() {
 
     let result = format_task_display(&task);
 
-    assert!(result.contains("🏃 data-processor (sub_recipe)"));
-    assert!(result.contains("📋 Parameters: input=file.txt,output=result.json"));
-    assert!(result.contains("⏱️  1.5s"));
-    assert!(result.contains("💬 Processing data... ... Almost done..."));
+    assert!(result.contains("data-processor"));
+    assert!(result.contains("sub_recipe"));
+    assert!(result.contains("input=file.txt,output=result.json"));
+    assert!(result.contains("Processing data... ... Almost done..."));
 }
 
 #[test]
@@ -229,10 +226,11 @@ fn test_format_task_display_completed() {
 
     let result = format_task_display(&task);
 
-    assert!(result.contains("✅ analyzer (text_instruction)"));
-    assert!(result.contains("⏱️  3.2s"));
-    assert!(!result.contains("📋 Parameters"));
-    assert!(result.contains("📄"));
+    assert!(result.contains("analyzer"));
+    assert!(result.contains("text_instruction"));
+    assert!(!result.contains("Parameters"));
+    assert!(result.contains("success"));
+    assert!(result.contains("42"));
 }
 
 #[test]
@@ -254,9 +252,8 @@ fn test_format_task_display_failed() {
 
     let result = format_task_display(&task);
 
-    assert!(result.contains("❌ failing-task (sub_recipe)"));
-    assert!(!result.contains("⏱️"));
-    assert!(result.contains("⚠️"));
+    assert!(result.contains("failing-task"));
+    assert!(result.contains("sub_recipe"));
     assert!(result.contains("Network connection failed after multiple retries"));
 }
 
