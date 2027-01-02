@@ -199,13 +199,15 @@ pub(crate) fn get_raw_extension_with_config(
     })
 }
 
-/// True when the merged config defines an external MCP extension named `name`
-/// (for example a preserved external `agent_messages` server). Such a server owns
-/// its prefixed tool namespace even when legacy aliases would otherwise apply.
+/// True when the merged config defines an external MCP extension whose normalized
+/// key or config map key matches `name` (for example a preserved external
+/// `agent_messages` server), so it owns that prefixed tool namespace. Only
+/// config-level extensions are visible here, not ACP session-provided servers.
 pub(crate) fn has_external_extension_named(config: &Config, name: &str) -> bool {
     let Ok(raw) = config.load_raw_merged() else {
         return false;
     };
+    let wanted = name_to_key(name);
     raw.get(EXTENSIONS_CONFIG_KEY)
         .and_then(|value| value.as_mapping())
         .is_some_and(|extensions| {
@@ -213,7 +215,7 @@ pub(crate) fn has_external_extension_named(config: &Config, name: &str) -> bool 
                 raw_key.as_str().is_some_and(|raw_key| {
                     parse_extension_entry(raw_key, value.clone()).is_some_and(|entry| {
                         matches!(entry.config, ExtensionConfig::External(_))
-                            && entry.config.name() == name
+                            && (entry.config.key() == wanted || name_to_key(raw_key) == wanted)
                     })
                 })
             })

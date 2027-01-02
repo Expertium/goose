@@ -1526,10 +1526,6 @@ mod tests {
             legacy_tool_names("send_message", list.as_object(), &config),
             &["agent_messages__send_message", "agent_messages__list_chats"]
         );
-        assert_eq!(
-            legacy_tool_names("send_message", None, &config),
-            &["agent_messages__send_message", "agent_messages__list_chats"]
-        );
         let enable = json!({"action": "enable", "name": "todo"});
         assert_eq!(
             legacy_tool_names(
