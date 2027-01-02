@@ -65,6 +65,7 @@ impl TestReport {
     }
 
     fn record_status(&self, provider: &str, status: TestStatus) {
+        TEST_REPORT_RECORDED.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut results = self.results.lock().unwrap();
         results.insert(provider.to_string(), status);
     }
@@ -96,6 +97,11 @@ impl TestReport {
 
 static TEST_REPORT: std::sync::LazyLock<Arc<TestReport>> =
     std::sync::LazyLock::new(TestReport::new);
+/// Set once a provider test actually records a result. `cargo nextest list` runs the binary
+/// with --list and parses stdout strictly, so the exit-time summary must stay silent when
+/// no test body ran.
+static TEST_REPORT_RECORDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static ENV_LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
 
 struct ProviderFixture {
@@ -968,5 +974,7 @@ async fn test_copilot_acp_provider() -> Result<()> {
 
 #[dtor::dtor(unsafe)]
 fn print_test_report() {
-    TEST_REPORT.print_summary();
+    if TEST_REPORT_RECORDED.load(std::sync::atomic::Ordering::Relaxed) {
+        TEST_REPORT.print_summary();
+    }
 }

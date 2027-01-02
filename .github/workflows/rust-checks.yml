@@ -87,7 +87,7 @@ jobs:
           # doctests also still run through cargo test.
           cargo nextest run --locked -E 'not binary(mcp_extension)' || status=1
           cargo test --locked --doc || status=1
-          cargo test --locked -p oi-kit-agent --test mcp_extension || status=1
+          cargo test --locked --workspace --test mcp_extension || status=1
           exit ${status:-0}
       - name: Build and Test TLS Backends
         id: tls
