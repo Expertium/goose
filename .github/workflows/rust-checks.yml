@@ -1,0 +1,225 @@
+name: Rust Checks
+
+# Implementation of the Rust Checks job. ci.yml calls it with slice `all` on pushes to
+# main (which builds and saves the complete shared Rust cache) and with parallel slices
+# on pull requests / merge groups so the TLS backend builds and the fast workspace
+# checks do not wait for each other. Every slice restores the same shared cache; only
+# the `all` slice finalizes, trims and saves it.
+on:
+  workflow_call:
+    inputs:
+      slice:
+        description: Which slice of Rust Checks to run (all, tests, tools, rustls, native)
+        required: true
+        type: string
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+permissions:
+  contents: read
+jobs:
+  rust-checks:
+    runs-on: ubuntu-latest
+    env:
+      RUST_MIN_STACK: 8388608
+      GOOSE_DISABLE_KEYRING: 1
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+
+      - name: Install Dependencies
+        run: |
+          sudo apt update -y
+          sudo apt install -y libdbus-1-dev libxcb1-dev
+          rustup target add wasm32-unknown-unknown
+      # The cache key hashes every crate manifest (crates/*/Cargo.toml), and restore-keys stay
+      # inside that hash, so a feature-set change gets a fresh cache instead of stacking
+      # duplicate build artifacts on an old one.
+      - name: Restore shared Rust cache
+        id: shared-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
+          restore-keys: |
+            rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-
+      - name: Prepare Rust cache mtimes
+        run: node .github/scripts/rust-cache-mtimes.mjs prepare
+      - name: Restore pnpm dependencies
+        if: inputs.slice == 'all' || inputs.slice == 'tools'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ui/node_modules
+            ui/desktop/node_modules
+            ui/goose-acp/node_modules
+            ui/goose-acp-client/node_modules
+            .hermit
+          key: ci-pnpm-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
+          restore-keys: |
+            ci-pnpm-${{ runner.os }}-
+      - name: Check Rust Code Format
+        id: fmt
+        if: inputs.slice == 'all' || inputs.slice == 'tests'
+        continue-on-error: true
+        run: cargo fmt --check
+
+      - name: Build and Test
+        id: test
+        if: inputs.slice == 'all' || inputs.slice == 'tests'
+        continue-on-error: true
+        run: |
+          cargo test --locked || status=1
+          exit ${status:-0}
+      - name: Build and Test TLS Backends
+        id: tls
+        if: inputs.slice == 'all' || inputs.slice == 'rustls' || inputs.slice == 'native'
+        continue-on-error: true
+        run: |
+          if [ "${{ inputs.slice }}" = "all" ]; then
+            features="rustls-tls native-tls"
+          else
+            features="${{ inputs.slice }}-tls"
+          fi
+          for feature in $features; do
+            echo "::group::TLS backend: $feature"
+            cargo test -p goose --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
+            cargo test -p oi-kit-providers --no-default-features --features "$feature,live-websocket" || status=1
+            cargo test -p goose-cli --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
+            echo "::endgroup::"
+          done
+          exit ${status:-0}
+      - name: Build and Test with roaming
+        id: roaming
+        if: inputs.slice == 'all' || inputs.slice == 'tests'
+        continue-on-error: true
+        run: |
+          cargo test -p goose-roaming || status=1
+          cargo build -p goose-cli --features roaming || status=1
+          cargo test -p goose-cli --features roaming --test roam_acp_client || status=1
+          exit ${status:-0}
+      - name: Check UniFFI feature
+        id: uniffi
+        if: inputs.slice == 'all' || inputs.slice == 'tests'
+        continue-on-error: true
+        run: |
+          cargo check -p oi-kit-bindings --features uniffi --locked || status=1
+          cargo test -p oi-kit-bindings --features uniffi --locked || status=1
+          exit ${status:-0}
+      - name: Check oi-kit Agent on wasm32
+        id: wasm
+        if: inputs.slice == 'all' || inputs.slice == 'tools'
+        continue-on-error: true
+        run: |
+          wasm_bindgen_version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p}' Cargo.lock)
+          # Pinned release digests; add the new version here when Cargo.lock bumps wasm-bindgen
+          case $wasm_bindgen_version in
+            0.2.128) wasm_bindgen_sha256=b51f0208fdff83515a787bd8ab9ac5865ed84dabb66d0c709957bb59793c645f ;;
+            *) echo "Pin the wasm-bindgen $wasm_bindgen_version tarball sha256 first" >&2; exit 1 ;;
+          esac
+          mkdir -p "$HOME/.cargo/bin" "$RUNNER_TEMP/wasm-bindgen"
+          curl -fsSL -o "$RUNNER_TEMP/wasm-bindgen.tgz" "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${wasm_bindgen_version}/wasm-bindgen-${wasm_bindgen_version}-x86_64-unknown-linux-musl.tar.gz"
+          echo "${wasm_bindgen_sha256}  $RUNNER_TEMP/wasm-bindgen.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/wasm-bindgen.tgz" --strip-components=1 -C "$RUNNER_TEMP/wasm-bindgen"
+          install -m 755 "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen"* "$HOME/.cargo/bin/"
+          cargo check --locked --target wasm32-unknown-unknown -p oi-kit-agent -p oi-kit-provider-types || status=1
+          cargo test --locked --target wasm32-unknown-unknown -p oi-kit-agent --test wasm || status=1
+          exit ${status:-0}
+        env:
+          RUSTFLAGS: "-D warnings"
+      - name: Lint Rust Code
+        id: clippy
+        if: inputs.slice == 'all' || inputs.slice == 'tests'
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Install Node.js Dependencies
+        id: node
+        if: inputs.slice == 'all' || inputs.slice == 'tools'
+        continue-on-error: true
+        run: |
+          source ./bin/activate-hermit
+          cd ui/desktop && pnpm install --frozen-lockfile
+      - name: Check Generated Schemas are Up-to-Date
+        id: schema
+        if: inputs.slice == 'all' || inputs.slice == 'tools'
+        continue-on-error: true
+        run: |
+          source ./bin/activate-hermit
+          # setup-rust-toolchain cargo + CARGO_HOME so fingerprints match the shared cache
+          hermit uninstall rustup
+          unset CARGO_HOME
+          just check-acp-artifacts
+      - name: Check ACP Client SDK
+        id: acpclient
+        if: inputs.slice == 'all' || inputs.slice == 'tools'
+        continue-on-error: true
+        run: |
+          source ./bin/activate-hermit
+          cd ui/goose-acp-client
+          pnpm run lint
+      - name: Build Conformance Binaries
+        id: conformancebuild
+        if: inputs.slice == 'all' || inputs.slice == 'tools'
+        continue-on-error: true
+        run: |
+          source ./bin/activate-hermit
+          # rustup may already be uninstalled by the schema step above
+          hermit uninstall rustup || true
+          unset CARGO_HOME
+          just mcp-conformance-build
+      - name: Run Conformance Suites
+        id: conformance
+        if: inputs.slice == 'all' || inputs.slice == 'tools'
+        continue-on-error: true
+        run: |
+          source ./bin/activate-hermit
+          unset CARGO_HOME
+          status=0
+          run_suite() {
+            name="$1"
+            spec="$2"
+            version="$3"
+            baseline="$4"
+            echo "::group::Conformance $name"
+            just mcp-conformance "$spec" all "$version" false "$baseline" || status=1
+            echo "::endgroup::"
+          }
+          run_suite "2025-11-25 / 0.1.16" "2025-11-25" "0.1.16" \
+            "crates/goose-cli/tests/mcp-conformance/expected-failures-2025-11-25-0.1.16.yaml"
+          run_suite "2025-11-25 / 0.2.0-alpha.10" "2025-11-25" "0.2.0-alpha.10" \
+            "crates/goose-cli/tests/mcp-conformance/expected-failures-2025-11-25-0.2.0-alpha.10.yaml"
+          run_suite "2026-07-28 / 0.2.0-alpha.10" "2026-07-28" "0.2.0-alpha.10" \
+            "crates/goose-cli/tests/mcp-conformance/expected-failures-2026-07-28-0.2.0-alpha.10.yaml"
+          exit "$status"
+      - name: Fail if any Rust check failed
+        if: steps.fmt.outcome == 'failure' || steps.test.outcome == 'failure' || steps.tls.outcome == 'failure' || steps.roaming.outcome == 'failure' || steps.uniffi.outcome == 'failure' || steps.wasm.outcome == 'failure' || steps.clippy.outcome == 'failure' || steps.node.outcome == 'failure' || steps.schema.outcome == 'failure' || steps.acpclient.outcome == 'failure' || steps.conformancebuild.outcome == 'failure' || steps.conformance.outcome == 'failure'
+        run: exit 1
+      - name: Commit Rust cache manifest
+        if: success() && inputs.slice == 'all'
+        run: node .github/scripts/rust-cache-mtimes.mjs finalize
+      # Keep the shared cache under the 10 GB Actions cache quota. Examples and
+      # wasm check artifacts are rebuilt quickly compared to the main workspace
+      # artifacts, and the saved space funds the lean and MSRV caches.
+      # This only runs when a new shared cache will be saved (same condition as
+      # the Save step below): cache-hit runs skip both steps and never modify
+      # the restored cache, while every newly saved cache is trimmed the same way.
+      - name: Trim non-essential cache directories
+        if: success() && inputs.slice == 'all' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.shared-cache.outputs.cache-hit != 'true'
+        run: rm -rf target/debug/examples target/wasm32-unknown-unknown
+      - name: Save shared Rust cache
+        if: success() && inputs.slice == 'all' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.shared-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-ci-linux-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml', '.github/scripts/rust-cache-mtimes.mjs') }}-${{ github.sha }}
