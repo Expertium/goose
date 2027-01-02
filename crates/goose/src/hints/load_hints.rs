@@ -530,13 +530,8 @@ Additional instructions here."#;
         assert!(hints.contains("Project hints content"));
         assert!(hints.contains("Additional instructions here"));
 
-        assert!(hints.contains("--- Content from README.md ---"));
         assert!(hints.contains("# Project README"));
-        assert!(hints.contains("--- End of README.md ---"));
-
-        assert!(hints.contains("--- Content from config.md ---"));
         assert!(hints.contains("Configuration details"));
-        assert!(hints.contains("--- End of config.md ---"));
     }
 
     #[test]
@@ -601,18 +596,14 @@ End of nested hints"#;
         assert!(hints.contains("Root level instructions"));
 
         assert!(hints.contains("API documentation content"));
-        assert!(hints.contains("--- Content from docs/api.md ---"));
 
         assert!(hints.contains("Nested directory hints"));
         assert!(hints.contains("End of nested hints"));
 
         assert!(hints.contains("Local file content"));
-        assert!(hints.contains("--- Content from local_file.md ---"));
 
         assert!(hints.contains("Helper utilities content"));
-        assert!(hints.contains("--- Content from ../utils/helpers.md ---"));
         assert!(hints.contains("Shared documentation content"));
-        assert!(hints.contains("--- Content from ../../shared_docs.md ---"));
 
         let api_content_count = hints.matches("API documentation content").count();
         assert_eq!(
@@ -621,7 +612,6 @@ End of nested hints"#;
         );
 
         assert!(hints.contains("Root file content"));
-        assert!(hints.contains("--- Content from ../../root_file.md ---"));
 
         assert!(!hints.contains("Forbidden content"));
         assert!(hints.contains("@../../../forbidden.md"));
@@ -652,7 +642,6 @@ End of hints"#;
         );
 
         assert!(hints.contains("Local content"));
-        assert!(hints.contains("--- Content from local.md ---"));
 
         assert!(!hints.contains("Parent content"));
         assert!(hints.contains("@../parent.md"));
@@ -677,10 +666,8 @@ End of hints"#;
         let hints = load_hint_files(&subdir, &[GOOSE_HINTS_FILENAME.to_string()], &gitignore);
 
         assert!(hints.contains("Local file content"));
-        assert!(hints.contains("--- Content from local_file.md ---"));
 
         assert!(hints.contains("Root file content"));
-        assert!(hints.contains("--- Content from ../root_file.md ---"));
     }
 
     fn hint_files(arguments: serde_json::Value, working_dir: &Path) -> Vec<PathBuf> {

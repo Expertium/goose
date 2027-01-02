@@ -72,6 +72,7 @@ mod tests {
             names,
             vec!["prompts", "prompt", "compact", "clear", "doctor", "goal", "grind", "status"]
         );
+        assert!(!names.contains(&"skills"));
         assert!(commands
             .iter()
             .all(|command| command.source == SlashCommandSource::Builtin));

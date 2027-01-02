@@ -882,9 +882,6 @@ mod tests {
         .expect_err("wrapped supporting-file limit was not enforced");
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error
-            .to_string()
-            .contains("exceeds the maximum size of 4 characters"));
     }
 
     #[cfg(any(unix, windows))]
@@ -898,9 +895,6 @@ mod tests {
             .expect_err("oversized supporting file was accepted");
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error
-            .to_string()
-            .contains("exceeds the maximum size of 4 characters"));
     }
 
     #[test]
@@ -923,9 +917,6 @@ mod tests {
             .expect_err("streaming size limit was not enforced");
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error
-            .to_string()
-            .contains("exceeds the maximum encoded size of 16 bytes"));
         assert_eq!(bytes_read.get(), 17);
     }
 

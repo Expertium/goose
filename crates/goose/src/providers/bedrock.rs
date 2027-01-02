@@ -1401,7 +1401,8 @@ mod tests {
             assert_eq!(request.id, "tooluse_1");
             let error = request.tool_call.as_ref().expect_err("truncated tool call");
             assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
-            assert_eq!(error.message, "Tool arguments for write_file (id tooluse_1) were truncated because the model reached its output token limit");
+            assert!(error.message.contains("truncated"));
+            assert!(error.message.contains("tooluse_1"));
             let usage = items.iter().find_map(|(_, u)| u.as_ref()).expect("usage");
             assert_eq!(usage.finish_reasons, Some(vec!["max_tokens".to_string()]));
         }

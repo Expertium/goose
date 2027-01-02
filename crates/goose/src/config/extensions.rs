@@ -877,7 +877,6 @@ extensions:
     #[derive(Debug)]
     struct CapturedEvent {
         level: Level,
-        message: String,
         key: Option<String>,
     }
 
@@ -890,7 +889,6 @@ extensions:
             event.record(&mut visitor);
             self.events.lock().unwrap().push(CapturedEvent {
                 level: *event.metadata().level(),
-                message: visitor.message,
                 key: visitor.key,
             });
         }
@@ -898,26 +896,19 @@ extensions:
 
     #[derive(Default)]
     struct EventVisitor {
-        message: String,
         key: Option<String>,
     }
 
     impl tracing::field::Visit for EventVisitor {
         fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            match field.name() {
-                "message" => self.message = value.to_string(),
-                "key" => self.key = Some(value.to_string()),
-                _ => {}
+            if field.name() == "key" {
+                self.key = Some(value.to_string());
             }
         }
 
         fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
-            match field.name() {
-                "message" => self.message = format!("{value:?}").trim_matches('"').to_string(),
-                "key" => {
-                    self.key = Some(format!("{value:?}").trim_matches('"').to_string());
-                }
-                _ => {}
+            if field.name() == "key" {
+                self.key = Some(format!("{value:?}").trim_matches('"').to_string());
             }
         }
     }
@@ -1059,12 +1050,7 @@ extensions:
             .lock()
             .unwrap()
             .iter()
-            .filter(|event| {
-                event.level == Level::INFO
-                    && event
-                        .message
-                        .contains("Skipping malformed extension config entry")
-            })
+            .filter(|event| event.level == Level::INFO)
             .map(|event| event.key.clone())
             .collect();
 

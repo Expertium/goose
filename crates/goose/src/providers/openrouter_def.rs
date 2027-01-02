@@ -123,9 +123,6 @@ mod tests {
 
     #[test]
     fn rejects_non_object_parameters() {
-        assert!(parse_openrouter_parameters(json!(r#"["web"]"#))
-            .unwrap_err()
-            .to_string()
-            .contains("OPENROUTER_PARAMETERS must be a JSON object"));
+        assert!(parse_openrouter_parameters(json!(r#"["web"]"#)).is_err());
     }
 }

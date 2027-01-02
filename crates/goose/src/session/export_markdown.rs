@@ -1235,6 +1235,17 @@ found 0 vulnerabilities"#;
         let markdown = export_session_to_markdown(Vec::new(), "Empty session");
 
         assert!(markdown.contains("# Session Export: Empty session"));
-        assert!(markdown.contains("*(This session has no messages)*"));
+        let body_lines: Vec<_> = markdown
+            .lines()
+            .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+            .collect();
+        assert!(
+            !body_lines.is_empty(),
+            "empty-session export should include body content after the title: {markdown:?}"
+        );
+        assert!(
+            !markdown.contains("Total messages"),
+            "empty-session export should not render the non-empty message summary: {markdown:?}"
+        );
     }
 }

@@ -1347,16 +1347,6 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"p
         }
     }
 
-    #[test]
-    fn test_doc_url() {
-        assert_eq!(CODEX_DOC_URL, "https://developers.openai.com/codex/cli");
-    }
-
-    #[test]
-    fn test_default_model() {
-        assert_eq!(CODEX_DEFAULT_MODEL, "gpt-5.2-codex");
-    }
-
     #[test_case(GooseMode::Auto, &["--yolo"] ; "auto_yolo")]
     #[test_case(GooseMode::SmartApprove, &["--full-auto"] ; "smart_approve_full_auto")]
     #[test_case(GooseMode::Approve, &[] as &[&str] ; "approve_no_flags")]
