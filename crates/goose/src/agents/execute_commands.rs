@@ -31,10 +31,6 @@ static COMMANDS: &[CommandDef] = &[
         description: "Clear the conversation history",
     },
     CommandDef {
-        name: "skills",
-        description: "List installed skills and other available sources",
-    },
-    CommandDef {
         name: "doctor",
         description: "Check that your Goose setup is working",
     },
@@ -46,6 +42,10 @@ static COMMANDS: &[CommandDef] = &[
         name: "grind",
         description:
             "Set a goal the agent pursues relentlessly until max_turns, or clear with /grind off",
+    },
+    CommandDef {
+        name: "skills",
+        description: "List available skills",
     },
     CommandDef {
         name: "status",

@@ -2,7 +2,6 @@
 pub enum SlashCommandSource {
     Builtin,
     Recipe,
-    Skill,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
