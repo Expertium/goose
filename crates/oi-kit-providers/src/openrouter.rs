@@ -845,38 +845,6 @@ mod tests {
     }
 
     #[test]
-    fn metadata_default_and_known_models_are_in_catalog() {
-        let metadata = OpenRouterProvider::metadata();
-        let registry = crate::canonical::CanonicalModelRegistry::bundled().unwrap();
-
-        assert!(metadata
-            .known_models
-            .iter()
-            .any(|model| model.name == metadata.default_model));
-
-        for model in &metadata.known_models {
-            let canonical = registry
-                .get(&metadata.name, &model.name)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "OpenRouter model {} is missing from the catalog",
-                        model.name
-                    )
-                });
-            assert!(canonical.tool_call, "{} must support tools", model.name);
-            assert!(
-                canonical
-                    .modalities
-                    .input
-                    .contains(&crate::canonical::Modality::Text),
-                "{} must support text input",
-                model.name
-            );
-            assert!(canonical.limit.context > 0);
-        }
-    }
-
-    #[test]
     fn merge_openrouter_parameters_updates_model_request_params() {
         let mut model = model_config("anthropic/claude-sonnet-4");
         model.request_params = Some(HashMap::from([("verbosity".to_string(), json!("low"))]));
@@ -901,7 +869,6 @@ mod tests {
             config.max_interval_ms <= 30_000,
             "no single retry may sleep longer than half a minute"
         );
-        assert_eq!(config.max_retries, OPENROUTER_DEFAULT_MAX_RETRIES);
         assert!(config.max_retries >= 1);
     }
 

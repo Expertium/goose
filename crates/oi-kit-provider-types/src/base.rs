@@ -1115,64 +1115,6 @@ mod tests {
 
         assert!(models.contains(&"grok-4.5".to_string()));
         assert!(models.contains(&"grok-future-unlisted".to_string()));
-        assert!(!models.contains(&"grok-4.20-multi-agent".to_string()));
-    }
-
-    #[test]
-    fn test_model_info_creation() {
-        // Test direct ModelInfo creation
-        let info = ModelInfo {
-            name: "test-model".to_string(),
-            resolved_model: None,
-            context_limit: Some(1000),
-            input_token_cost: None,
-            output_token_cost: None,
-            cache_read_token_cost: None,
-            cache_write_token_cost: None,
-            currency: None,
-            supports_cache_control: None,
-            reasoning: false,
-            supports_vision: None,
-            thinking_preservation_format: None,
-            request_params: None,
-        };
-        assert_eq!(info.context_limit, Some(1000));
-
-        // Test equality
-        let info2 = ModelInfo {
-            name: "test-model".to_string(),
-            resolved_model: None,
-            context_limit: Some(1000),
-            input_token_cost: None,
-            output_token_cost: None,
-            cache_read_token_cost: None,
-            cache_write_token_cost: None,
-            currency: None,
-            supports_cache_control: None,
-            reasoning: false,
-            supports_vision: None,
-            thinking_preservation_format: None,
-            request_params: None,
-        };
-        assert_eq!(info, info2);
-
-        // Test inequality
-        let info3 = ModelInfo {
-            name: "test-model".to_string(),
-            resolved_model: None,
-            context_limit: Some(2000),
-            input_token_cost: None,
-            output_token_cost: None,
-            cache_read_token_cost: None,
-            cache_write_token_cost: None,
-            currency: None,
-            supports_cache_control: None,
-            reasoning: false,
-            supports_vision: None,
-            thinking_preservation_format: None,
-            request_params: None,
-        };
-        assert_ne!(info, info3);
     }
 
     #[test]

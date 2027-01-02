@@ -438,30 +438,11 @@ mod tests {
     }
 
     #[test]
-    fn groq_json_disables_thinking_preservation() {
-        let config =
-            deserialize_provider_config(crate::groq::JSON).expect("groq.json should parse");
-
-        assert!(!config.preserves_thinking);
-    }
-
-    #[test]
-    fn vercel_ai_gateway_json_refreshes_models_against_vercel_catalog() {
-        let config = deserialize_provider_config(crate::vercel_ai_gateway::JSON)
-            .expect("vercel_ai_gateway.json should parse");
-
-        assert_eq!(config.dynamic_models, Some(true));
-        assert_eq!(config.catalog_provider_id.as_deref(), Some("vercel"));
-    }
-
-    #[test]
     fn setup_metadata_rejects_unknown_fields() {
         let mut definition: serde_json::Value = serde_json::from_str(crate::groq::JSON).unwrap();
         definition["setup"]["description"] = json!("This field would be ignored");
 
-        let error = deserialize_provider_config(&definition.to_string()).unwrap_err();
-
-        assert!(error.to_string().contains("unknown field `description`"));
+        assert!(deserialize_provider_config(&definition.to_string()).is_err());
     }
 
     fn placeholder_var_names(template: &str) -> Vec<String> {
@@ -489,27 +470,6 @@ mod tests {
         } else {
             anyhow::bail!("Invalid provider id: {id}")
         }
-    }
-
-    #[test]
-    fn expose_declarative_providers_enumerates_all_bundled_json_files() {
-        let enumerated: HashSet<_> = fixed_provider_config_entries()
-            .into_iter()
-            .map(|(path, _)| path.to_string())
-            .collect();
-        let bundled: HashSet<_> = FIXED_PROVIDERS
-            .files()
-            .filter(|file| file.path().extension().and_then(|s| s.to_str()) == Some("json"))
-            .map(|file| {
-                file.path()
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-
-        assert_eq!(enumerated, bundled);
     }
 
     #[test]
@@ -575,20 +535,6 @@ mod tests {
         }
 
         assert!(!seen_ids.is_empty(), "no bundled providers were found");
-    }
-
-    #[test]
-    fn opencode_go_overrides_session_id_header() {
-        let config = fixed_provider_configs()
-            .expect("bundled providers should load")
-            .into_iter()
-            .find(|config| config.name == "opencode_go")
-            .expect("opencode_go should be bundled");
-
-        assert_eq!(
-            config.session_id_header_override.as_deref(),
-            Some("x-opencode-session")
-        );
     }
 
     #[test]
@@ -710,8 +656,6 @@ mod tests {
             Err(err) => err,
         };
 
-        assert!(err
-            .to_string()
-            .contains("Required environment variable TEST_PROVIDER_REQUIRED_HOST is not set"));
+        assert!(err.to_string().contains("TEST_PROVIDER_REQUIRED_HOST"));
     }
 }

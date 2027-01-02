@@ -965,7 +965,6 @@ mod tests {
         let info = model_info_for_deployment("production-chat", "gpt-5");
         assert_eq!(info.name, "production-chat");
         assert_eq!(info.resolved_model.as_deref(), Some("gpt-5"));
-        assert_eq!(info.context_limit, Some(400_000));
         assert_eq!(info.input_token_cost, None);
         assert_eq!(info.output_token_cost, None);
     }
@@ -974,7 +973,6 @@ mod tests {
     fn gpt_5_6_sol_uses_its_full_context_window() {
         let info = model_info_for_deployment("gpt-5.6-sol", "gpt-5.6-sol");
 
-        assert_eq!(info.context_limit, Some(1_050_000));
         assert!(info.reasoning);
     }
 

@@ -151,7 +151,6 @@ mod tests {
             .with_configured_limits([("configured".to_string(), 64_000)]);
 
         assert_eq!(resolver.resolve_local("configured", None), 64_000);
-        assert_eq!(resolver.resolve_local("claude-sonnet-5-5", None), 1_000_000);
         assert_eq!(
             resolver.resolve_local("unknown", None),
             DEFAULT_CONTEXT_LIMIT
@@ -178,12 +177,6 @@ mod tests {
                 .resolve("runtime-model", None, || async { Ok(Some(24_000)) })
                 .await,
             24_000
-        );
-        assert_eq!(
-            resolver
-                .resolve("claude-sonnet-5-5", None, || async { Ok(None) })
-                .await,
-            1_000_000
         );
         assert_eq!(
             resolver

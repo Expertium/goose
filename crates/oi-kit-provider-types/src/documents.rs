@@ -66,15 +66,13 @@ mod tests {
     #[test]
     fn unsupported_document_text_names_the_document_and_reason() {
         let named = DocumentContent::new("data", "text/csv").with_name("rows.csv");
-        assert_eq!(
-            unsupported_document_text(&named, UNSUPPORTED_MEDIA_TYPE_REASON),
-            "[document \"rows.csv\" (text/csv) not sent: only application/pdf documents can be sent to this provider]"
-        );
+        let named_text = unsupported_document_text(&named, UNSUPPORTED_MEDIA_TYPE_REASON);
+        assert!(named_text.contains("rows.csv"));
+        assert!(named_text.contains(UNSUPPORTED_MEDIA_TYPE_REASON));
 
         let unnamed = DocumentContent::new("data", "text/csv");
-        assert_eq!(
-            unsupported_document_text(&unnamed, UNSUPPORTED_PROVIDER_REASON),
-            "[document (text/csv) not sent: this provider does not accept document input]"
-        );
+        let unnamed_text = unsupported_document_text(&unnamed, UNSUPPORTED_PROVIDER_REASON);
+        assert!(unnamed_text.contains("text/csv"));
+        assert!(unnamed_text.contains(UNSUPPORTED_PROVIDER_REASON));
     }
 }

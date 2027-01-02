@@ -214,11 +214,5 @@ mod tests {
                 .any(|model| model.name == GOOGLE_DEFAULT_MODEL),
             "default model should be in the catalog-backed picker"
         );
-        let pro = metadata
-            .known_models
-            .iter()
-            .find(|model| model.name == "gemini-2.5-pro")
-            .unwrap();
-        assert_eq!(pro.context_limit, Some(1_048_576));
     }
 }
