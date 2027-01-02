@@ -211,8 +211,12 @@ jobs:
       - rust-checks-tools
       - rust-checks-rustls
       - rust-checks-native
+    # Docs-only pull requests skip Rust Checks entirely (all slices and this job are
+    # skipped), matching the pre-split workflow. A failed `changes` job fails this job
+    # instead of leaving nothing checked.
     if: >-
-      !cancelled() && (
+      !cancelled() &&
+      needs.changes.result == 'success' && (
         (github.event_name == 'push' && needs.changes.outputs.rust == 'true') ||
         (github.event_name == 'pull_request' && needs.changes.outputs.rust == 'true') ||
         github.event_name == 'merge_group' ||
@@ -222,21 +226,40 @@ jobs:
     steps:
       - name: Check Rust Checks slices
         env:
+          EVENT: ${{ github.event_name }}
           FULL: ${{ needs.rust-checks.result }}
           TESTS: ${{ needs.rust-checks-tests.result }}
           TOOLS: ${{ needs.rust-checks-tools.result }}
           RUSTLS: ${{ needs.rust-checks-rustls.result }}
           NATIVE: ${{ needs.rust-checks-native.result }}
         run: |
-          for result in "$FULL" "$TESTS" "$TOOLS" "$RUSTLS" "$NATIVE"; do
-            case "$result" in
-              success|skipped) ;;
-              *)
-                echo "Rust Checks did not pass: full=$FULL tests=$TESTS tools=$TOOLS rustls=$RUSTLS native=$NATIVE"
-                exit 1
-                ;;
-            esac
-          done
+          # Which jobs must have succeeded depends on the event: push/workflow_dispatch
+          # run the full job, pull_request/merge_group run the four parallel slices.
+          # A skipped critical job is a failure here, never a pass.
+          failed=""
+          require_success() {
+            if [ "$2" != "success" ]; then
+              failed="$failed $1=$2"
+            fi
+          }
+          case "$EVENT" in
+            push|workflow_dispatch)
+              require_success full "$FULL"
+              ;;
+            pull_request|merge_group)
+              require_success tests "$TESTS"
+              require_success tools "$TOOLS"
+              require_success rustls "$RUSTLS"
+              require_success native "$NATIVE"
+              ;;
+            *)
+              failed=" unknown event $EVENT"
+              ;;
+          esac
+          if [ -n "$failed" ]; then
+            echo "Rust Checks did not pass:$failed (full=$FULL tests=$TESTS tools=$TOOLS rustls=$RUSTLS native=$NATIVE)"
+            exit 1
+          fi
 
   prune-rust-cache:
     needs: rust-checks
