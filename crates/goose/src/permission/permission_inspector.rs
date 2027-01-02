@@ -1,5 +1,6 @@
 use crate::agents::platform_extensions::native_tools::{
     changes_extension_selection, is_read_only_manage_request, legacy_manage_tool_names,
+    manage_permission_storage_key,
     MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME as MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
 };
 use crate::agents::provider_manager::ProviderManager;
@@ -36,62 +37,43 @@ fn cache_non_readonly_decision(
     }
 }
 
-/// User permissions stored against the legacy `extensionmanager` tools that the
-/// requested manage action replaces. The most restrictive stored level wins.
-fn legacy_manage_permission(
+/// Decision derived from stored user permissions. Read-only and mutating calls share
+/// one precedence: stored levels on the combined tool name (plus the action-scoped key
+/// for enable/disable), and on the legacy `extensionmanager` names the call replaces,
+/// are combined and the most restrictive level wins: NeverAllow > AskBefore >
+/// AlwaysAllow. `AlwaysAllow` stored on the bare combined name only counts for
+/// read-only actions: the approval UI has saved it under the tool name for every
+/// action, so it must not authorize enable/disable.
+fn stored_permission_action(
     permission_manager: &PermissionManager,
     tool_name: &str,
     arguments: Option<&JsonObject>,
 ) -> Option<InspectionAction> {
-    let mut allowed = false;
-    let mut ask = false;
-    for name in legacy_manage_tool_names(tool_name, arguments) {
-        match permission_manager.get_user_permission(name) {
-            Some(PermissionLevel::NeverAllow) => return Some(InspectionAction::Deny),
-            Some(PermissionLevel::AskBefore) => ask = true,
-            Some(PermissionLevel::AlwaysAllow) => allowed = true,
-            None => {}
-        }
+    let mutating = changes_extension_selection(tool_name, arguments);
+    let mut levels: Vec<PermissionLevel> = Vec::new();
+    if mutating {
+        let scoped_key = manage_permission_storage_key(tool_name, arguments);
+        levels.extend(permission_manager.get_user_permission(&scoped_key));
     }
-    if ask {
+    levels.extend(
+        permission_manager
+            .get_user_permission(tool_name)
+            .filter(|level| !mutating || !matches!(level, PermissionLevel::AlwaysAllow)),
+    );
+    levels.extend(
+        legacy_manage_tool_names(tool_name, arguments)
+            .iter()
+            .filter_map(|name| permission_manager.get_user_permission(name)),
+    );
+    if levels.contains(&PermissionLevel::NeverAllow) {
+        Some(InspectionAction::Deny)
+    } else if levels.contains(&PermissionLevel::AskBefore) {
         Some(InspectionAction::RequireApproval(None))
-    } else if allowed {
+    } else if levels.contains(&PermissionLevel::AlwaysAllow) {
         Some(InspectionAction::Allow)
     } else {
         None
     }
-}
-
-/// Decision for a `manage_extensions_and_skills` call that changes the session's enabled
-/// extensions. Stored permissions on the combined tool and on the legacy `extensionmanager`
-/// names are combined with the most restrictive level winning. `AlwaysAllow` stored on the
-/// combined name is ignored: the approval UI saves it under the tool name for every action,
-/// including read-only ones, so it must not authorize enable/disable.
-fn mutating_manage_action(
-    permission_manager: &PermissionManager,
-    tool_name: &str,
-    arguments: Option<&JsonObject>,
-) -> InspectionAction {
-    let combined = permission_manager.get_user_permission(tool_name);
-    let legacy: Vec<PermissionLevel> = legacy_manage_tool_names(tool_name, arguments)
-        .iter()
-        .filter_map(|name| permission_manager.get_user_permission(name))
-        .collect();
-    let denied = |want: &PermissionLevel| {
-        combined.as_ref() == Some(want) || legacy.iter().any(|level| level == want)
-    };
-    if denied(&PermissionLevel::NeverAllow) {
-        return InspectionAction::Deny;
-    }
-    if denied(&PermissionLevel::AskBefore) {
-        return InspectionAction::RequireApproval(None);
-    }
-    if legacy.contains(&PermissionLevel::AlwaysAllow) {
-        return InspectionAction::Allow;
-    }
-    InspectionAction::RequireApproval(Some(
-        "Extension management requires approval for security".to_string(),
-    ))
 }
 
 impl PermissionInspector {
@@ -137,20 +119,12 @@ impl PermissionInspector {
         match goose_mode {
             GooseMode::Auto => InspectionAction::Allow,
             GooseMode::Approve | GooseMode::SmartApprove => {
-                if changes_extension_selection(tool_name, arguments) {
-                    return mutating_manage_action(&self.permission_manager, tool_name, arguments);
-                }
-                if let Some(level) = self.permission_manager.get_user_permission(tool_name) {
-                    match level {
-                        PermissionLevel::AlwaysAllow => InspectionAction::Allow,
-                        PermissionLevel::NeverAllow => InspectionAction::Deny,
-                        PermissionLevel::AskBefore => InspectionAction::RequireApproval(None),
-                    }
-                } else if let Some(action) =
-                    legacy_manage_permission(&self.permission_manager, tool_name, arguments)
+                if let Some(action) =
+                    stored_permission_action(&self.permission_manager, tool_name, arguments)
                 {
                     action
                 } else if goose_mode == GooseMode::SmartApprove
+                    && !changes_extension_selection(tool_name, arguments)
                     && (self.is_readonly_annotated_tool(tool_name)
                         || is_read_only_manage_request(tool_name, arguments))
                 {
@@ -258,33 +232,15 @@ impl ToolInspector for PermissionInspector {
                 let action = match goose_mode {
                     GooseMode::Auto => InspectionAction::Allow,
                     GooseMode::Approve | GooseMode::SmartApprove => {
-                        // Mutating extension management never reuses AlwaysAllow stored on
-                        // the combined tool name (it may come from a read-only action).
-                        if changes_extension_selection(tool_name, tool_call.arguments.as_ref()) {
-                            mutating_manage_action(
-                                permission_manager,
-                                tool_name,
-                                tool_call.arguments.as_ref(),
-                            )
-                        // 1. Check user-defined permission first
-                        } else if let Some(level) =
-                            permission_manager.get_user_permission(tool_name)
-                        {
-                            match level {
-                                PermissionLevel::AlwaysAllow => InspectionAction::Allow,
-                                PermissionLevel::NeverAllow => InspectionAction::Deny,
-                                PermissionLevel::AskBefore => {
-                                    InspectionAction::RequireApproval(None)
-                                }
-                            }
-                        } else if let Some(action) = legacy_manage_permission(
+                        if let Some(action) = stored_permission_action(
                             permission_manager,
                             tool_name,
                             tool_call.arguments.as_ref(),
                         ) {
                             action
-                        // 2. Check for a read-only annotation in SmartApprove mode
+                        // Check for a read-only annotation in SmartApprove mode
                         } else if goose_mode == GooseMode::SmartApprove
+                            && !changes_extension_selection(tool_name, tool_call.arguments.as_ref())
                             && (self.is_readonly_annotated_tool(tool_name)
                                 || is_read_only_manage_request(
                                     tool_name,
@@ -292,12 +248,12 @@ impl ToolInspector for PermissionInspector {
                                 ))
                         {
                             InspectionAction::Allow
-                        // 3. Special case for extension management
+                        // Special case for extension management
                         } else if tool_name == MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE {
                             InspectionAction::RequireApproval(Some(
                                 "Extension management requires approval for security".to_string(),
                             ))
-                        // 4. Defer to LLM detection (SmartApprove, uncached or legacy cached allow)
+                        // Defer to LLM detection (SmartApprove, uncached or legacy cached allow)
                         } else if goose_mode == GooseMode::SmartApprove
                             && matches!(
                                 permission_manager.get_smart_approve_permission(tool_name),
@@ -306,7 +262,7 @@ impl ToolInspector for PermissionInspector {
                         {
                             llm_detect_candidates.push(request);
                             continue;
-                        // 5. Default: require approval for unknown tools
+                        // Default: require approval for unknown tools
                         } else {
                             InspectionAction::RequireApproval(None)
                         }

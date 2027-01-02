@@ -85,6 +85,20 @@ pub(crate) fn changes_extension_selection(tool_name: &str, arguments: Option<&Js
     )
 }
 
+/// Permission key the approval UI stores a chosen level under. Mutating manage
+/// actions get an action-scoped key (`manage_extensions_and_skills:enable` or
+/// `:disable`) so an AlwaysAllow given for one action does not authorize the other;
+/// everything else keeps using the tool name.
+pub(crate) fn manage_permission_storage_key(
+    tool_name: &str,
+    arguments: Option<&JsonObject>,
+) -> String {
+    match requested_manage_action(tool_name, arguments) {
+        Some(action @ ("enable" | "disable")) => format!("{tool_name}:{action}"),
+        _ => tool_name.to_string(),
+    }
+}
+
 pub(crate) fn tools(session: &Session) -> Vec<Tool> {
     tools_for_session_type(session.session_type)
 }
@@ -268,17 +282,70 @@ fn full_extension_description(extension: &ExtensionConfig) -> String {
 
 fn one_sentence_summary(description: &str) -> String {
     let normalized = description.split_whitespace().collect::<Vec<_>>().join(" ");
-    let sentence = normalized
-        .split_inclusive(['.', '!', '?'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let sentence = match sentence_boundary_end(&normalized) {
+        Some(end) => normalized.split_at(end).0.trim(),
+        None => normalized.trim(),
+    };
     if sentence.chars().count() <= MAX_ITEM_SUMMARY_CHARS {
         return sentence.to_string();
     }
     let mut truncated: String = sentence.chars().take(MAX_ITEM_SUMMARY_CHARS - 3).collect();
     truncated.push_str("...");
     truncated
+}
+
+/// End of the first sentence in `text`: `.`, `!` or `?` followed by whitespace or the
+/// end of the text, skipping `.` that ends an abbreviation (`e.g.`, `i.e.`, `U.S.`,
+/// `Dr.`, single-letter initials).
+fn sentence_boundary_end(text: &str) -> Option<usize> {
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if !matches!(ch, '.' | '!' | '?') {
+            continue;
+        }
+        let end = index + ch.len_utf8();
+        if !chars.peek().is_none_or(|(_, next)| next.is_whitespace()) {
+            continue;
+        }
+        if ch == '.' && ends_with_abbreviation(text, index) {
+            continue;
+        }
+        return Some(end);
+    }
+    None
+}
+
+fn ends_with_abbreviation(text: &str, punctuation_index: usize) -> bool {
+    let prefix: String = text
+        .char_indices()
+        .take_while(|(index, _)| *index < punctuation_index)
+        .map(|(_, ch)| ch)
+        .collect();
+    let token = prefix
+        .rsplit(|ch: char| ch.is_whitespace() || matches!(ch, '(' | '[' | '"' | '\''))
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '.');
+    token.contains('.')
+        || token.len() == 1 && token.chars().all(|ch| ch.is_ascii_alphabetic())
+        || matches!(
+            token.to_ascii_lowercase().as_str(),
+            "etc"
+                | "vs"
+                | "mr"
+                | "mrs"
+                | "ms"
+                | "dr"
+                | "st"
+                | "no"
+                | "fig"
+                | "approx"
+                | "prof"
+                | "jr"
+                | "sr"
+                | "inc"
+                | "ltd"
+        )
 }
 
 fn is_hidden_platform_extension(extension: &ExtensionConfig) -> bool {
