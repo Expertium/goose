@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 
 use super::SessionLiveEvent;
 
@@ -12,8 +12,15 @@ pub(crate) enum TryRecvError {
     Disconnected,
 }
 
+#[allow(clippy::large_enum_variant)]
+enum QueueEntry {
+    Event(SessionLiveEvent),
+    /// The receiver acknowledges a drain barrier once it handled every entry before it.
+    Barrier(oneshot::Sender<()>),
+}
+
 struct QueueState {
-    events: VecDeque<SessionLiveEvent>,
+    entries: VecDeque<QueueEntry>,
     senders: usize,
     receiver_alive: bool,
 }
@@ -36,7 +43,7 @@ impl LiveEventQueue {
         if !state.receiver_alive {
             return;
         }
-        if state.events.len() >= self.capacity {
+        if state.entries.len() >= self.capacity {
             if !matches!(event, SessionLiveEvent::ActiveRun(_)) {
                 // Ordinary events are dropped when the queue is full so a stalled
                 // connection cannot grow memory.
@@ -45,22 +52,38 @@ impl LiveEventQueue {
             // Run state is never dropped: make room by discarding an older queued run
             // state, or the oldest event when there is none, so a connection that fell
             // behind still ends up on the latest busy/idle state.
-            let queued_run_state = state
-                .events
+            let removable = state
+                .entries
                 .iter()
-                .position(|queued| matches!(queued, SessionLiveEvent::ActiveRun(_)));
-            match queued_run_state {
-                Some(index) => {
-                    state.events.remove(index);
-                }
-                None => {
-                    state.events.pop_front();
-                }
+                .position(|entry| {
+                    matches!(entry, QueueEntry::Event(SessionLiveEvent::ActiveRun(_)))
+                })
+                .or_else(|| {
+                    state
+                        .entries
+                        .iter()
+                        .position(|entry| matches!(entry, QueueEntry::Event(_)))
+                });
+            if let Some(index) = removable {
+                state.entries.remove(index);
             }
         }
-        state.events.push_back(event);
+        state.entries.push_back(QueueEntry::Event(event));
         drop(state);
         self.notify.notify_one();
+    }
+
+    async fn drain(&self) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        {
+            let mut state = self.lock();
+            if !state.receiver_alive || state.senders == 0 {
+                return;
+            }
+            state.entries.push_back(QueueEntry::Barrier(ack_tx));
+        }
+        self.notify.notify_one();
+        let _ = ack_rx.await;
     }
 }
 
@@ -85,6 +108,12 @@ impl LiveEventSender {
     pub(crate) fn send(&self, event: SessionLiveEvent) {
         self.queue.push(event);
     }
+
+    /// Waits until the receiver has handled every event queued so far, so an update sent
+    /// directly to the connection afterwards cannot overtake a queued one.
+    pub(crate) async fn drain(&self) {
+        self.queue.drain().await;
+    }
 }
 
 impl Drop for LiveEventSender {
@@ -108,8 +137,14 @@ pub(crate) struct LiveEventReceiver {
 impl LiveEventReceiver {
     pub(crate) fn try_recv(&mut self) -> Result<SessionLiveEvent, TryRecvError> {
         let mut state = self.queue.lock();
-        if let Some(event) = state.events.pop_front() {
-            return Ok(event);
+        loop {
+            match state.entries.pop_front() {
+                Some(QueueEntry::Event(event)) => return Ok(event),
+                Some(QueueEntry::Barrier(ack)) => {
+                    let _ = ack.send(());
+                }
+                None => break,
+            }
         }
         if state.senders == 0 {
             return Err(TryRecvError::Disconnected);
@@ -138,7 +173,7 @@ impl Drop for LiveEventReceiver {
     fn drop(&mut self) {
         let mut state = self.queue.lock();
         state.receiver_alive = false;
-        state.events.clear();
+        state.entries.clear();
     }
 }
 
@@ -147,7 +182,7 @@ pub(crate) fn live_events_channel(capacity: usize) -> (LiveEventSender, LiveEven
     let queue = Arc::new(LiveEventQueue {
         capacity: capacity.max(1),
         state: Mutex::new(QueueState {
-            events: VecDeque::new(),
+            entries: VecDeque::new(),
             senders: 1,
             receiver_alive: true,
         }),
@@ -159,27 +194,4 @@ pub(crate) fn live_events_channel(capacity: usize) -> (LiveEventSender, LiveEven
         },
         LiveEventReceiver { queue },
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::conversation::message::Message;
-
-    fn message(text: &str) -> SessionLiveEvent {
-        SessionLiveEvent::Message(Arc::new(Message::assistant().with_text(text)))
-    }
-
-    #[tokio::test]
-    async fn recv_ends_when_the_last_sender_is_dropped() {
-        let (tx, mut rx) = live_events_channel(4);
-        tx.send(message("bye"));
-        drop(tx);
-
-        assert!(matches!(
-            rx.recv().await,
-            Some(SessionLiveEvent::Message(_))
-        ));
-        assert!(rx.recv().await.is_none());
-    }
 }

@@ -117,6 +117,22 @@ impl SessionRuntime {
         }
     }
 
+    /// Waits until everything already queued for `connection` on this session has been
+    /// handed to its live forwarder, so a direct run-state update sent afterwards cannot
+    /// overtake a queued one (for example the previous run's idle).
+    pub(crate) async fn drain_connection_events(&self, session_id: &str, connection: u64) {
+        let sender = {
+            let attachments = self.attachments.lock().expect("session runtime poisoned");
+            attachments
+                .get(session_id)
+                .and_then(|connections| connections.get(&connection))
+                .and_then(|attachment| attachment.live_events.clone())
+        };
+        if let Some(sender) = sender {
+            sender.drain().await;
+        }
+    }
+
     pub(super) fn attach(&self, session_id: &str, connection: u64, mut attachment: Attachment) {
         let mut attachments = self.attachments.lock().expect("session runtime poisoned");
         let connections = attachments.entry(session_id.to_string()).or_default();

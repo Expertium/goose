@@ -2084,7 +2084,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_connection_that_starts_the_next_run_hears_the_old_idle_before_the_new_busy() {
+        async fn draining_a_connection_waits_for_its_queued_events() {
             let temp_dir = TempDir::new().unwrap();
             let services = test_services(&temp_dir, 100);
             let (first, _first_rx) = live_attachment("first");
@@ -2094,38 +2094,31 @@ mod tests {
                 .unwrap();
             let (second, mut second_rx) = live_attachment("second");
             services.attach_session("s", 2, second).await;
-
             services.publish_live_event("s", SessionLiveEvent::ActiveRun(Some("run-1".into())));
             assert!(matches!(
                 second_rx.try_recv(),
                 Ok(SessionLiveEvent::ActiveRun(Some(ref id))) if id == "run-1"
             ));
+
             assert!(services.runtime.finish_run("s", "run-1", true));
-            assert!(!services.session_is_busy("s"));
-
-            // The second connection starts run-2 before its forwarder drained the old idle.
-            let (second_again, _second_again_rx) = live_attachment("second");
-            services
-                .start_prompt_run(
-                    "s",
-                    2,
-                    second_again,
-                    "run-2".into(),
-                    CancellationToken::new(),
-                )
-                .await
-                .unwrap();
-            services.publish_live_event("s", SessionLiveEvent::ActiveRun(Some("run-2".into())));
-
+            let mut draining = Box::pin(services.runtime.drain_connection_events("s", 2));
             assert!(
-                matches!(second_rx.try_recv(), Ok(SessionLiveEvent::ActiveRun(None))),
-                "the old idle must be delivered before the new busy"
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut draining)
+                    .await
+                    .is_err(),
+                "draining must wait for the queued idle to reach the connection"
             );
             assert!(matches!(
                 second_rx.try_recv(),
-                Ok(SessionLiveEvent::ActiveRun(Some(ref id))) if id == "run-2"
+                Ok(SessionLiveEvent::ActiveRun(None))
             ));
-            assert!(second_rx.try_recv().is_err());
+            assert!(
+                second_rx.try_recv().is_err(),
+                "the forwarder has now handled everything queued before the drain"
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut draining)
+                .await
+                .expect("draining completes once the queued events reached the connection");
         }
 
         #[tokio::test]
