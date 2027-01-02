@@ -211,32 +211,36 @@ jobs:
       - rust-checks-tools
       - rust-checks-rustls
       - rust-checks-native
-    # Docs-only pull requests skip Rust Checks entirely (all slices and this job are
-    # skipped), matching the pre-split workflow. A failed `changes` job fails this job
-    # instead of leaving nothing checked.
+    # Docs-only pull requests (changes succeeded, rust path filter false) skip Rust
+    # Checks entirely, matching the pre-split workflow. A failed `changes` job still runs
+    # this job so it fails loudly instead of leaving the required check absent/skipped.
     if: >-
-      !cancelled() &&
-      needs.changes.result == 'success' && (
-        (github.event_name == 'push' && needs.changes.outputs.rust == 'true') ||
-        (github.event_name == 'pull_request' && needs.changes.outputs.rust == 'true') ||
+      !cancelled() && (
         github.event_name == 'merge_group' ||
-        github.event_name == 'workflow_dispatch'
+        github.event_name == 'workflow_dispatch' ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.rust == 'true'
       )
     runs-on: ubuntu-latest
     steps:
       - name: Check Rust Checks slices
         env:
           EVENT: ${{ github.event_name }}
+          CHANGES: ${{ needs.changes.result }}
           FULL: ${{ needs.rust-checks.result }}
           TESTS: ${{ needs.rust-checks-tests.result }}
           TOOLS: ${{ needs.rust-checks-tools.result }}
           RUSTLS: ${{ needs.rust-checks-rustls.result }}
           NATIVE: ${{ needs.rust-checks-native.result }}
         run: |
-          # Which jobs must have succeeded depends on the event: push/workflow_dispatch
-          # run the full job, pull_request/merge_group run the four parallel slices.
-          # A skipped critical job is a failure here, never a pass.
+          # The `changes` job decides which paths changed, so anything but its success is
+          # a failure here. Then the jobs that ran for the event must have succeeded:
+          # push/workflow_dispatch run the full job, pull_request/merge_group run the four
+          # parallel slices. A skipped critical job is a failure here, never a pass.
           failed=""
+          if [ "$CHANGES" != "success" ]; then
+            failed=" changes=$CHANGES"
+          fi
           require_success() {
             if [ "$2" != "success" ]; then
               failed="$failed $1=$2"
@@ -253,11 +257,11 @@ jobs:
               require_success native "$NATIVE"
               ;;
             *)
-              failed=" unknown event $EVENT"
+              failed="$failed event=$EVENT"
               ;;
           esac
           if [ -n "$failed" ]; then
-            echo "Rust Checks did not pass:$failed (full=$FULL tests=$TESTS tools=$TOOLS rustls=$RUSTLS native=$NATIVE)"
+            echo "Rust Checks did not pass:$failed (changes=$CHANGES full=$FULL tests=$TESTS tools=$TOOLS rustls=$RUSTLS native=$NATIVE)"
             exit 1
           fi
 
