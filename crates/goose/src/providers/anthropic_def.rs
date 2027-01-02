@@ -225,4 +225,16 @@ mod tests {
         config.timeout_seconds = Some(120);
         assert_eq!(built_timeout(config), std::time::Duration::from_secs(120));
     }
+
+    #[test]
+    fn from_custom_config_defaults_timeout_when_unset() {
+        let config = base_declarative_config(
+            vec![ModelInfo::new("m1").with_context_limit(200000)],
+            Some(false),
+        );
+        assert_eq!(
+            built_timeout(config),
+            std::time::Duration::from_secs(crate::providers::base::DEFAULT_PROVIDER_TIMEOUT_SECS)
+        );
+    }
 }

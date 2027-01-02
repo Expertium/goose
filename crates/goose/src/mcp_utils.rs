@@ -91,6 +91,7 @@ mod tests {
 
         let text = extract_text_from_resource(&resource);
         assert!(text.contains("Binary content"));
+        assert!(text.contains("application/octet-stream"));
         assert!(text.contains("2 bytes"));
     }
 
