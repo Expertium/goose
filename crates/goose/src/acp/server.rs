@@ -1935,7 +1935,11 @@ impl AcpConnection {
         cx: &ConnectionTo<Client>,
         args: NewSessionRequest,
     ) -> Result<NewSessionResponse, agent_client_protocol::Error> {
-        self.handle_new_session(cx, args).await
+        tracing::Instrument::instrument(
+            self.handle_new_session(cx, args),
+            tracing::info_span!("goose.acp.session.new"),
+        )
+        .await
     }
 
     /// Loads the session on this connection unless it is already open here.
@@ -1996,13 +2000,17 @@ impl AcpConnection {
             .await
             .map_err(|error| match error {
                 StartRunError::AgentRunExists { run_id } => {
+                    crate::metrics::record_acp_prompt_rejected("agent_run_exists");
                     let message = format!(
                         "session already has active run `{run_id}`; use _goose/unstable/session/steer"
                     );
                     agent_client_protocol::Error::invalid_params().data(message)
                 }
-                StartRunError::LiveVoiceInteractionExists => agent_client_protocol::Error::invalid_params()
-                    .data("session already has an active Live run"),
+                StartRunError::LiveVoiceInteractionExists => {
+                    crate::metrics::record_acp_prompt_rejected("live_voice_exists");
+                    agent_client_protocol::Error::invalid_params()
+                        .data("session already has an active Live run")
+                }
                 StartRunError::LiveVoiceInteractionMissing => unreachable!("prompt runs do not require Live"),
             })?;
         Ok(())
@@ -2227,7 +2235,9 @@ impl AcpConnection {
         session_id: &str,
         cancel_token: &CancellationToken,
         mut stream: BoxStream<'_, Result<crate::agents::AgentEvent>>,
+        prompt_started_at: Option<std::time::Instant>,
     ) -> Result<AgentStreamOutcome, agent_client_protocol::Error> {
+        let mut first_event_started = prompt_started_at;
         let mut output_token_limit_reached = false;
         let mut output_limit = OutputTokenLimitTracker::default();
         let mut tool_requests = HashMap::new();
@@ -2247,6 +2257,11 @@ impl AcpConnection {
 
             match event {
                 Ok(crate::agents::AgentEvent::Message(mut message)) => {
+                    if let Some(started_at) = first_event_started.take() {
+                        let elapsed_ms = started_at.elapsed().as_millis() as u64;
+                        tracing::Span::current().record("first_event_ms", elapsed_ms);
+                        crate::metrics::record_acp_prompt_first_event_ms(elapsed_ms);
+                    }
                     local_tokens = None;
                     update_output_token_limit_reached(&mut output_token_limit_reached, &message);
 
@@ -2406,7 +2421,11 @@ impl AcpConnection {
         cx: &ConnectionTo<Client>,
         args: LoadSessionRequest,
     ) -> Result<LoadSessionResponse, agent_client_protocol::Error> {
-        self.handle_load_session(cx, args).await
+        tracing::Instrument::instrument(
+            self.handle_load_session(cx, args),
+            tracing::info_span!("goose.acp.session.load"),
+        )
+        .await
     }
 
     async fn on_prompt(
@@ -2414,13 +2433,40 @@ impl AcpConnection {
         cx: &ConnectionTo<Client>,
         args: PromptRequest,
     ) -> Result<PromptResponse, agent_client_protocol::Error> {
+        #[cfg(feature = "otel")]
+        let trace_cx =
+            crate::otel::trace_context::extract_from_meta(args.meta.as_ref()).unwrap_or_default();
+
+        let prompt = async {
+            let span = tracing::info_span!(
+                "goose.acp.prompt",
+                first_event_ms = tracing::field::Empty,
+                stop_reason = tracing::field::Empty
+            );
+            tracing::Instrument::instrument(self.handle_prompt(cx, args), span).await
+        };
+
+        #[cfg(feature = "otel")]
+        let prompt = opentelemetry::context::FutureExt::with_context(prompt, trace_cx);
+
+        prompt.await
+    }
+
+    async fn handle_prompt(
+        &self,
+        cx: &ConnectionTo<Client>,
+        args: PromptRequest,
+    ) -> Result<PromptResponse, agent_client_protocol::Error> {
+        let prompt_started_at = std::time::Instant::now();
         // The ACP session_id IS the thread ID.
         let session_id = args.session_id.0.to_string();
 
         let run_id = format!("run_{}", Uuid::new_v4());
         let cancel_token = CancellationToken::new();
 
-        self.open_session(&session_id).await?;
+        self.open_session(&session_id).await.inspect_err(|_| {
+            crate::metrics::record_acp_prompt_rejected("session_unavailable");
+        })?;
         self.start_active_run(&session_id, run_id.clone(), cancel_token.clone())
             .await?;
 
@@ -2481,8 +2527,14 @@ impl AcpConnection {
                     .data(format!("Error getting agent reply: {error}")));
             }
         };
-        let forward =
-            self.forward_agent_stream(cx, &args.session_id, &session_id, &cancel_token, stream);
+        let forward = self.forward_agent_stream(
+            cx,
+            &args.session_id,
+            &session_id,
+            &cancel_token,
+            stream,
+            Some(prompt_started_at),
+        );
         #[cfg(feature = "otel")]
         let forward = opentelemetry::context::FutureExt::with_context(forward, trace_cx);
         let stream_result = forward.await;
@@ -2499,6 +2551,7 @@ impl AcpConnection {
 
         let stop_reason =
             prompt_stop_reason(outcome.was_cancelled, outcome.output_token_limit_reached);
+        tracing::Span::current().record("stop_reason", format!("{stop_reason:?}"));
 
         let mut response = PromptResponse::new(stop_reason);
         if let Some(usage) = build_prompt_usage(&session) {

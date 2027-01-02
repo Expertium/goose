@@ -248,6 +248,7 @@ pub(crate) fn prepare_tools_for_provider(
         gen_ai.usage.cache_creation.input_tokens = tracing::field::Empty,
         gen_ai.input.messages = tracing::field::Empty,
         gen_ai.output.messages = tracing::field::Empty,
+        goose.ttft_ms = tracing::field::Empty,
     )
 )]
 pub(crate) async fn stream_response_from_provider(
@@ -429,6 +430,12 @@ pub(crate) async fn stream_response_from_provider(
             if let Some(usage) = final_usage.as_mut() {
                 timer.fill_stats(usage);
                 gen_ai_telemetry::record_provider_usage(&span, usage);
+                crate::metrics::record_model_stream_latency(
+                    provider.get_name(),
+                    &model_config.model_name,
+                    &span,
+                    usage.stats.as_ref(),
+                );
             }
 
             if let Some(msg) = accumulated_message {
@@ -447,6 +454,7 @@ pub(crate) async fn stream_response_from_provider(
         } else {
             let mut active_mergeable_assistant_id: Option<String> = None;
             let mut output_message: Option<Message> = None;
+            let mut final_stats: Option<ProviderStats> = None;
             while let Some(result) = stream.next().await {
                 let (message, mut usage) = result?;
 
@@ -456,6 +464,7 @@ pub(crate) async fn stream_response_from_provider(
                 if let Some(usage) = usage.as_mut() {
                     timer.fill_stats(usage);
                     gen_ai_telemetry::record_provider_usage(&span, usage);
+                    final_stats = usage.stats.clone();
                 }
                 if capture_message_content {
                     if let Some(message) = message.as_ref() {
@@ -480,6 +489,12 @@ pub(crate) async fn stream_response_from_provider(
 
                 yield (message, usage);
             }
+            crate::metrics::record_model_stream_latency(
+                provider.get_name(),
+                &model_config.model_name,
+                &span,
+                final_stats.as_ref(),
+            );
             if let Some(output_message) = output_message {
                 let output_messages = gen_ai_telemetry::output_message_json(&output_message);
                 span.record("gen_ai.output.messages", output_messages.as_str());

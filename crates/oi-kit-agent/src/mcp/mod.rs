@@ -202,24 +202,56 @@ impl<C: ExtensionSpec> ExtensionSlot<C> {
     async fn runtime(&self) -> &Runtime<C> {
         self.runtime
             .get_or_init(|| async {
-                let Some(manager) = self.manager.upgrade() else {
-                    return Runtime::Failed("the extension manager is gone".to_string());
-                };
-                match manager
-                    .start(
-                        &self.config,
-                        self.placement.as_ref(),
-                        &self.scope_id,
-                        &self.client,
-                    )
-                    .await
-                {
-                    Ok(extension) => Runtime::Running(Arc::new(extension)),
-                    Err(error) => {
-                        warn!(extension = %self.key, %error, "failed to start extension");
-                        Runtime::Failed(error.to_string())
+                let started_at = std::time::Instant::now();
+                let start = async {
+                    let Some(manager) = self.manager.upgrade() else {
+                        return Runtime::Failed("the extension manager is gone".to_string());
+                    };
+                    match manager
+                        .start(
+                            &self.config,
+                            self.placement.as_ref(),
+                            &self.scope_id,
+                            &self.client,
+                        )
+                        .await
+                    {
+                        Ok(extension) => Runtime::Running(Arc::new(extension)),
+                        Err(error) => {
+                            warn!(extension = %self.key, %error, "failed to start extension");
+                            Runtime::Failed(error.to_string())
+                        }
                     }
-                }
+                };
+                let span = tracing::info_span!(
+                    "goose.extension.start",
+                    extension = %self.key,
+                    scope = %self.scope_id
+                );
+                let runtime = tracing::Instrument::instrument(start, span).await;
+                let result = if matches!(runtime, Runtime::Running(_)) {
+                    "ok"
+                } else {
+                    "error"
+                };
+                tracing::debug!(
+                    target: "goose::metrics",
+                    {
+                        histogram.goose.extension_start_ms = started_at.elapsed().as_secs_f64() * 1000.0,
+                        extension = self.key.as_str()
+                    },
+                    "extension start duration"
+                );
+                tracing::debug!(
+                    target: "goose::metrics",
+                    {
+                        monotonic_counter.goose.extension_start = 1,
+                        extension = self.key.as_str(),
+                        result = result
+                    },
+                    "extension start"
+                );
+                runtime
             })
             .await
     }
@@ -292,6 +324,31 @@ impl<C: ExtensionSpec> Extension<C> {
     }
 
     async fn fetch_public_tools(&self, session_id: &str) -> Vec<Tool> {
+        let started_at = std::time::Instant::now();
+        let span = tracing::info_span!("goose.extension.tools_list", extension = %self.key);
+        let tools =
+            tracing::Instrument::instrument(self.fetch_public_tools_inner(session_id), span).await;
+        let tool_count = tools.len();
+        tracing::debug!(
+            target: "goose::metrics",
+            {
+                histogram.goose.extension_tools_list_ms = started_at.elapsed().as_secs_f64() * 1000.0,
+                extension = self.key.as_str()
+            },
+            "extension tool listing duration"
+        );
+        tracing::debug!(
+            target: "goose::metrics",
+            {
+                monotonic_counter.goose.extension_tools_listed = tool_count as u64,
+                extension = self.key.as_str()
+            },
+            "extension tools listed"
+        );
+        tools
+    }
+
+    async fn fetch_public_tools_inner(&self, session_id: &str) -> Vec<Tool> {
         let cancel_token = CancellationToken::default();
         let mut tools = Vec::new();
         let mut cursor = None;

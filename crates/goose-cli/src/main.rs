@@ -17,9 +17,11 @@ fn enable_windows_vt_processing() {
 }
 
 async fn run() -> Result<()> {
+    let logging_phase = goose::metrics::StartupPhase::start("logging");
     if let Err(e) = goose_cli::logging::setup_logging(None) {
         eprintln!("Warning: Failed to initialize logging: {}", e);
     }
+    drop(logging_phase);
 
     #[cfg(feature = "online-model-meta")]
     goose::model_catalog::initialize();

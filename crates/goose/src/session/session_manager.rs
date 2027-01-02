@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
-use tracing::{info, warn};
+use tracing::{info, warn, Instrument};
 
 pub const CURRENT_SCHEMA_VERSION: i32 = 20;
 pub const SESSIONS_FOLDER: &str = "sessions";
@@ -1551,29 +1551,39 @@ impl SessionStorage {
 
     pub(crate) async fn pool(&self) -> Result<&Pool<Sqlite>> {
         self.pool
-            .get_or_try_init(|| async {
-                let db_path = self.session_dir.join(DB_NAME);
-                // Bootstrap connections must never enter the application pool with
-                // schema metadata cached before migrations finished.
-                let bootstrap = Self::create_pool(&db_path, SqlitePoolOptions::new().max_connections(1));
-                let schema_exists = sqlx::query_scalar::<_, bool>(
-                    r#"SELECT EXISTS (SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version')"#,
-                )
-                .fetch_one(&bootstrap)
-                .await?;
-
-                if schema_exists {
-                    Self::run_migrations(&bootstrap).await?;
-                } else {
-                    Self::create_schema(&bootstrap).await?;
-                    if let Err(e) = Self::import_legacy(&bootstrap, &self.session_dir).await {
-                        warn!("Failed to import some legacy sessions: {}", e);
-                    }
+            .get_or_try_init(|| {
+                let session_dir = self.session_dir.clone();
+                async move {
+                    let _phase = crate::metrics::StartupPhase::start("session_store_init");
+                    Self::open_pool(&session_dir)
+                        .instrument(tracing::info_span!("goose.session_store.init"))
+                        .await
                 }
-                bootstrap.close().await;
-                Ok::<_, anyhow::Error>(Self::create_pool(&db_path, SqlitePoolOptions::new()))
             })
             .await
+    }
+
+    async fn open_pool(session_dir: &PathBuf) -> Result<Pool<Sqlite>> {
+        let db_path = session_dir.join(DB_NAME);
+        // Bootstrap connections must never enter the application pool with
+        // schema metadata cached before migrations finished.
+        let bootstrap = Self::create_pool(&db_path, SqlitePoolOptions::new().max_connections(1));
+        let schema_exists = sqlx::query_scalar::<_, bool>(
+            r#"SELECT EXISTS (SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version')"#,
+        )
+        .fetch_one(&bootstrap)
+        .await?;
+
+        if schema_exists {
+            Self::run_migrations(&bootstrap).await?;
+        } else {
+            Self::create_schema(&bootstrap).await?;
+            if let Err(e) = Self::import_legacy(&bootstrap, session_dir).await {
+                warn!("Failed to import some legacy sessions: {}", e);
+            }
+        }
+        bootstrap.close().await;
+        Ok(Self::create_pool(&db_path, SqlitePoolOptions::new()))
     }
 
     async fn create_schema(pool: &Pool<Sqlite>) -> Result<()> {

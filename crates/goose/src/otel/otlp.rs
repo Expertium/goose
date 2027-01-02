@@ -670,6 +670,40 @@ mod tests {
         seen.load(Ordering::Relaxed)
     }
 
+    fn count_otlp_metric_events(emit: impl FnOnce()) -> usize {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::Registry::default()
+            .with(EventCounter(Arc::clone(&seen)).with_filter(create_otlp_metrics_filter()));
+
+        tracing::subscriber::with_default(subscriber, emit);
+        seen.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn otlp_metrics_filter_admits_debug_metric_events_and_info_events() {
+        let seen = count_otlp_metric_events(|| {
+            tracing::debug!(
+                target: "goose::metrics",
+                { histogram.goose.test_ms = 1.0 },
+                "admitted debug metric event"
+            );
+            tracing::debug!(
+                target: "goose::telemetry",
+                { monotonic_counter.goose.test = 1 },
+                "admitted debug telemetry event"
+            );
+            tracing::debug!(target: "goose::agents", "dropped debug event");
+            tracing::trace!(target: "goose::metrics", "dropped trace event");
+            tracing::info!(
+                target: "goose::agents",
+                { monotonic_counter.goose.existing = 1 },
+                "admitted info counter event"
+            );
+        });
+
+        assert_eq!(seen, 3);
+    }
+
     #[test_case("rmcp::service", true; "exact target")]
     #[test_case("rmcp::service::client", true; "module descendant")]
     #[test_case("rmcp::services", false; "plural neighbor")]
