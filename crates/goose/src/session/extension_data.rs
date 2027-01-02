@@ -170,10 +170,40 @@ impl EnabledExtensionsState {
     }
 }
 
+/// Identity of a skill loaded for a session. Global/builtin skills match by name;
+/// project-scoped skills also carry their canonical directory so another checkout's
+/// skill with the same name cannot be auto-loaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnabledSkill {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl EnabledSkill {
+    pub fn global(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            path: None,
+        }
+    }
+
+    pub fn project(name: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            path: Some(path.into()),
+        }
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        self.name.eq_ignore_ascii_case(&other.name) && self.path == other.path
+    }
+}
+
 /// Enabled skills state implementation for storing which skills are loaded in a session
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnabledSkillsState {
-    pub skills: Vec<String>,
+    pub skills: Vec<EnabledSkill>,
 }
 
 impl ExtensionState for EnabledSkillsState {
@@ -182,18 +212,23 @@ impl ExtensionState for EnabledSkillsState {
 }
 
 impl EnabledSkillsState {
-    pub fn new(skills: Vec<String>) -> Self {
+    pub fn new(skills: Vec<EnabledSkill>) -> Self {
         Self { skills }
     }
 
     pub fn skills_or_default(
         extension_data: Option<&ExtensionData>,
         config: &Config,
-    ) -> Vec<String> {
+    ) -> Vec<EnabledSkill> {
         extension_data
             .and_then(Self::from_extension_data)
             .map(|state| state.skills)
-            .unwrap_or_else(|| crate::config::skills::enabled_skills_with_config(config))
+            .unwrap_or_else(|| {
+                crate::config::skills::enabled_skills_with_config(config)
+                    .into_iter()
+                    .map(EnabledSkill::global)
+                    .collect()
+            })
     }
 }
 
@@ -369,16 +404,16 @@ mod tests {
         crate::config::skills::persist_skill_enabled(&config, "review", true).unwrap();
         assert_eq!(
             EnabledSkillsState::skills_or_default(None, &config),
-            vec!["review".to_string()]
+            vec![EnabledSkill::global("review")]
         );
 
         let mut data = ExtensionData::new();
-        EnabledSkillsState::new(vec!["other".to_string()])
+        EnabledSkillsState::new(vec![EnabledSkill::global("other")])
             .to_extension_data(&mut data)
             .unwrap();
         assert_eq!(
             EnabledSkillsState::skills_or_default(Some(&data), &config),
-            vec!["other".to_string()]
+            vec![EnabledSkill::global("other")]
         );
     }
 }

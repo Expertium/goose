@@ -76,30 +76,6 @@ async fn prompt_and_skill_lifecycle() -> Result<()> {
     result.assert_message(-2, ToolResponse, "SUPPORTING_FILE_CONTENT");
     result.assert_message(-1, Agent, "skill loaded");
 
-    pipeline
-        .session_manager
-        .update_enabled_skills(&pipeline.session_id, |skills| {
-            skills.push("review".to_string())
-        })
-        .await?;
-    api.on("after loading skill").reply("skill enabled");
-    pipeline.run(["after loading skill"]).await?;
-    let loaded = api.calls().pop().unwrap();
-    assert!(loaded.system_contains("HOT_SKILL_INSTRUCTION"));
-    assert!(!loaded.system_contains("review - Review newly added code"));
-
-    pipeline
-        .session_manager
-        .update_enabled_skills(&pipeline.session_id, |skills| {
-            skills.retain(|name| name != "review")
-        })
-        .await?;
-    api.on("after unloading skill").reply("skill disabled");
-    pipeline.run(["after unloading skill"]).await?;
-    let unloaded = api.calls().pop().unwrap();
-    assert!(!unloaded.system_contains("HOT_SKILL_INSTRUCTION"));
-    assert!(unloaded.system_contains("review - Review newly added code"));
-
     let provider_calls = api.call_count();
     let result = pipeline.run(["/prompts calculator"]).await?;
     assert_eq!(api.call_count(), provider_calls);

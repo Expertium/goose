@@ -14,7 +14,7 @@ use crate::recipe::validate_recipe::strip_unreferenced_parameters;
 use crate::recipe::Recipe;
 use crate::session::export_markdown::export_session_to_markdown;
 use crate::session::extension_data::{
-    EnabledExtensionsState, EnabledSkillsState, ExtensionData, ExtensionState,
+    EnabledExtensionsState, EnabledSkill, EnabledSkillsState, ExtensionData, ExtensionState,
 };
 use crate::session::session_naming::{
     generate_session_name, MSG_COUNT_FOR_SESSION_NAME_GENERATION,
@@ -1001,14 +1001,15 @@ impl SessionManager {
     pub async fn update_enabled_skills<R>(
         &self,
         session_id: &str,
-        update: impl FnOnce(&mut Vec<String>) -> R,
+        fallback_skills: Vec<EnabledSkill>,
+        update: impl FnOnce(&mut Vec<EnabledSkill>) -> R,
     ) -> Result<R> {
         let mut outcome = None;
         self.storage
             .update_json_column(session_id, "extension_data", |data: &mut ExtensionData| {
                 let mut skills = EnabledSkillsState::from_extension_data(data)
                     .map(|state| state.skills)
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| fallback_skills.clone());
                 let output = update(&mut skills);
                 outcome = Some(
                     EnabledSkillsState::new(skills)

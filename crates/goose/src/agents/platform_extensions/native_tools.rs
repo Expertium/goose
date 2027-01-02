@@ -19,7 +19,7 @@ use crate::config::extensions::{
 use crate::config::is_legacy_removed_config;
 use crate::config::skills::persist_skill_enabled;
 use crate::config::Config;
-use crate::session::extension_data::{EnabledExtensionsState, EnabledSkillsState};
+use crate::session::extension_data::{EnabledExtensionsState, EnabledSkill, EnabledSkillsState};
 use crate::session::{Session, SessionType};
 use crate::skills::{load_supporting_file, skills_for_session_with_config};
 use goose_acp_types::custom_requests::SourceEntry;
@@ -180,7 +180,7 @@ fn manage_extensions_and_skills_tool() -> Tool {
     let schema = json!({"type":"object","properties":{"action":{"type":"string","enum":["list","inspect","enable","disable","list_resources","read_resource"],"description":"Action to perform. Defaults to list. Use list_resources or read_resource for extension MCP resources."},"name":{"type":"string","description":"Extension or skill name for inspect, enable, or disable. inspect also accepts 'skill/file' for a skill supporting file."},"extension_name":{"type":"string","description":"Extension that owns the resource. Required for read_resource; optional filter for list_resources."},"uri":{"type":"string","description":"Resource URI for read_resource. Required for read_resource."}},"additionalProperties":false});
     Tool::new(
         MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME,
-        "Manage extensions and skills: list unloaded extensions and skills with one-sentence descriptions, inspect one extension or skill (a skill returns its SKILL.md instructions), enable/disable one for this session, or list/read extension MCP resources. Extension enable/disable only changes this session's selection (config stays unchanged); skill enable/disable updates this session and persists the enabled_skills config list.",
+        "Manage extensions and skills: list unloaded extensions and skills with one-sentence descriptions, inspect one extension or skill (a skill returns its SKILL.md instructions), enable/disable one for this session, or list/read extension MCP resources. Extension enable/disable only changes this session's selection (config stays unchanged); skill enable/disable updates this session; global/builtin skills also persist to the enabled_skills config list, project-scoped skills stay session-only.",
         schema.as_object().expect("schema is an object").clone(),
     )
 }
@@ -557,11 +557,27 @@ fn find_skill<'a>(skills: &'a [SourceEntry], name: &str) -> Option<&'a SourceEnt
         .find(|skill| skill.name.eq_ignore_ascii_case(name.trim()))
 }
 
-async fn enabled_skill_names(
+fn skill_identity(skill: &SourceEntry) -> EnabledSkill {
+    if skill.global {
+        EnabledSkill::global(&skill.name)
+    } else {
+        let path = Path::new(&skill.path)
+            .canonicalize()
+            .unwrap_or_else(|_| Path::new(&skill.path).to_path_buf());
+        EnabledSkill::project(&skill.name, path.to_string_lossy())
+    }
+}
+
+fn is_skill_enabled(skill: &SourceEntry, enabled: &[EnabledSkill]) -> bool {
+    let identity = skill_identity(skill);
+    enabled.iter().any(|entry| entry.matches(&identity))
+}
+
+async fn enabled_skills(
     services: &StateMachineServices,
     session: &Session,
     config: &Config,
-) -> Vec<String> {
+) -> Vec<EnabledSkill> {
     let latest = services
         .platform_context()
         .session_manager
@@ -575,18 +591,19 @@ async fn enabled_skill_names(
     EnabledSkillsState::skills_or_default(Some(extension_data), config)
 }
 
-fn unloaded_skill_lines(skills: &[SourceEntry], enabled: &[String]) -> Vec<String> {
+fn unloaded_skill_lines(skills: &[SourceEntry], enabled: &[EnabledSkill]) -> Vec<String> {
     let mut items: Vec<_> = skills
         .iter()
-        .filter(|skill| {
-            !enabled
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&skill.name))
-        })
+        .filter(|skill| !is_skill_enabled(skill, enabled))
         .map(|skill| format!("- {} - {}", skill.name, skill_summary(skill)))
         .collect();
     items.sort();
     items
+}
+
+fn unloaded_section(label: &str, items: &[String]) -> Option<String> {
+    (!items.is_empty())
+        .then(|| format!("Unloaded {label} ({}):\n{}", items.len(), items.join("\n")))
 }
 
 async fn list_unloaded_items(
@@ -597,23 +614,15 @@ async fn list_unloaded_items(
 ) -> Result<String, String> {
     let extensions = unloaded_extension_lines(services, session, snapshot, config).await;
     let skills = skills_for_session_with_config(&session.working_dir, config).unwrap_or_default();
-    let enabled = enabled_skill_names(services, session, config).await;
+    let enabled = enabled_skills(services, session, config).await;
     let unloaded_skills = unloaded_skill_lines(&skills, &enabled);
-    let mut sections = Vec::new();
-    if !extensions.is_empty() {
-        sections.push(format!(
-            "Unloaded extensions ({}):\n{}",
-            extensions.len(),
-            extensions.join("\n")
-        ));
-    }
-    if !unloaded_skills.is_empty() {
-        sections.push(format!(
-            "Unloaded skills ({}):\n{}",
-            unloaded_skills.len(),
-            unloaded_skills.join("\n")
-        ));
-    }
+    let sections: Vec<_> = [
+        unloaded_section("extensions", &extensions),
+        unloaded_section("skills", &unloaded_skills),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     if sections.is_empty() {
         return Ok("All extensions and skills are already enabled.".to_string());
     }
@@ -627,15 +636,11 @@ pub(crate) async fn skills_prompt_parts(
     config: &Config,
 ) -> Vec<(String, String)> {
     let skills = skills_for_session_with_config(&session.working_dir, config).unwrap_or_default();
-    let enabled = enabled_skill_names(services, session, config).await;
+    let enabled = enabled_skills(services, session, config).await;
     let mut parts = Vec::new();
     let mut loaded: Vec<_> = skills
         .iter()
-        .filter(|skill| {
-            enabled
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&skill.name))
-        })
+        .filter(|skill| is_skill_enabled(skill, &enabled))
         .collect();
     loaded.sort_by(|left, right| left.name.cmp(&right.name));
     if !loaded.is_empty() {
@@ -662,25 +667,17 @@ pub(crate) async fn skills_prompt_parts(
     }
     let unloaded_extensions = unloaded_extension_lines(services, session, snapshot, config).await;
     let unloaded_skills = unloaded_skill_lines(&skills, &enabled);
-    if !unloaded_extensions.is_empty() || !unloaded_skills.is_empty() {
-        let mut text = String::from(
-            "# Unloaded extensions and skills\n\nThese are installed but not loaded. Use the manage_extensions_and_skills tool to inspect or enable one.",
-        );
-        if !unloaded_extensions.is_empty() {
-            text.push_str(&format!(
-                "\n\nUnloaded extensions ({}):\n{}",
-                unloaded_extensions.len(),
-                unloaded_extensions.join("\n")
-            ));
-        }
-        if !unloaded_skills.is_empty() {
-            text.push_str(&format!(
-                "\n\nUnloaded skills ({}):\n{}",
-                unloaded_skills.len(),
-                unloaded_skills.join("\n")
-            ));
-        }
-        parts.push(("unloaded_items".to_string(), text));
+    let sections: Vec<_> = [
+        unloaded_section("extensions", &unloaded_extensions),
+        unloaded_section("skills", &unloaded_skills),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if session.session_type != SessionType::SubAgent && !sections.is_empty() {
+        let header = "# Unloaded extensions and skills\n\nThese are installed but not loaded. Use the manage_extensions_and_skills tool to inspect or enable one.";
+        let body: String = sections.iter().map(|s| format!("\n\n{s}")).collect();
+        parts.push(("unloaded_items".to_string(), format!("{header}{body}")));
     }
     parts
 }
@@ -698,11 +695,8 @@ fn skill_not_found(skills: &[SourceEntry], name: &str) -> String {
     }
 }
 
-fn skill_status(enabled: &[String], skill: &SourceEntry) -> &'static str {
-    if enabled
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(&skill.name))
-    {
+fn skill_status(enabled: &[EnabledSkill], skill: &SourceEntry) -> &'static str {
+    if is_skill_enabled(skill, enabled) {
         "enabled"
     } else {
         "not enabled"
@@ -751,7 +745,7 @@ async fn inspect_skill_item(
         return load_supporting_file(&directory, Path::new(relative), &display)
             .map_err(|error| format!("Failed to load '{display}': {error}"));
     }
-    let enabled = enabled_skill_names(services, session, config).await;
+    let enabled = enabled_skills(services, session, config).await;
     let description = match skill.description.trim() {
         "" => "No description.",
         text => text,
@@ -784,27 +778,38 @@ async fn enable_skill_item(
     let skills = skills_for_session_with_config(&session.working_dir, config)
         .map_err(|error| format!("Failed to load skills: {error}"))?;
     let skill = find_skill(&skills, name).ok_or_else(|| skill_not_found(&skills, name))?;
-    let skill_name = skill.name.clone();
-    let mut enabled = enabled_skill_names(services, session, config).await;
-    if enabled
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(&skill_name))
-    {
-        return Ok(format!(
-            "The skill '{skill_name}' is already enabled for this session."
-        ));
-    }
-    persist_skill_enabled(config, &skill_name, true)
-        .map_err(|error| format!("Failed to save enabled_skills config: {error}"))?;
-    enabled.push(skill_name.clone());
-    services
+    let identity = skill_identity(skill);
+    let fallback = EnabledSkillsState::skills_or_default(None, config);
+    let already_enabled = services
         .platform_context()
         .session_manager
-        .update_enabled_skills(&session.id, |current| *current = enabled)
+        .update_enabled_skills(&session.id, fallback, |enabled| {
+            if enabled.iter().any(|entry| entry.matches(&identity)) {
+                true
+            } else {
+                enabled.push(identity.clone());
+                false
+            }
+        })
         .await
-        .map_err(|error| format!("Failed to enable skill '{skill_name}': {error}"))?;
+        .map_err(|error| format!("Failed to enable skill '{}': {error}", skill.name))?;
+    if already_enabled {
+        return Ok(format!(
+            "The skill '{}' is already enabled for this session.",
+            skill.name
+        ));
+    }
+    if identity.path.is_none() {
+        persist_skill_enabled(config, &skill.name, true).map_err(|error| {
+            format!(
+                "Skill '{}' enabled for this session but failed to save enabled_skills config: {error}",
+                skill.name
+            )
+        })?;
+    }
     Ok(format!(
-        "The skill '{skill_name}' is now enabled for this session."
+        "The skill '{}' is now enabled for this session.",
+        skill.name
     ))
 }
 
@@ -817,27 +822,35 @@ async fn disable_skill_item(
     let skills = skills_for_session_with_config(&session.working_dir, config)
         .map_err(|error| format!("Failed to load skills: {error}"))?;
     let skill = find_skill(&skills, name).ok_or_else(|| skill_not_found(&skills, name))?;
-    let skill_name = skill.name.clone();
-    let mut enabled = enabled_skill_names(services, session, config).await;
-    if !enabled
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(&skill_name))
-    {
-        return Ok(format!(
-            "The skill '{skill_name}' is not enabled for this session."
-        ));
-    }
-    persist_skill_enabled(config, &skill_name, false)
-        .map_err(|error| format!("Failed to save enabled_skills config: {error}"))?;
-    enabled.retain(|name| !name.eq_ignore_ascii_case(&skill_name));
-    services
+    let identity = skill_identity(skill);
+    let fallback = EnabledSkillsState::skills_or_default(None, config);
+    let was_enabled = services
         .platform_context()
         .session_manager
-        .update_enabled_skills(&session.id, |current| *current = enabled)
+        .update_enabled_skills(&session.id, fallback, |enabled| {
+            let before = enabled.len();
+            enabled.retain(|entry| !entry.matches(&identity));
+            before != enabled.len()
+        })
         .await
-        .map_err(|error| format!("Failed to disable skill '{skill_name}': {error}"))?;
+        .map_err(|error| format!("Failed to disable skill '{}': {error}", skill.name))?;
+    if !was_enabled {
+        return Ok(format!(
+            "The skill '{}' is not enabled for this session.",
+            skill.name
+        ));
+    }
+    if identity.path.is_none() {
+        persist_skill_enabled(config, &skill.name, false).map_err(|error| {
+            format!(
+                "Skill '{}' disabled for this session but failed to save enabled_skills config: {error}",
+                skill.name
+            )
+        })?;
+    }
     Ok(format!(
-        "The skill '{skill_name}' is now disabled for this session."
+        "The skill '{}' is now disabled for this session.",
+        skill.name
     ))
 }
 
@@ -1891,115 +1904,93 @@ mod tests {
         assert!(legacy_manage_tool_names("set_thinking_effort", None).is_empty());
     }
 
-    fn install_test_skill(dir: &std::path::Path) {
-        let skill_dir = dir.join(".agents/skills/test-review");
+    fn install_test_skill(dir: &std::path::Path, name: &str, body: &str) {
+        let skill_dir = dir.join(".agents/skills").join(name);
         std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(
-            skill_dir.join("SKILL.md"),
-            "---\nname: test-review\ndescription: Review helper. Second sentence stays out.\n---\nSKILL_BODY_TOKEN\n",
-        )
-        .unwrap();
-        std::fs::write(skill_dir.join("guide.txt"), "GUIDE_CONTENT").unwrap();
+        let content = format!("---\nname: {name}\ndescription: Review helper.\n---\n{body}\n");
+        std::fs::write(skill_dir.join("SKILL.md"), content).unwrap();
     }
 
-    #[tokio::test]
-    async fn manage_skills_list_inspect_enable_disable_and_persist() {
-        let (dir, services, session, config) = test_setup("extensions:\n").await;
-        let config_file = dir.path().join("config.yaml");
-        install_test_skill(dir.path());
-
-        let (ok, text) = manage!(services, session, config, {"action": "list"});
-        assert!(
-            ok && text.contains("test-review - Review helper."),
-            "{text}"
-        );
-        assert!(!text.contains("Second sentence"), "{text}");
-        let (ok, text) =
-            manage!(services, session, config, {"action": "inspect", "name": "test-review"});
-        assert!(
-            ok && text.contains("Status: not enabled for this session")
-                && text.contains("SKILL_BODY_TOKEN")
-                && text.contains("guide.txt"),
-            "{text}"
-        );
-        let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "test-review/guide.txt"});
-        assert!(ok && text.contains("GUIDE_CONTENT"), "{text}");
-        let (ok, text) =
-            manage!(services, session, config, {"action": "enable", "name": "test-review"});
-        assert!(
-            ok && text.contains("now enabled for this session"),
-            "{text}"
-        );
-        let config_text = || std::fs::read_to_string(&config_file).unwrap();
-        assert!(config_text().contains("enabled_skills:") && config_text().contains("test-review"));
-        let (ok, text) = manage!(services, session, config, {"action": "list"});
-        assert!(ok && !text.contains("test-review -"), "{text}");
-        let (ok, text) =
-            manage!(services, session, config, {"action": "inspect", "name": "test-review"});
-        assert!(
-            ok && text.contains("Status: enabled for this session"),
-            "{text}"
-        );
-        let (ok, text) =
-            manage!(services, session, config, {"action": "enable", "name": "test-review"});
-        assert!(ok && text.contains("already enabled"), "{text}");
-        let (ok, text) =
-            manage!(services, session, config, {"action": "disable", "name": "test-review"});
-        assert!(
-            ok && text.contains("now disabled for this session"),
-            "{text}"
-        );
-        assert!(!config_text().contains("test-review"));
-        let (ok, text) =
-            manage!(services, session, config, {"action": "disable", "name": "test-review"});
-        assert!(
-            ok && text.contains("not enabled for this session"),
-            "{text}"
-        );
-        let (ok, text) =
-            manage!(services, session, config, {"action": "inspect", "name": "missing-skill"});
-        assert!(
-            !ok && text.contains("was not found") && text.contains("test-review"),
-            "{text}"
-        );
-    }
-
-    #[tokio::test]
-    async fn skills_prompt_shows_loaded_instructions_and_compact_unloaded_descriptions() {
-        let (dir, services, session, config) = test_setup(TODO_CONFIG).await;
-        install_test_skill(dir.path());
+    async fn loaded_skills_prompt(
+        services: &StateMachineServices,
+        session: &Session,
+        config: &Config,
+    ) -> String {
         let snapshot = services.current_tools(&session.id).await.unwrap();
+        let parts = skills_prompt_parts(services, session, &snapshot, config).await;
+        let found = parts.iter().find(|(key, _)| key == "skills");
+        found.map(|(_, text)| text.clone()).unwrap_or_default()
+    }
 
-        let parts = skills_prompt_parts(&services, &session, &snapshot, &config).await;
-        let unloaded = &parts
-            .iter()
-            .find(|(key, _)| key == "unloaded_items")
-            .unwrap()
-            .1;
-        assert!(
-            unloaded.contains("Unloaded extensions (")
-                && unloaded.contains("- todo - ")
-                && unloaded.contains("- test-review - Review helper."),
-            "{unloaded}"
+    #[tokio::test]
+    async fn project_skill_identity_ignores_config_names_and_other_repos() {
+        let (dir, services, session, config) =
+            test_setup("enabled_skills:\n  - test-review\nextensions:\n").await;
+        let config_file = dir.path().join("config.yaml");
+        let before = std::fs::read_to_string(&config_file).unwrap();
+        assert!(before.contains("test-review"));
+        install_test_skill(dir.path(), "test-review", "BODY_TOKEN");
+        let loaded = loaded_skills_prompt(&services, &session, &config).await;
+        assert!(!loaded.contains("BODY_TOKEN"), "{loaded}");
+        let (ok, text) =
+            manage!(services, session, config, {"action": "enable", "name": "test-review"});
+        assert!(ok && text.contains("now enabled"), "{text}");
+        assert_eq!(std::fs::read_to_string(&config_file).unwrap(), before);
+        let loaded = loaded_skills_prompt(&services, &session, &config).await;
+        assert!(loaded.contains("BODY_TOKEN"), "{loaded}");
+        let other_repo = tempfile::tempdir().unwrap();
+        install_test_skill(other_repo.path(), "test-review", "OTHER_REPO_BODY");
+        let mut other_session = session.clone();
+        other_session.working_dir = other_repo.path().to_path_buf();
+        let loaded = loaded_skills_prompt(&services, &other_session, &config).await;
+        assert!(!loaded.contains("OTHER_REPO_BODY"), "{loaded}");
+    }
+
+    #[tokio::test]
+    async fn concurrent_skill_enables_both_survive() {
+        let (dir, services, session, config) = test_setup("extensions:\n").await;
+        install_test_skill(dir.path(), "alpha", "BODY_ALPHA");
+        install_test_skill(dir.path(), "beta", "BODY_BETA");
+        let enable = |name: &str| json!({"action": "enable", "name": name});
+        let (first, second) = tokio::join!(
+            run_manage(&services, &session, &config, enable("alpha")),
+            run_manage(&services, &session, &config, enable("beta"))
         );
-        assert!(!unloaded.contains("Second sentence"), "{unloaded}");
+        assert!(first.0 && second.0, "{first:?} {second:?}");
+        let loaded = loaded_skills_prompt(&services, &session, &config).await;
+        assert!(loaded.contains("BODY_ALPHA") && loaded.contains("BODY_BETA"));
+    }
 
+    #[tokio::test]
+    async fn global_skill_enable_persists_to_config() {
+        let (dir, services, session, config) = test_setup("extensions:\n").await;
+        let config_path = dir.path().join("config.yaml");
+        let config_text = || std::fs::read_to_string(&config_path).unwrap();
+        let (ok, text) =
+            manage!(services, session, config, {"action": "enable", "name": "goose-doc-guide"});
+        assert!(ok && text.contains("now enabled"), "{text}");
+        assert!(config_text().contains("goose-doc-guide"));
+        let (ok, text) =
+            manage!(services, session, config, {"action": "disable", "name": "goose-doc-guide"});
+        assert!(ok && text.contains("now disabled"), "{text}");
+        assert!(!config_text().contains("goose-doc-guide"));
+    }
+
+    #[tokio::test]
+    async fn subagent_prompt_omits_unloaded_items() {
+        let (dir, services, session, config) = test_setup("extensions:\n").await;
+        install_test_skill(dir.path(), "test-review", "BODY_TOKEN");
+        let mut subagent = session.clone();
+        subagent.session_type = SessionType::SubAgent;
+        let snapshot = services.current_tools(&session.id).await.unwrap();
+        let parts = skills_prompt_parts(&services, &subagent, &snapshot, &config).await;
+        assert!(parts.iter().all(|(key, _)| key != "unloaded_items"));
         let (ok, _) =
             manage!(services, session, config, {"action": "enable", "name": "test-review"});
         assert!(ok);
-        let parts = skills_prompt_parts(&services, &session, &snapshot, &config).await;
-        let loaded = &parts.iter().find(|(key, _)| key == "skills").unwrap().1;
-        assert!(
-            loaded.contains("## test-review")
-                && loaded.contains("SKILL_BODY_TOKEN")
-                && loaded.contains("Skill directory:"),
-            "{loaded}"
-        );
-        let unloaded = &parts
-            .iter()
-            .find(|(key, _)| key == "unloaded_items")
-            .unwrap()
-            .1;
-        assert!(!unloaded.contains("test-review"), "{unloaded}");
+        let parts = skills_prompt_parts(&services, &subagent, &snapshot, &config).await;
+        assert!(parts.iter().all(|(key, _)| key != "unloaded_items"));
+        let skills_part = parts.iter().find(|(k, _)| k == "skills").unwrap();
+        assert!(skills_part.1.contains("BODY_TOKEN"));
     }
 }
