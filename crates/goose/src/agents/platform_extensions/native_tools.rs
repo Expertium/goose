@@ -1335,4 +1335,19 @@ mod tests {
         )
         .is_ok());
     }
+
+    #[test]
+    fn empty_builtin_description_is_never_the_extension_name() {
+        let todo: ExtensionConfig = serde_yaml::from_str("type: builtin\nname: todo\n").unwrap();
+        assert_eq!(
+            full_extension_description(&todo),
+            PLATFORM_EXTENSIONS
+                .get(name_to_key("todo").as_str())
+                .unwrap()
+                .description
+                .to_string()
+        );
+        let ghost: ExtensionConfig = serde_yaml::from_str("type: builtin\nname: ghost\n").unwrap();
+        assert_eq!(full_extension_description(&ghost), "Built-in extension.");
+    }
 }
