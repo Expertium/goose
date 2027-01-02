@@ -1127,6 +1127,16 @@ mod tests {
         let send = object!({"to": "Planner", "message": "hello"});
         let list = object!({});
         let external = "extensions:\n  agent_messages:\n    enabled: true\n    type: stdio\n    name: agent_messages\n    cmd: agent-messages-mcp\n    args: []\n";
+        for level in [PermissionLevel::NeverAllow, PermissionLevel::AlwaysAllow] {
+            let stored = [("agent_messages__send_message", level.clone())];
+            let inspector = inspect_with_config(&stored, external);
+            for arguments in [&send, &list] {
+                assert_eq!(
+                    send_action(&inspector, arguments, GooseMode::Approve),
+                    InspectionAction::RequireApproval(None)
+                );
+            }
+        }
         let denied = inspect_with_config(
             &[("agent_messages__send_message", PermissionLevel::NeverAllow)],
             "extensions:\n  agent_messages:\n    enabled: true\n    type: platform\n    name: agent_messages\n",
