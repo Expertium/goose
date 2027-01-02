@@ -674,3 +674,707 @@ async fn manage_items(
     )
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::extension_manager::tests::{builtin_config, ResourceClient};
+    use crate::config::GooseMode;
+    use std::sync::Arc;
+
+    const TODO_CONFIG: &str = "extensions:\n  todo:\n    type: platform\n    name: todo\n    description: Enable a todo list for goose so it can keep track of what it is doing\n    display_name: Todo\n    enabled: false\n";
+
+    const TODO_DESCRIPTION: &str =
+        "Enable a todo list for goose so it can keep track of what it is doing";
+
+    macro_rules! manage {
+        ($s:expr, $session:expr, $config:expr, $($arg:tt)*) => {
+            run_manage(&$s, &$session, &$config, json!($($arg)*)).await
+        };
+    }
+
+    async fn test_setup(
+        content: &str,
+    ) -> (
+        tempfile::TempDir,
+        Arc<StateMachineServices>,
+        Session,
+        Config,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let services = StateMachineServices::for_tool_tests(dir.path().to_path_buf());
+        let session = services
+            .platform_context()
+            .session_manager
+            .create_session(
+                dir.path().to_path_buf(),
+                "test".to_string(),
+                SessionType::User,
+                GooseMode::default(),
+            )
+            .await
+            .unwrap();
+        let config = config_in(dir.path(), content).2;
+        (dir, services, session, config)
+    }
+
+    fn config_in(
+        dir: &std::path::Path,
+        content: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, Config) {
+        let config_file = dir.join("config.yaml");
+        let secrets_file = dir.join("secrets.yaml");
+        std::fs::write(&config_file, content).unwrap();
+        let config = Config::new_with_file_secrets(&config_file, &secrets_file).unwrap();
+        (config_file, secrets_file, config)
+    }
+
+    async fn call_manage(
+        services: &Arc<StateMachineServices>,
+        session: &Session,
+        snapshot: Option<Arc<ToolSnapshot>>,
+        arguments: serde_json::Value,
+    ) -> (bool, String) {
+        let result = call(
+            services.clone(),
+            session,
+            snapshot,
+            MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME,
+            arguments.as_object().cloned(),
+            CancellationToken::default(),
+        )
+        .await;
+        let text = result
+            .content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|text| text.text.clone())
+            .unwrap_or_default();
+        (result.is_error == Some(false), text)
+    }
+
+    #[tokio::test]
+    async fn manage_lists_and_reads_resources_from_the_calling_snapshot() {
+        let (_dir, services, session, _config) = test_setup("extensions:\n").await;
+        let info = rmcp::model::InitializeResult::new(
+            rmcp::model::ServerCapabilities::builder()
+                .enable_resources()
+                .build(),
+        );
+        services
+            .extension_manager
+            .add_test_client(
+                &session.id,
+                builtin_config("resources", vec![]),
+                Arc::new(ResourceClient { label: "old" }),
+                Some(info),
+            )
+            .await;
+        let snapshot = Arc::new(services.current_tools(&session.id).await.unwrap());
+        services
+            .extension_manager
+            .disable(&session.id, "resources")
+            .await
+            .unwrap();
+        let (ok, text) = call_manage(
+            &services,
+            &session,
+            Some(snapshot.clone()),
+            serde_json::json!({"action": "list_resources", "extension_name": "resources"}),
+        )
+        .await;
+        assert!(ok && text.contains("old resource"), "{text}");
+        let (ok, text) = call_manage(
+            &services,
+            &session,
+            Some(snapshot),
+            serde_json::json!({"action": "read_resource", "extension_name": "resources", "uri": "resource://snapshot"}),
+        )
+        .await;
+        assert!(ok && text.ends_with("\n\nold"), "{text}");
+        let (ok, text) = call_manage(
+            &services,
+            &session,
+            None,
+            serde_json::json!({"action": "list_resources", "extension_name": "resources"}),
+        )
+        .await;
+        assert!(!ok && text.contains("Failed to list resources"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn manage_recipe_definition_wins_over_config_and_is_session_scoped() {
+        let (dir, services, mut session, config) = test_setup(TODO_CONFIG).await;
+        let recipe: crate::recipe::Recipe = serde_yaml::from_str(
+            "title: Test\ndescription: Test\ninstructions: test\nextensions:\n  - type: stdio\n    name: todo\n    description: Recipe todo\n    cmd: goose-test-no-such-mcp\n    args: []\n",
+        )
+        .unwrap();
+        let recipe_todo = recipe.extensions.as_ref().unwrap()[0].clone();
+        session.recipe = Some(recipe);
+        let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "todo"});
+        assert!(ok && text.contains("Description: Recipe todo"), "{text}");
+        assert!(
+            text.contains("Status: not enabled for this session"),
+            "{text}"
+        );
+
+        let sessions = services.platform_context().session_manager;
+        sessions
+            .update_enabled_extensions(&session.id, |extensions| extensions.push(recipe_todo))
+            .await
+            .unwrap();
+        let mut session = sessions.get_session(&session.id, false).await.unwrap();
+        session.recipe = Some(
+            serde_yaml::from_str(
+                "title: Test\ndescription: Test\ninstructions: test\nextensions:\n  - type: stdio\n    name: todo\n    description: Recipe todo\n    cmd: goose-test-no-such-mcp\n    args: []\n",
+            )
+            .unwrap(),
+        );
+        let (ok, text) = manage!(services, session, config, {"action": "enable", "name": "todo"});
+        assert!(
+            ok && text.contains("already enabled for this session"),
+            "{text}"
+        );
+        let (ok, text) = manage!(services, session, config, {"action": "disable", "name": "todo"});
+        assert!(ok && text.contains("disabled for this session"), "{text}");
+        assert!(!session_has(&services, &session.id, "todo").await);
+        let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "todo"});
+        assert!(ok && text.contains("Description: Recipe todo"), "{text}");
+        assert!(std::fs::read_to_string(dir.path().join("config.yaml")).unwrap() == TODO_CONFIG);
+    }
+
+    #[tokio::test]
+    async fn manage_rejects_unavailable_recipe_extension() {
+        let (_dir, services, mut session, config) = test_setup("extensions:\n").await;
+        session.recipe = Some(
+            serde_yaml::from_str(
+                "title: Test\ndescription: Test\ninstructions: test\nextensions:\n  - type: platform\n    name: ghost\n    description: Ghost extension\n",
+            )
+            .unwrap(),
+        );
+        let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "ghost"});
+        assert!(
+            !ok && text.contains("not available in this build"),
+            "{text}"
+        );
+        let (ok, text) = manage!(services, session, config, {});
+        assert!(ok && !text.contains("ghost"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn manage_resolves_available_builtins_without_config_entries() {
+        fn spawn_builtin(read: tokio::io::DuplexStream, write: tokio::io::DuplexStream) {
+            use rmcp::ServiceExt;
+            tokio::spawn(async move {
+                let running = goose_test_support::mcp::McpFixtureServer::new()
+                    .serve((read, write))
+                    .await
+                    .unwrap();
+                let _ = running.waiting().await;
+            });
+        }
+        // Unique name: other tests register process-global builtins (for example
+        // config::extensions tests register "memory") and the registry is shared
+        // across the whole test binary.
+        const BUILTIN_NAME: &str = "manage_test_available_builtin";
+        crate::builtin_extension::register_builtin_extension(BUILTIN_NAME, spawn_builtin);
+        let (_dir, services, session, config) = test_setup("extensions:\n").await;
+        let (ok, text) = manage!(services, session, config, {});
+        assert!(
+            ok && text.contains("- manage_test_available_builtin -"),
+            "{text}"
+        );
+        let (ok, text) = manage!(
+            services,
+            session,
+            config,
+            {"action": "inspect", "name": BUILTIN_NAME}
+        );
+        assert!(
+            ok && text.contains("Status: not enabled for this session"),
+            "{text}"
+        );
+        let (ok, text) = manage!(
+            services,
+            session,
+            config,
+            {"action": "enable", "name": BUILTIN_NAME}
+        );
+        assert!(
+            ok && text.contains("is now enabled for this session"),
+            "{text}"
+        );
+        crate::builtin_extension::unregister_builtin_extension(BUILTIN_NAME);
+    }
+
+    #[tokio::test]
+    async fn manage_reports_removed_extension_that_only_exists_in_config() {
+        let (dir, services, session, _) = test_setup(TODO_CONFIG).await;
+        let (_, _, config) = config_in(
+            dir.path(),
+            "extensions:\n  developer:\n    type: builtin\n    name: developer\n    enabled: false\n",
+        );
+        let (ok, text) =
+            manage!(services, session, config, {"action": "inspect", "name": "developer"});
+        assert!(!ok && text.contains("was removed from Goose"), "{text}");
+    }
+
+    async fn session_has(services: &StateMachineServices, session_id: &str, key: &str) -> bool {
+        services
+            .extension_manager
+            .list_extensions(session_id)
+            .await
+            .unwrap()
+            .contains(&key.to_string())
+    }
+
+    async fn session_tools_include(
+        services: &StateMachineServices,
+        session_id: &str,
+        needle: &str,
+    ) -> bool {
+        let snapshot = services.current_tools(session_id).await.unwrap();
+        snapshot
+            .platform_tools()
+            .await
+            .iter()
+            .any(|tool| tool.name.contains(needle))
+    }
+
+    #[tokio::test]
+    async fn manage_extensions_lifecycle_updates_session_only() {
+        let (dir, services, session, config) = test_setup(TODO_CONFIG).await;
+        let config_path = dir.path().join("config.yaml");
+        let (ok, text) = manage!(services, session, config, {});
+        assert!(ok && text.contains("- todo - Enable a todo list"), "{text}");
+        assert!(!text.contains("extensionmanager"));
+
+        let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "todo"});
+        assert!(
+            ok && text.contains("Status: not enabled for this session"),
+            "{text}"
+        );
+        assert!(text.contains(TODO_DESCRIPTION), "{text}");
+
+        let (ok, text) = manage!(services, session, config, {"action": "enable", "name": "todo"});
+        assert!(ok && text.contains("enabled for this session"), "{text}");
+        assert!(session_has(&services, &session.id, "todo").await);
+        assert!(session_tools_include(&services, &session.id, "todo").await);
+
+        let (ok, text) = manage!(services, session, config, {"action": "enable", "name": "todo"});
+        assert!(ok && text.contains("already enabled"), "{text}");
+
+        let (ok, text) = manage!(services, session, config, {"action": "disable", "name": "todo"});
+        assert!(ok && text.contains("disabled for this session"), "{text}");
+        assert!(!session_has(&services, &session.id, "todo").await);
+        assert!(!session_tools_include(&services, &session.id, "todo").await);
+
+        let (ok, text) = manage!(services, session, config, {});
+        assert!(ok && text.contains("- todo - Enable a todo list"), "{text}");
+        let (ok, text) = manage!(services, session, config, {"action": "inspect"});
+        assert!(!ok && text.contains("Missing required argument"), "{text}");
+        let (ok, text) = manage!(services, session, config, {"action": "bogus"});
+        assert!(!ok && text.contains("Invalid action"), "{text}");
+        let (ok, text) =
+            manage!(services, session, config, {"action": "enable", "name": "no_such"});
+        assert!(!ok && text.contains("not found"), "{text}");
+        assert!(std::fs::read_to_string(&config_path).unwrap() == TODO_CONFIG);
+    }
+
+    #[tokio::test]
+    async fn manage_filters_only_builtin_and_platform_legacy_or_hidden_entries() {
+        let external = "  {name}:\n    type: stdio\n    name: {name}\n    description: External {name} server\n    cmd: echo\n    args: []\n    enabled: false\n";
+        let mut yaml = String::from("extensions:\n");
+        for name in ["developer", "extensionmanager", "scheduler"] {
+            yaml.push_str(&external.replace("{name}", name));
+        }
+        yaml.push_str("  todo_ext:\n    type: stdio\n    name: todo\n    cmd: echo\n    args: []\n    enabled: false\n");
+        let (dir, services, mut session, config) = test_setup(&yaml).await;
+        session.recipe = Some(
+            serde_yaml::from_str(
+                "title: Test\ndescription: Test\ninstructions: test\nextensions:\n  - type: platform\n    name: developer\n    description: Legacy developer\n  - type: platform\n    name: scheduler\n    description: Legacy scheduler\n",
+            )
+            .unwrap(),
+        );
+        services
+            .extension_manager
+            .disable(&session.id, "scheduler")
+            .await
+            .unwrap();
+        let external_todo = get_all_extensions_with_config(&config)
+            .into_iter()
+            .find(|entry| entry.config.name() == "todo")
+            .expect("external todo config");
+        assert!(matches!(external_todo.config, ExtensionConfig::External(_)));
+        assert!(full_extension_description(&external_todo.config).is_empty());
+        let (ok, text) = manage!(services, session, config, {});
+        assert!(ok, "{text}");
+        for name in ["developer", "extensionmanager", "scheduler"] {
+            let description = format!("- {name} - External {name} server");
+            assert!(text.contains(&description), "{text}");
+            let (ok, inspect) =
+                manage!(services, session, config, {"action": "inspect", "name": name});
+            assert!(
+                ok && inspect.contains(&format!("External {name} server")),
+                "{inspect}"
+            );
+            assert!(find_known_extension(&config, name).is_some(), "{name}");
+        }
+
+        let (_, _, config) = config_in(
+            dir.path(),
+            "extensions:\n  extensionmanager:\n    type: platform\n    name: extensionmanager\n    enabled: false\n  scheduler:\n    type: platform\n    name: scheduler\n    enabled: false\n",
+        );
+        let (ok, text) = manage!(services, session, config, {});
+        assert!(ok && !text.contains("extensionmanager") && !text.contains("- scheduler -"));
+        let (ok, text) = manage!(
+            services, session, config, {"action": "inspect", "name": "extensionmanager"}
+        );
+        assert!(!ok && text.contains("was removed from Goose"), "{text}");
+        let (ok, text) =
+            manage!(services, session, config, {"action": "inspect", "name": "developer"});
+        assert!(!ok && text.contains("was removed from Goose"), "{text}");
+    }
+
+    #[cfg(feature = "scheduler")]
+    #[tokio::test]
+    async fn manage_rejects_hidden_scheduler_whether_platform_or_builtin() {
+        let (dir, services, session, _) = test_setup(TODO_CONFIG).await;
+        for kind in ["platform", "builtin"] {
+            let (_, _, config) = config_in(
+                dir.path(),
+                &format!(
+                    "extensions:\n  scheduler:\n    type: {kind}\n    name: scheduler\n    enabled: false\n"
+                ),
+            );
+            let (ok, text) = manage!(services, session, config, {});
+            assert!(ok && !text.contains("- scheduler -"), "{text}");
+            for action in ["inspect", "enable"] {
+                let (ok, text) =
+                    manage!(services, session, config, {"action": action, "name": "scheduler"});
+                assert!(
+                    !ok && text.contains("internal to Goose"),
+                    "{action}: {text}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn manage_uses_effective_selection_when_config_disables_extension() {
+        let (dir, _services, session, config) = test_setup(TODO_CONFIG).await;
+        let services = StateMachineServices::for_tool_tests_with_disabled(
+            dir.path().to_path_buf(),
+            Arc::new(["todo".to_string()].into_iter().collect()),
+        );
+        let todo = get_all_extensions_with_config(&config)
+            .into_iter()
+            .find(|entry| entry.config.key() == "todo")
+            .unwrap()
+            .config;
+        services
+            .extension_manager
+            .select(&session.id, todo)
+            .await
+            .unwrap();
+        assert!(session_has(&services, &session.id, "todo").await);
+        let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "todo"});
+        assert!(
+            ok && text.contains("Status: not enabled for this session"),
+            "{text}"
+        );
+        let (ok, text) = manage!(services, session, config, {});
+        assert!(ok && !text.contains("- todo -"), "{text}");
+    }
+
+    async fn run_manage(
+        services: &StateMachineServices,
+        session: &Session,
+        config: &Config,
+        arguments: serde_json::Value,
+    ) -> (bool, String) {
+        let result =
+            manage_items_with_config(services, session, arguments.as_object().cloned(), config)
+                .await;
+        let text = result
+            .content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|text| text.text.clone())
+            .unwrap_or_default();
+        (result.is_error == Some(false), text)
+    }
+
+    #[cfg(test)]
+    async fn manage_items_with_config(
+        services: &StateMachineServices,
+        session: &Session,
+        arguments: Option<JsonObject>,
+        config: &Config,
+    ) -> CallToolResult {
+        match services.current_tools(&session.id).await {
+            Ok(snapshot) => {
+                manage_items_with_snapshot(
+                    services,
+                    session,
+                    &snapshot,
+                    arguments,
+                    config,
+                    CancellationToken::default(),
+                )
+                .await
+            }
+            Err(error) => tool_error(format!("Failed to load session tools: {error}")),
+        }
+    }
+
+    #[tokio::test]
+    async fn manage_read_resource_requires_uri_and_extension_name() {
+        let (_dir, services, session, config) = test_setup(TODO_CONFIG).await;
+        let cases = [
+            (
+                json!({"action": "read_resource", "uri": "ui://demo"}),
+                "extension_name",
+            ),
+            (
+                json!({"action": "read_resource", "extension_name": "todo"}),
+                "uri",
+            ),
+        ];
+        for (arguments, missing) in cases {
+            let (ok, text) = run_manage(&services, &session, &config, arguments).await;
+            let expected = format!("Missing required argument: {missing}");
+            assert!(!ok && text.contains(&expected), "{text}");
+        }
+        let schema = manage_extensions_and_skills_tool().input_schema;
+        let described = schema["properties"]["extension_name"]["description"].as_str();
+        assert!(described
+            .unwrap_or_default()
+            .contains("Required for read_resource"));
+    }
+
+    #[tokio::test]
+    async fn manage_rejects_builtin_extension_that_is_not_registered() {
+        let (dir, services, session, _) = test_setup(TODO_CONFIG).await;
+        let (_, _, config) = config_in(
+            dir.path(),
+            "extensions:\n  ghost:\n    type: builtin\n    name: ghost\n    enabled: false\n",
+        );
+        let (ok, text) = manage!(services, session, config, {});
+        assert!(ok && !text.contains("ghost"), "{text}");
+        let (ok, text) = manage!(services, session, config, {"action": "inspect", "name": "ghost"});
+        assert!(
+            !ok && text.contains("is not available in this build"),
+            "{text}"
+        );
+        let (ok, text) = manage!(services, session, config, {"action": "enable", "name": "ghost"});
+        assert!(
+            !ok && text.contains("is not available in this build"),
+            "{text}"
+        );
+    }
+
+    async fn manage_with_snapshot(
+        services: &StateMachineServices,
+        session: &Session,
+        snapshot: &ToolSnapshot,
+        config: &Config,
+        arguments: serde_json::Value,
+    ) -> (bool, String) {
+        let result = manage_items_with_snapshot(
+            services,
+            session,
+            snapshot,
+            arguments.as_object().cloned(),
+            config,
+            CancellationToken::default(),
+        )
+        .await;
+        let text = result
+            .content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|text| text.text.clone())
+            .unwrap_or_default();
+        (!result.is_error.unwrap_or(false), text)
+    }
+
+    #[tokio::test]
+    async fn manage_keeps_builtin_configured_platform_extension_restrictions() {
+        let (dir, services, session, _) = test_setup(TODO_CONFIG).await;
+        let (_, _, config) = config_in(
+            dir.path(),
+            "extensions:\n  todo:\n    type: builtin\n    name: todo\n    description: Custom todo\n    enabled: false\n    available_tools:\n      - nothing\n",
+        );
+        let (ok, text) = manage!(services, session, config, {"action": "enable", "name": "todo"});
+        assert!(ok && text.contains("enabled for this session"), "{text}");
+        let snapshot = services.current_tools(&session.id).await.unwrap();
+        let names: Vec<String> = snapshot
+            .platform_tools()
+            .await
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert!(
+            !names.iter().any(|name| name.starts_with("todo__")),
+            "{names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn manage_loaded_state_uses_live_selection_when_snapshot_is_stale() {
+        let (_dir, services, session, config) = test_setup(TODO_CONFIG).await;
+        let stale = services.current_tools(&session.id).await.unwrap();
+        let (ok, text) = manage!(services, session, config, {"action": "enable", "name": "todo"});
+        assert!(ok && text.contains("enabled for this session"), "{text}");
+        let inspect = json!({"action": "inspect", "name": "todo"});
+        let (ok, text) = manage_with_snapshot(&services, &session, &stale, &config, inspect).await;
+        assert!(
+            ok && text.contains("Status: enabled for this session"),
+            "{text}"
+        );
+        let list = json!({"action": "list"});
+        let (ok, text) = manage_with_snapshot(&services, &session, &stale, &config, list).await;
+        assert!(ok && !text.contains("- todo -"), "{text}");
+        let enable_again = json!({"action": "enable", "name": "todo"});
+        let (ok, text) =
+            manage_with_snapshot(&services, &session, &stale, &config, enable_again).await;
+        assert!(ok && text.contains("already enabled"), "{text}");
+    }
+
+    #[test]
+    fn manage_permission_storage_key_scopes_only_mutations() {
+        let key = |args: serde_json::Value| {
+            manage_permission_storage_key(MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME, args.as_object())
+        };
+        assert_eq!(
+            key(json!({"action": "enable", "name": "todo"})),
+            "manage_extensions_and_skills:enable"
+        );
+        assert_eq!(
+            key(json!({"action": "disable", "name": "todo"})),
+            "manage_extensions_and_skills:disable"
+        );
+        assert_eq!(
+            key(json!({"action": "list"})),
+            "manage_extensions_and_skills"
+        );
+        assert_eq!(key(json!({})), "manage_extensions_and_skills");
+        assert_eq!(
+            manage_permission_storage_key("set_thinking_effort", None),
+            "set_thinking_effort"
+        );
+    }
+
+    #[test]
+    fn one_sentence_summary_keeps_abbreviations_and_decimals() {
+        assert_eq!(
+            one_sentence_summary("Search the web (e.g. Google) and cite sources."),
+            "Search the web (e.g. Google) and cite sources."
+        );
+        assert_eq!(
+            one_sentence_summary("Runs at 1.5x speed"),
+            "Runs at 1.5x speed"
+        );
+        assert_eq!(
+            one_sentence_summary("First sentence. Second sentence."),
+            "First sentence."
+        );
+        assert_eq!(
+            one_sentence_summary("  Two   spaces!\nNext one."),
+            "Two spaces!"
+        );
+        let long = "word ".repeat(60);
+        let summary = one_sentence_summary(&long);
+        assert_eq!(summary.chars().count(), 160);
+        assert!(summary.ends_with("..."));
+    }
+
+    fn has_tool(tools: &[Tool], name: &str) -> bool {
+        tools.iter().any(|tool| tool.name.as_ref() == name)
+    }
+
+    #[test]
+    fn set_thinking_effort_is_main_session_only() {
+        let main = tools_for_session_type(SessionType::User);
+        assert!(has_tool(&main, SET_THINKING_EFFORT_TOOL_NAME));
+        assert!(has_tool(&main, MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME));
+
+        let subagent = tools_for_session_type(SessionType::SubAgent);
+        assert!(subagent.is_empty());
+        assert!(!has_tool(&subagent, SET_THINKING_EFFORT_TOOL_NAME));
+        assert!(!has_tool(&subagent, MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME));
+    }
+
+    #[test]
+    fn send_message_name_is_reserved_without_dispatch() {
+        assert!(is_native_tool_name(RESERVED_SEND_MESSAGE_TOOL_NAME));
+        assert!(!is_dispatchable_native_tool_name(
+            RESERVED_SEND_MESSAGE_TOOL_NAME
+        ));
+        assert!(is_dispatchable_native_tool_name(
+            SET_THINKING_EFFORT_TOOL_NAME
+        ));
+        assert!(crate::agents::platform_extensions::is_native_tool_name(
+            "send_message"
+        ));
+        assert!(!crate::agents::platform_extensions::is_native_tool_name(
+            "agent_messages__send_message"
+        ));
+    }
+
+    #[test]
+    fn thinking_effort_validation_checks_support_and_max_mapping() {
+        use oi_kit_providers::thinking::{ThinkingEffortCapability, ThinkingEffortOption};
+
+        let model = oi_kit_providers::model::ModelConfig::new("test-model");
+        assert!(validate_requested_effort_support(
+            "p",
+            &model,
+            &ThinkingEffortSupport::Unsupported,
+            "medium"
+        )
+        .unwrap_err()
+        .contains("not supported by this provider"));
+        let capability = ThinkingEffortCapability {
+            option_id: "effort".into(),
+            values: vec![ThinkingEffortOption {
+                value: "xhigh".into(),
+                label: "xhigh".into(),
+            }],
+            current: None,
+        };
+        assert!(validate_requested_effort_support(
+            "p",
+            &model,
+            &ThinkingEffortSupport::Options(capability),
+            "max"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn empty_builtin_description_is_never_the_extension_name() {
+        let todo: ExtensionConfig = serde_yaml::from_str("type: builtin\nname: todo\n").unwrap();
+        assert_eq!(
+            full_extension_description(&todo),
+            PLATFORM_EXTENSIONS
+                .get(name_to_key("todo").as_str())
+                .unwrap()
+                .description
+                .to_string()
+        );
+        let ghost: ExtensionConfig = serde_yaml::from_str("type: builtin\nname: ghost\n").unwrap();
+        assert_eq!(full_extension_description(&ghost), "Built-in extension.");
+        assert_ne!(full_extension_description(&ghost), "ghost");
+        let named_ghost: ExtensionConfig =
+            serde_yaml::from_str("type: builtin\nname: ghost\ndisplay_name: Ghost\n").unwrap();
+        assert_eq!(full_extension_description(&named_ghost), "Ghost");
+        let blank_ghost: ExtensionConfig =
+            serde_yaml::from_str("type: builtin\nname: ghost\ndisplay_name: \"  \"\n").unwrap();
+        assert_eq!(
+            full_extension_description(&blank_ghost),
+            "Built-in extension."
+        );
+    }
+}

@@ -171,8 +171,8 @@ impl McpClientTrait for MockClient {
     }
 }
 
-struct ResourceClient {
-    label: &'static str,
+pub(crate) struct ResourceClient {
+    pub(crate) label: &'static str,
 }
 
 #[async_trait::async_trait]
@@ -756,7 +756,7 @@ impl McpClientTrait for BlockingToolsClient {
     }
 }
 
-fn builtin_config(name: &str, available_tools: Vec<String>) -> ExtensionConfig {
+pub(crate) fn builtin_config(name: &str, available_tools: Vec<String>) -> ExtensionConfig {
     ExtensionConfig::Builtin {
         name: name.to_string(),
         display_name: Some(name.to_string()),
