@@ -648,4 +648,193 @@ mod tests {
         )
         .await;
     }
+
+    fn manage_inspector_with(stored: &[(&str, PermissionLevel)]) -> PermissionInspector {
+        let pm = Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep()));
+        for (key, level) in stored {
+            pm.update_user_permission(key, level.clone());
+        }
+        let sessions = Arc::new(crate::session::SessionManager::new(
+            tempfile::tempdir().unwrap().keep(),
+        ));
+        PermissionInspector::new(pm, Default::default(), sessions)
+    }
+
+    fn manage_security_approval() -> InspectionAction {
+        InspectionAction::RequireApproval(Some(
+            "Extension management requires approval for security".to_string(),
+        ))
+    }
+
+    #[test]
+    fn legacy_manage_never_allow_beats_combined_always_allow_for_read_only_actions() {
+        let cases = [
+            (
+                "extensionmanager__search_available_extensions",
+                object!({"action": "list"}),
+            ),
+            (
+                "extensionmanager__list_resources",
+                object!({"action": "list_resources", "extension_name": "todo"}),
+            ),
+            (
+                "extensionmanager__read_resource",
+                object!({"action": "read_resource", "uri": "ui://x", "extension_name": "todo"}),
+            ),
+        ];
+        for (legacy, args) in cases {
+            let inspector = manage_inspector_with(&[
+                (
+                    MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                    PermissionLevel::AlwaysAllow,
+                ),
+                (legacy, PermissionLevel::NeverAllow),
+            ]);
+            for mode in [GooseMode::Approve, GooseMode::SmartApprove] {
+                assert_eq!(
+                    inspector.action_for_tool(
+                        MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                        Some(&args),
+                        mode
+                    ),
+                    InspectionAction::Deny,
+                    "legacy {legacy} in {mode:?}"
+                );
+            }
+            let ask = manage_inspector_with(&[
+                (
+                    MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                    PermissionLevel::AskBefore,
+                ),
+                (legacy, PermissionLevel::AlwaysAllow),
+            ]);
+            assert_eq!(
+                ask.action_for_tool(
+                    MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                    Some(&args),
+                    GooseMode::Approve
+                ),
+                InspectionAction::RequireApproval(None),
+                "combined AskBefore for {legacy}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn action_scoped_enable_always_allow_only_authorizes_enable() {
+        let inspector = manage_inspector_with(&[(
+            "manage_extensions_and_skills:enable",
+            PermissionLevel::AlwaysAllow,
+        )]);
+        let enable = object!({"action": "enable", "name": "todo"});
+        let disable = object!({"action": "disable", "name": "todo"});
+        let list = object!({"action": "list"});
+        for mode in [GooseMode::Approve, GooseMode::SmartApprove] {
+            assert_eq!(
+                inspector.action_for_tool(
+                    MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                    Some(&enable),
+                    mode
+                ),
+                InspectionAction::Allow,
+                "enable in {mode:?}"
+            );
+            assert_eq!(
+                inspector.action_for_tool(
+                    MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                    Some(&disable),
+                    mode
+                ),
+                manage_security_approval(),
+                "disable in {mode:?}"
+            );
+        }
+        assert_eq!(
+            inspector.action_for_tool(
+                MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                Some(&list),
+                GooseMode::Approve
+            ),
+            manage_security_approval()
+        );
+        assert_eq!(
+            inspector.action_for_tool(
+                MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                Some(&list),
+                GooseMode::SmartApprove
+            ),
+            InspectionAction::Allow
+        );
+    }
+
+    #[test]
+    fn scoped_manage_permissions_combine_most_restrictive_with_legacy() {
+        let enable = object!({"action": "enable", "name": "todo"});
+        let scoped_never = manage_inspector_with(&[
+            (
+                "manage_extensions_and_skills:enable",
+                PermissionLevel::NeverAllow,
+            ),
+            (
+                MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                PermissionLevel::AlwaysAllow,
+            ),
+            (
+                "extensionmanager__manage_extensions",
+                PermissionLevel::AlwaysAllow,
+            ),
+        ]);
+        assert_eq!(
+            scoped_never.action_for_tool(
+                MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                Some(&enable),
+                GooseMode::Approve
+            ),
+            InspectionAction::Deny
+        );
+        assert_eq!(
+            scoped_never.action_for_tool(
+                MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                Some(&object!({"action": "list"})),
+                GooseMode::SmartApprove
+            ),
+            InspectionAction::Allow
+        );
+        let scoped_ask = manage_inspector_with(&[
+            (
+                "manage_extensions_and_skills:enable",
+                PermissionLevel::AskBefore,
+            ),
+            (
+                "extensionmanager__manage_extensions",
+                PermissionLevel::AlwaysAllow,
+            ),
+        ]);
+        assert_eq!(
+            scoped_ask.action_for_tool(
+                MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                Some(&enable),
+                GooseMode::Approve
+            ),
+            InspectionAction::RequireApproval(None)
+        );
+        let scoped_allow_legacy_never = manage_inspector_with(&[
+            (
+                "manage_extensions_and_skills:enable",
+                PermissionLevel::AlwaysAllow,
+            ),
+            (
+                "extensionmanager__manage_extensions",
+                PermissionLevel::NeverAllow,
+            ),
+        ]);
+        assert_eq!(
+            scoped_allow_legacy_never.action_for_tool(
+                MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+                Some(&enable),
+                GooseMode::Approve
+            ),
+            InspectionAction::Deny
+        );
+    }
 }

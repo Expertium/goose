@@ -123,3 +123,75 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PermissionManager;
+    use crate::permission::permission_inspector::PermissionInspector;
+    use rmcp::model::CallToolRequestParams;
+    use rmcp::object;
+    use std::sync::Arc;
+
+    fn manager_with_permissions() -> (ToolInspectionManager, Arc<PermissionManager>) {
+        let pm = Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep()));
+        let sessions = Arc::new(crate::session::SessionManager::new(
+            tempfile::tempdir().unwrap().keep(),
+        ));
+        let mut manager = ToolInspectionManager::new();
+        manager.add_inspector(Box::new(PermissionInspector::new(
+            Arc::clone(&pm),
+            Default::default(),
+            sessions,
+        )));
+        (manager, pm)
+    }
+
+    fn manage_request(action: &str) -> ToolRequest {
+        ToolRequest {
+            id: "req".into(),
+            tool_call: Ok(CallToolRequestParams::new("manage_extensions_and_skills")
+                .with_arguments(object!({"action": action, "name": "todo"}))),
+            metadata: None,
+            tool_meta: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn on_confirmation_stores_mutating_manage_permissions_per_action() {
+        let (manager, pm) = manager_with_permissions();
+        let approval = GooseToolApproval::new(&manager);
+        for action in ["enable", "disable"] {
+            approval
+                .on_confirmation(
+                    &Session::default(),
+                    &manage_request(action),
+                    &Permission::AlwaysAllow,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            pm.get_user_permission("manage_extensions_and_skills:enable"),
+            Some(PermissionLevel::AlwaysAllow)
+        );
+        assert_eq!(
+            pm.get_user_permission("manage_extensions_and_skills:disable"),
+            Some(PermissionLevel::AlwaysAllow)
+        );
+        assert_eq!(pm.get_user_permission("manage_extensions_and_skills"), None);
+
+        approval
+            .on_confirmation(
+                &Session::default(),
+                &manage_request("list"),
+                &Permission::AlwaysAllow,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pm.get_user_permission("manage_extensions_and_skills"),
+            Some(PermissionLevel::AlwaysAllow)
+        );
+    }
+}
