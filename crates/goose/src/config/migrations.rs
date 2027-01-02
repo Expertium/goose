@@ -119,13 +119,17 @@ pub(crate) fn parse_extension_entry(key: &str, value: serde_yaml::Value) -> Opti
     serde_yaml::from_value::<ExtensionEntry>(inject_name_if_missing(key, value)).ok()
 }
 
-pub(crate) fn is_legacy_removed_entry(entry: &ExtensionEntry) -> bool {
-    match &entry.config {
+pub(crate) fn is_legacy_removed_config(config: &ExtensionConfig) -> bool {
+    match config {
         ExtensionConfig::Builtin { name, .. } | ExtensionConfig::Platform { name, .. } => {
             is_legacy_removed_extension(name)
         }
         _ => false,
     }
+}
+
+pub(crate) fn is_legacy_removed_entry(entry: &ExtensionEntry) -> bool {
+    is_legacy_removed_config(&entry.config)
 }
 
 fn migrate_platform_extensions(config: &mut Mapping) -> bool {
@@ -164,7 +168,7 @@ fn migrate_platform_extensions(config: &mut Mapping) -> bool {
                         description != def.description
                             || display_name.as_deref() != Some(def.display_name)
                     }
-                    _ => true,
+                    ExtensionConfig::External(_) => false,
                 },
                 Err(_) => true,
             },

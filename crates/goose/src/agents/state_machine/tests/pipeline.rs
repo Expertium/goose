@@ -1006,7 +1006,6 @@ async fn enable_session_extensions(
 
 fn default_extensions() -> Vec<ExtensionConfig> {
     [
-        ("extensionmanager", "Extension Manager"),
         ("todo", "Todo"),
         #[cfg(feature = "scheduler")]
         (

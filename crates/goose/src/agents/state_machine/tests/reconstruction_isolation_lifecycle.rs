@@ -39,7 +39,7 @@ async fn reconstruction_and_session_isolation() -> Result<()> {
     use super::calculator_extension::REQUEST_VALUE;
     use super::dummy_api::ProviderFeatures;
     use super::pipeline::test_pipeline_with;
-    use crate::agents::platform_extensions::MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE;
+    use crate::agents::platform_extensions::native_tools::MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME;
     use crate::config::GooseMode;
     use crate::recipe::{Recipe, Response};
     use oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME;
@@ -52,13 +52,13 @@ async fn reconstruction_and_session_isolation() -> Result<()> {
     })
     .await?;
     api.on("install analyze").call(
-        MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
+        MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME,
         json!({
             "action": "enable",
-            "extension_name": "analyze"
+            "name": "analyze"
         }),
     );
-    api.on("installed successfully").reply("analyze is ready");
+    api.on("enabled for this session").reply("analyze is ready");
 
     let first = pipeline.run(["install analyze"]).await?;
     let first_cost = first.session.accumulated_cost.expect("estimated cost");

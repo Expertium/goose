@@ -4,6 +4,7 @@ mod experiments;
 pub mod extension_install;
 pub mod extensions;
 mod migrations;
+pub(crate) use migrations::is_legacy_removed_config;
 pub mod paths;
 pub mod permission;
 pub mod providers;

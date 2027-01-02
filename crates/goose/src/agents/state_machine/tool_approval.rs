@@ -4,6 +4,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use oi_kit_agent::tool_approval::{ApprovalDecision, ToolApproval};
 
+use crate::agents::platform_extensions::native_tools::manage_permission_storage_key;
 use crate::agents::tool_execution::DECLINED_RESPONSE;
 use crate::config::permission::PermissionLevel;
 use crate::conversation::message::ToolRequest;
@@ -114,8 +115,10 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
         let Ok(tool_call) = &request.tool_call else {
             return Ok(());
         };
+        let storage_key =
+            manage_permission_storage_key(&tool_call.name, tool_call.arguments.as_ref());
         self.tool_inspection_manager
-            .update_permission_manager(&tool_call.name, level)
+            .update_permission_manager(&storage_key, level)
             .await;
         Ok(())
     }

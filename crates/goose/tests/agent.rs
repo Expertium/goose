@@ -3,7 +3,6 @@ use std::sync::Arc;
 use anyhow::Result;
 use futures::StreamExt;
 use goose::agents::{AgentEvent, GoosePlatform, StateMachineServices, StateMachineServicesConfig};
-use goose::config::extensions::{set_extension, ExtensionEntry};
 
 #[cfg(test)]
 mod tests {
@@ -870,7 +869,8 @@ mod tests {
         }
     }
 
-    #[cfg(test)]
+    // extensionmanager platform extension removed; deleted in follow-up 3c.
+    #[cfg(any())]
     mod extension_manager_tests {
         use super::*;
         use goose::agents::extension::ExtensionConfig;

@@ -1779,6 +1779,7 @@ fn test_custom_context_report() {
 
 #[test]
 #[serial]
+#[ignore = "extensionmanager platform extension removed; deleted in follow-up 3c"]
 fn test_app_tool_call_applies_extension_mutation() {
     write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
     run_test(async move {
