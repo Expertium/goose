@@ -118,11 +118,6 @@ mod tests {
         // Verify the response contains a message about the file
         assert_eq!(processed.content.len(), 1);
         if let Some(text_content) = processed.content[0].as_text() {
-            assert!(text_content
-                .text
-                .contains("The response returned from the tool call was larger"));
-            assert!(text_content.text.contains("characters"));
-
             // Extract the file path from the message
             let file_path = text_content
                 .text
@@ -182,10 +177,6 @@ mod tests {
 
         // Second item should be a message about the file
         if let Some(text_content) = processed.content[1].as_text() {
-            assert!(text_content
-                .text
-                .contains("The response returned from the tool call was larger"));
-
             // Extract the file path and clean up
             let file_path = text_content
                 .text

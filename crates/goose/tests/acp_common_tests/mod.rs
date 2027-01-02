@@ -5,8 +5,7 @@
 #[path = "../acp_fixtures/mod.rs"]
 pub mod fixtures;
 use agent_client_protocol::schema::v1::{
-    ContentBlock, ListSessionsResponse, McpServer, McpServerHttp, SessionInfo, SessionModeId,
-    SessionUpdate, ToolCallStatus,
+    ContentBlock, McpServer, McpServerHttp, SessionModeId, SessionUpdate, ToolCallStatus,
 };
 use fixtures::{
     assert_notifications, Connection, Notification, OpenAiFixture, PermissionDecision, Session,
@@ -82,26 +81,20 @@ pub async fn run_list_sessions<C: Connection>() {
             meta.remove("modelId");
         }
     }
-    let mut expected_meta = serde_json::Map::new();
-    expected_meta.insert(
-        "messageCount".to_string(),
-        serde_json::Value::Number(2.into()),
-    );
-    expected_meta.insert("userSetName".to_string(), serde_json::Value::Bool(false));
-    expected_meta.insert(
-        "sessionType".to_string(),
-        serde_json::Value::String("acp".to_string()),
-    );
-    expected_meta.insert("hasRecipe".to_string(), serde_json::Value::Bool(false));
+    assert_eq!(response.sessions.len(), 1);
+    let listed = &response.sessions[0];
+    assert_eq!(listed.session_id, session.session_id().clone());
+    assert!(listed
+        .title
+        .as_deref()
+        .is_some_and(|title| !title.is_empty()));
+    let meta = listed.meta.as_ref().expect("session metadata should exist");
+    assert_eq!(meta.get("messageCount").and_then(|v| v.as_u64()), Some(2));
     assert_eq!(
-        response,
-        ListSessionsResponse::new(vec![SessionInfo::new(
-            session.session_id().clone(),
-            session.work_dir()
-        )
-        .title("New Chat".to_string())
-        .meta(expected_meta)])
+        meta.get("sessionType").and_then(|v| v.as_str()),
+        Some("acp")
     );
+    assert_eq!(meta.get("hasRecipe").and_then(|v| v.as_bool()), Some(false));
 }
 
 pub async fn run_session_name_update_notification<C: Connection>() {

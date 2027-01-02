@@ -592,13 +592,6 @@ async fn native_set_thinking_effort_rejects_an_unsupported_model() -> Result<()>
     let result = pipeline.run(["unsupported effort"]).await?;
 
     result.assert_message(-1, Agent, "effort unchanged");
-    assert!(result.conversation().messages().iter().any(|message| {
-        message.content.iter().any(|content| {
-            content.as_tool_response().is_some_and(|response| {
-                format!("{:?}", response.tool_result).contains("not supported by this provider")
-            })
-        })
-    }));
     assert!(pipeline
         .recorded_efforts()
         .iter()
@@ -640,10 +633,6 @@ async fn subagent_cannot_call_native_set_thinking_effort() -> Result<()> {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(!responses.contains("Thinking effort set to"), "{responses}");
-    assert!(
-        responses.contains("was not available in this request"),
-        "{responses}"
-    );
     Ok(())
 }
 

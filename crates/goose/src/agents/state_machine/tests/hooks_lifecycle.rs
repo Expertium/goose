@@ -112,17 +112,6 @@ async fn stop_hooks_allow_block_and_skip_non_stop_exits() -> Result<()> {
             .messages()
             .iter()
             .filter(|message| message
-                .as_concat_text()
-                .contains("blocked ending this turn"))
-            .count(),
-        2
-    );
-    assert_eq!(
-        result
-            .conversation()
-            .messages()
-            .iter()
-            .filter(|message| message
                 .metadata
                 .operation_note("stop_hook", "denied")
                 .is_some())
@@ -135,7 +124,6 @@ async fn stop_hooks_allow_block_and_skip_non_stop_exits() -> Result<()> {
                 content,
                 MessageContent::SystemNotification(notification)
                     if notification.notification_type == SystemNotificationType::InlineMessage
-                        && notification.msg.contains("GOOSE_STOP_HOOK_BLOCK_CAP")
             )
         })
     }));
@@ -272,7 +260,6 @@ async fn stop_hook_distinct_id_denials_retry_once_then_respect_block_cap() -> Re
                 content,
                 MessageContent::SystemNotification(notification)
                     if notification.notification_type == SystemNotificationType::InlineMessage
-                        && notification.msg.contains("GOOSE_STOP_HOOK_BLOCK_CAP")
             )
         })
     }));

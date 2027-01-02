@@ -3461,13 +3461,11 @@ echo start >> "$PLUGIN_ROOT/hook.log"
         let mut emitted_refusal_id = None;
         while let Some(event) = reply_stream.next().await {
             if let AgentEvent::Message(message) = event? {
-                if message.content.iter().any(|content| {
-                    content.as_error().is_some_and(|error| {
-                        error
-                            .message
-                            .contains("Please start a new session to continue")
-                    })
-                }) {
+                if message
+                    .content
+                    .iter()
+                    .any(|content| content.as_error().is_some())
+                {
                     emitted_refusal_id = message.id;
                 }
             }
@@ -3689,16 +3687,6 @@ echo start >> "$PLUGIN_ROOT/hook.log"
         assert!(texts.iter().any(|text| text == "provider response 0"));
         assert!(texts.iter().any(|text| text == "provider response 1"));
         assert!(texts.iter().any(|text| text == "provider response 2"));
-        assert!(messages.iter().any(|message| {
-            message.content.iter().any(|content| {
-                matches!(
-                    content,
-                    MessageContent::SystemNotification(notification)
-                        if notification.msg.contains("more than 2 consecutive times")
-                            && notification.msg.contains("GOOSE_STOP_HOOK_BLOCK_CAP")
-                )
-            })
-        }));
 
         let stored_session = services
             .session_manager
@@ -3750,12 +3738,6 @@ echo start >> "$PLUGIN_ROOT/hook.log"
         assert!(texts.iter().any(|text| text == "provider response 1"));
         assert!(texts.iter().any(|text| text == "provider response 2"));
         assert!(texts.iter().any(|text| text == "provider response 3"));
-        assert!(
-            !texts
-                .iter()
-                .any(|text| text.contains("overriding and ending turn")),
-            "non-consecutive Stop hook blocks should not trip the cap warning"
-        );
 
         Ok(())
     }

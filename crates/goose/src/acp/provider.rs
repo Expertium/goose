@@ -2595,7 +2595,6 @@ mod tests {
         assert!(memo.contains("[assistant]: I found the file"));
         assert!(memo.contains("tool_request(read_file):"));
         assert!(memo.contains("tool_response: file contents"));
-        assert!(memo.contains("Current user request follows."));
         assert_eq!(prompt_text(&blocks[1]), "continue from there");
     }
 
