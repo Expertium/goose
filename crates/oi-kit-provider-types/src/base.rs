@@ -1103,11 +1103,19 @@ mod tests {
 
     #[tokio::test]
     async fn recommended_models_preserve_unknown_future_models() {
+        let excluded = "grok-4.20-multi-agent";
+        let canonical = crate::canonical::maybe_get_canonical_model("xai", excluded)
+            .expect("grok-4.20-multi-agent should resolve in the canonical registry");
+        assert!(
+            !canonical.tool_call,
+            "fixture must be a canonical model that filtering excludes"
+        );
+
         let provider = ModelInventoryProvider {
             models: vec![
                 "grok-4.5".to_string(),
                 "grok-future-unlisted".to_string(),
-                "grok-4.20-multi-agent".to_string(),
+                excluded.to_string(),
             ],
         };
 
@@ -1115,6 +1123,7 @@ mod tests {
 
         assert!(models.contains(&"grok-4.5".to_string()));
         assert!(models.contains(&"grok-future-unlisted".to_string()));
+        assert!(!models.contains(&excluded.to_string()));
     }
 
     #[test]

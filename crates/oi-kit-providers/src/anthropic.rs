@@ -896,6 +896,20 @@ mod tests {
     }
 
     #[test]
+    fn default_model_exists_in_catalog() {
+        use crate::canonical::maybe_get_canonical_model;
+
+        let metadata = AnthropicProvider::metadata();
+        let model = &metadata.default_model;
+        let canonical =
+            maybe_get_canonical_model(ANTHROPIC_PROVIDER_NAME, model).unwrap_or_else(|| {
+                panic!("Anthropic default model {model} should resolve in the catalog")
+            });
+        assert!(canonical.limit.context > 0);
+        assert!(canonical.tool_call);
+    }
+
+    #[test]
     fn apply_declared_request_params_skips_reserved_keys() {
         let mut payload = json!({
             "model": "claude-sonnet-4-5",

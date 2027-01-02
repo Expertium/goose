@@ -129,13 +129,16 @@ async fn answers_unanswered_load_skill_calls() -> Result<()> {
     let (_, skill_error, skill_text) = &results[0];
     assert!(!skill_error);
     assert!(skill_text.contains("Review Button against design system."));
-    assert!(skill_text.contains("guide.md"));
+    assert!(skill_text.contains("load_skill(name: \"review/references/guide.md\")"));
     assert_eq!(
         results[1],
         ("file".into(), false, "review guide body".into())
     );
-    assert_eq!(results[2].0, "missing");
-    assert!(results[2].1);
+    let (missing_id, missing_error, missing_text) = &results[2];
+    assert_eq!(missing_id, "missing");
+    assert!(*missing_error);
+    assert!(missing_text.contains("Did you mean"));
+    assert!(missing_text.contains("review"));
     Ok(())
 }
 

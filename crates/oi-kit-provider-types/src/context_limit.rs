@@ -151,6 +151,14 @@ mod tests {
             .with_configured_limits([("configured".to_string(), 64_000)]);
 
         assert_eq!(resolver.resolve_local("configured", None), 64_000);
+        let canonical =
+            crate::canonical::maybe_get_canonical_model("anthropic", "claude-sonnet-5-5")
+                .expect("claude-sonnet-5-5 should resolve for anthropic");
+        assert_ne!(canonical.limit.context, DEFAULT_CONTEXT_LIMIT);
+        assert_eq!(
+            resolver.resolve_local("claude-sonnet-5-5", None),
+            canonical.limit.context
+        );
         assert_eq!(
             resolver.resolve_local("unknown", None),
             DEFAULT_CONTEXT_LIMIT
@@ -177,6 +185,16 @@ mod tests {
                 .resolve("runtime-model", None, || async { Ok(Some(24_000)) })
                 .await,
             24_000
+        );
+        let canonical =
+            crate::canonical::maybe_get_canonical_model("anthropic", "claude-sonnet-5-5")
+                .expect("claude-sonnet-5-5 should resolve for anthropic");
+        assert_ne!(canonical.limit.context, DEFAULT_CONTEXT_LIMIT);
+        assert_eq!(
+            resolver
+                .resolve("claude-sonnet-5-5", None, || async { Ok(None) })
+                .await,
+            canonical.limit.context
         );
         assert_eq!(
             resolver

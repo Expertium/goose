@@ -375,6 +375,15 @@ mod tests {
         let canonical = maybe_get_canonical_model("azure_foundry", "llama-3.3-70b-instruct")
             .expect("llama-3.3-70b-instruct should resolve through the Azure catalog");
         assert_eq!(canonical.id, "azure/llama-3.3-70b-instruct");
+        let host_row = CanonicalModelRegistry::bundled()
+            .unwrap()
+            .get("azure", "llama-3.3-70b-instruct")
+            .expect("azure host catalog row for llama-3.3-70b-instruct")
+            .clone();
+        assert_eq!(canonical.cost.input, host_row.cost.input);
+        assert_eq!(canonical.cost.output, host_row.cost.output);
+        assert!(canonical.cost.input.is_some_and(|price| price > 0.0));
+        assert!(canonical.cost.output.is_some_and(|price| price > 0.0));
         assert!(canonical.limit.context > 0);
     }
 
@@ -434,6 +443,7 @@ mod tests {
     fn kimi_code_k3_resolves_with_reasoning_and_context_limit() {
         let canonical = maybe_get_canonical_model("kimi_code", "k3")
             .expect("kimi_code/k3 should resolve via kimi-code-plan-cn provider mapping");
+        assert!(canonical.limit.context > 0);
         assert_eq!(canonical.reasoning, Some(true));
         assert_eq!(canonical.temperature, Some(false));
     }

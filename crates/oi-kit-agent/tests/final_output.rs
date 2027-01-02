@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use oi_kit_agent::final_output::{
-    FinalOutputOperation, FinalOutputSchemaSource, FinalOutputTool, FINAL_OUTPUT_TOOL_NAME,
+    FinalOutputOperation, FinalOutputSchemaSource, FinalOutputTool,
+    FINAL_OUTPUT_CONTINUATION_MESSAGE, FINAL_OUTPUT_NOT_ALONE_MESSAGE,
+    FINAL_OUTPUT_SUCCESS_MESSAGE, FINAL_OUTPUT_TOOL_NAME,
 };
 use oi_kit_agent::machine::MachineSession;
 use oi_kit_agent::operation::{
@@ -225,9 +227,17 @@ async fn accepts_a_valid_call() {
 
     assert_eq!(result.status, RunStatus::Continuing);
     assert_eq!(messages.len(), 2);
-    assert!(tool_result(messages[0]).is_ok());
+    let tool_result = tool_result(messages[0]).as_ref().unwrap();
+    assert_eq!(
+        tool_result.content[0].as_text().unwrap().text,
+        FINAL_OUTPUT_SUCCESS_MESSAGE
+    );
     assert_eq!(messages[1].role, Role::Assistant);
     assert_eq!(messages[1].as_concat_text(), r#"{"answer":"42"}"#);
+    assert_eq!(
+        FinalOutputTool::successful_output(&messages).as_deref(),
+        Some(r#"{"answer":"42"}"#)
+    );
 }
 
 #[tokio::test]
@@ -255,7 +265,8 @@ async fn refuses_a_call_made_together_with_other_tools() {
     let messages = appended(&result);
 
     assert_eq!(messages.len(), 1);
-    assert!(tool_result(messages[0]).is_err());
+    let error = tool_result(messages[0]).as_ref().unwrap_err();
+    assert_eq!(error.message, FINAL_OUTPUT_NOT_ALONE_MESSAGE);
 }
 
 #[tokio::test]
@@ -269,7 +280,10 @@ async fn nudges_the_model_when_the_turn_ends_without_a_call() {
     let messages = appended(&result);
 
     assert_eq!(messages.len(), 1);
-    assert!(!messages[0].as_concat_text().is_empty());
+    assert_eq!(
+        messages[0].as_concat_text(),
+        FINAL_OUTPUT_CONTINUATION_MESSAGE
+    );
     assert!(!messages[0].is_user_visible());
 }
 
@@ -282,7 +296,9 @@ async fn stops_with_an_error_when_the_provider_cannot_offer_the_tool() {
 
     assert_eq!(result.status, RunStatus::Yielded);
     assert_eq!(messages.len(), 1);
-    assert!(!messages[0].as_concat_text().is_empty());
+    let unsupported = messages[0].as_concat_text();
+    assert!(unsupported.contains("provider"));
+    assert!(unsupported.contains("final_output"));
     assert!(result.effects.iter().any(|effect| matches!(
         effect,
         ConversationEffect::SetMessageVisibility {
