@@ -1599,6 +1599,15 @@ mod tests {
         assert_ne!(cmd, bash);
         assert_ne!(powershell, bash);
         assert_ne!(cmd, powershell);
+        assert!(cmd.contains("more +100"), "{cmd}");
+        assert!(cmd.contains("findstr"), "{cmd}");
+        assert!(
+            powershell.contains("Get-Content -TotalCount"),
+            "{powershell}"
+        );
+        assert!(!powershell.contains("findstr"), "{powershell}");
+        assert!(bash.contains("head"), "{bash}");
+        assert!(!bash.contains("Get-Content"), "{bash}");
 
         let spaced = truncation_notice(&info("C:\\Temp\\my output.txt"), "cmd");
         assert!(spaced.contains("\"C:\\Temp\\my output.txt\""), "{spaced}");

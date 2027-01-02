@@ -471,12 +471,17 @@ mod tests {
         let posix =
             missing_command_hint("cmd", "", &unrecognized("cat")).expect("posix utility hint");
         assert!(posix.contains("cat"));
+        assert!(posix.contains("POSIX"), "{posix}");
         let powershell =
             missing_command_hint("cmd", "", &unrecognized("Get-ChildItem")).expect("cmdlet hint");
         assert!(powershell.contains("Get-ChildItem"));
+        assert!(powershell.contains("PowerShell command"), "{powershell}");
+        assert!(!powershell.contains("POSIX"), "{powershell}");
         let unknown =
             missing_command_hint("cmd", "", &unrecognized("frobnicate")).expect("unknown hint");
         assert!(unknown.contains("frobnicate"));
+        assert!(unknown.contains("not found"), "{unknown}");
+        assert!(!unknown.contains("POSIX"), "{unknown}");
         assert_ne!(posix, powershell);
         assert_ne!(posix, unknown);
         assert_ne!(powershell, unknown);

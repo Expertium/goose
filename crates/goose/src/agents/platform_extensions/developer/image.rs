@@ -522,7 +522,15 @@ mod local_file_tests {
         assert_eq!((loaded.width, loaded.height), (2, 2));
         let crop = loaded.crop.as_ref().expect("applied crop");
         assert_eq!((crop.x, crop.y, crop.width, crop.height), (2, 1, 2, 2));
-        assert!(loaded.crop_note.is_some(), "clamp note");
+        let note = loaded.crop_note.as_deref().expect("clamp note");
+        assert!(
+            note.contains("4x3"),
+            "note should name the source bounds: {note}"
+        );
+        assert!(
+            note.contains("2x2"),
+            "note should name the clamped size: {note}"
+        );
     }
 
     #[tokio::test]
@@ -531,7 +539,7 @@ mod local_file_tests {
         let path = temp.path().join("four-by-three.png");
         std::fs::write(&path, encode_png(4, 3)).unwrap();
 
-        let _error = load_image(
+        let error = load_image(
             &ImageReadParams {
                 source: path.to_string_lossy().into_owned(),
                 crop: Some(CropParams {
@@ -545,6 +553,8 @@ mod local_file_tests {
         )
         .await
         .unwrap_err();
+        assert!(error.contains("origin"), "{error}");
+        assert!(error.contains("4x3"), "{error}");
     }
 
     #[tokio::test]
