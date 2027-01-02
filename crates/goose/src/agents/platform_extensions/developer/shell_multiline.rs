@@ -461,6 +461,32 @@ mod tests {
     }
 
     #[test]
+    fn missing_command_hint_covers_only_cmd_unrecognized_commands() {
+        let unrecognized = |name: &str| {
+            format!(
+                "'{name}' is not recognized as an internal or external command, \
+                 operable program or batch file."
+            )
+        };
+        let posix =
+            missing_command_hint("cmd", "", &unrecognized("cat")).expect("posix utility hint");
+        assert!(posix.contains("cat"));
+        let powershell =
+            missing_command_hint("cmd", "", &unrecognized("Get-ChildItem")).expect("cmdlet hint");
+        assert!(powershell.contains("Get-ChildItem"));
+        let unknown =
+            missing_command_hint("cmd", "", &unrecognized("frobnicate")).expect("unknown hint");
+        assert!(unknown.contains("frobnicate"));
+        assert_ne!(posix, powershell);
+        assert_ne!(posix, unknown);
+        assert_ne!(powershell, unknown);
+
+        assert!(missing_command_hint("bash", "", &unrecognized("cat")).is_none());
+        assert!(missing_command_hint("pwsh", "", &unrecognized("cat")).is_none());
+        assert!(missing_command_hint("cmd", "", "error: something else").is_none());
+    }
+
+    #[test]
     fn trims_trailing_newlines_and_leaves_other_shells_alone() {
         let dir = tempfile::tempdir().unwrap();
         let single = prepare_for_shell("echo hi\r\n", dir.path(), "cmd").unwrap();

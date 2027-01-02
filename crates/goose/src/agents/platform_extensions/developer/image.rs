@@ -679,9 +679,11 @@ mod tests {
             serve_response("Content-Length: 9\r\nConnection: close\r\n", Vec::new()).await;
         let response = fetch_response(url).await;
 
-        let _error = collect_response_bytes(response, TEST_MAX_BYTES)
+        let error = collect_response_bytes(response, TEST_MAX_BYTES)
             .await
             .unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+        assert!(error.contains("9 bytes"), "{error}");
         server.await.unwrap();
     }
 

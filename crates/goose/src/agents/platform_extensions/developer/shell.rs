@@ -1592,16 +1592,21 @@ mod tests {
             is_fragment: false,
         };
 
-        let cmd = truncation_notice(&info("C:\\Temp\\my output.txt"), "cmd");
-        assert!(!cmd.contains("PowerShell commands like"), "{cmd}");
-        assert!(cmd.contains("\"C:\\Temp\\my output.txt\""), "{cmd}");
+        let shared = "C:\\Temp\\output-0";
+        let cmd = truncation_notice(&info(shared), "cmd");
+        let powershell = truncation_notice(&info(shared), "powershell");
+        let bash = truncation_notice(&info(shared), "bash");
+        assert_ne!(cmd, bash);
+        assert_ne!(powershell, bash);
+        assert_ne!(cmd, powershell);
 
-        let powershell = truncation_notice(&info("C:\\Temp\\output-0"), "powershell");
-        assert!(powershell.contains("C:\\Temp\\output-0"), "{powershell}");
-
-        let bash = truncation_notice(&info("/tmp/my output.txt"), "bash");
-        assert!(!bash.contains("PowerShell commands"), "{bash}");
-        assert!(bash.contains("\"/tmp/my output.txt\""), "{bash}");
+        let spaced = truncation_notice(&info("C:\\Temp\\my output.txt"), "cmd");
+        assert!(spaced.contains("\"C:\\Temp\\my output.txt\""), "{spaced}");
+        let spaced_bash = truncation_notice(&info("/tmp/my output.txt"), "bash");
+        assert!(
+            spaced_bash.contains("\"/tmp/my output.txt\""),
+            "{spaced_bash}"
+        );
     }
 
     #[test]
