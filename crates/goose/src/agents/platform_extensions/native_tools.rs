@@ -1224,4 +1224,52 @@ mod tests {
             manage_with_snapshot(&services, &session, &stale, &config, enable_again).await;
         assert!(ok && text.contains("already enabled"), "{text}");
     }
+
+    #[test]
+    fn manage_permission_storage_key_scopes_only_mutations() {
+        let key = |args: serde_json::Value| {
+            manage_permission_storage_key(MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME, args.as_object())
+        };
+        assert_eq!(
+            key(json!({"action": "enable", "name": "todo"})),
+            "manage_extensions_and_skills:enable"
+        );
+        assert_eq!(
+            key(json!({"action": "disable", "name": "todo"})),
+            "manage_extensions_and_skills:disable"
+        );
+        assert_eq!(
+            key(json!({"action": "list"})),
+            "manage_extensions_and_skills"
+        );
+        assert_eq!(key(json!({})), "manage_extensions_and_skills");
+        assert_eq!(
+            manage_permission_storage_key("set_thinking_effort", None),
+            "set_thinking_effort"
+        );
+    }
+
+    #[test]
+    fn one_sentence_summary_keeps_abbreviations_and_decimals() {
+        assert_eq!(
+            one_sentence_summary("Search the web (e.g. Google) and cite sources."),
+            "Search the web (e.g. Google) and cite sources."
+        );
+        assert_eq!(
+            one_sentence_summary("Runs at 1.5x speed"),
+            "Runs at 1.5x speed"
+        );
+        assert_eq!(
+            one_sentence_summary("First sentence. Second sentence."),
+            "First sentence."
+        );
+        assert_eq!(
+            one_sentence_summary("  Two   spaces!\nNext one."),
+            "Two spaces!"
+        );
+        let long = "word ".repeat(60);
+        let summary = one_sentence_summary(&long);
+        assert_eq!(summary.chars().count(), 160);
+        assert!(summary.ends_with("..."));
+    }
 }
