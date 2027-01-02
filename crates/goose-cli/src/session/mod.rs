@@ -808,14 +808,6 @@ impl CliSession {
                     }
                 }
             }
-            InputResult::LoadSkills(names) => {
-                history.save(editor);
-                self.handle_load_skills(&names).await?;
-            }
-            InputResult::ListSkills => {
-                history.save(editor);
-                self.handle_list_skills().await?;
-            }
         }
         Ok(())
     }
@@ -1246,67 +1238,6 @@ impl CliSession {
             .update_enabled_extensions(&new_session_id, |selected| *selected = extensions)
             .await?;
         Ok(new_session_id)
-    }
-
-    async fn handle_load_skills(&mut self, names: &[String]) -> Result<()> {
-        // NOTE: We don't validate the skill names here because the load_skill tool will
-        // handle that and provide feedback to the user if any skill names are invalid.
-        let message = format!(
-            "Use the load_skill tool to load the following skills: {}.",
-            names
-                .iter()
-                .map(|n| format!("\"{}\"", n))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        self.push_message(Message::user().with_text(&message));
-        output::show_thinking();
-        let result = self
-            .process_agent_response(true, CancellationToken::default())
-            .await;
-        output::hide_thinking();
-        result?;
-
-        Ok(())
-    }
-
-    async fn handle_list_skills(&mut self) -> Result<()> {
-        use comfy_table::{presets, Cell, ContentArrangement, Table};
-        use goose::custom_requests::SourceType;
-        use goose::skills::list_installed_skills;
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let skills = list_installed_skills(Some(&cwd));
-
-        if skills.is_empty() {
-            println!("{}", console::style("No skills available.").yellow());
-            return Ok(());
-        }
-
-        let mut table = Table::new();
-        table.set_content_arrangement(ContentArrangement::Dynamic);
-        table.load_style(presets::ASCII_FULL);
-        table.set_header(vec!["Skill", "Location", "Description"]);
-
-        let mut sorted_skills = skills;
-        sorted_skills.sort_by(|a, b| a.name.cmp(&b.name));
-
-        for skill in &sorted_skills {
-            let location = if skill.source_type == SourceType::BuiltinSkill {
-                "built-in"
-            } else if skill.global {
-                "global"
-            } else {
-                "project"
-            };
-            table.add_row(vec![
-                Cell::new(&skill.name),
-                Cell::new(location),
-                Cell::new(&skill.description),
-            ]);
-        }
-
-        println!("{table}");
-        Ok(())
     }
 
     async fn handle_compact(&mut self) -> Result<()> {
@@ -3487,7 +3418,7 @@ mod tests {
         let handled = tokio::spawn(async move {
             let history = HistoryManager::new();
             session
-                .handle_input(InputResult::ListSkills, &history, &mut editor, &[])
+                .handle_input(InputResult::Retry, &history, &mut editor, &[])
                 .await
                 .expect("handle_input failed");
         });
