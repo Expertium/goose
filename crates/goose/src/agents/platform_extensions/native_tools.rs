@@ -1349,5 +1349,15 @@ mod tests {
         );
         let ghost: ExtensionConfig = serde_yaml::from_str("type: builtin\nname: ghost\n").unwrap();
         assert_eq!(full_extension_description(&ghost), "Built-in extension.");
+        assert_ne!(full_extension_description(&ghost), "ghost");
+        let named_ghost: ExtensionConfig =
+            serde_yaml::from_str("type: builtin\nname: ghost\ndisplay_name: Ghost\n").unwrap();
+        assert_eq!(full_extension_description(&named_ghost), "Ghost");
+        let blank_ghost: ExtensionConfig =
+            serde_yaml::from_str("type: builtin\nname: ghost\ndisplay_name: \"  \"\n").unwrap();
+        assert_eq!(
+            full_extension_description(&blank_ghost),
+            "Built-in extension."
+        );
     }
 }
