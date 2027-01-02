@@ -20,7 +20,6 @@ permissions:
   contents: read
 jobs:
   rust-checks:
-    name: ${{ inputs.slice == 'all' && 'Rust Checks' || format('Rust Checks ({0})', inputs.slice) }}
     runs-on: ubuntu-latest
     env:
       RUST_MIN_STACK: 8388608
