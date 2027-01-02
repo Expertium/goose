@@ -66,6 +66,11 @@ jobs:
           key: ci-pnpm-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
           restore-keys: |
             ci-pnpm-${{ runner.os }}-
+      - name: Install cargo-nextest
+        if: inputs.slice == 'all' || inputs.slice == 'tests' || inputs.slice == 'rustls' || inputs.slice == 'native'
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7  # v2.91.16
+        with:
+          tool: nextest@0.9.155
       - name: Check Rust Code Format
         id: fmt
         if: inputs.slice == 'all' || inputs.slice == 'tests'
@@ -77,7 +82,12 @@ jobs:
         if: inputs.slice == 'all' || inputs.slice == 'tests'
         continue-on-error: true
         run: |
-          cargo test --locked || status=1
+          # nextest runs test binaries in parallel. mcp_extension uses harness = false and
+          # does not speak nextest's listing protocol, so it runs through cargo test, and
+          # doctests also still run through cargo test.
+          cargo nextest run --locked -E 'not binary(mcp_extension)' || status=1
+          cargo test --locked --doc || status=1
+          cargo test --locked -p oi-kit-agent --test mcp_extension || status=1
           exit ${status:-0}
       - name: Build and Test TLS Backends
         id: tls
@@ -91,9 +101,11 @@ jobs:
           fi
           for feature in $features; do
             echo "::group::TLS backend: $feature"
-            cargo test -p goose --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
-            cargo test -p oi-kit-providers --no-default-features --features "$feature,live-websocket" || status=1
-            cargo test -p goose-cli --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
+            cargo nextest run -p goose --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
+            cargo test -p goose --doc --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
+            cargo nextest run -p oi-kit-providers --no-default-features --features "$feature,live-websocket" || status=1
+            cargo nextest run -p goose-cli --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
+            cargo test -p goose-cli --doc --no-default-features --features "$feature,tree-sitter,live-voice,scheduler,platform-apps,acp-http" || status=1
             echo "::endgroup::"
           done
           exit ${status:-0}
@@ -102,9 +114,10 @@ jobs:
         if: inputs.slice == 'all' || inputs.slice == 'tests'
         continue-on-error: true
         run: |
-          cargo test -p goose-roaming || status=1
+          cargo nextest run -p goose-roaming || status=1
+          cargo test -p goose-roaming --doc || status=1
           cargo build -p goose-cli --features roaming || status=1
-          cargo test -p goose-cli --features roaming --test roam_acp_client || status=1
+          cargo nextest run -p goose-cli --features roaming --test roam_acp_client || status=1
           exit ${status:-0}
       - name: Check UniFFI feature
         id: uniffi
