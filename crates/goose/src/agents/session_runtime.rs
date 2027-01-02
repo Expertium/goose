@@ -12,8 +12,7 @@ use super::tool_confirmation_coordinator::ToolConfirmationCoordinator;
 use crate::conversation::message::{Message, MessageUsage};
 use crate::session::SessionNameUpdate;
 
-/// How long a direct busy update waits for the connection's queued events to reach its
-/// live forwarder before it is sent anyway.
+/// How long a direct busy update waits for queued events before it is sent anyway.
 const LIVE_EVENT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone)]
@@ -47,7 +46,6 @@ pub struct SessionRuntime {
     attachments: Mutex<HashMap<String, IndexMap<u64, Attachment>>>,
     steer_queues: Mutex<HashMap<String, SteerQueue>>,
     lifetimes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// `(session_id, run_id)` pairs already announced busy; their idle is announced too.
     announced_runs: Mutex<HashSet<(String, String)>>,
     pub(super) confirmations: ToolConfirmationCoordinator,
     pub runs: Arc<ActiveRunRegistry>,
@@ -128,7 +126,12 @@ impl SessionRuntime {
                 .and_then(|attachment| attachment.live_events.clone())
         };
         if let Some(sender) = sender {
-            let _ = tokio::time::timeout(LIVE_EVENT_DRAIN_TIMEOUT, sender.drain()).await;
+            if tokio::time::timeout(LIVE_EVENT_DRAIN_TIMEOUT, sender.drain())
+                .await
+                .is_err()
+            {
+                sender.discard_queued_run_state();
+            }
         }
     }
 

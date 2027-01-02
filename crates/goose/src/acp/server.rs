@@ -262,7 +262,6 @@ struct ActiveRunDropGuard {
 impl Drop for ActiveRunDropGuard {
     fn drop(&mut self) {
         self.cancel_token.cancel();
-        // Tell the connections that have the session open that it is idle.
         self.services
             .runtime
             .finish_run(&self.session_id, &self.run_id, true);
@@ -2115,8 +2114,7 @@ impl AcpConnection {
         session_id: &SessionId,
         run_id: &str,
     ) -> Result<(), agent_client_protocol::Error> {
-        // Anything already queued for the prompting connection (the previous run's idle,
-        // for example) is delivered first so the direct busy cannot overtake it.
+        // Queued events go out first so the direct busy cannot overtake the previous idle.
         self.services
             .runtime
             .drain_connection_events(session_id.0.as_ref(), self.connection_id)
@@ -2313,6 +2311,8 @@ impl AcpConnection {
             }
 
             match event {
+                // A steered message was already shown to every connection when it was queued.
+                Ok(crate::agents::AgentEvent::Message(message)) if message.metadata.steer => {}
                 Ok(crate::agents::AgentEvent::Message(mut message)) => {
                     local_tokens = None;
                     update_output_token_limit_reached(&mut output_token_limit_reached, &message);
@@ -2359,9 +2359,8 @@ impl AcpConnection {
                         }
                     }
 
-                    // Hidden messages stay private, and a steered message was already
-                    // shown when it was queued, so the stream must not repeat it.
-                    if message.is_user_visible() && !message.metadata.steer {
+                    // Hidden messages stay private.
+                    if message.is_user_visible() {
                         self.publish_live_event_to_other_connections(
                             session_id,
                             SessionLiveEvent::Message(Arc::new(message.user_visible_content())),

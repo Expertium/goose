@@ -661,7 +661,7 @@ impl StateMachineServices {
         if message.is_user_visible() {
             self.publish_live_event(
                 session_id,
-                SessionLiveEvent::Message(Arc::new(message.clone())),
+                SessionLiveEvent::Message(Arc::new(message.user_visible_content())),
             );
         }
         self.runtime.steer(session_id, message).await;
@@ -681,7 +681,8 @@ impl StateMachineServices {
             return Ok(false);
         }
         if message.is_user_visible() {
-            self.publish_live_event(session_id, SessionLiveEvent::Message(Arc::new(message)));
+            let visible = message.user_visible_content();
+            self.publish_live_event(session_id, SessionLiveEvent::Message(Arc::new(visible)));
         }
         self.emit_user_prompt_submit(&session, prompt).await;
         Ok(true)

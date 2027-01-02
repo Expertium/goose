@@ -14,7 +14,6 @@ pub enum TryRecvError {
 #[allow(clippy::large_enum_variant)]
 enum QueueEntry {
     Event(SessionLiveEvent),
-    /// The receiver acknowledges a drain barrier once it handled every entry before it.
     Barrier(oneshot::Sender<()>),
 }
 
@@ -61,8 +60,8 @@ impl LiveEventQueue {
                         .iter()
                         .position(|entry| matches!(entry, QueueEntry::Event(_)))
                 });
-            if let Some(index) = removable {
-                state.entries.remove(index);
+            if !state.entries.is_empty() {
+                state.entries.remove(removable.unwrap_or(0));
             }
         }
         state.entries.push_back(QueueEntry::Event(event));
@@ -77,6 +76,9 @@ impl LiveEventQueue {
             if !state.receiver_alive || state.senders == 0 {
                 return;
             }
+            if state.entries.len() >= self.capacity {
+                state.entries.pop_front();
+            }
             state.entries.push_back(QueueEntry::Barrier(ack_tx));
         }
         self.notify.notify_one();
@@ -84,7 +86,6 @@ impl LiveEventQueue {
     }
 }
 
-/// Sending half of one connection's live-event queue; clones feed the same queue.
 pub struct LiveEventSender {
     queue: Arc<LiveEventQueue>,
 }
@@ -107,6 +108,14 @@ impl LiveEventSender {
     /// Waits until the receiver handled every queued event, so a later direct update cannot overtake it.
     pub async fn drain(&self) {
         self.queue.drain().await;
+    }
+
+    /// Drops queued run-state updates so a stale idle cannot follow a newer busy.
+    pub(crate) fn discard_queued_run_state(&self) {
+        self.queue
+            .lock()
+            .entries
+            .retain(|entry| !matches!(entry, QueueEntry::Event(SessionLiveEvent::ActiveRun(_))));
     }
 }
 

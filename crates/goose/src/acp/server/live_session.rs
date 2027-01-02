@@ -2,8 +2,7 @@ use super::*;
 use crate::agents::live_events::{live_events_channel, LiveEventSender};
 use crate::agents::SessionLiveEvent;
 
-/// Live events a connection may fall behind by before its queue is considered stalled. The
-/// queue is bounded so a connection that stops reading cannot grow the server's memory.
+/// Live events a connection may fall behind by before its queue is considered stalled.
 const LIVE_SESSION_EVENT_BUFFER: usize = 1024;
 
 pub(super) fn spawn_live_session_forwarder(

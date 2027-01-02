@@ -58,7 +58,6 @@ impl ActiveRunRegistry {
         self.start_prompt_run_then(session_id, run_id, cancel_token, || {})
     }
 
-    /// Registers the prompt run and runs `announced` inside the same transition lock.
     pub(crate) fn start_prompt_run_then(
         &self,
         session_id: &str,
@@ -134,7 +133,6 @@ impl ActiveRunRegistry {
         self.start_live_delegation_then(session_id, run_id, cancel_token, || {})
     }
 
-    /// Registers the live delegation and runs `announced` inside the same transition lock.
     pub(crate) fn start_live_delegation_then(
         &self,
         session_id: &str,

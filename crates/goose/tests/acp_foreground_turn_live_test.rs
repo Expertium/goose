@@ -1,5 +1,4 @@
-//! A foreground prompt streams to every connection that has the session open (the
-//! desktop UI included) exactly once, in order: busy, chunks, idle.
+//! A foreground prompt streams to every connection with the session open, exactly once, in order.
 
 #![recursion_limit = "256"]
 #[allow(dead_code)]
@@ -87,8 +86,7 @@ async fn wait_for_idle(
     }
 }
 
-/// The busy announcement, the streamed reply `"2"` and the idle announcement, in that
-/// order, each exactly once, starting at `updates[before]`.
+/// Busy, the streamed reply `"2"` and idle, each exactly once, from `updates[before]`.
 fn assert_one_live_turn(updates: &[SessionNotification], before: usize, label: &str) {
     let updates = &updates[before..];
     let busy_index = updates
@@ -154,8 +152,7 @@ fn foreground_prompt_streams_to_every_open_connection_exactly_once() {
         let SessionData { mut session, .. } = starter.new_session().await.unwrap();
         let session_id = session.session_id().0.to_string();
 
-        // The watcher opens the same session, like the desktop UI following a session
-        // that another client drives.
+        // The watcher opens the same session, like the desktop UI following it.
         watcher.load_session(&session_id, Vec::new()).await.unwrap();
         let watcher_updates_before = updates_for(&watcher, &session_id).len();
 
@@ -184,34 +181,24 @@ fn foreground_prompt_streams_to_every_open_connection_exactly_once() {
 fn a_steer_reaches_the_watcher_exactly_once_after_busy() {
     write_acp_global_config();
     run_test(async {
+        let first = include_str!("acp_test_data/openai_steer_first.txt");
+        let second = include_str!("acp_test_data/openai_steer_second.txt");
         let openai = OpenAiFixture::with_response_delay(
-            vec![
-                (
-                    "start work".to_string(),
-                    include_str!("acp_test_data/openai_steer_first.txt"),
-                ),
-                (
-                    "steer now".to_string(),
-                    include_str!("acp_test_data/openai_steer_second.txt"),
-                ),
-            ],
+            vec![("start work".into(), first), ("steer now".into(), second)],
             Arc::new(IgnoreSessionId),
             Duration::from_millis(500),
         )
         .await;
         let (mut starter, mut watcher) =
             AcpServerConnection::new_pair(TestConnectionConfig::default(), openai).await;
-        let SessionData { mut session, .. } = starter.new_session().await.unwrap();
-        let session_id = session.session_id().0.to_string();
+        let SessionData { session: mut s, .. } = starter.new_session().await.unwrap();
+        let session_id = s.session_id().0.to_string();
         watcher.load_session(&session_id, Vec::new()).await.unwrap();
         let before = updates_for(&watcher, &session_id).len();
 
         let services = starter.services();
-        let prompt = tokio::spawn(async move {
-            session
-                .prompt("start work", PermissionDecision::Cancel)
-                .await
-        });
+        let prompt =
+            tokio::spawn(async move { s.prompt("start work", PermissionDecision::Cancel).await });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while !updates_for(&starter, &session_id)
             .iter()
@@ -236,5 +223,10 @@ fn a_steer_reaches_the_watcher_exactly_once_after_busy() {
             .collect();
         assert_eq!(steer.len(), 1, "the watcher sees the steer exactly once");
         assert!(busy.is_some_and(|busy| busy < steer[0]), "busy first");
+        let starter_steers = updates_for(&starter, &session_id)
+            .iter()
+            .filter(|n| chunk_text(&n.update).as_deref() == Some("steer now"))
+            .count();
+        assert_eq!(starter_steers, 1, "the prompter sees the steer once");
     });
 }
