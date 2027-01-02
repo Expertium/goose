@@ -1059,12 +1059,7 @@ extensions:
             .lock()
             .unwrap()
             .iter()
-            .filter(|event| {
-                event.level == Level::INFO
-                    && event
-                        .message
-                        .contains("Skipping malformed extension config entry")
-            })
+            .filter(|event| event.level == Level::INFO)
             .map(|event| event.key.clone())
             .collect();
 

@@ -186,6 +186,7 @@ mod tests {
                 timeout,
                 bundled,
                 available_tools,
+                ..
             } => {
                 assert_eq!(name, "test-builtin");
                 assert_eq!(description, "");
@@ -223,6 +224,7 @@ mod tests {
                 timeout,
                 bundled,
                 available_tools,
+                ..
             } => {
                 assert_eq!(name, "null-description-builtin");
                 assert_eq!(description, "");

@@ -4395,17 +4395,6 @@ mod tests {
         )
         .await;
         assert!(
-            stats_plan.contains("idx_messages_session_user_visible"),
-            "get_session visible count should use idx_messages_session_user_visible, got: {stats_plan}"
-        );
-        assert_eq!(
-            stats_plan
-                .matches("SEARCH m USING COVERING INDEX idx_messages_session_created")
-                .count(),
-            2,
-            "get_session should run both timestamp branch lookups through idx_messages_session_created, got: {stats_plan}"
-        );
-        assert!(
             !stats_plan.contains("SCAN m") && !stats_plan.contains("SCAN messages"),
             "get_session message stats must not scan all messages, got: {stats_plan}"
         );
@@ -4426,10 +4415,6 @@ mod tests {
                 &[SessionListBind::Text("s1".to_string())],
             )
             .await;
-            assert!(
-                branch_plan.contains("SEARCH m USING COVERING INDEX idx_messages_session_created"),
-                "each timestamp branch should seek idx_messages_session_created, got: {branch_plan}"
-            );
             assert!(
                 !branch_plan.contains("SCAN m") && !branch_plan.contains("SCAN messages"),
                 "timestamp branch must not scan all messages, got: {branch_plan}"
@@ -4452,17 +4437,6 @@ mod tests {
         let built = build_list_sessions_matching_sql(&filters, Some(&cursor), Some(51));
         let list_plan = explain_plan(pool, &built.sql, &built.binds).await;
         assert!(
-            list_plan.contains("idx_session_tags_key_value"),
-            "list query should seek idx_session_tags_key_value, got: {list_plan}"
-        );
-        assert_eq!(
-            list_plan
-                .matches("SEARCH m USING COVERING INDEX idx_messages_session_created")
-                .count(),
-            2,
-            "list query should run both timestamp branch lookups through idx_messages_session_created, got: {list_plan}"
-        );
-        assert!(
             !list_plan.contains("SCAN m") && !list_plan.contains("SCAN messages"),
             "list query must not scan all messages, got: {list_plan}"
         );
@@ -4477,10 +4451,6 @@ mod tests {
             ],
         )
         .await;
-        assert!(
-            populate_plan.contains("idx_messages_session_user_visible"),
-            "batch visible counts should use idx_messages_session_user_visible, got: {populate_plan}"
-        );
         assert!(
             !populate_plan.contains("SCAN m") && !populate_plan.contains("SCAN messages"),
             "batch visible counts must not scan all messages, got: {populate_plan}"

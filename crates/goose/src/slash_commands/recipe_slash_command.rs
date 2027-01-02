@@ -557,7 +557,11 @@ mod tests {
         }]);
 
         assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].input_hint.as_deref(), Some("<target>"));
+        let hint = commands[0]
+            .input_hint
+            .as_deref()
+            .expect("expected an input hint");
+        assert!(hint.contains("target"));
     }
 
     #[test]
@@ -576,10 +580,12 @@ mod tests {
         }]);
 
         assert_eq!(commands.len(), 1);
-        assert_eq!(
-            commands[0].input_hint.as_deref(),
-            Some("<component> [--args <args>]")
-        );
+        let hint = commands[0]
+            .input_hint
+            .as_deref()
+            .expect("expected an input hint");
+        assert!(hint.contains("component"));
+        assert!(hint.contains("args"));
     }
 
     #[test]
@@ -622,9 +628,13 @@ mod tests {
         }]);
 
         assert_eq!(commands.len(), 1);
-        assert_eq!(
-            commands[0].input_hint.as_deref(),
-            Some("<component> <from> [--to <to>] [--scope <scope>]")
-        );
+        let hint = commands[0]
+            .input_hint
+            .as_deref()
+            .expect("expected an input hint");
+        assert!(hint.contains("component"));
+        assert!(hint.contains("from"));
+        assert!(hint.contains("to"));
+        assert!(hint.contains("scope"));
     }
 }

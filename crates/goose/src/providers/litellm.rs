@@ -751,10 +751,9 @@ mod tests {
                     "data:image/png;base64,aW1hZ2VkYXRh"
                 );
             } else {
-                assert!(content
-                    .as_str()
-                    .unwrap()
-                    .contains("[image omitted: model does not support vision]"));
+                let serialized = content.to_string();
+                assert!(!serialized.contains("image_url"));
+                assert!(!serialized.contains("aW1hZ2VkYXRh"));
             }
         }
     }

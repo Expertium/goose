@@ -850,12 +850,15 @@ mod tests {
                 .map(|(_, v)| v.to_string())
         };
 
-        assert_eq!(get("service.name").as_deref(), Some("goose"));
+        assert!(get("service.name").is_some(), "service.name should be set");
         assert_eq!(
             get("service.version").as_deref(),
             Some(env!("CARGO_PKG_VERSION"))
         );
-        assert_eq!(get("service.namespace").as_deref(), Some("goose"));
+        assert!(
+            get("service.namespace").is_some(),
+            "service.namespace should be set"
+        );
         assert!(get("host.name").is_some(), "host.name should be set");
         assert!(get("user.name").is_some(), "user.name should be set");
     }

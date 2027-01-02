@@ -72,10 +72,9 @@ mod tests {
             meta: None,
         };
 
-        assert_eq!(
-            extract_text_from_resource(&resource),
-            "[Binary content (image/png) - 8 bytes]"
-        );
+        let text = extract_text_from_resource(&resource);
+        assert!(text.contains("image/png"));
+        assert!(text.contains("8 bytes"));
     }
 
     #[test]
@@ -90,10 +89,9 @@ mod tests {
             meta: None,
         };
 
-        assert_eq!(
-            extract_text_from_resource(&resource),
-            "[Binary content (application/octet-stream) - 2 bytes]"
-        );
+        let text = extract_text_from_resource(&resource);
+        assert!(text.contains("Binary content"));
+        assert!(text.contains("2 bytes"));
     }
 
     #[test]

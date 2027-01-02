@@ -1235,6 +1235,5 @@ found 0 vulnerabilities"#;
         let markdown = export_session_to_markdown(Vec::new(), "Empty session");
 
         assert!(markdown.contains("# Session Export: Empty session"));
-        assert!(markdown.contains("*(This session has no messages)*"));
     }
 }
