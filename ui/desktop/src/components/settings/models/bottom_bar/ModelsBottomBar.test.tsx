@@ -198,6 +198,7 @@ describe('ModelsBottomBar', () => {
     expect(screen.getByTitle('config-provider/config-model')).toHaveTextContent(
       'config-provider/config-model'
     );
+    expect(screen.getByTestId('model-trigger')).toHaveAttribute('data-placeholder', 'false');
   });
 
   it('shows no provider before the select model placeholder', () => {
@@ -212,7 +213,7 @@ describe('ModelsBottomBar', () => {
       />
     );
 
-    expect(screen.getAllByText('Select Model').length).toBeGreaterThan(0);
+    expect(screen.getByTestId('model-trigger')).toHaveAttribute('data-placeholder', 'true');
     expect(screen.queryByText(/config-provider\//)).not.toBeInTheDocument();
   });
 

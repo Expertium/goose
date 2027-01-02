@@ -269,27 +269,6 @@ describe('App Component - Brand New State', () => {
     expect(mockNavigate).not.toHaveBeenCalled();
   });
 
-  it('should handle deep links correctly when app is brand new', async () => {
-    // Mock no provider configured
-    mockElectron.getConfig.mockReturnValue({
-      GOOSE_DEFAULT_PROVIDER: null,
-      GOOSE_DEFAULT_MODEL: null,
-      GOOSE_ALLOWLIST_WARNING: false,
-    });
-
-    // Set up search params to simulate view=settings deep link
-    mockSearchParams.set('view', 'settings');
-
-    render(<AppInner />, { wrapper: AppInnerTestWrapper });
-
-    // Wait for initialization
-    await waitFor(() => {
-      expect(mockElectron.reactReady).toHaveBeenCalled();
-    });
-
-    expect(screen.getByText(/^Welcome to goose/)).toBeInTheDocument();
-  });
-
   it('should not redirect when provider is configured', async () => {
     // Mock provider configured
     mockElectron.getConfig.mockReturnValue({

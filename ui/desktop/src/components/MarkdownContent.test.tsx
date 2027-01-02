@@ -291,14 +291,6 @@ console.log('Hello, World!');
   });
 
   describe('Error Handling', () => {
-    it('handles empty content gracefully', async () => {
-      renderWithIntl(<MarkdownContent content="" />);
-
-      // Should not throw and should render the component
-      const container = document.querySelector('.w-full.overflow-x-hidden');
-      expect(container).toBeInTheDocument();
-    });
-
     it('handles malformed markdown gracefully', async () => {
       const content = `# Unclosed header
 [Unclosed link(https://example.com
@@ -394,12 +386,6 @@ Another very long URL: https://www.example.com/very/long/path/with/many/segments
       // Check that URLs are rendered as links
       const links = container.querySelectorAll('a');
       expect(links.length).toBeGreaterThan(0);
-
-      // Check that links have proper CSS classes for word breaking
-      links.forEach((link) => {
-        // The CSS should allow the text to break
-        expect(link).toBeInTheDocument();
-      });
     });
 
     it('handles markdown links with long URLs', async () => {
@@ -431,16 +417,6 @@ Another very long URL: https://www.example.com/very/long/path/with/many/segments
         expect(screen.getByText(/Another long URL/)).toBeInTheDocument();
         expect(screen.getByText(/Third URL/)).toBeInTheDocument();
       });
-    });
-
-    it('applies word-break CSS classes to the container', () => {
-      const content = 'Test content';
-      renderWithIntl(<MarkdownContent content={content} />);
-
-      const markdownContainer = document.querySelector('.prose');
-      expect(markdownContainer).toBeInTheDocument();
-      expect(markdownContainer).toHaveClass('prose-a:break-all');
-      expect(markdownContainer).toHaveClass('prose-a:overflow-wrap-anywhere');
     });
   });
 

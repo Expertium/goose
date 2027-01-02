@@ -230,6 +230,7 @@ export default function AuthSettingsSection() {
                       </span>
                       {expiryLabel(secret, intl) && (
                         <span
+                          data-testid="auth-secret-expiry"
                           className={`rounded border px-2 py-0.5 text-xs ${expiryClass(secret)}`}
                         >
                           {expiryLabel(secret, intl)}

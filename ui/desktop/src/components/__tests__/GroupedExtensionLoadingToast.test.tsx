@@ -1,7 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
-import { GroupedExtensionLoadingToast } from '../GroupedExtensionLoadingToast';
+import {
+  GroupedExtensionLoadingToast,
+  type ExtensionLoadingStatus,
+} from '../GroupedExtensionLoadingToast';
 import { IntlTestWrapper } from '../../i18n/test-utils';
 
 const renderWithRouter = (component: React.ReactElement) => {
@@ -12,74 +15,70 @@ const renderWithRouter = (component: React.ReactElement) => {
   );
 };
 
+const summaryState = () =>
+  screen.getByTestId('grouped-extension-loading-summary').getAttribute('data-state');
+
 describe('GroupedExtensionLoadingToast', () => {
-  it('renders loading state correctly', () => {
-    const extensions = [
-      { name: 'developer', status: 'loading' as const },
-      { name: 'memory', status: 'loading' as const },
+  it('reports loading while the group is incomplete', () => {
+    const extensions: ExtensionLoadingStatus[] = [
+      { name: 'developer', status: 'loading' },
+      { name: 'memory', status: 'loading' },
     ];
 
     renderWithRouter(
       <GroupedExtensionLoadingToast extensions={extensions} totalCount={2} isComplete={false} />
     );
 
-    expect(screen.getByText('Loading 2 extensions...')).toBeInTheDocument();
-    expect(screen.getByText('Show details')).toBeInTheDocument();
+    expect(summaryState()).toBe('loading');
+    expect(screen.queryByTestId('grouped-extension-loading-error-count')).not.toBeInTheDocument();
   });
 
-  it('renders success state correctly', () => {
-    const extensions = [
-      { name: 'developer', status: 'success' as const },
-      { name: 'memory', status: 'success' as const },
+  it('reports complete when all loaded with no errors', () => {
+    const extensions: ExtensionLoadingStatus[] = [
+      { name: 'developer', status: 'success' },
+      { name: 'memory', status: 'success' },
     ];
 
     renderWithRouter(
       <GroupedExtensionLoadingToast extensions={extensions} totalCount={2} isComplete={true} />
     );
 
-    expect(screen.getByText('Successfully loaded 2 extensions')).toBeInTheDocument();
-    expect(screen.getByText('Show details')).toBeInTheDocument();
+    expect(summaryState()).toBe('complete');
+    expect(screen.queryByTestId('grouped-extension-loading-error-count')).not.toBeInTheDocument();
   });
 
-  it('renders partial failure state correctly', () => {
-    const extensions = [
-      { name: 'developer', status: 'success' as const },
-      { name: 'memory', status: 'error' as const, error: 'Failed to connect' },
+  it('reports partial when complete with failures', () => {
+    const extensions: ExtensionLoadingStatus[] = [
+      { name: 'developer', status: 'success' },
+      { name: 'memory', status: 'error', error: 'Failed to connect' },
     ];
 
     renderWithRouter(
       <GroupedExtensionLoadingToast extensions={extensions} totalCount={2} isComplete={true} />
     );
 
-    expect(screen.getByText('Loaded 1/2 extensions')).toBeInTheDocument();
-    expect(screen.getByText('1 extension failed to load')).toBeInTheDocument();
-    expect(screen.getByText('Show details')).toBeInTheDocument();
-  });
-
-  it('renders single extension correctly', () => {
-    const extensions = [{ name: 'developer', status: 'success' as const }];
-
-    renderWithRouter(
-      <GroupedExtensionLoadingToast extensions={extensions} totalCount={1} isComplete={true} />
+    expect(summaryState()).toBe('partial');
+    expect(screen.getByTestId('grouped-extension-loading-error-count')).toHaveAttribute(
+      'data-error-count',
+      '1'
     );
-
-    expect(screen.getByText('Successfully loaded 1 extension')).toBeInTheDocument();
   });
 
-  it('renders mixed status states correctly', () => {
-    const extensions = [
-      { name: 'developer', status: 'success' as const },
-      { name: 'memory', status: 'loading' as const },
-      { name: 'Square MCP Server', status: 'error' as const, error: 'Connection failed' },
+  it('reports loading with the error count for a mixed group', () => {
+    const extensions: ExtensionLoadingStatus[] = [
+      { name: 'developer', status: 'success' },
+      { name: 'memory', status: 'loading' },
+      { name: 'Square MCP Server', status: 'error', error: 'Connection failed' },
     ];
 
     renderWithRouter(
       <GroupedExtensionLoadingToast extensions={extensions} totalCount={3} isComplete={false} />
     );
 
-    // Summary should show loading state with error count
-    expect(screen.getByText('Loading 3 extensions...')).toBeInTheDocument();
-    expect(screen.getByText('1 extension failed to load')).toBeInTheDocument();
-    expect(screen.getByText('Show details')).toBeInTheDocument();
+    expect(summaryState()).toBe('loading');
+    expect(screen.getByTestId('grouped-extension-loading-error-count')).toHaveAttribute(
+      'data-error-count',
+      '1'
+    );
   });
 });

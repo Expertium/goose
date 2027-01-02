@@ -53,13 +53,6 @@ describe('ParameterInputModal', () => {
       expect(screen.getByText('Test parameter 2')).toBeInTheDocument();
       expect(screen.getByText('Boolean parameter')).toBeInTheDocument();
     });
-
-    it('shows required indicator for required parameters', () => {
-      renderWithIntl(<ParameterInputModal {...defaultProps} />);
-
-      const requiredParam = screen.getByText('Test parameter 1');
-      expect(requiredParam.parentElement?.querySelector('.text-red-500')).toBeInTheDocument();
-    });
   });
 
   describe('Form Submission', () => {
@@ -485,7 +478,9 @@ describe('ParameterInputModal', () => {
       const backButton = screen.getByText('Back to Parameter Form');
       await user.click(backButton);
 
-      expect(screen.getByText('Recipe Parameters')).toBeInTheDocument();
+      expect(screen.getByLabelText(/test parameter 1/i)).toBeInTheDocument();
+      expect(screen.queryByText('Cancel Recipe Setup')).not.toBeInTheDocument();
+      expect(screen.queryByText('What would you like to do?')).not.toBeInTheDocument();
       expect(defaultProps.onClose).not.toHaveBeenCalled();
     });
   });

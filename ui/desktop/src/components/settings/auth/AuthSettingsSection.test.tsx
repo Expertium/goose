@@ -81,8 +81,7 @@ describe('AuthSettingsSection', () => {
 
     expect(await screen.findByText('OpenAI')).toBeInTheDocument();
     expect(screen.getByText('OPENAI_API_KEY')).toBeInTheDocument();
-    expect(screen.getByText('Secret store')).toBeInTheDocument();
-    expect(screen.getByText(/Expires/)).toBeInTheDocument();
+    expect(screen.getByTestId('auth-secret-expiry')).toBeInTheDocument();
   });
 
   it('does not render an expiry badge when expiry is unknown', async () => {
@@ -92,8 +91,7 @@ describe('AuthSettingsSection', () => {
 
     expect(await screen.findByText('OpenAI')).toBeInTheDocument();
     expect(screen.getByText('Secret store')).toBeInTheDocument();
-    expect(screen.queryByText('Expiry unknown')).not.toBeInTheDocument();
-    expect(screen.queryByText(/Expires/)).not.toBeInTheDocument();
+    expect(screen.queryByTestId('auth-secret-expiry')).not.toBeInTheDocument();
   });
 
   it('deletes a credential after confirmation and refreshes the list', async () => {

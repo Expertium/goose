@@ -130,6 +130,7 @@ export default function ModelsBottomBar({
   const triggerProvider =
     currentProvider && (currentModel || providerDefaultModel) ? currentProvider : null;
   const triggerTitle = triggerProvider ? `${triggerProvider}/${triggerLabel}` : triggerLabel;
+  const isSelectModelPlaceholder = !isModelLoading && !currentModel && !providerDefaultModel;
   const menuModelLabel = isModelLoading ? loadingModelLabel : displayModelName;
 
   useEffect(() => {
@@ -243,6 +244,8 @@ export default function ModelsBottomBar({
               </span>
             ) : (
               <span
+                data-testid="model-trigger"
+                data-placeholder={isSelectModelPlaceholder ? 'true' : 'false'}
                 className="grid min-w-0 grid-cols-[minmax(0,max-content)_auto_minmax(0,max-content)] text-xs"
                 title={triggerTitle}
               >
