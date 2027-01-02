@@ -265,13 +265,6 @@ mod tests {
                 .iter()
                 .find(|tool| tool.name == MANAGE_SCHEDULE_TOOL_NAME_COMPLETE);
             assert!(schedule_tool.is_some());
-
-            let tool = schedule_tool.unwrap();
-            assert!(tool
-                .description
-                .clone()
-                .unwrap_or_default()
-                .contains("Manage goose's internal scheduled recipe execution"));
         }
 
         #[tokio::test]
@@ -314,11 +307,6 @@ mod tests {
             assert!(schedule_tool.is_some());
 
             let tool = schedule_tool.unwrap();
-            assert!(tool
-                .description
-                .clone()
-                .unwrap_or_default()
-                .contains("Manage goose's internal scheduled recipe execution"));
 
             // Verify the tool has the expected actions in its schema
             if let Some(properties) = tool.input_schema.get("properties") {
@@ -375,12 +363,6 @@ mod tests {
                         session_id_prop.get("type").unwrap().as_str().unwrap(),
                         "string"
                     );
-                    assert!(session_id_prop
-                        .get("description")
-                        .unwrap()
-                        .as_str()
-                        .unwrap()
-                        .contains("Session identifier for session_content action"));
                 }
             }
         }

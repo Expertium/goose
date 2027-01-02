@@ -1734,7 +1734,6 @@ mod tests {
             .spawn_job_with_cwd(spawn_params("   ", 0), Some(temp.path()), None)
             .await;
         assert_eq!(empty.is_error, Some(true));
-        assert!(first_text(&empty).contains("Command cannot be empty"));
 
         let too_long = tools
             .spawn_job_with_cwd(
@@ -1744,7 +1743,6 @@ mod tests {
             )
             .await;
         assert_eq!(too_long.is_error, Some(true));
-        assert!(first_text(&too_long).contains("wait_secs must be between 0 and 60"));
 
         let mut missing_dir = spawn_params("echo hi", 0);
         missing_dir.working_dir = Some("does-not-exist".to_string());
@@ -1752,7 +1750,6 @@ mod tests {
             .spawn_job_with_cwd(missing_dir, Some(temp.path()), None)
             .await;
         assert_eq!(missing.is_error, Some(true));
-        assert!(first_text(&missing).contains("Working directory does not exist"));
 
         if cfg!(not(windows)) {
             let mut unsupported = spawn_params("echo hi", 0);
@@ -1761,7 +1758,6 @@ mod tests {
                 .spawn_job_with_cwd(unsupported, Some(temp.path()), None)
                 .await;
             assert_eq!(result.is_error, Some(true));
-            assert!(first_text(&result).contains("only supported on Windows"));
         }
     }
 

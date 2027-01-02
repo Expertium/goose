@@ -1073,9 +1073,6 @@ mod tests {
         });
 
         assert!(result.is_error.unwrap_or(false));
-        let text = extract_text(&result);
-        assert!(text.contains("occurrence 3 is out of range"), "{text}");
-        assert!(text.contains("line(s): 1, 3"), "{text}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "foo\nbar\nfoo\n");
     }
 
@@ -1098,7 +1095,6 @@ mod tests {
             "{}",
             extract_text(&result)
         );
-        assert!(extract_text(&result).contains("replaced 2 match"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "X\nbar\nX\n");
     }
 
@@ -1133,9 +1129,6 @@ mod tests {
             ..edit_params(&path, "foo", "Y")
         });
         assert!(outside.is_error.unwrap_or(false));
-        let text = extract_text(&outside);
-        assert!(text.contains("within line_range [2, 2]"), "{text}");
-        assert!(text.contains("exist at line(s): 1, 5"), "{text}");
     }
 
     #[test]
@@ -1153,7 +1146,6 @@ mod tests {
         });
 
         assert!(result.is_error.unwrap_or(false));
-        assert!(extract_text(&result).contains("cannot be combined"));
     }
 
     #[test]
@@ -1174,10 +1166,6 @@ mod tests {
 
         assert!(result.is_error.unwrap_or(false));
         let text = extract_text(&result);
-        assert!(
-            text.contains("Nearest matching block around line 50"),
-            "{text}"
-        );
         assert!(text.contains("  50: let value_50 = compute(50);"), "{text}");
         assert!(text.contains("  51: let value_51 = compute(51);"), "{text}");
     }

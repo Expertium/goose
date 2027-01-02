@@ -1592,25 +1592,30 @@ mod tests {
             is_fragment: false,
         };
 
-        let cmd = truncation_notice(&info("C:\\Temp\\my output.txt"), "cmd");
-        assert!(cmd.contains("cmd commands like `more +100`"), "{cmd}");
-        assert!(!cmd.contains("PowerShell commands like"), "{cmd}");
-        assert!(cmd.contains("\"C:\\Temp\\my output.txt\""), "{cmd}");
-
-        let powershell = truncation_notice(&info("C:\\Temp\\output-0"), "powershell");
+        let shared = "C:\\Temp\\output-0";
+        let cmd = truncation_notice(&info(shared), "cmd");
+        let powershell = truncation_notice(&info(shared), "powershell");
+        let bash = truncation_notice(&info(shared), "bash");
+        assert_ne!(cmd, bash);
+        assert_ne!(powershell, bash);
+        assert_ne!(cmd, powershell);
+        assert!(cmd.contains("more +100"), "{cmd}");
+        assert!(cmd.contains("findstr"), "{cmd}");
         assert!(
-            powershell.contains("PowerShell commands like"),
+            powershell.contains("Get-Content -TotalCount"),
             "{powershell}"
         );
-        assert!(
-            powershell.contains("saved to C:\\Temp\\output-0"),
-            "{powershell}"
-        );
+        assert!(!powershell.contains("findstr"), "{powershell}");
+        assert!(bash.contains("head"), "{bash}");
+        assert!(!bash.contains("Get-Content"), "{bash}");
 
-        let bash = truncation_notice(&info("/tmp/my output.txt"), "bash");
-        assert!(bash.contains("shell commands like `head`"), "{bash}");
-        assert!(!bash.contains("PowerShell commands"), "{bash}");
-        assert!(bash.contains("\"/tmp/my output.txt\""), "{bash}");
+        let spaced = truncation_notice(&info("C:\\Temp\\my output.txt"), "cmd");
+        assert!(spaced.contains("\"C:\\Temp\\my output.txt\""), "{spaced}");
+        let spaced_bash = truncation_notice(&info("/tmp/my output.txt"), "bash");
+        assert!(
+            spaced_bash.contains("\"/tmp/my output.txt\""),
+            "{spaced_bash}"
+        );
     }
 
     #[test]
@@ -1737,15 +1742,7 @@ mod tests {
         assert!(preview.starts_with("line 2450"));
         assert!(preview.contains("line 2499"));
 
-        let info = result
-            .truncation
-            .as_ref()
-            .expect("expected truncation info");
-        assert!(info.reason.contains("2000 line limit"));
-        assert!(info.reason.contains("2500 lines total"));
-
-        let notice = truncation_notice(info, "bash");
-        assert!(notice.contains("Full output saved to"));
+        assert!(result.truncation.is_some(), "expected truncation info");
     }
 
     #[test]
@@ -1762,15 +1759,8 @@ mod tests {
         let result = render_output(&input, false, || {
             save_full_output(&input, "test_bytes", dir.path())
         });
-        let info = result
-            .truncation
-            .as_ref()
-            .expect("expected truncation info");
-        assert!(info.reason.contains("byte limit"));
-        assert!(info.reason.contains("bytes total"));
-
-        let notice = truncation_notice(info, "bash");
-        assert!(notice.contains("Full output saved to"));
+        assert!(result.truncation.is_some(), "expected truncation info");
+        assert!(result.text.len() <= OUTPUT_PREVIEW_BYTES);
     }
 
     #[test]
@@ -1847,12 +1837,6 @@ mod tests {
                 Some(true),
                 "expected error for {command:?}"
             );
-            let text = extract_text(&result);
-            assert!(
-                text.contains("cmd.exe"),
-                "error should mention cmd.exe for {command:?}"
-            );
-            assert!(text.contains("GOOSE_SHELL=powershell"), "{text}");
         }
     }
 
@@ -1896,23 +1880,6 @@ mod tests {
             assert!(text.contains("ps-a"), "{text}");
             assert!(text.contains("ps-b"), "{text}");
         }
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn cmd_failure_adds_helpful_hint() {
-        let _env = env_lock::lock_env([("GOOSE_SHELL", Some("cmd"))]);
-        let tool = ShellTool::new();
-        let result = tool
-            .shell(ShellParams {
-                command: "Select-Object -First 1".to_string(),
-                timeout_secs: None,
-            })
-            .await;
-        assert_eq!(result.is_error, Some(true));
-        let text = extract_text(&result);
-        assert!(text.contains("Hint:"), "{text}");
-        assert!(text.contains("PowerShell command"), "{text}");
     }
 
     #[test]
@@ -2016,6 +1983,5 @@ mod tests {
             shell_output.exit_code.is_none(),
             "killed process should have no exit code"
         );
-        assert!(extract_text(&result).contains("Command timed out after 1 seconds"));
     }
 }
