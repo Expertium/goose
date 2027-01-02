@@ -427,6 +427,10 @@ impl TestAcpServer {
         Arc::clone(&self.services.permission_manager)
     }
 
+    pub fn services(&self) -> Arc<goose::agents::StateMachineServices> {
+        Arc::clone(&self.services)
+    }
+
     /// Serves one more client, the way the HTTP transport serves another
     /// connection: a fresh `AcpConnection` over the same shared services.
     #[allow(dead_code)]

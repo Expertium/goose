@@ -691,7 +691,6 @@ impl StateMachineServices {
         {
             return Ok(false);
         }
-        self.publish_live_event(session_id, SessionLiveEvent::Message(Arc::new(message)));
         self.emit_user_prompt_submit(&session, prompt).await;
         Ok(true)
     }
@@ -760,9 +759,17 @@ impl StateMachineServices {
     ) -> std::result::Result<(), super::active_run::StartRunError> {
         let evicted = {
             let _lifetime = self.runtime.lock_lifetime(session_id).await;
-            self.runtime
+            let announced = run_id.clone();
+            let runtime = &self.runtime;
+            runtime
                 .runs
-                .start_prompt_run(session_id, run_id, cancel_token)?;
+                .start_prompt_run_then(session_id, run_id, cancel_token, || {
+                    runtime.publish_except(
+                        session_id,
+                        connection,
+                        SessionLiveEvent::ActiveRun(Some(announced)),
+                    );
+                })?;
             self.extension_manager
                 .attach_client(session_id, attachment.client.clone());
             self.runtime.attach(session_id, connection, attachment);
@@ -2267,48 +2274,6 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn steer_if_active_publishes_the_queued_message_live() {
-            use crate::conversation::message::Message;
-
-            let temp_dir = TempDir::new().unwrap();
-            let services = test_services(&temp_dir, 100);
-            let session = services
-                .session_manager
-                .create_session(
-                    temp_dir.path().to_path_buf(),
-                    "steer".into(),
-                    SessionType::User,
-                    GooseMode::default(),
-                )
-                .await
-                .unwrap();
-            let (attachment, mut rx) = live_attachment("client");
-            services.attach_session(&session.id, 1, attachment).await;
-            let _turn = services.hold_turn_for_test(&session.id);
-            let message = Message::user().with_text("steer");
-            assert!(message.id.is_none());
-            assert!(services
-                .steer_if_active(&session.id, message)
-                .await
-                .unwrap());
-            let queued = services
-                .runtime
-                .steer_queue(&session.id)
-                .lock()
-                .await
-                .pop_back()
-                .unwrap();
-            let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-            assert_eq!(events.len(), 1);
-            let SessionLiveEvent::Message(live) = &events[0] else {
-                panic!("expected a live message event");
-            };
-            assert!(live.id.is_some());
-            assert_eq!(live.id, queued.id);
-            assert_eq!(live.content, queued.content);
-        }
-
-        #[tokio::test]
         async fn reattaching_a_connection_keeps_its_live_forwarder() {
             let temp_dir = TempDir::new().unwrap();
             let services = test_services(&temp_dir, 100);
@@ -2335,6 +2300,90 @@ mod tests {
             services.publish_live_event("headless", SessionLiveEvent::ActiveRun(None));
             assert!(services.clear_background_run("headless", "run_1"));
             assert!(!services.session_is_busy("headless"));
+        }
+
+        #[tokio::test]
+        async fn prompt_busy_and_idle_reach_only_the_other_connections() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 100);
+            let (requester, mut requester_rx) = live_attachment("requester");
+            let (watcher, mut watcher_rx) = live_attachment("watcher");
+            services.attach_session("s", 1, requester).await;
+            services.attach_session("s", 2, watcher).await;
+
+            services
+                .start_prompt_run(
+                    "s",
+                    1,
+                    attachment("requester"),
+                    "run-1".into(),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                watcher_rx.try_recv().unwrap(),
+                SessionLiveEvent::ActiveRun(Some(ref id)) if id == "run-1"
+            ));
+            assert!(
+                requester_rx.try_recv().is_err(),
+                "the requester gets busy directly"
+            );
+
+            services
+                .runtime
+                .publish_run_event("s", "run-1", 1, SessionLiveEvent::Usage);
+            assert!(matches!(
+                watcher_rx.try_recv().unwrap(),
+                SessionLiveEvent::Usage
+            ));
+
+            let mut direct = false;
+            assert!(services
+                .runtime
+                .finish_run_announcing_idle("s", "run-1", 1, || direct = true,));
+            assert!(direct, "the requester gets idle directly");
+            assert!(matches!(
+                watcher_rx.try_recv().unwrap(),
+                SessionLiveEvent::ActiveRun(None)
+            ));
+            assert!(requester_rx.try_recv().is_err());
+
+            services
+                .runtime
+                .publish_run_event("s", "run-1", 1, SessionLiveEvent::Usage);
+            assert!(
+                watcher_rx.try_recv().is_err(),
+                "a finished run publishes nothing"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_stale_idle_is_only_sent_while_no_run_is_active() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 100);
+            assert_eq!(
+                services.runtime.unless_run_active("s", || "idle"),
+                Some("idle")
+            );
+            services
+                .start_prompt_run(
+                    "s",
+                    1,
+                    attachment("requester"),
+                    "run-1".into(),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(services.runtime.unless_run_active("s", || "idle"), None);
+            assert!(services
+                .runtime
+                .finish_run_announcing_idle("s", "run-1", 1, || {}));
+            assert_eq!(
+                services.runtime.unless_run_active("s", || "idle"),
+                Some("idle")
+            );
         }
     }
 

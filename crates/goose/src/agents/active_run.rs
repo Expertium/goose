@@ -48,11 +48,24 @@ impl ActiveRunRegistry {
         self.transition.lock().expect("active run lock poisoned")
     }
 
+    #[cfg(test)]
     pub(crate) fn start_prompt_run(
         &self,
         session_id: &str,
         run_id: String,
         cancel_token: CancellationToken,
+    ) -> Result<(), StartRunError> {
+        self.start_prompt_run_then(session_id, run_id, cancel_token, || {})
+    }
+
+    /// Registers the prompt run and runs `announced` while the transition lock is still held, so
+    /// no finishing run can slip an idle update between registration and the busy update.
+    pub(crate) fn start_prompt_run_then(
+        &self,
+        session_id: &str,
+        run_id: String,
+        cancel_token: CancellationToken,
+        announced: impl FnOnce(),
     ) -> Result<(), StartRunError> {
         let _transition = self.lock_transition();
         let mut runs = self
@@ -79,6 +92,8 @@ impl ActiveRunRegistry {
                 live_active: false,
             },
         );
+        drop(runs);
+        announced();
         Ok(())
     }
 

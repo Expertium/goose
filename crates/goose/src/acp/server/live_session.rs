@@ -57,11 +57,22 @@ impl LiveSessionForwarder {
         match event {
             SessionLiveEvent::ActiveRun(run_id) => {
                 self.reset_for_turn();
-                AcpConnection::send_active_run_update(
-                    &self.cx,
-                    &self.acp_session_id,
-                    run_id.as_deref(),
-                )
+                if run_id.is_some() {
+                    return AcpConnection::send_active_run_update(
+                        &self.cx,
+                        &self.acp_session_id,
+                        run_id.as_deref(),
+                    );
+                }
+                // A stale idle must not land after a newer run's busy update, so send it only
+                // while no run is active, under the run-transition lock that registration and
+                // finish also take. Sending is a synchronous enqueue, never an await here.
+                self.services
+                    .runtime
+                    .unless_run_active(&self.goose_session_id, || {
+                        AcpConnection::send_active_run_update(&self.cx, &self.acp_session_id, None)
+                    })
+                    .unwrap_or(Ok(()))
             }
             SessionLiveEvent::Message(message) => self.forward_message(&message).await,
             SessionLiveEvent::McpNotification((request_id, notification)) => {

@@ -594,8 +594,17 @@ impl AcpConnection {
             .await?;
 
         let acp_session_id = SessionId::new(session_id.to_string());
+        // Frees the run and tells the other connections it is idle if this function or the
+        // spawned turn is dropped before the explicit clear.
+        let run_guard = ActiveRunDropGuard {
+            services: Arc::clone(&self.services),
+            session_id: session_id.to_string(),
+            run_id: run_id.clone(),
+            cancel_token: cancel_token.clone(),
+            announce_idle: true,
+        };
         if let Err(error) = Self::send_active_run_update(cx, &acp_session_id, Some(&run_id)) {
-            self.clear_active_run(session_id, &run_id).await;
+            let _ = self.clear_active_run(cx, &acp_session_id, &run_id).await;
             return Err(error);
         }
 
@@ -611,13 +620,11 @@ impl AcpConnection {
         {
             Ok(Some(stream)) => stream,
             Ok(None) => {
-                self.clear_active_run(session_id, &run_id).await;
-                Self::send_active_run_update(cx, &acp_session_id, None)?;
+                self.clear_active_run(cx, &acp_session_id, &run_id).await?;
                 return Ok(());
             }
             Err(error) => {
-                self.clear_active_run(session_id, &run_id).await;
-                let _ = Self::send_active_run_update(cx, &acp_session_id, None);
+                let _ = self.clear_active_run(cx, &acp_session_id, &run_id).await;
                 return Err(agent_client_protocol::Error::internal_error().data(format!(
                     "Failed to resume pending tool confirmation: {error}"
                 )));
@@ -631,17 +638,13 @@ impl AcpConnection {
         let task_cancel_token = cancel_token.clone();
         let task_acp_session_id = acp_session_id.clone();
         if let Err(error) = cx.spawn(async move {
-            let _run_guard = ActiveRunDropGuard {
-                services: Arc::clone(&server.services),
-                session_id: task_session_id.clone(),
-                run_id: task_run_id.clone(),
-                cancel_token: task_cancel_token.clone(),
-            };
+            let _run_guard = run_guard;
             let result = server
                 .forward_agent_stream(
                     &task_cx,
                     &task_acp_session_id,
                     &task_session_id,
+                    &task_run_id,
                     &task_cancel_token,
                     stream,
                 )
@@ -662,10 +665,10 @@ impl AcpConnection {
                     "Failed to update usage after resumed ACP turn"
                 );
             }
-            server
-                .clear_active_run(&task_session_id, &task_run_id)
-                .await;
-            if let Err(error) = Self::send_active_run_update(&task_cx, &task_acp_session_id, None) {
+            if let Err(error) = server
+                .clear_active_run(&task_cx, &task_acp_session_id, &task_run_id)
+                .await
+            {
                 warn!(
                     session_id = task_session_id,
                     ?error,
@@ -693,8 +696,7 @@ impl AcpConnection {
             Ok(())
         }) {
             cancel_token.cancel();
-            self.clear_active_run(session_id, &run_id).await;
-            let _ = Self::send_active_run_update(cx, &SessionId::new(session_id), None);
+            let _ = self.clear_active_run(cx, &acp_session_id, &run_id).await;
             return Err(error);
         }
 
@@ -705,8 +707,7 @@ impl AcpConnection {
             Some(cancel_token.clone()),
         ) {
             cancel_token.cancel();
-            self.clear_active_run(session_id, &run_id).await;
-            let _ = Self::send_active_run_update(cx, &acp_session_id, None);
+            let _ = self.clear_active_run(cx, &acp_session_id, &run_id).await;
             return Err(error);
         }
 
