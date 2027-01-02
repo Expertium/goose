@@ -254,25 +254,21 @@ fn unspecified_supports_thinking_effort(
 
 fn full_extension_description(extension: &ExtensionConfig) -> String {
     match extension {
-        ExtensionConfig::Builtin {
-            description,
-            display_name,
-            ..
-        } if description.trim().is_empty() => display_name
-            .clone()
-            .unwrap_or_else(|| "Built-in extension.".to_string()),
         ExtensionConfig::Builtin { description, .. }
         | ExtensionConfig::Platform { description, .. }
             if !description.trim().is_empty() =>
         {
             description.clone()
         }
-        ExtensionConfig::Builtin { name, .. } | ExtensionConfig::Platform { name, .. } => {
-            PLATFORM_EXTENSIONS
-                .get(name_to_key(name).as_str())
-                .map(|definition| definition.description.to_string())
-                .unwrap_or_default()
-        }
+        ExtensionConfig::Builtin { name, .. } => PLATFORM_EXTENSIONS
+            .get(name_to_key(name).as_str())
+            .map(|definition| definition.description.to_string())
+            .filter(|description| !description.trim().is_empty())
+            .unwrap_or_else(|| "Built-in extension.".to_string()),
+        ExtensionConfig::Platform { name, .. } => PLATFORM_EXTENSIONS
+            .get(name_to_key(name).as_str())
+            .map(|definition| definition.description.to_string())
+            .unwrap_or_default(),
         ExtensionConfig::External(
             oi_kit_agent::extension::ExtensionConfig::StreamableHttp { description, .. }
             | oi_kit_agent::extension::ExtensionConfig::Stdio { description, .. },
