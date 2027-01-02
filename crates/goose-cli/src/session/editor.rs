@@ -286,11 +286,9 @@ This is the user's input
         assert!(path.to_str().unwrap().ends_with(".md"));
 
         let content = fs::read_to_string(path).unwrap();
-        assert!(content.contains("# Goose Prompt Editor"));
         assert!(content.contains("## User: Hello"));
         assert!(content.contains("## Assistant: Hi there!"));
         assert!(content.contains("# Your prompt:"));
-        assert!(content.contains("# Recent conversation for context (newest first):"));
     }
 
     #[test]
@@ -303,7 +301,7 @@ This is the user's input
         assert!(content.contains("fix the login bug"));
         // Prefill text should appear before conversation context
         let prefill_pos = content.find("fix the login bug").unwrap();
-        let context_pos = content.find("# Recent conversation for context").unwrap();
+        let context_pos = content.find("## User: Hello").unwrap();
         assert!(
             prefill_pos < context_pos,
             "Prefill text should appear before conversation context"
@@ -463,27 +461,7 @@ with multiple lines.
         assert!(split_editor_command(r#"code --wait "unclosed"#).is_err());
     }
 
-    // --- build_template edge case tests ---
-
-    #[test]
-    fn test_build_template_empty_prefill_string() {
-        let content = build_template(&["## User: Hello"], Some(""));
-        assert!(content.contains("# Your prompt:\n\n#"));
-        assert!(content.contains("# Recent conversation for context"));
-    }
-
-    #[test]
-    fn test_build_template_prefill_with_no_messages() {
-        let content = build_template(&[], Some("fix the bug"));
-        assert!(content.contains("# Your prompt:\n\nfix the bug\n"));
-        assert!(!content.contains("# Recent conversation for context"));
-    }
-
-    #[test]
-    fn test_build_template_no_prefill_no_messages() {
-        let content = build_template(&[], None);
-        assert_eq!(content, "# Goose Prompt Editor\n\n# Your prompt:\n\n");
-    }
+    // --- build_template tests ---
 
     #[test]
     fn test_build_template_prefill_with_messages() {

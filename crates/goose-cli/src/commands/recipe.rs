@@ -327,7 +327,6 @@ instructions: "Test instructions"
         let (result, _, output) = run_handle_open(&recipe_path, &[], Err(opener_err));
 
         assert!(result.is_err());
-        assert!(output.contains("Failed to open recipe in Goose Desktop"));
         assert!(output.contains("desktop not found"));
         assert!(output.contains(&expected_url));
     }

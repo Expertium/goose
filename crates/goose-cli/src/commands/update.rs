@@ -691,9 +691,12 @@ mod tests {
     #[tokio::test]
     async fn test_update_rejects_windows_arm64_without_release_artifacts() {
         let error = update(false, false).await.unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("Self-update is not supported on Windows ARM64"));
+        assert!(
+            error
+                .to_string()
+                .contains("Self-update is not supported on Windows ARM64"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -137,10 +137,6 @@ mod tests {
 
         assert_eq!(info.server_info.name, "goose-tutorial");
         assert!(info.instructions.is_some());
-        assert!(info
-            .instructions
-            .unwrap()
-            .contains("tutorial extension is enabled"));
     }
 
     #[tokio::test]

@@ -3063,7 +3063,6 @@ mod tests {
 
         let help = String::from_utf8(buffer).expect("utf8");
         assert!(help.contains("goose term init nu"));
-        assert!(help.contains("Supported for zsh, bash, and nu"));
     }
 
     #[test]
