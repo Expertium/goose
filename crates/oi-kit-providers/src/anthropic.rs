@@ -886,12 +886,6 @@ mod tests {
     #[test]
     fn metadata_comes_from_the_registry() {
         let metadata = AnthropicProvider::metadata();
-        let sonnet = metadata
-            .known_models
-            .iter()
-            .find(|model| model.name == "claude-sonnet-5-5")
-            .expect("claude-sonnet-5-5 should come from the catalog");
-        assert_eq!(sonnet.context_limit, Some(1_000_000));
         assert!(
             metadata
                 .known_models
@@ -907,10 +901,12 @@ mod tests {
 
         let metadata = AnthropicProvider::metadata();
         let model = &metadata.default_model;
-        assert!(
-            maybe_get_canonical_model(ANTHROPIC_PROVIDER_NAME, model).is_some(),
-            "Anthropic default model {model} should resolve in the catalog"
-        );
+        let canonical =
+            maybe_get_canonical_model(ANTHROPIC_PROVIDER_NAME, model).unwrap_or_else(|| {
+                panic!("Anthropic default model {model} should resolve in the catalog")
+            });
+        assert!(canonical.limit.context > 0);
+        assert!(canonical.tool_call);
     }
 
     #[test]

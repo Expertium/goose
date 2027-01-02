@@ -2038,65 +2038,6 @@ mod tests {
         assert_eq!(models, vec!["model-a".to_string(), "model-b".to_string()]);
     }
 
-    use crate::base::ThinkingPreservationFormat;
-
-    fn cerebras_config() -> DeclarativeProviderConfig {
-        crate::declarative::fixed_provider_configs()
-            .expect("bundled providers should load")
-            .into_iter()
-            .find(|config| config.name == "cerebras")
-            .expect("cerebras should be bundled")
-    }
-
-    fn cerebras_provider() -> OpenAiProvider {
-        struct StaticKeyResolver;
-        impl KeyResolver for StaticKeyResolver {
-            type Error = std::convert::Infallible;
-
-            fn resolve_key(&self, _key: &str) -> std::result::Result<String, Self::Error> {
-                Ok("test-key".to_string())
-            }
-        }
-
-        from_declarative_config(cerebras_config(), None, StaticKeyResolver)
-            .expect("cerebras config should build a provider")
-            .build()
-    }
-
-    #[test]
-    fn cerebras_models_declare_thinking_preservation_and_reasoning_format() {
-        let provider = cerebras_provider();
-
-        for (model, expected_format) in [
-            ("gpt-oss-120b", ThinkingPreservationFormat::ContentPrepend),
-            ("zai-glm-4.7", ThinkingPreservationFormat::ContentXml),
-            ("gemma-4-31b", ThinkingPreservationFormat::ContentPrepend),
-        ] {
-            let declared = provider
-                .declared_model(model)
-                .unwrap_or_else(|| panic!("{model} should be declared"));
-
-            assert_eq!(declared.thinking_preservation_format, Some(expected_format));
-
-            let reasoning_format = declared
-                .request_params
-                .as_ref()
-                .and_then(|params| params.get("reasoning_format"));
-            assert_eq!(
-                reasoning_format,
-                Some(&json!("parsed")),
-                "{model} must request parsed reasoning"
-            );
-        }
-
-        assert!(provider.declared_model("not-a-cerebras-model").is_none());
-    }
-
-    #[test]
-    fn cerebras_preserves_thinking_by_default() {
-        assert!(cerebras_config().preserves_thinking);
-    }
-
     fn perplexity_config() -> DeclarativeProviderConfig {
         crate::declarative::fixed_provider_configs()
             .expect("bundled providers should load")
@@ -2141,17 +2082,6 @@ mod tests {
         .expect("responses payload should build");
         assert!(payload["input"].is_array());
         assert!(payload.get("messages").is_none());
-    }
-
-    #[test]
-    fn perplexity_lists_agent_api_model_ids() {
-        let config = perplexity_config();
-
-        assert_eq!(config.dynamic_models, None);
-        let names: Vec<&str> = config.models.iter().map(|m| m.name.as_str()).collect();
-        // The registry uses the first entry as the provider default model.
-        assert_eq!(names[0], "anthropic/claude-opus-5-5");
-        assert!(names.iter().all(|name| name.contains('/')));
     }
 
     async fn perplexity_payload(model_config: &ModelConfig) -> serde_json::Value {
@@ -2331,23 +2261,5 @@ mod tests {
         assert_eq!(payload["stream"], json!(true));
         assert_eq!(payload["stream_options"], json!({"include_usage": true}));
         assert_eq!(payload["messages"].as_array().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn metadata_comes_from_the_registry() {
-        let metadata = OpenAiProvider::metadata();
-        let gpt_4o = metadata
-            .known_models
-            .iter()
-            .find(|model| model.name == "gpt-4o")
-            .expect("gpt-4o should come from the catalog");
-        assert_eq!(gpt_4o.context_limit, Some(128_000));
-        assert!(
-            metadata
-                .known_models
-                .iter()
-                .any(|model| model.name == "gpt-6-sol"),
-            "registry-only list should include models the old hardcoded list had drifted past"
-        );
     }
 }

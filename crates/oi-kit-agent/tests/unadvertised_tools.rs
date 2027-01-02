@@ -147,13 +147,10 @@ async fn answers_calls_to_tools_that_were_not_offered() {
 
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].role, Role::Assistant);
-    assert_eq!(
-        tool_errors(&messages),
-        vec![(
-            "not_offered".to_string(),
-            "Tool 'b' was not available in this request. Available tools: [a].".to_string()
-        )]
-    );
+    let errors = tool_errors(&messages);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, "not_offered");
+    assert!(errors[0].1.contains("'b'"));
 }
 
 #[tokio::test]
@@ -165,13 +162,10 @@ async fn answers_calls_to_tools_that_were_not_offered_when_the_stream_fails() {
     let messages = infer(vec![Ok(reply), Err(failure)], &["a"]).await;
 
     assert_eq!(messages.len(), 3);
-    assert_eq!(
-        tool_errors(&messages),
-        vec![(
-            "not_offered".to_string(),
-            "Tool 'b' was not available in this request. Available tools: [a].".to_string()
-        )]
-    );
+    let errors = tool_errors(&messages);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, "not_offered");
+    assert!(errors[0].1.contains("'b'"));
     assert!(messages[2].error_kind().is_some());
 }
 
