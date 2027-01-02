@@ -170,6 +170,33 @@ impl EnabledExtensionsState {
     }
 }
 
+/// Enabled skills state implementation for storing which skills are loaded in a session
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnabledSkillsState {
+    pub skills: Vec<String>,
+}
+
+impl ExtensionState for EnabledSkillsState {
+    const EXTENSION_NAME: &'static str = "enabled_skills";
+    const VERSION: &'static str = "v0";
+}
+
+impl EnabledSkillsState {
+    pub fn new(skills: Vec<String>) -> Self {
+        Self { skills }
+    }
+
+    pub fn skills_or_default(
+        extension_data: Option<&ExtensionData>,
+        config: &Config,
+    ) -> Vec<String> {
+        extension_data
+            .and_then(Self::from_extension_data)
+            .map(|state| state.skills)
+            .unwrap_or_else(|| crate::config::skills::enabled_skills_with_config(config))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +361,24 @@ mod tests {
         assert!(!names
             .iter()
             .any(|name| name == "definitely_not_real_platform_extension"));
+    }
+
+    #[test]
+    fn enabled_skills_state_overrides_config_enabled_skills() {
+        let config = test_config();
+        crate::config::skills::persist_skill_enabled(&config, "review", true).unwrap();
+        assert_eq!(
+            EnabledSkillsState::skills_or_default(None, &config),
+            vec!["review".to_string()]
+        );
+
+        let mut data = ExtensionData::new();
+        EnabledSkillsState::new(vec!["other".to_string()])
+            .to_extension_data(&mut data)
+            .unwrap();
+        assert_eq!(
+            EnabledSkillsState::skills_or_default(Some(&data), &config),
+            vec!["other".to_string()]
+        );
     }
 }

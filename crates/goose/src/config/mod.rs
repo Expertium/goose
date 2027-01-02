@@ -11,6 +11,7 @@ pub mod providers;
 pub mod search_path;
 pub mod signup_openrouter;
 pub mod signup_tetrate;
+pub(crate) mod skills;
 pub mod tls;
 
 pub use crate::agents::ExtensionConfig;

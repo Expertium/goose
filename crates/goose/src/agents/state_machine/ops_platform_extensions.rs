@@ -165,11 +165,21 @@ impl Operation<Session, GooseEffect> for PlatformExtensionOperation {
         let tools = ToolSnapshot::for_session(&self.tools, &self.services, &session.id).await?;
         let mut extensions = tools.platform.instructions().await;
         extensions.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(if extensions.is_empty() {
+        let mut parts = if extensions.is_empty() {
             Vec::new()
         } else {
             extension_prompt_parts(&extensions, false)
-        })
+        };
+        parts.extend(
+            native_tools::skills_prompt_parts(
+                &self.services,
+                session,
+                &tools,
+                crate::config::Config::global(),
+            )
+            .await,
+        );
+        Ok(parts)
     }
 
     async fn moim_parts(
