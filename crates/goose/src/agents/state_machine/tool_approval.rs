@@ -4,7 +4,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use oi_kit_agent::tool_approval::{ApprovalDecision, ToolApproval};
 
-use crate::agents::platform_extensions::native_tools::manage_permission_storage_key;
+use crate::agents::platform_extensions::native_tools::permission_storage_key;
 use crate::agents::tool_execution::DECLINED_RESPONSE;
 use crate::config::permission::PermissionLevel;
 use crate::conversation::message::ToolRequest;
@@ -115,8 +115,7 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
         let Ok(tool_call) = &request.tool_call else {
             return Ok(());
         };
-        let storage_key =
-            manage_permission_storage_key(&tool_call.name, tool_call.arguments.as_ref());
+        let storage_key = permission_storage_key(&tool_call.name, tool_call.arguments.as_ref());
         self.tool_inspection_manager
             .update_permission_manager(&storage_key, level)
             .await;
@@ -191,6 +190,41 @@ mod tests {
             .unwrap();
         assert_eq!(
             pm.get_user_permission("manage_extensions_and_skills"),
+            Some(PermissionLevel::AlwaysAllow)
+        );
+    }
+
+    fn send_message_request(arguments: serde_json::Value) -> ToolRequest {
+        ToolRequest {
+            id: "send".into(),
+            tool_call: Ok(CallToolRequestParams::new("send_message")
+                .with_arguments(arguments.as_object().cloned().unwrap())),
+            metadata: None,
+            tool_meta: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn on_confirmation_scopes_send_message_sends_away_from_listings() {
+        let (manager, pm) = manager_with_permissions();
+        let approval = GooseToolApproval::new(&manager);
+        let send = send_message_request(serde_json::json!({"to": "Planner", "message": "hi"}));
+        approval
+            .on_confirmation(&Session::default(), &send, &Permission::AlwaysAllow)
+            .await
+            .unwrap();
+        assert_eq!(
+            pm.get_user_permission("send_message:send"),
+            Some(PermissionLevel::AlwaysAllow)
+        );
+        assert_eq!(pm.get_user_permission("send_message"), None);
+        let list = send_message_request(serde_json::json!({}));
+        approval
+            .on_confirmation(&Session::default(), &list, &Permission::AlwaysAllow)
+            .await
+            .unwrap();
+        assert_eq!(
+            pm.get_user_permission("send_message"),
             Some(PermissionLevel::AlwaysAllow)
         );
     }

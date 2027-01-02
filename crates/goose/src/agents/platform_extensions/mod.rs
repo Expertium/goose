@@ -28,23 +28,6 @@ pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>
     || {
         let mut map = HashMap::new();
 
-        map.insert(
-            agent_messages::EXTENSION_NAME,
-            PlatformExtensionDef {
-                name: agent_messages::EXTENSION_NAME,
-                display_name: "Agent Messages",
-                description: "Send messages to agents in other chats and wake idle chats",
-                default_enabled: true,
-                unprefixed_tools: false,
-                hidden: false,
-                client_factory: |ctx| {
-                    Some(Box::new(
-                        agent_messages::AgentMessagesClient::new(ctx).unwrap(),
-                    ))
-                },
-            },
-        );
-
         #[cfg(feature = "tree-sitter")]
         map.insert(
             analyze::EXTENSION_NAME,
@@ -228,12 +211,13 @@ pub struct PlatformExtensionDef {
 
 /// Extensions removed from the platform registry. Legacy configs for them are
 /// ignored instead of being treated as MCP extensions that cannot start.
-pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 5] = [
+pub(crate) const LEGACY_REMOVED_EXTENSIONS: [&str; 6] = [
     "code_execution",
     "developer",
     "chatrecall",
     "tom",
     "extensionmanager",
+    "agent_messages",
 ];
 
 pub(crate) fn is_legacy_removed_extension(name: &str) -> bool {
@@ -395,6 +379,29 @@ mod removed_extension_tests {
         assert!(
             logs.iter()
                 .any(|log| log.contains("tom") && log.contains("GOOSE_MOIM")),
+            "{logs:?}"
+        );
+    }
+
+    #[test]
+    fn startup_warning_for_agent_messages_points_to_native_send_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower = dir.path().join("system.yaml");
+        let writable = dir.path().join("config.yaml");
+        std::fs::write(
+            &lower,
+            "extensions:\n  agent_messages:\n    type: platform\n    name: agent_messages\n    enabled: true\n",
+        )
+        .unwrap();
+        std::fs::write(&writable, "extensions: {}\n").unwrap();
+        let config =
+            Config::new_with_config_paths(vec![lower, writable], dir.path().join("secrets.yaml"))
+                .unwrap();
+        let logs = capture(|| warn_removed_extension_config(&config));
+        assert!(
+            logs.iter().any(|log| log.contains("agent_messages")
+                && log.contains("send_message")
+                && log.contains("always-on")),
             "{logs:?}"
         );
     }

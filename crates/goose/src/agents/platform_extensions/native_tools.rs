@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+use super::agent_messages;
 use crate::agents::extension::ExtensionConfig;
 use crate::agents::platform_extensions::{is_hidden_extension, PLATFORM_EXTENSIONS};
 use crate::agents::services::StateMachineServices;
@@ -22,15 +23,15 @@ use crate::session::{Session, SessionType};
 pub(crate) const SET_THINKING_EFFORT_TOOL_NAME: &str = "set_thinking_effort";
 pub(crate) const MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME: &str = "manage_extensions_and_skills";
 const MAX_ITEM_SUMMARY_CHARS: usize = 160;
-/// Reserved for the future native send_message tool so extension tools cannot claim the name.
-pub(crate) const RESERVED_SEND_MESSAGE_TOOL_NAME: &str = "send_message";
 
 pub(crate) fn is_native_tool_name(name: &str) -> bool {
-    is_dispatchable_native_tool_name(name) || name == RESERVED_SEND_MESSAGE_TOOL_NAME
+    is_dispatchable_native_tool_name(name)
 }
 
 pub(crate) fn is_dispatchable_native_tool_name(name: &str) -> bool {
-    name == SET_THINKING_EFFORT_TOOL_NAME || name == MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME
+    name == SET_THINKING_EFFORT_TOOL_NAME
+        || name == MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME
+        || name == agent_messages::SEND_MESSAGE_TOOL_NAME
 }
 
 /// Read-only management keeps the auto-allow of the read-only tools it replaced
@@ -60,8 +61,36 @@ pub(crate) fn is_read_only_manage_request(tool_name: &str, arguments: Option<&Js
     )
 }
 
-/// Legacy `extensionmanager` tool names that a manage request replaces. Stored user
-/// permissions on these names still apply to the native tool.
+/// Native read-only calls: read-only management actions or the no-argument `send_message` listing.
+pub(crate) fn is_read_only_native_request(tool_name: &str, arguments: Option<&JsonObject>) -> bool {
+    is_read_only_manage_request(tool_name, arguments)
+        || (tool_name == agent_messages::SEND_MESSAGE_TOOL_NAME
+            && is_send_message_listing(arguments))
+}
+
+fn send_message_argument<'a>(arguments: Option<&'a JsonObject>, key: &str) -> &'a str {
+    arguments
+        .and_then(|args| args.get(key))
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .trim()
+}
+
+/// True when a send_message call is the no-argument chat listing mode.
+fn is_send_message_listing(arguments: Option<&JsonObject>) -> bool {
+    send_message_argument(arguments, "to").is_empty()
+        && send_message_argument(arguments, "message").is_empty()
+}
+
+/// True when the call changes state: manage enable/disable or sending a message.
+pub(crate) fn is_mutating_request(tool_name: &str, arguments: Option<&JsonObject>) -> bool {
+    changes_extension_selection(tool_name, arguments)
+        || (tool_name == agent_messages::SEND_MESSAGE_TOOL_NAME
+            && !is_send_message_listing(arguments))
+}
+
+/// Legacy tool names that the native manage tool replaces. Stored user permissions on
+/// these names still apply to `manage_extensions_and_skills`.
 pub(crate) fn legacy_manage_tool_names(
     tool_name: &str,
     arguments: Option<&JsonObject>,
@@ -78,6 +107,24 @@ pub(crate) fn legacy_manage_tool_names(
     }
 }
 
+/// Legacy `agent_messages` permission keys for `send_message`. An external MCP server
+/// may own the `agent_messages__*` namespace, so these keys must only ever RESTRICT
+/// the native tool (NeverAllow / AskBefore); `AlwaysAllow` on them is never treated as
+/// authorization. `list_chats` only applies to the no-argument listing mode.
+pub(crate) fn legacy_send_message_restrictive_names(
+    tool_name: &str,
+    arguments: Option<&JsonObject>,
+) -> &'static [&'static str] {
+    if tool_name != agent_messages::SEND_MESSAGE_TOOL_NAME {
+        return &[];
+    }
+    if is_send_message_listing(arguments) {
+        &["agent_messages__send_message", "agent_messages__list_chats"]
+    } else {
+        &["agent_messages__send_message"]
+    }
+}
+
 pub(crate) fn changes_extension_selection(tool_name: &str, arguments: Option<&JsonObject>) -> bool {
     matches!(
         requested_manage_action(tool_name, arguments),
@@ -85,14 +132,15 @@ pub(crate) fn changes_extension_selection(tool_name: &str, arguments: Option<&Js
     )
 }
 
-/// Permission key the approval UI stores a chosen level under. Mutating manage
-/// actions get an action-scoped key (`manage_extensions_and_skills:enable` or
-/// `:disable`) so an AlwaysAllow given for one action does not authorize the other;
-/// everything else keeps using the tool name.
-pub(crate) fn manage_permission_storage_key(
-    tool_name: &str,
-    arguments: Option<&JsonObject>,
-) -> String {
+/// Permission key the approval UI stores a chosen level under. Mutating calls get an
+/// action-scoped key (`manage_extensions_and_skills:enable` / `:disable`, or
+/// `send_message:send`) so an AlwaysAllow given for one action (including a
+/// no-argument listing) does not authorize the mutating action; listing and
+/// everything else keep the bare tool name.
+pub(crate) fn permission_storage_key(tool_name: &str, arguments: Option<&JsonObject>) -> String {
+    if tool_name == agent_messages::SEND_MESSAGE_TOOL_NAME && !is_send_message_listing(arguments) {
+        return format!("{tool_name}:send");
+    }
     match requested_manage_action(tool_name, arguments) {
         Some(action @ ("enable" | "disable")) => format!("{tool_name}:{action}"),
         _ => tool_name.to_string(),
@@ -110,6 +158,7 @@ fn tools_for_session_type(session_type: SessionType) -> Vec<Tool> {
         vec![
             set_thinking_effort_tool(),
             manage_extensions_and_skills_tool(),
+            agent_messages::send_message_tool(),
         ]
     }
 }
@@ -192,6 +241,12 @@ pub(crate) async fn call(
                 );
             }
             manage_items(&services, session, snapshot, arguments, cancel).await
+        }
+        agent_messages::SEND_MESSAGE_TOOL_NAME => {
+            if session.session_type == SessionType::SubAgent {
+                return tool_error("send_message is only available in the main session.");
+            }
+            agent_messages::call(services, session, arguments).await
         }
         _ => tool_error(format!("Unknown tool: {name}")),
     }
@@ -1243,9 +1298,9 @@ mod tests {
     }
 
     #[test]
-    fn manage_permission_storage_key_scopes_only_mutations() {
+    fn permission_storage_key_scopes_mutations_and_sends() {
         let key = |args: serde_json::Value| {
-            manage_permission_storage_key(MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME, args.as_object())
+            permission_storage_key(MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME, args.as_object())
         };
         assert_eq!(
             key(json!({"action": "enable", "name": "todo"})),
@@ -1261,9 +1316,17 @@ mod tests {
         );
         assert_eq!(key(json!({})), "manage_extensions_and_skills");
         assert_eq!(
-            manage_permission_storage_key("set_thinking_effort", None),
+            permission_storage_key("set_thinking_effort", None),
             "set_thinking_effort"
         );
+        let send_key =
+            |args: serde_json::Value| permission_storage_key("send_message", args.as_object());
+        assert_eq!(
+            send_key(json!({"to": "Planner", "message": "hi"})),
+            "send_message:send"
+        );
+        assert_eq!(send_key(json!({})), "send_message");
+        assert_eq!(permission_storage_key("send_message", None), "send_message");
     }
 
     #[test]
@@ -1307,16 +1370,13 @@ mod tests {
     }
 
     #[test]
-    fn send_message_name_is_reserved_without_dispatch() {
-        assert!(is_native_tool_name(RESERVED_SEND_MESSAGE_TOOL_NAME));
-        assert!(!is_dispatchable_native_tool_name(
-            RESERVED_SEND_MESSAGE_TOOL_NAME
+    fn send_message_name_is_native_and_dispatchable() {
+        assert!(is_native_tool_name(agent_messages::SEND_MESSAGE_TOOL_NAME));
+        assert!(is_dispatchable_native_tool_name(
+            agent_messages::SEND_MESSAGE_TOOL_NAME
         ));
         assert!(is_dispatchable_native_tool_name(
             SET_THINKING_EFFORT_TOOL_NAME
-        ));
-        assert!(crate::agents::platform_extensions::is_native_tool_name(
-            "send_message"
         ));
         assert!(!crate::agents::platform_extensions::is_native_tool_name(
             "agent_messages__send_message"
@@ -1376,5 +1436,98 @@ mod tests {
             full_extension_description(&blank_ghost),
             "Built-in extension."
         );
+    }
+
+    fn call_text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    async fn send_message_call(
+        services: &Arc<StateMachineServices>,
+        session: &Session,
+        arguments: Option<serde_json::Value>,
+    ) -> (bool, String) {
+        let arguments = arguments.and_then(|value| value.as_object().cloned());
+        let result = call(
+            Arc::clone(services),
+            session,
+            None,
+            agent_messages::SEND_MESSAGE_TOOL_NAME,
+            arguments,
+            CancellationToken::default(),
+        )
+        .await;
+        (!result.is_error.unwrap_or(false), call_text(&result))
+    }
+
+    #[tokio::test]
+    async fn send_message_is_always_advertised_in_main_sessions() {
+        let (_dir, _services, session, _) = test_setup(TODO_CONFIG).await;
+        let names: Vec<String> = tools(&session)
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert!(names.iter().any(|name| name == "send_message"), "{names:?}");
+        assert!(tools_for_session_type(SessionType::SubAgent).is_empty());
+        assert!(is_native_tool_name("send_message"));
+        assert!(is_dispatchable_native_tool_name("send_message"));
+        assert!(!PLATFORM_EXTENSIONS.contains_key("agent_messages"));
+    }
+
+    #[tokio::test]
+    async fn send_message_lists_chats_and_validates_arguments() {
+        let (dir, services, session, _) = test_setup(TODO_CONFIG).await;
+        let recipient = services
+            .platform_context()
+            .session_manager
+            .create_session(
+                dir.path().to_path_buf(),
+                "Recipient Chat".to_string(),
+                SessionType::User,
+                GooseMode::default(),
+            )
+            .await
+            .unwrap();
+        let (ok, text) = send_message_call(&services, &session, None).await;
+        assert!(
+            ok && text.contains("\"Recipient Chat\"") && text.contains(&recipient.id),
+            "{text}"
+        );
+        assert!(text.contains("(this chat)"), "{text}");
+        let (ok, text) = send_message_call(&services, &session, Some(json!({}))).await;
+        assert!(ok && text.contains("Recipient Chat"), "{text}");
+        let missing_text = json!({"to": recipient.id.clone()});
+        let (ok, text) = send_message_call(&services, &session, Some(missing_text)).await;
+        assert!(
+            !ok && text.contains("Message text must not be empty."),
+            "{text}"
+        );
+        let (ok, text) =
+            send_message_call(&services, &session, Some(json!({"message": "hi"}))).await;
+        assert!(
+            !ok && text.contains("Recipient chat must not be empty."),
+            "{text}"
+        );
+        let self_target = json!({"to": session.id.clone(), "message": "hi"});
+        let (ok, text) = send_message_call(&services, &session, Some(self_target)).await;
+        assert!(
+            !ok && text.contains("cannot send a message to the current chat"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn legacy_manage_tool_names_cover_manage_actions() {
+        let enable = json!({"action": "enable", "name": "todo"});
+        assert_eq!(
+            legacy_manage_tool_names(MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME, enable.as_object()),
+            &["extensionmanager__manage_extensions", "manage_extensions"]
+        );
+        assert!(legacy_manage_tool_names("set_thinking_effort", None).is_empty());
     }
 }
