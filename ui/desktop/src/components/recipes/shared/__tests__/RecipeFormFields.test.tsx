@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, type RenderOptions, screen } from '@testing-library/react';
+import { render, type RenderOptions, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useForm } from '@tanstack/react-form';
 
@@ -644,6 +644,36 @@ describe('RecipeFormFields', () => {
       `;
       const result = extractTemplateVariables(content);
       expect(result).toEqual(['user_name', 'user_id', 'email_address', 'app_name']);
+    });
+  });
+
+  describe('Extensions Field', () => {
+    it('pre-fills extensions from initial values', async () => {
+      const user = userEvent.setup();
+      const initialValues: Partial<RecipeFormData> = {
+        title: 'Test Recipe',
+        description: 'Test',
+        instructions: 'Test',
+        prompt: 'Test',
+        extensions: [
+          {
+            type: 'builtin',
+            name: 'developer',
+            display_name: 'Developer',
+            timeout: 300,
+            bundled: true,
+            description: 'Developer extension',
+          },
+        ],
+      };
+
+      renderWithIntl(<TestWrapper initialValues={initialValues} />);
+
+      await expandAdvancedSection(user);
+
+      const extensionRow = screen.getByTitle('Developer extension');
+      expect(extensionRow).toHaveAttribute('aria-pressed', 'true');
+      expect(within(extensionRow).getByRole('switch')).toHaveAttribute('aria-checked', 'true');
     });
   });
 

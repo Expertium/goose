@@ -478,6 +478,9 @@ describe('ParameterInputModal', () => {
       const backButton = screen.getByText('Back to Parameter Form');
       await user.click(backButton);
 
+      expect(screen.getByLabelText(/test parameter 1/i)).toBeInTheDocument();
+      expect(screen.queryByText('Cancel Recipe Setup')).not.toBeInTheDocument();
+      expect(screen.queryByText('What would you like to do?')).not.toBeInTheDocument();
       expect(defaultProps.onClose).not.toHaveBeenCalled();
     });
   });

@@ -96,6 +96,7 @@ describe('UserMessage', () => {
     });
 
     expect(screen.getByText("Received a message from 'Alpha chat'")).toBeInTheDocument();
+    expect(screen.getByText('Please review this.')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Edit message/ })).not.toBeInTheDocument();
   });
 });

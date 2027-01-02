@@ -85,6 +85,7 @@ export function GroupedExtensionLoadingToast({
 
   const successCount = extensions.filter((ext) => ext.status === 'success').length;
   const errorCount = extensions.filter((ext) => ext.status === 'error').length;
+  const summaryState = !isComplete ? 'loading' : errorCount === 0 ? 'complete' : 'partial';
 
   const getStatusIcon = (status: 'loading' | 'success' | 'error') => {
     switch (status) {
@@ -131,9 +132,19 @@ export function GroupedExtensionLoadingToast({
               <div className="flex items-center gap-3 flex-1 min-w-0">
                 {getSummaryIcon()}
                 <div className="flex-1 min-w-0">
-                  <div className="font-medium text-base">{getSummaryText()}</div>
+                  <div
+                    className="font-medium text-base"
+                    data-testid="grouped-extension-loading-summary"
+                    data-state={summaryState}
+                  >
+                    {getSummaryText()}
+                  </div>
                   {errorCount > 0 && (
-                    <div className="text-sm opacity-90">
+                    <div
+                      className="text-sm opacity-90"
+                      data-testid="grouped-extension-loading-error-count"
+                      data-error-count={errorCount}
+                    >
                       {intl.formatMessage(i18n.failedToLoad, { count: errorCount })}
                     </div>
                   )}
