@@ -873,21 +873,38 @@ mod tests {
                 let _ = running.waiting().await;
             });
         }
-        crate::builtin_extension::register_builtin_extension("memory", spawn_builtin);
+        // Unique name: other tests register process-global builtins (for example
+        // config::extensions tests register "memory") and the registry is shared
+        // across the whole test binary.
+        const BUILTIN_NAME: &str = "manage_test_available_builtin";
+        crate::builtin_extension::register_builtin_extension(BUILTIN_NAME, spawn_builtin);
         let (_dir, services, session, config) = test_setup("extensions:\n").await;
         let (ok, text) = manage!(services, session, config, {});
-        assert!(ok && text.contains("- memory -"), "{text}");
-        let (ok, text) =
-            manage!(services, session, config, {"action": "inspect", "name": "memory"});
+        assert!(
+            ok && text.contains("- manage_test_available_builtin -"),
+            "{text}"
+        );
+        let (ok, text) = manage!(
+            services,
+            session,
+            config,
+            {"action": "inspect", "name": BUILTIN_NAME}
+        );
         assert!(
             ok && text.contains("Status: not enabled for this session"),
             "{text}"
         );
-        let (ok, text) = manage!(services, session, config, {"action": "enable", "name": "memory"});
+        let (ok, text) = manage!(
+            services,
+            session,
+            config,
+            {"action": "enable", "name": BUILTIN_NAME}
+        );
         assert!(
             ok && text.contains("is now enabled for this session"),
             "{text}"
         );
+        crate::builtin_extension::unregister_builtin_extension(BUILTIN_NAME);
     }
 
     #[tokio::test]

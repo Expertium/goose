@@ -26,3 +26,10 @@ pub fn get_builtin_extension(name: &str) -> Option<SpawnServerFn> {
 pub fn get_builtin_extension_names() -> Vec<&'static str> {
     BUILTIN_REGISTRY.read().unwrap().keys().copied().collect()
 }
+
+/// Remove a builtin extension from the global registry. Test-only so tests that
+/// register fixtures can restore the process-global registry.
+#[cfg(test)]
+pub fn unregister_builtin_extension(name: &str) -> Option<SpawnServerFn> {
+    BUILTIN_REGISTRY.write().unwrap().remove(name)
+}
