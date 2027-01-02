@@ -1,7 +1,7 @@
 mod registry;
 pub(crate) use registry::is_platform;
 pub use registry::PlatformExtensions;
-mod agent_messages;
+pub mod agent_messages;
 #[cfg(feature = "tree-sitter")]
 pub mod analyze;
 #[cfg(feature = "platform-apps")]

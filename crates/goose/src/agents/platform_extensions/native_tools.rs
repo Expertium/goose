@@ -13,8 +13,7 @@ use crate::agents::services::StateMachineServices;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::config::extensions::{
     get_all_extensions_with_config, get_available_extensions, get_extension_by_name_with_config,
-    get_raw_extension_with_config, has_external_extension_named, is_extension_available,
-    name_to_key,
+    get_raw_extension_with_config, is_extension_available, name_to_key,
 };
 use crate::config::is_legacy_removed_config;
 use crate::config::Config;
@@ -83,27 +82,12 @@ pub(crate) fn is_mutating_request(tool_name: &str, arguments: Option<&JsonObject
             && !is_send_message_listing(arguments))
 }
 
-/// Legacy tool names that a native tool replaces. Stored user permissions on these
-/// names still apply to the native tool. The removed `agent_messages` extension
-/// exposed prefixed tools; its `list_chats` permission only maps to the no-argument
-/// listing call and must not authorize a send. When the merged config defines an
-/// external MCP extension named `agent_messages`, that server owns the
-/// `agent_messages__*` namespace and the aliases are skipped.
-pub(crate) fn legacy_tool_names(
+/// Legacy tool names that the native manage tool replaces. Stored user permissions on
+/// these names still apply to `manage_extensions_and_skills`.
+pub(crate) fn legacy_manage_tool_names(
     tool_name: &str,
     arguments: Option<&JsonObject>,
-    config: &Config,
 ) -> &'static [&'static str] {
-    if tool_name == agent_messages::SEND_MESSAGE_TOOL_NAME {
-        if has_external_extension_named(config, "agent_messages") {
-            return &[];
-        }
-        return if is_send_message_listing(arguments) {
-            &["agent_messages__send_message", "agent_messages__list_chats"]
-        } else {
-            &["agent_messages__send_message"]
-        };
-    }
     match requested_manage_action(tool_name, arguments) {
         Some("list" | "inspect") => &[
             "extensionmanager__search_available_extensions",
@@ -1513,28 +1497,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_tool_names_cover_agent_messages_and_manage_tools() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = config_in(dir.path(), "extensions:\n").2;
-        let send = json!({"to": "Planner", "message": "hello"});
-        let list = json!({});
-        assert_eq!(
-            legacy_tool_names("send_message", send.as_object(), &config),
-            &["agent_messages__send_message"]
-        );
-        assert_eq!(
-            legacy_tool_names("send_message", list.as_object(), &config),
-            &["agent_messages__send_message", "agent_messages__list_chats"]
-        );
+    fn legacy_manage_tool_names_cover_manage_actions() {
         let enable = json!({"action": "enable", "name": "todo"});
         assert_eq!(
-            legacy_tool_names(
-                MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME,
-                enable.as_object(),
-                &config
-            ),
+            legacy_manage_tool_names(MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME, enable.as_object()),
             &["extensionmanager__manage_extensions", "manage_extensions"]
         );
-        assert!(legacy_tool_names("set_thinking_effort", None, &config).is_empty());
+        assert!(legacy_manage_tool_names("set_thinking_effort", None).is_empty());
     }
 }
