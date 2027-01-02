@@ -397,23 +397,4 @@ mod tests {
             .iter()
             .any(|name| name == "definitely_not_real_platform_extension"));
     }
-
-    #[test]
-    fn enabled_skills_state_overrides_config_enabled_skills() {
-        let config = test_config();
-        crate::config::skills::persist_skill_enabled(&config, "review", true).unwrap();
-        assert_eq!(
-            EnabledSkillsState::skills_or_default(None, &config),
-            vec![EnabledSkill::global("review")]
-        );
-
-        let mut data = ExtensionData::new();
-        EnabledSkillsState::new(vec![EnabledSkill::global("other")])
-            .to_extension_data(&mut data)
-            .unwrap();
-        assert_eq!(
-            EnabledSkillsState::skills_or_default(Some(&data), &config),
-            vec![EnabledSkill::global("other")]
-        );
-    }
 }

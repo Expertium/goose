@@ -17,15 +17,11 @@ pub(crate) fn persist_skill_enabled(
     name: &str,
     enabled: bool,
 ) -> Result<(), ConfigError> {
-    let has = enabled_skills_with_config(config)
-        .iter()
-        .any(|skill| skill.eq_ignore_ascii_case(name));
-    if has == enabled {
-        return Ok(());
-    }
     config.update_param::<Vec<String>, Vec<String>, _>(ENABLED_SKILLS_KEY, |mut skills| {
         if enabled {
-            skills.push(name.to_string());
+            if !skills.iter().any(|skill| skill.eq_ignore_ascii_case(name)) {
+                skills.push(name.to_string());
+            }
         } else {
             skills.retain(|skill| !skill.eq_ignore_ascii_case(name));
         }

@@ -10,7 +10,9 @@ use crate::providers;
 use crate::recipe::build_recipe::build_recipe_from_template;
 use crate::recipe::local_recipes::load_local_recipe_file;
 use crate::recipe::{Recipe, RecipeParameter, Response, Settings, RECIPE_FILE_EXTENSIONS};
-use crate::session::extension_data::{EnabledExtensionsState, ExtensionData, ExtensionState};
+use crate::session::extension_data::{
+    EnabledExtensionsState, EnabledSkillsState, ExtensionData, ExtensionState,
+};
 use crate::session::{Session, SessionType};
 use crate::sources::parse_frontmatter;
 use crate::utils::safe_truncate;
@@ -1180,6 +1182,11 @@ impl SummonClient {
         EnabledExtensionsState::new(subagent_config.extensions)
             .to_extension_data(&mut extension_data)
             .map_err(|e| format!("Failed to save delegate extensions: {e}"))?;
+        if let Some(skills) = EnabledSkillsState::from_extension_data(&parent.extension_data) {
+            skills
+                .to_extension_data(&mut extension_data)
+                .map_err(|e| format!("Failed to save delegate skills: {e}"))?;
+        }
 
         let child = self
             .create_subagent_session(
@@ -1757,6 +1764,7 @@ fn resolve_working_dir(parent_dir: &Path, requested: &str) -> Result<PathBuf, an
 mod tests {
     use super::*;
     use crate::conversation::message::MessageContent;
+    use crate::session::extension_data::EnabledSkill;
     use oi_kit_providers::model::ModelConfig;
     use serial_test::serial;
     use std::collections::{HashMap, HashSet};
@@ -2001,6 +2009,12 @@ mod tests {
             .apply()
             .await
             .unwrap();
+        manager
+            .update_enabled_skills(&parent.id, Vec::new(), |skills| {
+                skills.push(EnabledSkill::global("goose-doc-guide"));
+            })
+            .await
+            .unwrap();
         let client =
             SummonClient::new(create_test_context_with_session_manager(manager.clone())).unwrap();
         let args = serde_json::json!({
@@ -2064,6 +2078,11 @@ mod tests {
                 .extensions
                 .is_empty()
         );
+        let skills = EnabledSkillsState::from_extension_data(&child.extension_data).unwrap();
+        assert!(skills
+            .skills
+            .iter()
+            .any(|skill| skill.name == "goose-doc-guide"));
         assert!(child.conversation.as_ref().unwrap().iter().any(|message| {
             message.content.iter().any(|content| {
                 matches!(content,

@@ -8,7 +8,6 @@ use crate::agents::execute_commands;
 pub fn list_builtin_commands() -> Vec<SlashCommandEntry> {
     crate::agents::execute_commands::list_commands()
         .iter()
-        .filter(|command| command.name != "skills")
         .map(|command| SlashCommandEntry {
             name: command.name.to_string(),
             description: command.description.to_string(),
@@ -121,21 +120,21 @@ mod tests {
     }
 
     #[test]
-    fn skills_stays_reserved_so_a_recipe_cannot_shadow_it() {
+    fn skills_is_no_longer_a_builtin_command() {
         assert!(crate::agents::execute_commands::list_commands()
             .iter()
-            .any(|command| command.name == "skills"));
+            .all(|command| command.name != "skills"));
         assert!(list_builtin_commands()
             .iter()
             .all(|command| command.name != "skills"));
-        assert!(is_builtin_command("skills"));
-        assert!(is_builtin_command("/SKILLS"));
+        assert!(!is_builtin_command("skills"));
+        assert!(!is_builtin_command("/SKILLS"));
 
         let merged = merge_command_sources(
             list_builtin_commands(),
             vec![entry("skills", SlashCommandSource::Recipe)],
         );
-        assert!(merged.iter().all(|command| command.name != "skills"));
+        assert!(merged.iter().any(|command| command.name == "skills"));
     }
 
     #[test]
