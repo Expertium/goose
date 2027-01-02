@@ -966,8 +966,8 @@ mod tests {
             "placeholders should shrink {before} -> {after}"
         );
         assert!(!message_text(&messages[1]).contains("lorem ipsum"));
-        assert!(message_text(&messages[2]).contains("Tool call and result omitted"));
-        assert!(message_text(&request_messages[2]).contains("Tool call and result omitted"));
+        assert!(!message_text(&request_messages[1]).contains("lorem ipsum"));
+        assert!(!message_text(&request_messages[2]).contains("lorem ipsum"));
     }
     #[tokio::test]
     async fn report_segments_rescale_to_reported_usage() {

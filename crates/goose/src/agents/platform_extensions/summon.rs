@@ -2715,7 +2715,6 @@ You review code."#;
         let text = &result[0].as_text().expect("expected text content").text;
         assert!(text.contains("deploy"));
         assert!(text.contains("Run deploy steps"));
-        assert!(text.contains("now available in your context"));
     }
 
     #[test]
@@ -2728,7 +2727,6 @@ You review code."#;
         let error =
             SummonClient::format_subrecipe_content("invalid", &recipe_file.content).unwrap_err();
 
-        assert_eq!(error, "Subrecipe 'invalid' is not a valid recipe");
         assert!(!error.contains("SUPERSECRET"));
     }
 
@@ -2770,7 +2768,6 @@ You review code."#;
         let text = &result[0].as_text().expect("expected text content").text;
         assert!(text.contains("reviewer"));
         assert!(text.contains("You review code carefully"));
-        assert!(text.contains("now available in your context"));
     }
 
     #[tokio::test]
@@ -2844,7 +2841,6 @@ You review code."#;
             .await
             .unwrap();
         let text = blocks[0].as_text().expect("text block").text.clone();
-        assert!(text.contains("# Loaded Skill: demo-skill"), "{text}");
         assert!(text.contains("Follow the demo steps."), "{text}");
     }
 

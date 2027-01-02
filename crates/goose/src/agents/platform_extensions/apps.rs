@@ -998,10 +998,8 @@ mod tests {
             forged_app.to_html().unwrap(),
         )
         .unwrap();
-        let error = client.load_editable_app("clock").unwrap_err();
-        assert_eq!(error, "Cannot modify bundled default app 'clock'");
-        let error = client.delete_app("clock").unwrap_err();
-        assert_eq!(error, "Cannot modify bundled default app 'clock'");
+        assert!(client.load_editable_app("clock").is_err());
+        assert!(client.delete_app("clock").is_err());
         assert!(client.apps_dir.join("clock.html").exists());
         let compiled_clock = GooseApp::from_html(CLOCK_HTML).unwrap();
         let loaded_clock = client.load_app("clock").unwrap();

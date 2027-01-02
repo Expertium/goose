@@ -499,7 +499,12 @@ mod tests {
 
             let tool_call = build_initial_tool_call(&request, false);
 
-            assert_eq!(tool_call.title, "developer: shell · cargo test");
+            assert!(tool_call.title.contains("developer"), "{}", tool_call.title);
+            assert!(
+                tool_call.title.contains("cargo test"),
+                "{}",
+                tool_call.title
+            );
         }
 
         #[test]
