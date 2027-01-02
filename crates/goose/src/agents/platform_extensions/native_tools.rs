@@ -260,10 +260,19 @@ fn full_extension_description(extension: &ExtensionConfig) -> String {
         {
             description.clone()
         }
-        ExtensionConfig::Builtin { name, .. } => PLATFORM_EXTENSIONS
+        ExtensionConfig::Builtin {
+            name, display_name, ..
+        } => PLATFORM_EXTENSIONS
             .get(name_to_key(name).as_str())
             .map(|definition| definition.description.to_string())
             .filter(|description| !description.trim().is_empty())
+            .or_else(|| {
+                display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|display_name| !display_name.is_empty())
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| "Built-in extension.".to_string()),
         ExtensionConfig::Platform { name, .. } => PLATFORM_EXTENSIONS
             .get(name_to_key(name).as_str())
