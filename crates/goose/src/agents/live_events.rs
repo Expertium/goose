@@ -45,13 +45,11 @@ impl LiveEventQueue {
         }
         if state.entries.len() >= self.capacity {
             if !matches!(event, SessionLiveEvent::ActiveRun(_)) {
-                // Ordinary events are dropped when the queue is full so a stalled
-                // connection cannot grow memory.
+                // Ordinary events are dropped when full, so a stalled connection cannot grow memory.
                 return;
             }
-            // Run state is never dropped: make room by discarding an older queued run
-            // state, or the oldest event when there is none, so a connection that fell
-            // behind still ends up on the latest busy/idle state.
+            // Run state is never dropped: discard an older queued run state, or the oldest
+            // event, so a lagging connection still ends on the latest busy/idle state.
             let removable = state
                 .entries
                 .iter()
@@ -87,8 +85,7 @@ impl LiveEventQueue {
     }
 }
 
-/// Sending half of one connection's live-event queue. Clones feed the same queue; the
-/// receiver sees the stream end when the last clone is dropped.
+/// Sending half of one connection's live-event queue; clones feed the same queue.
 pub(crate) struct LiveEventSender {
     queue: Arc<LiveEventQueue>,
 }
@@ -109,8 +106,7 @@ impl LiveEventSender {
         self.queue.push(event);
     }
 
-    /// Waits until the receiver has handled every event queued so far, so an update sent
-    /// directly to the connection afterwards cannot overtake a queued one.
+    /// Waits until the receiver handled every queued event, so a later direct update cannot overtake it.
     pub(crate) async fn drain(&self) {
         self.queue.drain().await;
     }

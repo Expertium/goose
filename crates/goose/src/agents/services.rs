@@ -2084,6 +2084,30 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_run_that_was_never_announced_busy_is_not_announced_idle() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 100);
+            let (requester, _requester_rx) = live_attachment("requester");
+            let (watcher, mut watcher_rx) = live_attachment("watcher");
+            services
+                .start_prompt_run("s", 1, requester, "run-1".into(), CancellationToken::new())
+                .await
+                .unwrap();
+            services.attach_session("s", 2, watcher).await;
+
+            let mut requester_notified = false;
+            assert!(services
+                .runtime
+                .finish_run_announcing_idle("s", "run-1", 1, || requester_notified = true));
+
+            assert!(
+                !requester_notified,
+                "the requester was never told the run was busy"
+            );
+            assert!(watcher_rx.try_recv().is_err());
+        }
+
+        #[tokio::test]
         async fn draining_a_connection_waits_for_its_queued_events() {
             let temp_dir = TempDir::new().unwrap();
             let services = test_services(&temp_dir, 100);
@@ -2114,7 +2138,7 @@ mod tests {
             ));
             assert!(
                 second_rx.try_recv().is_err(),
-                "the forwarder has now handled everything queued before the drain"
+                "the queue is empty after the idle"
             );
             tokio::time::timeout(std::time::Duration::from_secs(5), &mut draining)
                 .await

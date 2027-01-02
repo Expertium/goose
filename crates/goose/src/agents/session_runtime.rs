@@ -30,9 +30,8 @@ pub enum SessionLiveEvent {
 pub struct Attachment {
     pub client: ClientContext,
     pub session_names: Option<mpsc::UnboundedSender<SessionNameUpdate>>,
-    /// Bounded per-connection queue of live session events. Publishing never blocks: a
-    /// connection that stops draining loses ordinary live updates instead of growing a
-    /// queue without limit, but the latest run state (busy/idle) is always kept.
+    /// Bounded per-connection queue of live session events: publishing never blocks and a
+    /// connection that stops draining keeps the latest run state (busy/idle) only.
     pub(crate) live_events: Option<LiveEventSender>,
 }
 
@@ -45,8 +44,7 @@ pub struct SessionRuntime {
     attachments: Mutex<HashMap<String, IndexMap<u64, Attachment>>>,
     steer_queues: Mutex<HashMap<String, SteerQueue>>,
     lifetimes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Runs whose busy state was published to the attached connections, as
-    /// `(session_id, run_id)`: their idle state is announced to those connections too.
+    /// `(session_id, run_id)` pairs already announced busy; their idle is announced too.
     announced_runs: Mutex<HashSet<(String, String)>>,
     pub(super) confirmations: ToolConfirmationCoordinator,
     pub runs: Arc<ActiveRunRegistry>,
@@ -117,9 +115,8 @@ impl SessionRuntime {
         }
     }
 
-    /// Waits until everything already queued for `connection` on this session has been
-    /// handed to its live forwarder, so a direct run-state update sent afterwards cannot
-    /// overtake a queued one (for example the previous run's idle).
+    /// Waits until everything queued for `connection` on this session reached its live
+    /// forwarder, so a direct run-state update sent afterwards cannot overtake it.
     pub(crate) async fn drain_connection_events(&self, session_id: &str, connection: u64) {
         let sender = {
             let attachments = self.attachments.lock().expect("session runtime poisoned");
@@ -201,8 +198,7 @@ impl SessionRuntime {
         self.send_to_attachments(session_id, None, event);
     }
 
-    /// Publish to every attached connection except `connection`, so the connection that
-    /// reads the turn's own stream is not told about the turn a second time.
+    /// Publish to every attached connection except `connection`, which already reads the turn.
     pub(super) fn publish_except(
         &self,
         session_id: &str,
@@ -213,8 +209,7 @@ impl SessionRuntime {
         self.send_to_attachments(session_id, Some(connection), event);
     }
 
-    /// Remembers that a run's busy state went out to the attached connections, so its idle
-    /// state is only announced to them when they could have seen the busy state.
+    /// Remembers a run's busy publish; its idle is announced to those connections too.
     fn record_announced_run(&self, session_id: &str, event: &SessionLiveEvent) {
         if let SessionLiveEvent::ActiveRun(Some(run_id)) = event {
             self.announced_runs
@@ -291,11 +286,10 @@ impl SessionRuntime {
         })
     }
 
-    /// Finishes the run and announces the idle transition inside the run-transition lock:
-    /// `notify_requester` tells the connection that streamed the turn directly, and every
-    /// other attached connection receives a live `ActiveRun(None)` event. Because both
-    /// happen before the lock is released, a newer run's busy announcement can never
-    /// overtake this idle one.
+    /// Finishes the run and announces idle inside the run-transition lock: `notify_requester`
+    /// tells the streaming connection directly and every other attached connection gets a
+    /// live `ActiveRun(None)`, so a newer run's busy cannot overtake this idle. A run that was
+    /// never announced as busy is announced as idle to nobody.
     pub(crate) fn finish_run_announcing_idle(
         &self,
         session_id: &str,
@@ -305,8 +299,8 @@ impl SessionRuntime {
     ) -> bool {
         self.runs.finish_agent_run(session_id, run_id, || {
             self.discard_pending_steers(session_id);
-            notify_requester();
             if self.take_announced_run(session_id, run_id) {
+                notify_requester();
                 self.publish_except(
                     session_id,
                     requester_connection,

@@ -144,6 +144,7 @@ impl AcpServer {
 #[cfg(all(test, feature = "scheduler"))]
 mod tests {
     use super::*;
+    use crate::agents::SessionLiveEvent;
 
     fn server(data_dir: std::path::PathBuf, enable_scheduler: bool) -> AcpServer {
         AcpServer::new_for_test(
@@ -255,21 +256,14 @@ mod tests {
         running.test_drop_active_run_guard("session-1", "run-1");
         tokio::task::yield_now().await;
 
-        let events: Vec<_> = std::iter::from_fn(|| watcher_events.try_recv().ok()).collect();
-        assert_eq!(
-            events.len(),
-            2,
-            "a dropped prompt future must publish exactly one busy and one idle event to the \
-             other connection"
-        );
-        assert!(matches!(
-            events[0],
-            crate::agents::SessionLiveEvent::ActiveRun(Some(ref run_id)) if run_id == "run-1"
-        ));
+        let busy = watcher_events.try_recv().unwrap();
+        assert!(matches!(busy, SessionLiveEvent::ActiveRun(Some(ref id)) if id == "run-1"));
+        let idle = watcher_events.try_recv().unwrap();
         assert!(
-            matches!(events[1], crate::agents::SessionLiveEvent::ActiveRun(None)),
-            "the other connection must learn that the run ended"
+            matches!(idle, SessionLiveEvent::ActiveRun(None)),
+            "a dropped prompt is idle"
         );
+        assert!(watcher_events.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -293,14 +287,14 @@ mod tests {
         assert!(failed.is_err());
         assert!(
             watcher_events.try_recv().is_err(),
-            "a run whose prompting connection was never told must not be announced as busy"
+            "not busy when the requester was not told"
         );
 
         running.test_drop_active_run_guard("session-1", "run-1");
         tokio::task::yield_now().await;
         assert!(
             watcher_events.try_recv().is_err(),
-            "a run that was never announced as busy must not be announced as idle either"
+            "no idle for a never-busy run"
         );
     }
 

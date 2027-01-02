@@ -1,10 +1,5 @@
-//! Regression tests for live session updates on foreground (`session/prompt`) turns.
-//!
-//! A prompt streams directly to the connection that sent it. Every other connection
-//! that has the same session open (for example the desktop UI while a watchdog, the
-//! Discord bridge or another client drives the session) must also see the streamed
-//! reply and the busy/idle transition live, exactly once, and the prompting connection
-//! must not get the same turn twice.
+//! A foreground prompt streams to every connection that has the session open (the
+//! desktop UI included) exactly once, in order: busy, chunks, idle.
 
 #![recursion_limit = "256"]
 #[allow(dead_code)]
@@ -99,12 +94,7 @@ fn assert_one_live_turn(updates: &[SessionNotification], before: usize, label: &
     let busy_index = updates
         .iter()
         .position(|notification| matches!(active_run_id(&notification.update), Some(Some(_))))
-        .unwrap_or_else(|| {
-            panic!(
-                "{label}: foreground run never announced busy, got {:?}",
-                updates.iter().map(|n| &n.update).collect::<Vec<_>>()
-            )
-        });
+        .unwrap_or_else(|| panic!("{label}: foreground run never announced busy"));
     assert!(
         updates[..busy_index]
             .iter()
