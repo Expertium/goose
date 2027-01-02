@@ -281,15 +281,16 @@ impl SessionRuntime {
         self.publish_except(session_id, connection, event);
     }
 
-    /// Runs `action` while holding the run-transition lock only when no run is active for the
-    /// session, so a stale idle cannot overtake a newer run's busy update.
-    pub(crate) fn unless_run_active<T>(
+    /// Runs `action` while holding the run-transition lock unless `connection` is streaming the
+    /// active prompt run directly, so a stale idle cannot overtake a newer run's direct busy.
+    pub(crate) fn unless_connection_prompts<T>(
         &self,
         session_id: &str,
+        connection: u64,
         action: impl FnOnce() -> T,
     ) -> Option<T> {
         let _transition = self.runs.lock_transition();
-        (!self.runs.is_active(session_id)).then(action)
+        (self.runs.agent_run_requester(session_id) != Some(connection)).then(action)
     }
 
     pub(super) fn discard_pending_steers(&self, session_id: &str) {

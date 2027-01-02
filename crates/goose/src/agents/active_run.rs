@@ -9,6 +9,8 @@ use tokio_util::sync::CancellationToken;
 struct ActiveRun {
     run_id: String,
     cancel_token: CancellationToken,
+    /// Connection that streams the prompt run directly; `None` for background and delegations.
+    requester: Option<u64>,
 }
 
 struct SessionRunState {
@@ -55,7 +57,7 @@ impl ActiveRunRegistry {
         run_id: String,
         cancel_token: CancellationToken,
     ) -> Result<(), StartRunError> {
-        self.start_prompt_run_then(session_id, run_id, cancel_token, || {})
+        self.start_prompt_run_then(session_id, run_id, cancel_token, None, || {})
     }
 
     /// Registers the prompt run and runs `announced` while the transition lock is still held, so
@@ -65,6 +67,7 @@ impl ActiveRunRegistry {
         session_id: &str,
         run_id: String,
         cancel_token: CancellationToken,
+        requester: Option<u64>,
         announced: impl FnOnce(),
     ) -> Result<(), StartRunError> {
         let _transition = self.lock_transition();
@@ -88,6 +91,7 @@ impl ActiveRunRegistry {
                 agent_run: Some(ActiveRun {
                     run_id,
                     cancel_token,
+                    requester,
                 }),
                 live_active: false,
             },
@@ -122,6 +126,7 @@ impl ActiveRunRegistry {
         state.agent_run = Some(ActiveRun {
             run_id,
             cancel_token,
+            requester: None,
         });
         Ok(())
     }
@@ -148,8 +153,19 @@ impl ActiveRunRegistry {
         state.agent_run = Some(ActiveRun {
             run_id,
             cancel_token,
+            requester: None,
         });
         Ok(())
+    }
+
+    /// The connection streaming the active prompt run directly, if a prompt started it.
+    pub(crate) fn agent_run_requester(&self, session_id: &str) -> Option<u64> {
+        self.runs_by_session
+            .lock()
+            .expect("active run lock poisoned")
+            .get(session_id)
+            .and_then(|state| state.agent_run.as_ref())
+            .and_then(|run| run.requester)
     }
 
     pub(crate) fn agent_run_id(&self, session_id: &str) -> Option<String> {

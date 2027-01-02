@@ -1206,6 +1206,7 @@ impl AcpConnection {
             Arc::clone(&self.services),
             SessionId::new(session_id),
             session_id.to_string(),
+            self.connection_id,
             self.supports_goose_custom_notifications(),
         ));
         let client = client_context(

@@ -761,15 +761,19 @@ impl StateMachineServices {
             let _lifetime = self.runtime.lock_lifetime(session_id).await;
             let announced = run_id.clone();
             let runtime = &self.runtime;
-            runtime
-                .runs
-                .start_prompt_run_then(session_id, run_id, cancel_token, || {
+            runtime.runs.start_prompt_run_then(
+                session_id,
+                run_id,
+                cancel_token,
+                Some(connection),
+                || {
                     runtime.publish_except(
                         session_id,
                         connection,
                         SessionLiveEvent::ActiveRun(Some(announced)),
                     );
-                })?;
+                },
+            )?;
             self.extension_manager
                 .attach_client(session_id, attachment.client.clone());
             self.runtime.attach(session_id, connection, attachment);
@@ -2359,11 +2363,13 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_stale_idle_is_only_sent_while_no_run_is_active() {
+        async fn a_stale_idle_is_skipped_only_for_the_connection_that_is_prompting() {
             let temp_dir = TempDir::new().unwrap();
             let services = test_services(&temp_dir, 100);
             assert_eq!(
-                services.runtime.unless_run_active("s", || "idle"),
+                services
+                    .runtime
+                    .unless_connection_prompts("s", 1, || "idle"),
                 Some("idle")
             );
             services
@@ -2376,14 +2382,37 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(services.runtime.unless_run_active("s", || "idle"), None);
+            assert_eq!(
+                services
+                    .runtime
+                    .unless_connection_prompts("s", 1, || "idle"),
+                None
+            );
+            assert_eq!(
+                services
+                    .runtime
+                    .unless_connection_prompts("s", 2, || "idle"),
+                Some("idle")
+            );
             assert!(services
                 .runtime
                 .finish_run_announcing_idle("s", "run-1", 1, || {}));
             assert_eq!(
-                services.runtime.unless_run_active("s", || "idle"),
+                services
+                    .runtime
+                    .unless_connection_prompts("s", 1, || "idle"),
                 Some("idle")
             );
+
+            // Live Voice never announces busy to watchers, so it must not swallow their idle.
+            assert!(services.runtime.runs.start_live("s"));
+            assert_eq!(
+                services
+                    .runtime
+                    .unless_connection_prompts("s", 1, || "idle"),
+                Some("idle")
+            );
+            services.runtime.runs.finish_live("s");
         }
     }
 
