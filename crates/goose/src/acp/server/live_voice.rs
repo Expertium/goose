@@ -284,6 +284,7 @@ impl AcpConnection {
                 continue;
             }
             match event {
+                Ok(crate::agents::AgentEvent::Message(message)) if message.metadata.steer => {}
                 Ok(crate::agents::AgentEvent::Message(message)) => {
                     let is_user_visible = message.is_user_visible();
                     let is_visible_assistant = message.role == Role::Assistant && is_user_visible;

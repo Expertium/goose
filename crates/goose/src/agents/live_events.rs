@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::Notify;
 
 use super::SessionLiveEvent;
 
@@ -11,14 +11,10 @@ pub enum TryRecvError {
     Disconnected,
 }
 
-#[allow(clippy::large_enum_variant)]
-enum QueueEntry {
-    Event(SessionLiveEvent),
-    Barrier(oneshot::Sender<()>),
-}
-
 struct QueueState {
-    entries: VecDeque<QueueEntry>,
+    entries: VecDeque<SessionLiveEvent>,
+    pushed: u64,
+    removed: u64,
     senders: usize,
     receiver_alive: bool,
 }
@@ -27,6 +23,7 @@ struct LiveEventQueue {
     capacity: usize,
     state: Mutex<QueueState>,
     notify: Notify,
+    consumed: Notify,
 }
 
 impl LiveEventQueue {
@@ -43,46 +40,34 @@ impl LiveEventQueue {
         }
         if state.entries.len() >= self.capacity {
             if !matches!(event, SessionLiveEvent::ActiveRun(_)) {
-                // Ordinary events are dropped when full, so a stalled connection cannot grow memory.
                 return;
             }
-            // Run state is never dropped: discard an older queued run state, or the oldest
-            // event, so a lagging connection still ends on the latest busy/idle state.
+            // Run state is never dropped: discard an older run state or the oldest event.
             let removable = state
                 .entries
                 .iter()
-                .position(|entry| {
-                    matches!(entry, QueueEntry::Event(SessionLiveEvent::ActiveRun(_)))
-                })
-                .or_else(|| {
-                    state
-                        .entries
-                        .iter()
-                        .position(|entry| matches!(entry, QueueEntry::Event(_)))
-                });
-            if !state.entries.is_empty() {
-                state.entries.remove(removable.unwrap_or(0));
-            }
+                .position(|queued| matches!(queued, SessionLiveEvent::ActiveRun(_)))
+                .unwrap_or(0);
+            state.entries.remove(removable);
         }
-        state.entries.push_back(QueueEntry::Event(event));
+        state.entries.push_back(event);
+        state.pushed += 1;
         drop(state);
         self.notify.notify_one();
     }
 
     async fn drain(&self) {
-        let (ack_tx, ack_rx) = oneshot::channel();
-        {
-            let mut state = self.lock();
-            if !state.receiver_alive || state.senders == 0 {
+        let target = self.lock().pushed;
+        loop {
+            let notified = self.consumed.notified();
+            tokio::pin!(notified);
+            // Register interest before checking the queue so a pop in between is not missed.
+            notified.as_mut().enable();
+            if self.lock().removed >= target {
                 return;
             }
-            if state.entries.len() >= self.capacity {
-                state.entries.pop_front();
-            }
-            state.entries.push_back(QueueEntry::Barrier(ack_tx));
+            notified.await;
         }
-        self.notify.notify_one();
-        let _ = ack_rx.await;
     }
 }
 
@@ -110,12 +95,13 @@ impl LiveEventSender {
         self.queue.drain().await;
     }
 
-    /// Drops queued run-state updates so a stale idle cannot follow a newer busy.
-    pub(crate) fn discard_queued_run_state(&self) {
-        self.queue
-            .lock()
-            .entries
-            .retain(|entry| !matches!(entry, QueueEntry::Event(SessionLiveEvent::ActiveRun(_))));
+    /// Drops everything still queued, so stale events cannot arrive after a newer direct update.
+    pub(crate) fn discard_queued_events(&self) {
+        let mut state = self.queue.lock();
+        state.entries.clear();
+        state.removed = state.pushed;
+        drop(state);
+        self.queue.consumed.notify_waiters();
     }
 }
 
@@ -128,6 +114,7 @@ impl Drop for LiveEventSender {
         };
         if last {
             self.queue.notify.notify_waiters();
+            self.queue.consumed.notify_waiters();
         }
     }
 }
@@ -139,19 +126,17 @@ pub struct LiveEventReceiver {
 impl LiveEventReceiver {
     pub fn try_recv(&mut self) -> Result<SessionLiveEvent, TryRecvError> {
         let mut state = self.queue.lock();
-        loop {
-            match state.entries.pop_front() {
-                Some(QueueEntry::Event(event)) => return Ok(event),
-                Some(QueueEntry::Barrier(ack)) => {
-                    let _ = ack.send(());
-                }
-                None => break,
-            }
-        }
-        if state.senders == 0 {
-            return Err(TryRecvError::Disconnected);
-        }
-        Err(TryRecvError::Empty)
+        let Some(event) = state.entries.pop_front() else {
+            return if state.senders == 0 {
+                Err(TryRecvError::Disconnected)
+            } else {
+                Err(TryRecvError::Empty)
+            };
+        };
+        state.removed += 1;
+        drop(state);
+        self.queue.consumed.notify_waiters();
+        Ok(event)
     }
 
     pub async fn recv(&mut self) -> Option<SessionLiveEvent> {
@@ -159,7 +144,6 @@ impl LiveEventReceiver {
         loop {
             let notified = queue.notify.notified();
             tokio::pin!(notified);
-            // Register interest before checking the queue so a send in between is not missed.
             notified.as_mut().enable();
             match self.try_recv() {
                 Ok(event) => return Some(event),
@@ -175,6 +159,9 @@ impl Drop for LiveEventReceiver {
         let mut state = self.queue.lock();
         state.receiver_alive = false;
         state.entries.clear();
+        state.removed = state.pushed;
+        drop(state);
+        self.queue.consumed.notify_waiters();
     }
 }
 
@@ -183,10 +170,13 @@ pub fn live_events_channel(capacity: usize) -> (LiveEventSender, LiveEventReceiv
         capacity: capacity.max(1),
         state: Mutex::new(QueueState {
             entries: VecDeque::new(),
+            pushed: 0,
+            removed: 0,
             senders: 1,
             receiver_alive: true,
         }),
         notify: Notify::new(),
+        consumed: Notify::new(),
     });
     (
         LiveEventSender {

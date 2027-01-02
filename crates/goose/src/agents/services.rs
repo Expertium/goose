@@ -658,12 +658,6 @@ impl StateMachineServices {
     pub async fn steer(&self, session_id: &str, message: Message) -> Result<()> {
         let session = self.session_manager.get_session(session_id, false).await?;
         let prompt = agent_visible_message_text(&message);
-        if message.is_user_visible() {
-            self.publish_live_event(
-                session_id,
-                SessionLiveEvent::Message(Arc::new(message.user_visible_content().with_steer())),
-            );
-        }
         self.runtime.steer(session_id, message).await;
         self.emit_user_prompt_submit(&session, prompt).await;
         Ok(())
@@ -679,10 +673,6 @@ impl StateMachineServices {
             .await
         {
             return Ok(false);
-        }
-        if message.is_user_visible() {
-            let visible = message.user_visible_content().with_steer();
-            self.publish_live_event(session_id, SessionLiveEvent::Message(Arc::new(visible)));
         }
         self.emit_user_prompt_submit(&session, prompt).await;
         Ok(true)
@@ -2365,13 +2355,14 @@ mod tests {
             );
             for rx in [&mut first_rx, &mut second_rx] {
                 let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-                assert_eq!(events.len(), 3);
+                assert_eq!(events.len(), 4);
+                assert!(matches!(&events[0], SessionLiveEvent::Message(m) if m.metadata.steer));
                 assert!(matches!(
-                    events[0],
+                    events[1],
                     SessionLiveEvent::ActiveRun(Some(ref id)) if id == "run_1"
                 ));
-                assert!(matches!(events[1], SessionLiveEvent::Message(_)));
-                assert!(matches!(events[2], SessionLiveEvent::ActiveRun(None)));
+                assert!(matches!(events[2], SessionLiveEvent::Message(_)));
+                assert!(matches!(events[3], SessionLiveEvent::ActiveRun(None)));
             }
         }
 

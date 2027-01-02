@@ -130,7 +130,7 @@ impl SessionRuntime {
                 .await
                 .is_err()
             {
-                sender.discard_queued_run_state();
+                sender.discard_queued_events();
             }
         }
     }
@@ -260,7 +260,18 @@ impl SessionRuntime {
     }
 
     pub(super) async fn steer(&self, session_id: &str, message: Message) {
-        self.steer_queue(session_id).lock().await.push_back(message);
+        let queue = self.steer_queue(session_id);
+        let mut pending = queue.lock().await;
+        let _transition = self.runs.lock_transition();
+        self.publish_queued_steer(session_id, &message);
+        pending.push_back(message);
+    }
+
+    fn publish_queued_steer(&self, session_id: &str, message: &Message) {
+        if message.is_user_visible() {
+            let visible = message.user_visible_content().with_steer();
+            self.publish(session_id, SessionLiveEvent::Message(Arc::new(visible)));
+        }
     }
 
     pub(super) async fn steer_if_active(&self, session_id: &str, message: Message) -> bool {
@@ -276,6 +287,7 @@ impl SessionRuntime {
         if !self.is_busy(session_id) || !Arc::ptr_eq(&queue, &self.steer_queue(session_id)) {
             return false;
         }
+        self.publish_queued_steer(session_id, &message);
         pending.push_back(message);
         true
     }

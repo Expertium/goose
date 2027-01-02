@@ -148,11 +148,9 @@ fn foreground_prompt_streams_to_every_open_connection_exactly_once() {
         let (mut starter, mut watcher) =
             AcpServerConnection::new_pair(TestConnectionConfig::default(), openai).await;
 
-        // The starter creates the session and will prompt it.
         let SessionData { mut session, .. } = starter.new_session().await.unwrap();
         let session_id = session.session_id().0.to_string();
 
-        // The watcher opens the same session, like the desktop UI following it.
         watcher.load_session(&session_id, Vec::new()).await.unwrap();
         let watcher_updates_before = updates_for(&watcher, &session_id).len();
 
@@ -196,7 +194,6 @@ fn a_steer_reaches_the_watcher_exactly_once_after_busy() {
         watcher.load_session(&session_id, Vec::new()).await.unwrap();
         let before = updates_for(&watcher, &session_id).len();
 
-        let services = starter.services();
         let prompt =
             tokio::spawn(async move { s.prompt("start work", PermissionDecision::Cancel).await });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -208,18 +205,19 @@ fn a_steer_reaches_the_watcher_exactly_once_after_busy() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let steer = goose::conversation::message::Message::user().with_text("steer now");
-        assert!(services.steer_if_active(&session_id, steer).await.unwrap());
+        assert!(starter
+            .services()
+            .steer_if_active(&session_id, steer)
+            .await
+            .unwrap());
         prompt.await.unwrap().unwrap();
 
         let updates = wait_for_idle(&watcher, &session_id, before).await;
         let busy = updates
             .iter()
             .position(|n| matches!(active_run_id(&n.update), Some(Some(_))));
-        let steer: Vec<_> = updates
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| chunk_text(&n.update).as_deref() == Some("steer now"))
-            .map(|(index, _)| index)
+        let steer: Vec<_> = (0..updates.len())
+            .filter(|&i| chunk_text(&updates[i].update).as_deref() == Some("steer now"))
             .collect();
         assert_eq!(steer.len(), 1, "the watcher sees the steer exactly once");
         assert!(busy.is_some_and(|busy| busy < steer[0]), "busy first");
