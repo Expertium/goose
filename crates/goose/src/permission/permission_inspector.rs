@@ -836,6 +836,8 @@ mod tests {
             ),
             InspectionAction::Deny
         );
+    }
+
     #[tokio::test]
     async fn manage_extension_read_only_actions_skip_smart_approve_prompt() {
         let pm = Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep()));
