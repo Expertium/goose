@@ -61,12 +61,31 @@ pub(crate) fn is_read_only_manage_request(tool_name: &str, arguments: Option<&Js
     )
 }
 
-/// Legacy `extensionmanager` tool names that a manage request replaces. Stored user
-/// permissions on these names still apply to the native tool.
-pub(crate) fn legacy_manage_tool_names(
+fn send_message_argument<'a>(arguments: Option<&'a JsonObject>, key: &str) -> &'a str {
+    arguments
+        .and_then(|args| args.get(key))
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .trim()
+}
+
+/// Legacy tool names that a native tool replaces. Stored user permissions on these
+/// names still apply to the native tool. The removed `agent_messages` extension
+/// exposed prefixed tools; its `list_chats` permission only maps to the no-argument
+/// listing call and must not authorize a send.
+pub(crate) fn legacy_tool_names(
     tool_name: &str,
     arguments: Option<&JsonObject>,
 ) -> &'static [&'static str] {
+    if tool_name == agent_messages::SEND_MESSAGE_TOOL_NAME {
+        let listing = send_message_argument(arguments, "to").is_empty()
+            && send_message_argument(arguments, "message").is_empty();
+        return if listing {
+            &["agent_messages__send_message", "agent_messages__list_chats"]
+        } else {
+            &["agent_messages__send_message"]
+        };
+    }
     match requested_manage_action(tool_name, arguments) {
         Some("list" | "inspect") => &[
             "extensionmanager__search_available_extensions",
@@ -1467,5 +1486,34 @@ mod tests {
             !ok && text.contains("cannot send a message to the current chat"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn legacy_tool_names_cover_agent_messages_and_manage_tools() {
+        let send = json!({"to": "Planner", "message": "hello"});
+        let list = json!({});
+        let to_only = json!({"to": "Planner"});
+        assert_eq!(
+            legacy_tool_names("send_message", send.as_object()),
+            &["agent_messages__send_message"]
+        );
+        assert_eq!(
+            legacy_tool_names("send_message", to_only.as_object()),
+            &["agent_messages__send_message"]
+        );
+        assert_eq!(
+            legacy_tool_names("send_message", list.as_object()),
+            &["agent_messages__send_message", "agent_messages__list_chats"]
+        );
+        assert_eq!(
+            legacy_tool_names("send_message", None),
+            &["agent_messages__send_message", "agent_messages__list_chats"]
+        );
+        let enable = json!({"action": "enable", "name": "todo"});
+        assert_eq!(
+            legacy_tool_names(MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME, enable.as_object()),
+            &["extensionmanager__manage_extensions", "manage_extensions"]
+        );
+        assert!(legacy_tool_names("set_thinking_effort", None).is_empty());
     }
 }

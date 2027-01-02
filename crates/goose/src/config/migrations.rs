@@ -110,6 +110,11 @@ pub(crate) fn removed_extension_warning(name: &str) -> String {
          GOOSE_MOIM_MESSAGE_FILE are no longer read. Put persistent instructions in a \
          .goosehints file or a recipe instead."
             .to_string()
+    } else if name == "agent_messages" {
+        "The 'agent_messages' extension was removed from Goose: its capability still \
+         exists as the always-on native 'send_message' tool. This config entry is \
+         ignored and no longer enables or disables it."
+            .to_string()
     } else {
         format!("The '{name}' extension was removed from Goose and its config entry is ignored.")
     }
@@ -839,6 +844,23 @@ extensions:
         assert!(warnings[0].contains("tom"));
         assert!(warnings[0].contains("GOOSE_MOIM_MESSAGE_TEXT"));
         assert!(warnings[0].contains(".goosehints"));
+    }
+
+    #[test]
+    fn test_persisting_removed_agent_messages_entry_warns_about_send_message() {
+        let mut config: Mapping = serde_yaml::from_str(
+            "extensions:\n  agent_messages:\n    enabled: true\n    type: platform\n    name: agent_messages\n",
+        )
+        .unwrap();
+
+        let (removed, warnings) =
+            migrate_with_captured_warnings(&mut config, Some(&Mapping::new()));
+
+        assert!(removed);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("agent_messages"));
+        assert!(warnings[0].contains("send_message"));
+        assert!(warnings[0].contains("always-on"));
     }
 
     #[test]

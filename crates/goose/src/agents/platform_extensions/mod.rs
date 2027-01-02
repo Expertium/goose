@@ -384,6 +384,29 @@ mod removed_extension_tests {
     }
 
     #[test]
+    fn startup_warning_for_agent_messages_points_to_native_send_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower = dir.path().join("system.yaml");
+        let writable = dir.path().join("config.yaml");
+        std::fs::write(
+            &lower,
+            "extensions:\n  agent_messages:\n    type: platform\n    name: agent_messages\n    enabled: true\n",
+        )
+        .unwrap();
+        std::fs::write(&writable, "extensions: {}\n").unwrap();
+        let config =
+            Config::new_with_config_paths(vec![lower, writable], dir.path().join("secrets.yaml"))
+                .unwrap();
+        let logs = capture(|| warn_removed_extension_config(&config));
+        assert!(
+            logs.iter().any(|log| log.contains("agent_messages")
+                && log.contains("send_message")
+                && log.contains("always-on")),
+            "{logs:?}"
+        );
+    }
+
+    #[test]
     fn removed_tom_extension_stays_prefixed() {
         assert!(!is_unprefixed_with("tom", None));
         assert!(!is_unprefixed_with("chatrecall", None));
