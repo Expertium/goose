@@ -18,7 +18,7 @@ use crate::agents::state_machine::{
 };
 use crate::agents::{
     Attachment, ExtensionConfig, ExtensionLoadResult, GoosePlatform, SessionConfig,
-    StateMachineServices, StateMachineServicesConfig,
+    SessionLiveEvent, StateMachineServices, StateMachineServicesConfig,
 };
 use crate::config::base::CONFIG_YAML_NAME;
 use crate::config::extensions::{configured_enabled_state, get_enabled_extensions_with_config};
@@ -251,12 +251,14 @@ struct AgentStreamOutcome {
 /// has active run".
 ///
 /// The explicit clear still runs on normal paths; this drop is then a no-op
-/// because the entry (matched by run id) is already gone.
+/// because the entry (matched by run id) is already gone. For prompt runs it also
+/// tells the other connections the session is idle.
 struct ActiveRunDropGuard {
     services: Arc<StateMachineServices>,
     session_id: String,
     run_id: String,
     cancel_token: CancellationToken,
+    announce_idle: bool,
 }
 
 impl Drop for ActiveRunDropGuard {
@@ -264,8 +266,15 @@ impl Drop for ActiveRunDropGuard {
         self.cancel_token.cancel();
         self.services
             .runtime
-            .finish_run(&self.session_id, &self.run_id, false);
+            .finish_run(&self.session_id, &self.run_id, self.announce_idle);
     }
+}
+
+/// The live-event copy of a streamed message, or `None` when the message is hidden.
+fn live_message_event(message: &crate::conversation::message::Message) -> Option<SessionLiveEvent> {
+    message
+        .is_user_visible()
+        .then(|| SessionLiveEvent::Message(Arc::new(message.user_visible_content())))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -976,7 +985,29 @@ impl AcpConnection {
             session_id: session_id.to_string(),
             run_id: run_id.to_string(),
             cancel_token: CancellationToken::new(),
+            announce_idle: true,
         });
+    }
+
+    #[cfg(all(test, feature = "scheduler"))]
+    pub(crate) async fn test_attach_live_events(
+        &self,
+        session_id: &str,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<SessionLiveEvent> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client_context(&self.services.goose_platform, None);
+        self.services
+            .attach_session(
+                session_id,
+                self.connection_id,
+                Attachment {
+                    client,
+                    session_names: None,
+                    live_events: Some(tx),
+                },
+            )
+            .await;
+        rx
     }
 
     #[cfg(all(test, feature = "scheduler"))]
@@ -1175,6 +1206,7 @@ impl AcpConnection {
             Arc::clone(&self.services),
             SessionId::new(session_id),
             session_id.to_string(),
+            self.connection_id,
             self.supports_goose_custom_notifications(),
         ));
         let client = client_context(
@@ -2008,7 +2040,37 @@ impl AcpConnection {
         Ok(())
     }
 
-    async fn clear_active_run(&self, session_id: &str, run_id: &str) {
+    /// Ends the run and tells every connection that has the session open that it is idle: the
+    /// prompting one directly, the others by live event, before a newer run's busy can go out.
+    async fn clear_active_run(
+        &self,
+        cx: &ConnectionTo<Client>,
+        session_id: &SessionId,
+        run_id: &str,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let goose_session_id = session_id.0.as_ref();
+        let mut direct: Result<(), agent_client_protocol::Error> = Ok(());
+        self.services.runtime.finish_run_announcing_idle(
+            goose_session_id,
+            run_id,
+            self.connection_id,
+            || direct = Self::send_active_run_update(cx, session_id, None),
+        );
+        if self
+            .closed_session_ids
+            .lock()
+            .await
+            .contains(goose_session_id)
+        {
+            self.services
+                .release_session_if_closed(goose_session_id)
+                .await;
+        }
+        direct
+    }
+
+    /// Ends the run without a live update; the caller announces its own state (Live Voice).
+    async fn clear_active_run_quietly(&self, session_id: &str, run_id: &str) {
         self.services.runtime.finish_run(session_id, run_id, false);
 
         if self.closed_session_ids.lock().await.contains(session_id) {
@@ -2055,6 +2117,14 @@ impl AcpConnection {
                 SessionInfoUpdate::new().meta(active_run_meta(active_run_id)),
             ),
         ))
+    }
+
+    /// Publishes a live event of this connection's run to every other connection, but only while
+    /// that run is still active, so a cancelled or superseded task cannot publish after its idle.
+    fn publish_run_event(&self, session_id: &str, run_id: &str, event: SessionLiveEvent) {
+        self.services
+            .runtime
+            .publish_run_event(session_id, run_id, self.connection_id, event);
     }
 
     fn send_queued_steer_update(
@@ -2225,6 +2295,7 @@ impl AcpConnection {
         cx: &ConnectionTo<Client>,
         acp_session_id: &SessionId,
         session_id: &str,
+        run_id: &str,
         cancel_token: &CancellationToken,
         mut stream: BoxStream<'_, Result<crate::agents::AgentEvent>>,
     ) -> Result<AgentStreamOutcome, agent_client_protocol::Error> {
@@ -2291,24 +2362,42 @@ impl AcpConnection {
                             self.spawn_ready_chain_summary(chain, acp_session_id, cx);
                         }
                     }
+
+                    // Hidden messages stay private. A consumed steer reaches the other
+                    // connections here, marked as a steer, exactly once.
+                    if let Some(event) = live_message_event(&message) {
+                        self.publish_run_event(session_id, run_id, event);
+                    }
                 }
                 Ok(crate::agents::AgentEvent::McpNotification((request_id, notification))) => {
-                    if let Some(update) =
-                        tool_notifications::tool_notification_update(request_id, notification)
-                    {
+                    if let Some(update) = tool_notifications::tool_notification_update(
+                        request_id.clone(),
+                        notification.clone(),
+                    ) {
                         let tool_call_notifier = ToolCallNotifier::new(cx, acp_session_id);
                         tool_call_notifier.send_update(update)?;
                     }
+                    self.publish_run_event(
+                        session_id,
+                        run_id,
+                        SessionLiveEvent::McpNotification((request_id, notification)),
+                    );
                 }
                 Ok(crate::agents::AgentEvent::MessageUsage { message_id, usage }) => {
                     if self.supports_goose_custom_notifications() {
                         cx.send_notification(GooseSessionNotification {
                             session_id: session_id.to_string(),
                             update: GooseSessionUpdate::MessageUsage(message_usage_update(
-                                message_id, &usage,
+                                message_id.clone(),
+                                &usage,
                             )),
                         })?;
                     }
+                    self.publish_run_event(
+                        session_id,
+                        run_id,
+                        SessionLiveEvent::MessageUsage { message_id, usage },
+                    );
                 }
                 Ok(crate::agents::AgentEvent::Usage(_)) => {
                     output_limit.reset();
@@ -2327,6 +2416,7 @@ impl AcpConnection {
                     {
                         warn!(session_id, ?error, "Failed to send mid-turn usage update");
                     }
+                    self.publish_run_event(session_id, run_id, SessionLiveEvent::Usage);
                 }
                 Ok(crate::agents::AgentEvent::HistoryReplaced(_)) => {
                     output_limit.reset();
@@ -2358,6 +2448,7 @@ impl AcpConnection {
                             }),
                         })?;
                     }
+                    self.publish_run_event(session_id, run_id, SessionLiveEvent::HistoryReplaced);
                 }
                 Err(error) => {
                     return Err(agent_client_protocol::Error::internal_error()
@@ -2432,16 +2523,16 @@ impl AcpConnection {
             session_id: session_id.clone(),
             run_id: run_id.clone(),
             cancel_token: cancel_token.clone(),
+            announce_idle: true,
         };
 
         if cancel_token.is_cancelled() {
-            self.clear_active_run(&session_id, &run_id).await;
-            Self::send_active_run_update(cx, &args.session_id, None)?;
+            self.clear_active_run(cx, &args.session_id, &run_id).await?;
             return Ok(PromptResponse::new(StopReason::Cancelled));
         }
 
         if let Err(error) = Self::send_active_run_update(cx, &args.session_id, Some(&run_id)) {
-            self.clear_active_run(&session_id, &run_id).await;
+            let _ = self.clear_active_run(cx, &args.session_id, &run_id).await;
             return Err(error);
         }
 
@@ -2449,8 +2540,7 @@ impl AcpConnection {
             .send_local_inference_progress_update(cx, &args.session_id, &session_id)
             .await
         {
-            self.clear_active_run(&session_id, &run_id).await;
-            let _ = Self::send_active_run_update(cx, &args.session_id, None);
+            let _ = self.clear_active_run(cx, &args.session_id, &run_id).await;
             return Err(error);
         }
 
@@ -2475,19 +2565,23 @@ impl AcpConnection {
         let stream = match reply.await {
             Ok(stream) => stream,
             Err(error) => {
-                self.clear_active_run(&session_id, &run_id).await;
-                let _ = Self::send_active_run_update(cx, &args.session_id, None);
+                let _ = self.clear_active_run(cx, &args.session_id, &run_id).await;
                 return Err(agent_client_protocol::Error::internal_error()
                     .data(format!("Error getting agent reply: {error}")));
             }
         };
-        let forward =
-            self.forward_agent_stream(cx, &args.session_id, &session_id, &cancel_token, stream);
+        let forward = self.forward_agent_stream(
+            cx,
+            &args.session_id,
+            &session_id,
+            &run_id,
+            &cancel_token,
+            stream,
+        );
         #[cfg(feature = "otel")]
         let forward = opentelemetry::context::FutureExt::with_context(forward, trace_cx);
         let stream_result = forward.await;
-        self.clear_active_run(&session_id, &run_id).await;
-        Self::send_active_run_update(cx, &args.session_id, None)?;
+        self.clear_active_run(cx, &args.session_id, &run_id).await?;
         let usage_result = self
             .send_session_usage_updates(cx, &args.session_id, &session_id, &mut None, &mut None)
             .await;
@@ -4384,5 +4478,19 @@ print(\"hello, world\")
             CancelAgentRunResult::Cancelled
         );
         assert!(next_token.is_cancelled());
+    }
+
+    #[test]
+    fn hidden_messages_are_not_published_to_other_connections() {
+        let hidden = crate::conversation::message::Message::user()
+            .with_text("secret")
+            .agent_only();
+        assert!(live_message_event(&hidden).is_none());
+
+        let visible = crate::conversation::message::Message::assistant().with_text("hello");
+        assert!(matches!(
+            live_message_event(&visible),
+            Some(SessionLiveEvent::Message(_))
+        ));
     }
 }

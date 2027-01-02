@@ -6,6 +6,7 @@ pub(super) fn spawn_live_session_forwarder(
     services: Arc<StateMachineServices>,
     acp_session_id: SessionId,
     goose_session_id: String,
+    connection: u64,
     supports_goose_custom_notifications: bool,
 ) -> mpsc::UnboundedSender<SessionLiveEvent> {
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -15,6 +16,7 @@ pub(super) fn spawn_live_session_forwarder(
             services,
             acp_session_id,
             goose_session_id,
+            connection,
             supports_goose_custom_notifications,
             output_token_limit_reached: false,
             output_limit: OutputTokenLimitTracker::default(),
@@ -41,6 +43,7 @@ struct LiveSessionForwarder {
     services: Arc<StateMachineServices>,
     acp_session_id: SessionId,
     goose_session_id: String,
+    connection: u64,
     supports_goose_custom_notifications: bool,
     output_token_limit_reached: bool,
     output_limit: OutputTokenLimitTracker,
@@ -57,11 +60,23 @@ impl LiveSessionForwarder {
         match event {
             SessionLiveEvent::ActiveRun(run_id) => {
                 self.reset_for_turn();
-                AcpConnection::send_active_run_update(
-                    &self.cx,
-                    &self.acp_session_id,
-                    run_id.as_deref(),
-                )
+                if run_id.is_some() {
+                    return AcpConnection::send_active_run_update(
+                        &self.cx,
+                        &self.acp_session_id,
+                        run_id.as_deref(),
+                    );
+                }
+                // A stale idle must not land after a newer run's direct busy update on the
+                // connection that started that run, so skip it only for that connection, under
+                // the run-transition lock registration and finish also take. Sending is a
+                // synchronous enqueue, never an await here.
+                self.services
+                    .runtime
+                    .unless_connection_prompts(&self.goose_session_id, self.connection, || {
+                        AcpConnection::send_active_run_update(&self.cx, &self.acp_session_id, None)
+                    })
+                    .unwrap_or(Ok(()))
             }
             SessionLiveEvent::Message(message) => self.forward_message(&message).await,
             SessionLiveEvent::McpNotification((request_id, notification)) => {
@@ -461,6 +476,7 @@ mod tests {
                         services: services_for_forwarder,
                         acp_session_id: SessionId::new("acp-live".to_string()),
                         goose_session_id: goose_session_for_forwarder,
+                        connection: 0,
                         supports_goose_custom_notifications: supports_custom,
                         output_token_limit_reached: false,
                         output_limit: OutputTokenLimitTracker::default(),

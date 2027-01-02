@@ -184,6 +184,26 @@ impl SessionRuntime {
         }
     }
 
+    /// Publishes a live event to every attachment except `connection`, which gets it directly.
+    pub(crate) fn publish_except(
+        &self,
+        session_id: &str,
+        connection: u64,
+        event: SessionLiveEvent,
+    ) {
+        let attachments = self.attachments.lock().expect("session runtime poisoned");
+        let Some(connections) = attachments.get(session_id) else {
+            return;
+        };
+        for (id, attachment) in connections {
+            if *id != connection {
+                if let Some(sender) = &attachment.live_events {
+                    let _ = sender.send(event.clone());
+                }
+            }
+        }
+    }
+
     pub(super) fn steer_queue(&self, session_id: &str) -> SteerQueue {
         self.steer_queues
             .lock()
@@ -221,6 +241,56 @@ impl SessionRuntime {
                 self.publish(session_id, SessionLiveEvent::ActiveRun(None));
             }
         })
+    }
+
+    /// Finishes the run and announces idle inside the run-transition lock: `notify_requester`
+    /// tells the streaming connection directly, and every other attached connection gets a live
+    /// `ActiveRun(None)`.
+    pub(crate) fn finish_run_announcing_idle(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        requester_connection: u64,
+        notify_requester: impl FnOnce(),
+    ) -> bool {
+        self.runs.finish_agent_run(session_id, run_id, || {
+            self.discard_pending_steers(session_id);
+            notify_requester();
+            self.publish_except(
+                session_id,
+                requester_connection,
+                SessionLiveEvent::ActiveRun(None),
+            );
+        })
+    }
+
+    /// Publishes one live event of `run_id` to every attachment except `connection`, only while
+    /// `run_id` is still the active run, so a cancelled or superseded task cannot publish after
+    /// its idle.
+    pub(crate) fn publish_run_event(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        connection: u64,
+        event: SessionLiveEvent,
+    ) {
+        let _transition = self.runs.lock_transition();
+        if self.runs.agent_run_id(session_id).as_deref() != Some(run_id) {
+            return;
+        }
+        self.publish_except(session_id, connection, event);
+    }
+
+    /// Runs `action` while holding the run-transition lock unless `connection` is streaming the
+    /// active prompt run directly, so a stale idle cannot overtake a newer run's direct busy.
+    pub(crate) fn unless_connection_prompts<T>(
+        &self,
+        session_id: &str,
+        connection: u64,
+        action: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let _transition = self.runs.lock_transition();
+        (self.runs.agent_run_requester(session_id) != Some(connection)).then(action)
     }
 
     pub(super) fn discard_pending_steers(&self, session_id: &str) {

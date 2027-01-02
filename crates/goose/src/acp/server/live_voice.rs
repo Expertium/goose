@@ -215,6 +215,7 @@ impl AcpConnection {
             session_id: session_id.clone(),
             run_id: run_id.clone(),
             cancel_token: cancel_token.clone(),
+            announce_idle: false,
         };
 
         Ok(async move {
@@ -254,7 +255,7 @@ impl AcpConnection {
         {
             Ok(stream) => stream,
             Err(_) => {
-                self.clear_active_run(&session_id, &run_id).await;
+                self.clear_active_run_quietly(&session_id, &run_id).await;
                 let _ = Self::send_active_run_update(&cx, &acp_session_id, None);
                 return "Goose couldn't start the task.".into();
             }
@@ -342,14 +343,14 @@ impl AcpConnection {
                 }
                 Ok(_) => {}
                 Err(_) => {
-                    self.clear_active_run(&session_id, &run_id).await;
+                    self.clear_active_run_quietly(&session_id, &run_id).await;
                     let _ = Self::send_active_run_update(&cx, &acp_session_id, None);
                     return "The task failed before it could complete.".into();
                 }
             }
         }
 
-        self.clear_active_run(&session_id, &run_id).await;
+        self.clear_active_run_quietly(&session_id, &run_id).await;
         let _ = Self::send_active_run_update(&cx, &acp_session_id, None);
         if cancel_token.is_cancelled() {
             return "The task was cancelled.".into();

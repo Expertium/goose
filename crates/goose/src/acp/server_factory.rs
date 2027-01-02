@@ -144,6 +144,7 @@ impl AcpServer {
 #[cfg(all(test, feature = "scheduler"))]
 mod tests {
     use super::*;
+    use crate::agents::SessionLiveEvent;
 
     fn server(data_dir: std::path::PathBuf, enable_scheduler: bool) -> AcpServer {
         AcpServer::new_for_test(
@@ -208,6 +209,33 @@ mod tests {
             .unwrap();
 
         assert_eq!(run_id, "run-1");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_prompt_future_tells_the_other_connections_it_is_idle() {
+        let root = tempfile::tempdir().unwrap();
+        let server = server(root.path().to_path_buf(), false);
+
+        let running = server.create_connection().await.unwrap();
+        let watcher = server.create_connection().await.unwrap();
+        let mut watcher_events = watcher.test_attach_live_events("session-1").await;
+
+        running
+            .test_start_active_run("session-1", "run-1".to_string())
+            .await
+            .unwrap();
+        let busy = watcher_events.try_recv().unwrap();
+        assert!(matches!(
+            busy,
+            SessionLiveEvent::ActiveRun(Some(ref id)) if id == "run-1"
+        ));
+
+        running.test_drop_active_run_guard("session-1", "run-1");
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            watcher_events.try_recv().unwrap(),
+            SessionLiveEvent::ActiveRun(None)
+        ));
     }
 
     #[tokio::test]
