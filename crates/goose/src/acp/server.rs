@@ -2044,24 +2044,15 @@ impl AcpConnection {
         Ok(())
     }
 
-    /// Ends the run and tells every connection that has the session open that it is idle:
-    /// the prompting connection directly, the others through a live session event. Both
-    /// announcements happen before the run-transition lock is released, so a newer run's
-    /// busy announcement can never overtake this idle one.
-    async fn clear_active_run(
-        &self,
-        cx: &ConnectionTo<Client>,
-        session_id: &SessionId,
-        run_id: &str,
-    ) -> Result<(), agent_client_protocol::Error> {
+    /// Ends a prompt run and tells every connection that has the session open, the
+    /// prompting one included, that it is idle. Busy and idle both go through each
+    /// connection's own ordered live-event queue, so a connection that starts the next
+    /// run hears this idle before the next run's busy announcement.
+    async fn clear_active_run(&self, session_id: &SessionId, run_id: &str) {
         let goose_session_id = session_id.0.as_ref();
-        let mut direct: Result<(), agent_client_protocol::Error> = Ok(());
-        self.services.runtime.finish_run_announcing_idle(
-            goose_session_id,
-            run_id,
-            self.connection_id,
-            || direct = Self::send_active_run_update(cx, session_id, None),
-        );
+        self.services
+            .runtime
+            .finish_run(goose_session_id, run_id, true);
 
         if self
             .closed_session_ids
@@ -2073,7 +2064,43 @@ impl AcpConnection {
                 .release_session_if_closed(goose_session_id)
                 .await;
         }
-        direct
+    }
+
+    /// Ends a Live voice delegation run and tells every connection that has the session
+    /// open that it is idle: the live voice connection directly, the others through a
+    /// live session event.
+    async fn clear_live_voice_run(
+        &self,
+        cx: &ConnectionTo<Client>,
+        session_id: &SessionId,
+        run_id: &str,
+    ) {
+        let goose_session_id = session_id.0.as_ref();
+        let mut direct: Result<(), agent_client_protocol::Error> = Ok(());
+        self.services.runtime.finish_run_announcing_idle(
+            goose_session_id,
+            run_id,
+            self.connection_id,
+            || direct = Self::send_active_run_update(cx, session_id, None),
+        );
+        if let Err(error) = direct {
+            warn!(
+                session_id = goose_session_id,
+                ?error,
+                "Failed to tell the Live voice connection the run is idle"
+            );
+        }
+
+        if self
+            .closed_session_ids
+            .lock()
+            .await
+            .contains(goose_session_id)
+        {
+            self.services
+                .release_session_if_closed(goose_session_id)
+                .await;
+        }
     }
 
     async fn require_active_run(
@@ -2125,18 +2152,15 @@ impl AcpConnection {
             .publish_live_event_except(session_id, self.connection_id, event);
     }
 
-    /// Tells the prompting connection and then every other connection that has the session
-    /// open that a run is busy. The other connections are only told once the prompting
-    /// connection has been told, so a failed direct send never leaves them believing a run
-    /// is active.
-    fn announce_busy_run(
-        &self,
-        cx: &ConnectionTo<Client>,
-        session_id: &SessionId,
-        run_id: &str,
-    ) -> Result<(), agent_client_protocol::Error> {
-        let delivered = Self::send_active_run_update(cx, session_id, Some(run_id));
-        self.announce_busy_to_others_if_delivered(session_id.0.as_ref(), run_id, delivered)
+    /// Tells every connection that has the session open, the prompting one included, that
+    /// a run is busy. Publishing through each connection's own ordered live-event queue
+    /// means a connection that still has the previous run's idle queued delivers that
+    /// idle before this busy announcement.
+    fn announce_busy_run(&self, session_id: &SessionId, run_id: &str) {
+        self.services.publish_live_event(
+            session_id.0.as_ref(),
+            SessionLiveEvent::ActiveRun(Some(run_id.to_string())),
+        );
     }
 
     /// The other connections hear that a run is busy only after the prompting connection
@@ -2557,20 +2581,17 @@ impl AcpConnection {
         };
 
         if cancel_token.is_cancelled() {
-            self.clear_active_run(cx, &args.session_id, &run_id).await?;
+            self.clear_active_run(&args.session_id, &run_id).await;
             return Ok(PromptResponse::new(StopReason::Cancelled));
         }
 
-        if let Err(error) = self.announce_busy_run(cx, &args.session_id, &run_id) {
-            let _ = self.clear_active_run(cx, &args.session_id, &run_id).await;
-            return Err(error);
-        }
+        self.announce_busy_run(&args.session_id, &run_id);
 
         if let Err(error) = self
             .send_local_inference_progress_update(cx, &args.session_id, &session_id)
             .await
         {
-            let _ = self.clear_active_run(cx, &args.session_id, &run_id).await;
+            self.clear_active_run(&args.session_id, &run_id).await;
             return Err(error);
         }
 
@@ -2595,7 +2616,7 @@ impl AcpConnection {
         let stream = match reply.await {
             Ok(stream) => stream,
             Err(error) => {
-                let _ = self.clear_active_run(cx, &args.session_id, &run_id).await;
+                self.clear_active_run(&args.session_id, &run_id).await;
                 return Err(agent_client_protocol::Error::internal_error()
                     .data(format!("Error getting agent reply: {error}")));
             }
@@ -2605,7 +2626,7 @@ impl AcpConnection {
         #[cfg(feature = "otel")]
         let forward = opentelemetry::context::FutureExt::with_context(forward, trace_cx);
         let stream_result = forward.await;
-        self.clear_active_run(cx, &args.session_id, &run_id).await?;
+        self.clear_active_run(&args.session_id, &run_id).await;
         let usage_result = self
             .send_session_usage_updates(cx, &args.session_id, &session_id, &mut None, &mut None)
             .await;

@@ -170,24 +170,6 @@ mod tests {
         SessionLiveEvent::Message(Arc::new(Message::assistant().with_text(text)))
     }
 
-    #[test]
-    fn run_state_is_delivered_in_order_when_there_is_room() {
-        let (tx, mut rx) = live_events_channel(8);
-        tx.send(SessionLiveEvent::ActiveRun(Some("run-1".into())));
-        tx.send(message("hi"));
-        tx.send(SessionLiveEvent::ActiveRun(None));
-
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(SessionLiveEvent::ActiveRun(Some(_)))
-        ));
-        assert!(matches!(rx.try_recv(), Ok(SessionLiveEvent::Message(_))));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(SessionLiveEvent::ActiveRun(None))
-        ));
-    }
-
     #[tokio::test]
     async fn recv_ends_when_the_last_sender_is_dropped() {
         let (tx, mut rx) = live_events_channel(4);

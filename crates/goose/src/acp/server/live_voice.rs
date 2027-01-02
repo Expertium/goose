@@ -255,7 +255,9 @@ impl AcpConnection {
         {
             Ok(stream) => stream,
             Err(_) => {
-                let _ = self.clear_active_run(&cx, &acp_session_id, &run_id).await;
+                let _ = self
+                    .clear_live_voice_run(&cx, &acp_session_id, &run_id)
+                    .await;
                 return "Goose couldn't start the task.".into();
             }
         };
@@ -359,13 +361,17 @@ impl AcpConnection {
                 }
                 Ok(_) => {}
                 Err(_) => {
-                    let _ = self.clear_active_run(&cx, &acp_session_id, &run_id).await;
+                    let _ = self
+                        .clear_live_voice_run(&cx, &acp_session_id, &run_id)
+                        .await;
                     return "The task failed before it could complete.".into();
                 }
             }
         }
 
-        let _ = self.clear_active_run(&cx, &acp_session_id, &run_id).await;
+        let _ = self
+            .clear_live_voice_run(&cx, &acp_session_id, &run_id)
+            .await;
         if cancel_token.is_cancelled() {
             return "The task was cancelled.".into();
         }

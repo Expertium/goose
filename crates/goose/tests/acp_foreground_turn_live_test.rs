@@ -86,13 +86,7 @@ async fn wait_for_idle(
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for {session_id} to become idle; updates since {since}: {:?}",
-            updates
-                .get(since..)
-                .unwrap_or_default()
-                .iter()
-                .map(|notification| &notification.update)
-                .collect::<Vec<_>>()
+            "timed out waiting for {session_id} to become idle, since update {since}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -122,22 +116,18 @@ fn assert_one_live_turn(updates: &[SessionNotification], before: usize, label: &
         .position(|notification| matches!(active_run_id(&notification.update), Some(None)))
         .map(|offset| busy_index + offset)
         .unwrap_or_else(|| panic!("{label}: foreground run never became idle"));
-    let busy_announcements = updates
-        .iter()
-        .filter(|notification| matches!(active_run_id(&notification.update), Some(Some(_))))
-        .count();
-    assert_eq!(
-        busy_announcements, 1,
-        "{label}: busy must be announced exactly once"
-    );
-    let idle_announcements = updates
-        .iter()
-        .filter(|notification| matches!(active_run_id(&notification.update), Some(None)))
-        .count();
-    assert_eq!(
-        idle_announcements, 1,
-        "{label}: idle must be announced exactly once"
-    );
+    let count_run = |want_idle: bool| {
+        updates
+            .iter()
+            .filter(|n| match active_run_id(&n.update) {
+                Some(Some(_)) => !want_idle,
+                Some(None) => want_idle,
+                None => false,
+            })
+            .count()
+    };
+    assert_eq!(count_run(false), 1, "{label}: busy must be announced once");
+    assert_eq!(count_run(true), 1, "{label}: idle must be announced once");
 
     let turn_chunks: Vec<_> = updates[..idle_index]
         .iter()

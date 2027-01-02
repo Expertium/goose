@@ -594,10 +594,7 @@ impl AcpConnection {
             .await?;
 
         let acp_session_id = SessionId::new(session_id.to_string());
-        if let Err(error) = self.announce_busy_run(cx, &acp_session_id, &run_id) {
-            let _ = self.clear_active_run(cx, &acp_session_id, &run_id).await;
-            return Err(error);
-        }
+        self.announce_busy_run(&acp_session_id, &run_id);
 
         let session_config = SessionConfig {
             id: session_id.to_string(),
@@ -611,11 +608,11 @@ impl AcpConnection {
         {
             Ok(Some(stream)) => stream,
             Ok(None) => {
-                self.clear_active_run(cx, &acp_session_id, &run_id).await?;
+                self.clear_active_run(&acp_session_id, &run_id).await;
                 return Ok(());
             }
             Err(error) => {
-                let _ = self.clear_active_run(cx, &acp_session_id, &run_id).await;
+                self.clear_active_run(&acp_session_id, &run_id).await;
                 return Err(agent_client_protocol::Error::internal_error().data(format!(
                     "Failed to resume pending tool confirmation: {error}"
                 )));
@@ -660,16 +657,9 @@ impl AcpConnection {
                     "Failed to update usage after resumed ACP turn"
                 );
             }
-            if let Err(error) = server
-                .clear_active_run(&task_cx, &task_acp_session_id, &task_run_id)
-                .await
-            {
-                warn!(
-                    session_id = task_session_id,
-                    ?error,
-                    "Failed to clear resumed ACP run status"
-                );
-            }
+            server
+                .clear_active_run(&task_acp_session_id, &task_run_id)
+                .await;
             if let Some(notification) =
                 resumed_turn_footer_notification(&task_acp_session_id, &result, &usage_result)
             {
@@ -691,7 +681,7 @@ impl AcpConnection {
             Ok(())
         }) {
             cancel_token.cancel();
-            let _ = self.clear_active_run(cx, &acp_session_id, &run_id).await;
+            self.clear_active_run(&acp_session_id, &run_id).await;
             return Err(error);
         }
 
@@ -702,7 +692,7 @@ impl AcpConnection {
             Some(cancel_token.clone()),
         ) {
             cancel_token.cancel();
-            let _ = self.clear_active_run(cx, &acp_session_id, &run_id).await;
+            self.clear_active_run(&acp_session_id, &run_id).await;
             return Err(error);
         }
 

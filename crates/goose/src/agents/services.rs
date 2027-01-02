@@ -2084,51 +2084,48 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn finishing_a_prompt_run_announces_idle_to_the_requester_and_the_others() {
+        async fn a_connection_that_starts_the_next_run_hears_the_old_idle_before_the_new_busy() {
             let temp_dir = TempDir::new().unwrap();
             let services = test_services(&temp_dir, 100);
-            let (requester, mut requester_rx) = live_attachment("requester");
-            let (watcher, mut watcher_rx) = live_attachment("watcher");
+            let (first, _first_rx) = live_attachment("first");
             services
-                .start_prompt_run("s", 1, requester, "run-1".into(), CancellationToken::new())
+                .start_prompt_run("s", 1, first, "run-1".into(), CancellationToken::new())
                 .await
                 .unwrap();
-            services.attach_session("s", 2, watcher).await;
-            services.publish_live_event_except(
-                "s",
-                1,
-                SessionLiveEvent::ActiveRun(Some("run-1".into())),
-            );
+            let (second, mut second_rx) = live_attachment("second");
+            services.attach_session("s", 2, second).await;
 
-            let mut requester_notified = false;
-            let finished = services
-                .runtime
-                .finish_run_announcing_idle("s", "run-1", 1, || {
-                    requester_notified = true;
-                });
-
-            assert!(finished);
-            assert!(
-                requester_notified,
-                "the prompting connection is told directly"
-            );
-            assert!(
-                requester_rx.try_recv().is_err(),
-                "the prompting connection must not get the idle a second time"
-            );
+            services.publish_live_event("s", SessionLiveEvent::ActiveRun(Some("run-1".into())));
             assert!(matches!(
-                watcher_rx.try_recv(),
+                second_rx.try_recv(),
                 Ok(SessionLiveEvent::ActiveRun(Some(ref id))) if id == "run-1"
             ));
+            assert!(services.runtime.finish_run("s", "run-1", true));
+            assert!(!services.session_is_busy("s"));
+
+            // The second connection starts run-2 before its forwarder drained the old idle.
+            let (second_again, _second_again_rx) = live_attachment("second");
+            services
+                .start_prompt_run(
+                    "s",
+                    2,
+                    second_again,
+                    "run-2".into(),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            services.publish_live_event("s", SessionLiveEvent::ActiveRun(Some("run-2".into())));
+
             assert!(
-                matches!(watcher_rx.try_recv(), Ok(SessionLiveEvent::ActiveRun(None))),
-                "the other connection must be told the run ended"
+                matches!(second_rx.try_recv(), Ok(SessionLiveEvent::ActiveRun(None))),
+                "the old idle must be delivered before the new busy"
             );
-            assert!(watcher_rx.try_recv().is_err(), "exactly one idle event");
-            assert_eq!(services.runtime.runs.agent_run_id("s"), None);
-            assert!(!services
-                .runtime
-                .finish_run_announcing_idle("s", "run-1", 1, || {}));
+            assert!(matches!(
+                second_rx.try_recv(),
+                Ok(SessionLiveEvent::ActiveRun(Some(ref id))) if id == "run-2"
+            ));
+            assert!(second_rx.try_recv().is_err());
         }
 
         #[tokio::test]
@@ -2152,9 +2149,11 @@ mod tests {
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let newer = Arc::clone(&services);
             let thread_attempting = Arc::clone(&attempting);
+            let mut requester_notified = false;
             let finished = services
                 .runtime
                 .finish_run_announcing_idle("s", "run-1", 1, || {
+                    requester_notified = true;
                     std::thread::spawn(move || {
                         thread_attempting.store(true, std::sync::atomic::Ordering::SeqCst);
                         let started = newer.runtime.runs.start_prompt_run(
@@ -2181,6 +2180,7 @@ mod tests {
                 });
 
             assert!(finished);
+            assert!(requester_notified, "the requester is told directly");
             assert!(
                 started_rx
                     .recv_timeout(std::time::Duration::from_secs(5))
