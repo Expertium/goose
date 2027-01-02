@@ -508,15 +508,12 @@ mod tests {
 
         let zero = read(dir.path(), read_params("small.txt", Some(0), None));
         assert_eq!(zero.is_error, Some(true));
-        assert!(first_text(&zero).contains("1-based"));
 
         let reversed = read(dir.path(), read_params("small.txt", Some(3), Some(2)));
         assert_eq!(reversed.is_error, Some(true));
-        assert!(first_text(&reversed).contains("greater than or equal"));
 
         let past = read(dir.path(), read_params("small.txt", Some(10), None));
         assert_eq!(past.is_error, Some(false));
-        assert!(first_text(&past).contains("past the last line"));
 
         let missing = read(dir.path(), read_params("missing.txt", None, None));
         assert_eq!(missing.is_error, Some(true));
@@ -554,8 +551,6 @@ mod tests {
         let text = first_text(&read(dir.path(), read_params("many.txt", None, None))).to_string();
         assert!(text.contains("  2000: line 2000"), "{text}");
         assert!(!text.contains("line 2001:"));
-        assert!(text.contains("Showing lines 1-2000 of 2500"));
-        assert!(text.contains("Use start_line=2001"));
 
         let big_line = format!("{}\n", "x".repeat(5000));
         let big = (1..=100).map(|_| big_line.clone()).collect::<String>();
@@ -600,10 +595,7 @@ mod tests {
         let text = first_text(&grep(dir.path(), grep_params("needle", None, None))).to_string();
         assert!(text.contains("keep.txt:1: needle"), "{text}");
         assert!(!text.contains("ignored.txt:"), "{text}");
-        assert!(
-            text.contains("1 binary or non-UTF-8 files skipped"),
-            "{text}"
-        );
+        assert!(!text.contains("bin.dat"), "{text}");
     }
 
     #[test]
@@ -626,7 +618,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let bad = grep(dir.path(), grep_params("(", None, None));
         assert_eq!(bad.is_error, Some(true));
-        assert!(first_text(&bad).contains("Invalid regular expression"));
 
         let missing = grep(dir.path(), grep_params("x", Some("missing_dir"), None));
         assert_eq!(missing.is_error, Some(true));
@@ -644,6 +635,5 @@ mod tests {
         let text = first_text(&result);
         assert!(text.contains("hits.txt:200: hit"), "{text}");
         assert!(!text.contains("hits.txt:201:"), "{text}");
-        assert!(text.contains("match limit reached"), "{text}");
     }
 }

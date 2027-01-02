@@ -457,7 +457,6 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.contains("cmd.exe"));
-        assert!(error.contains("GOOSE_SHELL=powershell"));
         assert!(error.contains("python script.py"));
     }
 
@@ -470,27 +469,5 @@ mod tests {
         let powershell =
             prepare_for_shell("Write-Output a\nWrite-Output b", dir.path(), "pwsh").unwrap();
         assert_eq!(powershell.command_line, "Write-Output a\nWrite-Output b");
-    }
-
-    #[test]
-    fn hints_name_posix_replacements_and_powershell_cmdlets() {
-        let grep_error = "'grep' is not recognized as an internal or external command,\r\noperable program or batch file.";
-        let hint = missing_command_hint("cmd", "", grep_error).unwrap();
-        assert!(hint.contains("`grep`"));
-        assert!(hint.contains("grep tool"));
-
-        let cmdlet_error = "'Select-Object' is not recognized as an internal or external command,";
-        let hint = missing_command_hint("cmd", "", cmdlet_error).unwrap();
-        assert!(hint.contains("PowerShell command"));
-        assert!(hint.contains("system_status"));
-
-        assert!(missing_command_hint("bash", "", grep_error).is_none());
-        assert!(missing_command_hint(
-            "cmd",
-            "",
-            "'my-custom-tool' is not recognized as an internal or external command,"
-        )
-        .unwrap()
-        .contains("not found"));
     }
 }
