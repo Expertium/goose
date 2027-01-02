@@ -13,7 +13,8 @@ use crate::agents::services::StateMachineServices;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::config::extensions::{
     get_all_extensions_with_config, get_available_extensions, get_extension_by_name_with_config,
-    get_raw_extension_with_config, is_extension_available, name_to_key,
+    get_raw_extension_with_config, has_external_extension_named, is_extension_available,
+    name_to_key,
 };
 use crate::config::is_legacy_removed_config;
 use crate::config::Config;
@@ -69,18 +70,35 @@ fn send_message_argument<'a>(arguments: Option<&'a JsonObject>, key: &str) -> &'
         .trim()
 }
 
+/// True when a send_message call is the no-argument chat listing mode.
+fn is_send_message_listing(arguments: Option<&JsonObject>) -> bool {
+    send_message_argument(arguments, "to").is_empty()
+        && send_message_argument(arguments, "message").is_empty()
+}
+
+/// True when the call changes state: manage enable/disable or sending a message.
+pub(crate) fn is_mutating_request(tool_name: &str, arguments: Option<&JsonObject>) -> bool {
+    changes_extension_selection(tool_name, arguments)
+        || (tool_name == agent_messages::SEND_MESSAGE_TOOL_NAME
+            && !is_send_message_listing(arguments))
+}
+
 /// Legacy tool names that a native tool replaces. Stored user permissions on these
 /// names still apply to the native tool. The removed `agent_messages` extension
 /// exposed prefixed tools; its `list_chats` permission only maps to the no-argument
-/// listing call and must not authorize a send.
+/// listing call and must not authorize a send. When the merged config defines an
+/// external MCP extension named `agent_messages`, that server owns the
+/// `agent_messages__*` namespace and the aliases are skipped.
 pub(crate) fn legacy_tool_names(
     tool_name: &str,
     arguments: Option<&JsonObject>,
+    config: &Config,
 ) -> &'static [&'static str] {
     if tool_name == agent_messages::SEND_MESSAGE_TOOL_NAME {
-        let listing = send_message_argument(arguments, "to").is_empty()
-            && send_message_argument(arguments, "message").is_empty();
-        return if listing {
+        if has_external_extension_named(config, "agent_messages") {
+            return &[];
+        }
+        return if is_send_message_listing(arguments) {
             &["agent_messages__send_message", "agent_messages__list_chats"]
         } else {
             &["agent_messages__send_message"]
@@ -105,14 +123,15 @@ pub(crate) fn changes_extension_selection(tool_name: &str, arguments: Option<&Js
     )
 }
 
-/// Permission key the approval UI stores a chosen level under. Mutating manage
-/// actions get an action-scoped key (`manage_extensions_and_skills:enable` or
-/// `:disable`) so an AlwaysAllow given for one action does not authorize the other;
-/// everything else keeps using the tool name.
-pub(crate) fn manage_permission_storage_key(
-    tool_name: &str,
-    arguments: Option<&JsonObject>,
-) -> String {
+/// Permission key the approval UI stores a chosen level under. Mutating calls get an
+/// action-scoped key (`manage_extensions_and_skills:enable` / `:disable`, or
+/// `send_message:send`) so an AlwaysAllow given for one action (including a
+/// no-argument listing) does not authorize the mutating action; listing and
+/// everything else keep the bare tool name.
+pub(crate) fn permission_storage_key(tool_name: &str, arguments: Option<&JsonObject>) -> String {
+    if tool_name == agent_messages::SEND_MESSAGE_TOOL_NAME && !is_send_message_listing(arguments) {
+        return format!("{tool_name}:send");
+    }
     match requested_manage_action(tool_name, arguments) {
         Some(action @ ("enable" | "disable")) => format!("{tool_name}:{action}"),
         _ => tool_name.to_string(),
@@ -1270,9 +1289,9 @@ mod tests {
     }
 
     #[test]
-    fn manage_permission_storage_key_scopes_only_mutations() {
+    fn permission_storage_key_scopes_mutations_and_sends() {
         let key = |args: serde_json::Value| {
-            manage_permission_storage_key(MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME, args.as_object())
+            permission_storage_key(MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME, args.as_object())
         };
         assert_eq!(
             key(json!({"action": "enable", "name": "todo"})),
@@ -1288,9 +1307,17 @@ mod tests {
         );
         assert_eq!(key(json!({})), "manage_extensions_and_skills");
         assert_eq!(
-            manage_permission_storage_key("set_thinking_effort", None),
+            permission_storage_key("set_thinking_effort", None),
             "set_thinking_effort"
         );
+        let send_key =
+            |args: serde_json::Value| permission_storage_key("send_message", args.as_object());
+        assert_eq!(
+            send_key(json!({"to": "Planner", "message": "hi"})),
+            "send_message:send"
+        );
+        assert_eq!(send_key(json!({})), "send_message");
+        assert_eq!(permission_storage_key("send_message", None), "send_message");
     }
 
     #[test]
@@ -1334,16 +1361,13 @@ mod tests {
     }
 
     #[test]
-    fn send_message_name_is_reserved_without_dispatch() {
-        assert!(is_native_tool_name(RESERVED_SEND_MESSAGE_TOOL_NAME));
-        assert!(!is_dispatchable_native_tool_name(
-            RESERVED_SEND_MESSAGE_TOOL_NAME
+    fn send_message_name_is_native_and_dispatchable() {
+        assert!(is_native_tool_name(agent_messages::SEND_MESSAGE_TOOL_NAME));
+        assert!(is_dispatchable_native_tool_name(
+            agent_messages::SEND_MESSAGE_TOOL_NAME
         ));
         assert!(is_dispatchable_native_tool_name(
             SET_THINKING_EFFORT_TOOL_NAME
-        ));
-        assert!(crate::agents::platform_extensions::is_native_tool_name(
-            "send_message"
         ));
         assert!(!crate::agents::platform_extensions::is_native_tool_name(
             "agent_messages__send_message"
@@ -1490,30 +1514,31 @@ mod tests {
 
     #[test]
     fn legacy_tool_names_cover_agent_messages_and_manage_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path(), "extensions:\n").2;
         let send = json!({"to": "Planner", "message": "hello"});
         let list = json!({});
-        let to_only = json!({"to": "Planner"});
         assert_eq!(
-            legacy_tool_names("send_message", send.as_object()),
+            legacy_tool_names("send_message", send.as_object(), &config),
             &["agent_messages__send_message"]
         );
         assert_eq!(
-            legacy_tool_names("send_message", to_only.as_object()),
-            &["agent_messages__send_message"]
-        );
-        assert_eq!(
-            legacy_tool_names("send_message", list.as_object()),
+            legacy_tool_names("send_message", list.as_object(), &config),
             &["agent_messages__send_message", "agent_messages__list_chats"]
         );
         assert_eq!(
-            legacy_tool_names("send_message", None),
+            legacy_tool_names("send_message", None, &config),
             &["agent_messages__send_message", "agent_messages__list_chats"]
         );
         let enable = json!({"action": "enable", "name": "todo"});
         assert_eq!(
-            legacy_tool_names(MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME, enable.as_object()),
+            legacy_tool_names(
+                MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME,
+                enable.as_object(),
+                &config
+            ),
             &["extensionmanager__manage_extensions", "manage_extensions"]
         );
-        assert!(legacy_tool_names("set_thinking_effort", None).is_empty());
+        assert!(legacy_tool_names("set_thinking_effort", None, &config).is_empty());
     }
 }

@@ -1,11 +1,10 @@
 use crate::agents::platform_extensions::native_tools::{
-    changes_extension_selection, is_read_only_manage_request, legacy_tool_names,
-    manage_permission_storage_key,
+    is_mutating_request, is_read_only_manage_request, legacy_tool_names, permission_storage_key,
     MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME as MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
 };
 use crate::agents::provider_manager::ProviderManager;
 use crate::config::permission::PermissionLevel;
-use crate::config::{GooseMode, PermissionManager};
+use crate::config::{Config, GooseMode, PermissionManager};
 use crate::conversation::message::{Message, ToolRequest};
 use crate::permission::permission_judge::{detect_read_only_requests, PermissionCheckResult};
 use crate::tool_inspection::{InspectionAction, InspectionResult, ToolInspector};
@@ -21,6 +20,7 @@ pub struct PermissionInspector {
     providers: Arc<ProviderManager>,
     session_manager: Arc<crate::session::SessionManager>,
     readonly_tools: RwLock<HashSet<String>>,
+    config: Option<Arc<Config>>,
 }
 
 fn cache_non_readonly_decision(
@@ -39,20 +39,22 @@ fn cache_non_readonly_decision(
 
 /// Decision derived from stored user permissions. Every call shares one precedence:
 /// stored levels on the combined tool name (plus the action-scoped key for
-/// enable/disable), and on the legacy tool names the call replaces (`extensionmanager`
-/// or `agent_messages` tools), are combined and the most restrictive level wins:
-/// NeverAllow > AskBefore > AlwaysAllow. `AlwaysAllow` stored on the bare combined
-/// name only counts for read-only actions: the approval UI has saved it under the
-/// tool name for every action, so it must not authorize enable/disable.
+/// enable/disable and for `send_message` sends), and on the legacy tool names the
+/// call replaces (`extensionmanager` or `agent_messages` tools), are combined and the
+/// most restrictive level wins: NeverAllow > AskBefore > AlwaysAllow. `AlwaysAllow`
+/// stored on the bare combined name only counts for read-only actions: the approval
+/// UI has saved it under the tool name for every action (including a no-argument
+/// `send_message` listing), so it must not authorize enable/disable or a send.
 fn stored_permission_action(
     permission_manager: &PermissionManager,
+    config: &Config,
     tool_name: &str,
     arguments: Option<&JsonObject>,
 ) -> Option<InspectionAction> {
-    let mutating = changes_extension_selection(tool_name, arguments);
+    let mutating = is_mutating_request(tool_name, arguments);
     let mut levels: Vec<PermissionLevel> = Vec::new();
     if mutating {
-        let scoped_key = manage_permission_storage_key(tool_name, arguments);
+        let scoped_key = permission_storage_key(tool_name, arguments);
         levels.extend(permission_manager.get_user_permission(&scoped_key));
     }
     levels.extend(
@@ -61,7 +63,7 @@ fn stored_permission_action(
             .filter(|level| !mutating || !matches!(level, PermissionLevel::AlwaysAllow)),
     );
     levels.extend(
-        legacy_tool_names(tool_name, arguments)
+        legacy_tool_names(tool_name, arguments, config)
             .iter()
             .filter_map(|name| permission_manager.get_user_permission(name)),
     );
@@ -87,6 +89,19 @@ impl PermissionInspector {
             providers,
             session_manager,
             readonly_tools: RwLock::new(HashSet::new()),
+            config: None,
+        }
+    }
+
+    pub fn with_config(mut self, config: Arc<Config>) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    fn config(&self) -> &Config {
+        match &self.config {
+            Some(config) => config.as_ref(),
+            None => Config::global(),
         }
     }
 
@@ -119,12 +134,15 @@ impl PermissionInspector {
         match goose_mode {
             GooseMode::Auto => InspectionAction::Allow,
             GooseMode::Approve | GooseMode::SmartApprove => {
-                if let Some(action) =
-                    stored_permission_action(&self.permission_manager, tool_name, arguments)
-                {
+                if let Some(action) = stored_permission_action(
+                    &self.permission_manager,
+                    self.config(),
+                    tool_name,
+                    arguments,
+                ) {
                     action
                 } else if goose_mode == GooseMode::SmartApprove
-                    && !changes_extension_selection(tool_name, arguments)
+                    && !is_mutating_request(tool_name, arguments)
                     && (self.is_readonly_annotated_tool(tool_name)
                         || is_read_only_manage_request(tool_name, arguments))
                 {
@@ -234,13 +252,14 @@ impl ToolInspector for PermissionInspector {
                     GooseMode::Approve | GooseMode::SmartApprove => {
                         if let Some(action) = stored_permission_action(
                             permission_manager,
+                            self.config(),
                             tool_name,
                             tool_call.arguments.as_ref(),
                         ) {
                             action
                         // Check for a read-only annotation in SmartApprove mode
                         } else if goose_mode == GooseMode::SmartApprove
-                            && !changes_extension_selection(tool_name, tool_call.arguments.as_ref())
+                            && !is_mutating_request(tool_name, tool_call.arguments.as_ref())
                             && (self.is_readonly_annotated_tool(tool_name)
                                 || is_read_only_manage_request(
                                     tool_name,
@@ -961,46 +980,39 @@ mod tests {
     fn legacy_agent_messages_send_message_permission_applies_to_send_message() {
         let send = object!({"to": "Planner", "message": "hello"});
         let list = object!({});
-        let denied =
-            manage_inspector_with(&[("agent_messages__send_message", PermissionLevel::NeverAllow)]);
+        let denied = [("agent_messages__send_message", PermissionLevel::NeverAllow)];
         for args in [&send, &list] {
             for mode in [GooseMode::Approve, GooseMode::SmartApprove] {
                 assert_eq!(
-                    denied.action_for_tool("send_message", Some(args), mode),
-                    InspectionAction::Deny,
-                    "{mode:?}"
+                    stored_send_action(&denied, args, mode),
+                    InspectionAction::Deny
                 );
             }
         }
-        let allowed = manage_inspector_with(&[
+        let allowed = [
             ("send_message", PermissionLevel::AlwaysAllow),
             ("agent_messages__send_message", PermissionLevel::AlwaysAllow),
-        ]);
+        ];
         for mode in [GooseMode::Approve, GooseMode::SmartApprove] {
             assert_eq!(
-                allowed.action_for_tool("send_message", Some(&send), mode),
-                InspectionAction::Allow,
-                "{mode:?}"
+                stored_send_action(&allowed, &send, mode),
+                InspectionAction::Allow
             );
         }
-        let ask_before_legacy = manage_inspector_with(&[
+        let ask_before_legacy = [
             ("send_message", PermissionLevel::AskBefore),
             ("agent_messages__send_message", PermissionLevel::AlwaysAllow),
-        ]);
+        ];
         assert_eq!(
-            ask_before_legacy.action_for_tool("send_message", Some(&send), GooseMode::Approve),
+            stored_send_action(&ask_before_legacy, &send, GooseMode::Approve),
             InspectionAction::RequireApproval(None)
         );
-        let bare_always_allow_legacy_never = manage_inspector_with(&[
+        let bare_always_allow_legacy_never = [
             ("send_message", PermissionLevel::AlwaysAllow),
             ("agent_messages__send_message", PermissionLevel::NeverAllow),
-        ]);
+        ];
         assert_eq!(
-            bare_always_allow_legacy_never.action_for_tool(
-                "send_message",
-                Some(&send),
-                GooseMode::Approve
-            ),
+            stored_send_action(&bare_always_allow_legacy_never, &send, GooseMode::Approve),
             InspectionAction::Deny
         );
     }
@@ -1009,44 +1021,119 @@ mod tests {
     fn legacy_agent_messages_list_chats_permission_only_authorizes_listing() {
         let send = object!({"to": "Planner", "message": "hello"});
         let list = object!({});
-        let list_only =
-            manage_inspector_with(&[("agent_messages__list_chats", PermissionLevel::AlwaysAllow)]);
+        let list_only = [("agent_messages__list_chats", PermissionLevel::AlwaysAllow)];
         for mode in [GooseMode::Approve, GooseMode::SmartApprove] {
             assert_eq!(
-                list_only.action_for_tool("send_message", Some(&list), mode),
-                InspectionAction::Allow,
-                "{mode:?}"
+                stored_send_action(&list_only, &list, mode),
+                InspectionAction::Allow
+            );
+            assert_eq!(
+                stored_send_action(&list_only, &send, mode),
+                InspectionAction::RequireApproval(None)
             );
         }
+        let never_list = [("agent_messages__list_chats", PermissionLevel::NeverAllow)];
         assert_eq!(
-            list_only.action_for_tool("send_message", Some(&send), GooseMode::Approve),
-            InspectionAction::RequireApproval(None)
-        );
-        assert_eq!(
-            list_only.action_for_tool("send_message", Some(&send), GooseMode::SmartApprove),
-            InspectionAction::RequireApproval(None)
-        );
-        let never_list =
-            manage_inspector_with(&[("agent_messages__list_chats", PermissionLevel::NeverAllow)]);
-        assert_eq!(
-            never_list.action_for_tool("send_message", Some(&list), GooseMode::Approve),
+            stored_send_action(&never_list, &list, GooseMode::Approve),
             InspectionAction::Deny
         );
         assert_eq!(
-            never_list.action_for_tool("send_message", Some(&send), GooseMode::Approve),
+            stored_send_action(&never_list, &send, GooseMode::Approve),
             InspectionAction::RequireApproval(None)
         );
-        let list_never_send_allowed = manage_inspector_with(&[
+        let list_never_send_allowed = [
             ("agent_messages__list_chats", PermissionLevel::NeverAllow),
-            ("send_message", PermissionLevel::AlwaysAllow),
-        ]);
+            ("send_message:send", PermissionLevel::AlwaysAllow),
+        ];
         assert_eq!(
-            list_never_send_allowed.action_for_tool(
-                "send_message",
-                Some(&send),
-                GooseMode::Approve
-            ),
+            stored_send_action(&list_never_send_allowed, &send, GooseMode::Approve),
             InspectionAction::Allow
+        );
+    }
+
+    fn inspect_with_config(
+        stored: &[(&str, PermissionLevel)],
+        config_yaml: &str,
+    ) -> PermissionInspector {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let config_file = dir.join("config.yaml");
+        std::fs::write(&config_file, config_yaml).unwrap();
+        let config = Arc::new(
+            Config::new_with_file_secrets(&config_file, dir.join("secrets.yaml")).unwrap(),
+        );
+        manage_inspector_with(stored).with_config(config)
+    }
+
+    fn send_action(
+        inspector: &PermissionInspector,
+        arguments: &JsonObject,
+        mode: GooseMode,
+    ) -> InspectionAction {
+        inspector.action_for_tool("send_message", Some(arguments), mode)
+    }
+
+    fn stored_send_action(
+        stored: &[(&str, PermissionLevel)],
+        arguments: &JsonObject,
+        mode: GooseMode,
+    ) -> InspectionAction {
+        send_action(&manage_inspector_with(stored), arguments, mode)
+    }
+
+    #[test]
+    fn always_allow_on_a_listing_does_not_authorize_a_send() {
+        let send = object!({"to": "Planner", "message": "hello"});
+        let list = object!({});
+        let listing_allow = [("send_message", PermissionLevel::AlwaysAllow)];
+        for mode in [GooseMode::Approve, GooseMode::SmartApprove] {
+            assert_eq!(
+                stored_send_action(&listing_allow, &list, mode),
+                InspectionAction::Allow
+            );
+            assert_eq!(
+                stored_send_action(&listing_allow, &send, mode),
+                InspectionAction::RequireApproval(None)
+            );
+        }
+        let send_allow = [("send_message:send", PermissionLevel::AlwaysAllow)];
+        assert_eq!(
+            stored_send_action(&send_allow, &send, GooseMode::Approve),
+            InspectionAction::Allow
+        );
+        assert_eq!(
+            stored_send_action(&send_allow, &list, GooseMode::Approve),
+            InspectionAction::RequireApproval(None)
+        );
+        let never = [
+            ("send_message:send", PermissionLevel::AlwaysAllow),
+            ("send_message", PermissionLevel::NeverAllow),
+        ];
+        assert_eq!(
+            stored_send_action(&never, &send, GooseMode::Approve),
+            InspectionAction::Deny
+        );
+        let ask = [
+            ("send_message:send", PermissionLevel::AlwaysAllow),
+            ("send_message", PermissionLevel::AskBefore),
+        ];
+        assert_eq!(
+            stored_send_action(&ask, &send, GooseMode::Approve),
+            InspectionAction::RequireApproval(None)
+        );
+    }
+
+    #[test]
+    fn external_agent_messages_server_owns_its_prefixed_permissions() {
+        let send = object!({"to": "Planner", "message": "hello"});
+        let list = object!({});
+        let external = "extensions:\n  agent_messages:\n    enabled: true\n    type: stdio\n    name: agent_messages\n    cmd: agent-messages-mcp\n    args: []\n";
+        let denied = inspect_with_config(
+            &[("agent_messages__send_message", PermissionLevel::NeverAllow)],
+            "extensions:\n  agent_messages:\n    enabled: true\n    type: platform\n    name: agent_messages\n",
+        );
+        assert_eq!(
+            send_action(&denied, &send, GooseMode::Approve),
+            InspectionAction::Deny
         );
     }
 }
