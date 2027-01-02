@@ -12,6 +12,10 @@ use super::tool_confirmation_coordinator::ToolConfirmationCoordinator;
 use crate::conversation::message::{Message, MessageUsage};
 use crate::session::SessionNameUpdate;
 
+/// How long a direct busy update waits for the connection's queued events to reach its
+/// live forwarder before it is sent anyway.
+const LIVE_EVENT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[derive(Clone)]
 pub enum SessionLiveEvent {
     ActiveRun(Option<String>),
@@ -30,8 +34,7 @@ pub enum SessionLiveEvent {
 pub struct Attachment {
     pub client: ClientContext,
     pub session_names: Option<mpsc::UnboundedSender<SessionNameUpdate>>,
-    /// Bounded per-connection queue of live session events: publishing never blocks and a
-    /// connection that stops draining keeps the latest run state (busy/idle) only.
+    /// Bounded per-connection live-event queue; a stalled connection keeps only run state.
     pub live_events: Option<LiveEventSender>,
 }
 
@@ -125,7 +128,7 @@ impl SessionRuntime {
                 .and_then(|attachment| attachment.live_events.clone())
         };
         if let Some(sender) = sender {
-            sender.drain().await;
+            let _ = tokio::time::timeout(LIVE_EVENT_DRAIN_TIMEOUT, sender.drain()).await;
         }
     }
 
@@ -198,7 +201,7 @@ impl SessionRuntime {
     }
 
     /// Publish to every attached connection except `connection`, which already reads the turn.
-    pub(super) fn publish_except(
+    pub(crate) fn publish_except(
         &self,
         session_id: &str,
         connection: u64,
@@ -285,8 +288,8 @@ impl SessionRuntime {
     }
 
     /// Finishes the run and announces idle inside the run-transition lock: `notify_requester`
-    /// tells the streaming connection directly and every other attached connection gets a
-    /// live `ActiveRun(None)`. A run that was never announced busy is announced idle to nobody.
+    /// tells the streaming connection directly, and every other attached connection gets a
+    /// live `ActiveRun(None)` when the run was announced busy.
     pub(crate) fn finish_run_announcing_idle(
         &self,
         session_id: &str,
@@ -296,8 +299,8 @@ impl SessionRuntime {
     ) -> bool {
         self.runs.finish_agent_run(session_id, run_id, || {
             self.discard_pending_steers(session_id);
+            notify_requester();
             if self.take_announced_run(session_id, run_id) {
-                notify_requester();
                 self.publish_except(
                     session_id,
                     requester_connection,

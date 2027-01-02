@@ -209,7 +209,7 @@ impl AcpConnection {
         if self
             .runs()
             .start_live_delegation_then(&session_id, run_id.clone(), cancel_token.clone(), || {
-                services.publish_live_event_except(
+                services.runtime.publish_except(
                     &session_id,
                     connection,
                     SessionLiveEvent::ActiveRun(Some(announced)),

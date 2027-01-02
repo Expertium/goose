@@ -30,6 +30,7 @@ pub struct AcpServerConnection {
     permission: Arc<Mutex<PermissionDecision>>,
     notify: Arc<Notify>,
     permission_manager: Arc<PermissionManager>,
+    services: Option<Arc<goose::agents::StateMachineServices>>,
     _openai: Arc<super::OpenAiFixture>,
     _temp_dir: Option<tempfile::TempDir>,
 }
@@ -202,6 +203,7 @@ impl Connection for AcpServerConnection {
             temp_dir,
             transport,
             permission_manager,
+            None,
             Arc::new(openai),
         )
         .await
@@ -537,6 +539,7 @@ impl AcpServerConnection {
             temp_dir,
             transport,
             server.permission_manager(),
+            Some(server.services()),
             Arc::clone(openai),
         )
         .await
@@ -548,6 +551,7 @@ impl AcpServerConnection {
         temp_dir: Option<tempfile::TempDir>,
         transport: super::DuplexTransport,
         permission_manager: Arc<PermissionManager>,
+        services: Option<Arc<goose::agents::StateMachineServices>>,
         openai: Arc<super::OpenAiFixture>,
     ) -> Self {
         let updates = Arc::new(Mutex::new(Vec::new()));
@@ -643,9 +647,14 @@ impl AcpServerConnection {
             permission,
             notify,
             permission_manager,
+            services,
             _openai: openai,
             _temp_dir: temp_dir,
         }
+    }
+
+    pub fn services(&self) -> Arc<goose::agents::StateMachineServices> {
+        Arc::clone(self.services.as_ref().expect("no test server services"))
     }
 
     /// Snapshot of every `session/update` notification received on this connection.

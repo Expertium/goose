@@ -658,6 +658,12 @@ impl StateMachineServices {
     pub async fn steer(&self, session_id: &str, message: Message) -> Result<()> {
         let session = self.session_manager.get_session(session_id, false).await?;
         let prompt = agent_visible_message_text(&message);
+        if message.is_user_visible() {
+            self.publish_live_event(
+                session_id,
+                SessionLiveEvent::Message(Arc::new(message.clone())),
+            );
+        }
         self.runtime.steer(session_id, message).await;
         self.emit_user_prompt_submit(&session, prompt).await;
         Ok(())
@@ -674,7 +680,9 @@ impl StateMachineServices {
         {
             return Ok(false);
         }
-        self.publish_live_event(session_id, SessionLiveEvent::Message(Arc::new(message)));
+        if message.is_user_visible() {
+            self.publish_live_event(session_id, SessionLiveEvent::Message(Arc::new(message)));
+        }
         self.emit_user_prompt_submit(&session, prompt).await;
         Ok(true)
     }
@@ -782,16 +790,6 @@ impl StateMachineServices {
 
     pub(crate) fn publish_live_event(&self, session_id: &str, event: SessionLiveEvent) {
         self.runtime.publish(session_id, event);
-    }
-
-    /// Live updates for the other connections that have the session open.
-    pub(crate) fn publish_live_event_except(
-        &self,
-        session_id: &str,
-        connection: u64,
-        event: SessionLiveEvent,
-    ) {
-        self.runtime.publish_except(session_id, connection, event);
     }
 
     pub(crate) fn clear_background_run(&self, session_id: &str, run_id: &str) -> bool {
@@ -2084,55 +2082,7 @@ mod tests {
             let kept: Vec<_> = std::iter::from_fn(|| stalled_rx.try_recv().ok()).collect();
             assert_eq!(kept.len(), 2, "the stalled connection keeps only what fits");
             assert!(matches!(kept[0], SessionLiveEvent::Message(_)));
-            assert!(
-                matches!(kept[1], SessionLiveEvent::ActiveRun(None)),
-                "the stalled connection still ends on the latest run state"
-            );
-        }
-
-        #[tokio::test]
-        async fn a_steer_right_after_the_run_starts_reaches_the_others_after_busy() {
-            use crate::conversation::message::Message;
-
-            let temp_dir = TempDir::new().unwrap();
-            let services = test_services(&temp_dir, 100);
-            let session = services
-                .session_manager
-                .create_session(
-                    temp_dir.path().to_path_buf(),
-                    "steer".into(),
-                    SessionType::User,
-                    GooseMode::default(),
-                )
-                .await
-                .unwrap();
-            let (watcher, mut watcher_rx) = live_attachment("watcher");
-            services.attach_session(&session.id, 2, watcher).await;
-            let (requester, _requester_rx) = live_attachment("requester");
-            services
-                .start_prompt_run(
-                    &session.id,
-                    1,
-                    requester,
-                    "run-1".into(),
-                    CancellationToken::new(),
-                )
-                .await
-                .unwrap();
-
-            assert!(services
-                .steer_if_active(&session.id, Message::user().with_text("steer"))
-                .await
-                .unwrap());
-            assert!(matches!(
-                watcher_rx.try_recv(),
-                Ok(SessionLiveEvent::ActiveRun(Some(ref id))) if id == "run-1"
-            ));
-            assert!(matches!(
-                watcher_rx.try_recv(),
-                Ok(SessionLiveEvent::Message(_))
-            ));
-            assert!(watcher_rx.try_recv().is_err());
+            assert!(matches!(kept[1], SessionLiveEvent::ActiveRun(None)));
         }
 
         #[tokio::test]
@@ -2164,10 +2114,7 @@ mod tests {
                 second_rx.try_recv(),
                 Ok(SessionLiveEvent::ActiveRun(None))
             ));
-            assert!(
-                second_rx.try_recv().is_err(),
-                "the queue is empty after the idle"
-            );
+            assert!(second_rx.try_recv().is_err());
             tokio::time::timeout(std::time::Duration::from_secs(5), &mut draining)
                 .await
                 .expect("draining completes once the queued events reached the connection");
@@ -2184,7 +2131,7 @@ mod tests {
                 .await
                 .unwrap();
             services.attach_session("s", 2, watcher).await;
-            services.publish_live_event_except(
+            services.runtime.publish_except(
                 "s",
                 1,
                 SessionLiveEvent::ActiveRun(Some("run-1".into())),
@@ -2236,10 +2183,10 @@ mod tests {
                 watcher_rx.try_recv(),
                 Ok(SessionLiveEvent::ActiveRun(Some(ref id))) if id == "run-1"
             ));
-            assert!(
-                matches!(watcher_rx.try_recv(), Ok(SessionLiveEvent::ActiveRun(None))),
-                "the old idle must be on its way to the other connection"
-            );
+            assert!(matches!(
+                watcher_rx.try_recv(),
+                Ok(SessionLiveEvent::ActiveRun(None))
+            ));
         }
 
         #[tokio::test]

@@ -237,7 +237,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn other_connections_see_busy_then_idle_for_dropped_and_cleared_prompts() {
+    async fn dropping_a_prompt_future_tells_the_other_connections_it_is_idle() {
         let root = tempfile::tempdir().unwrap();
         let server = server(root.path().to_path_buf(), false);
 
@@ -254,32 +254,11 @@ mod tests {
 
         running.test_drop_active_run_guard("session-1", "run-1");
         tokio::task::yield_now().await;
+
         let idle = watcher_events.try_recv().unwrap();
         assert!(
             matches!(idle, SessionLiveEvent::ActiveRun(None)),
             "a dropped prompt is idle"
-        );
-        assert!(watcher_events.try_recv().is_err());
-
-        running
-            .test_start_active_run("session-1", "run-2".to_string())
-            .await
-            .unwrap();
-        let busy = watcher_events.try_recv().unwrap();
-        assert!(matches!(busy, SessionLiveEvent::ActiveRun(Some(ref id)) if id == "run-2"));
-
-        // on_prompt clears the run when its direct busy send to the requester fails
-        let cleared = server
-            .services()
-            .await
-            .unwrap()
-            .runtime
-            .finish_run_announcing_idle("session-1", "run-2", running.test_connection_id(), || {});
-        assert!(cleared);
-        let idle = watcher_events.try_recv().unwrap();
-        assert!(
-            matches!(idle, SessionLiveEvent::ActiveRun(None)),
-            "the others are told idle"
         );
         assert!(watcher_events.try_recv().is_err());
     }

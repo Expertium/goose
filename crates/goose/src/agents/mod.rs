@@ -40,7 +40,7 @@ pub use execute_commands::{context_management_unsupported_message, COMPACT_TRIGG
 pub use extension::{ExtensionConfig, ExtensionError};
 pub use extension_manager::{ExtensionLoadResult, ExtensionManager};
 pub(crate) use large_response_handler::max_tool_response_size;
-pub use live_events::LiveEventSender;
+pub use live_events::{live_events_channel, LiveEventReceiver, LiveEventSender, TryRecvError};
 pub use oi_kit_agent::events::AgentEvent;
 pub use oi_kit_agent::mcp::Container;
 pub use oi_kit_agent::mcp::{
@@ -51,7 +51,7 @@ pub use prompt_manager::PromptManager;
 pub use schedule_tool::ScheduleTool;
 pub(crate) use services::model_selection_changed;
 pub use services::{GoosePlatform, StateMachineServices, StateMachineServicesConfig, TurnSettings};
-pub(crate) use session_runtime::SessionLiveEvent;
+pub use session_runtime::SessionLiveEvent;
 pub use session_runtime::{Attachment, SessionRuntime};
 pub use subagent_handler::SUBAGENT_TOOL_REQUEST_TYPE;
 pub use subagent_task_config::TaskConfig;

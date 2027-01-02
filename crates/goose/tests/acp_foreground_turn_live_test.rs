@@ -178,3 +178,63 @@ fn foreground_prompt_streams_to_every_open_connection_exactly_once() {
         assert_one_live_turn(&starter_updates, 0, "prompting connection");
     });
 }
+
+#[test]
+#[serial]
+fn a_steer_reaches_the_watcher_exactly_once_after_busy() {
+    write_acp_global_config();
+    run_test(async {
+        let openai = OpenAiFixture::with_response_delay(
+            vec![
+                (
+                    "start work".to_string(),
+                    include_str!("acp_test_data/openai_steer_first.txt"),
+                ),
+                (
+                    "steer now".to_string(),
+                    include_str!("acp_test_data/openai_steer_second.txt"),
+                ),
+            ],
+            Arc::new(IgnoreSessionId),
+            Duration::from_millis(500),
+        )
+        .await;
+        let (mut starter, mut watcher) =
+            AcpServerConnection::new_pair(TestConnectionConfig::default(), openai).await;
+        let SessionData { mut session, .. } = starter.new_session().await.unwrap();
+        let session_id = session.session_id().0.to_string();
+        watcher.load_session(&session_id, Vec::new()).await.unwrap();
+        let before = updates_for(&watcher, &session_id).len();
+
+        let services = starter.services();
+        let prompt = tokio::spawn(async move {
+            session
+                .prompt("start work", PermissionDecision::Cancel)
+                .await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !updates_for(&starter, &session_id)
+            .iter()
+            .any(|n| matches!(active_run_id(&n.update), Some(Some(_))))
+        {
+            assert!(tokio::time::Instant::now() < deadline, "no busy");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let steer = goose::conversation::message::Message::user().with_text("steer now");
+        assert!(services.steer_if_active(&session_id, steer).await.unwrap());
+        prompt.await.unwrap().unwrap();
+
+        let updates = wait_for_idle(&watcher, &session_id, before).await;
+        let busy = updates
+            .iter()
+            .position(|n| matches!(active_run_id(&n.update), Some(Some(_))));
+        let steer: Vec<_> = updates
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| chunk_text(&n.update).as_deref() == Some("steer now"))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(steer.len(), 1, "the watcher sees the steer exactly once");
+        assert!(busy.is_some_and(|busy| busy < steer[0]), "busy first");
+    });
+}

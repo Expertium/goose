@@ -986,8 +986,7 @@ impl AcpConnection {
         session_id: &str,
     ) -> crate::agents::live_events::LiveEventReceiver {
         let (tx, rx) = crate::agents::live_events::live_events_channel(32);
-        let mut client = client_context(&self.services.goose_platform, None);
-        client.name = format!("observer-{}", self.connection_id);
+        let client = client_context(&self.services.goose_platform, None);
         self.services
             .attach_session(
                 session_id,
@@ -1000,11 +999,6 @@ impl AcpConnection {
             )
             .await;
         rx
-    }
-
-    #[cfg(all(test, feature = "scheduler"))]
-    pub(crate) fn test_connection_id(&self) -> u64 {
-        self.connection_id
     }
 
     #[cfg(all(test, feature = "scheduler"))]
@@ -2036,9 +2030,8 @@ impl AcpConnection {
         Ok(())
     }
 
-    /// Ends the run and tells every connection that has the session open that it is idle:
-    /// the prompting connection directly, the others through a live session event, both
-    /// before the run-transition lock is released so a newer run's busy cannot overtake it.
+    /// Ends the run and tells every connection that has the session open that it is idle: the
+    /// prompting one directly, the others by live event, before a newer run's busy can go out.
     async fn clear_active_run(
         &self,
         cx: &ConnectionTo<Client>,
@@ -2111,7 +2104,8 @@ impl AcpConnection {
     /// Publish a turn's live event to every other connection that has the session open.
     fn publish_live_event_to_other_connections(&self, session_id: &str, event: SessionLiveEvent) {
         self.services
-            .publish_live_event_except(session_id, self.connection_id, event);
+            .runtime
+            .publish_except(session_id, self.connection_id, event);
     }
 
     /// Tells the prompting connection its run is busy; the others were told at registration.
@@ -2365,10 +2359,14 @@ impl AcpConnection {
                         }
                     }
 
-                    self.publish_live_event_to_other_connections(
-                        session_id,
-                        SessionLiveEvent::Message(Arc::new(message)),
-                    );
+                    // Hidden messages stay private, and a steered message was already
+                    // shown when it was queued, so the stream must not repeat it.
+                    if message.is_user_visible() && !message.metadata.steer {
+                        self.publish_live_event_to_other_connections(
+                            session_id,
+                            SessionLiveEvent::Message(Arc::new(message.user_visible_content())),
+                        );
+                    }
                 }
                 Ok(crate::agents::AgentEvent::McpNotification((request_id, notification))) => {
                     if let Some(update) = tool_notifications::tool_notification_update(

@@ -6,7 +6,7 @@ use tokio::sync::{oneshot, Notify};
 use super::SessionLiveEvent;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum TryRecvError {
+pub enum TryRecvError {
     Empty,
     Disconnected,
 }
@@ -100,12 +100,12 @@ impl Clone for LiveEventSender {
 
 impl LiveEventSender {
     /// Queues the event without waiting; ordinary events are dropped when the queue is full.
-    pub(crate) fn send(&self, event: SessionLiveEvent) {
+    pub fn send(&self, event: SessionLiveEvent) {
         self.queue.push(event);
     }
 
     /// Waits until the receiver handled every queued event, so a later direct update cannot overtake it.
-    pub(crate) async fn drain(&self) {
+    pub async fn drain(&self) {
         self.queue.drain().await;
     }
 }
@@ -123,12 +123,12 @@ impl Drop for LiveEventSender {
     }
 }
 
-pub(crate) struct LiveEventReceiver {
+pub struct LiveEventReceiver {
     queue: Arc<LiveEventQueue>,
 }
 
 impl LiveEventReceiver {
-    pub(crate) fn try_recv(&mut self) -> Result<SessionLiveEvent, TryRecvError> {
+    pub fn try_recv(&mut self) -> Result<SessionLiveEvent, TryRecvError> {
         let mut state = self.queue.lock();
         loop {
             match state.entries.pop_front() {
@@ -145,7 +145,7 @@ impl LiveEventReceiver {
         Err(TryRecvError::Empty)
     }
 
-    pub(crate) async fn recv(&mut self) -> Option<SessionLiveEvent> {
+    pub async fn recv(&mut self) -> Option<SessionLiveEvent> {
         let queue = Arc::clone(&self.queue);
         loop {
             let notified = queue.notify.notified();
@@ -169,7 +169,7 @@ impl Drop for LiveEventReceiver {
     }
 }
 
-pub(crate) fn live_events_channel(capacity: usize) -> (LiveEventSender, LiveEventReceiver) {
+pub fn live_events_channel(capacity: usize) -> (LiveEventSender, LiveEventReceiver) {
     let queue = Arc::new(LiveEventQueue {
         capacity: capacity.max(1),
         state: Mutex::new(QueueState {
