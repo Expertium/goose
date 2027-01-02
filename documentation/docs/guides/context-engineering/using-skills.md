@@ -17,11 +17,7 @@ When a session starts, goose adds discovered skill names and descriptions to its
   - "Follow the new-service skill to set up the auth service"
   - "Apply the deployment skill"
 
-You can also ask goose what skills are available, run `goose skills list`, or use the CLI `/skills` command to list available skills and load one or more by name:
-
-```bash
-/skills code-review edge-case-finder
-```
+You can also ask goose what skills are available or to enable a skill, or run `goose skills list` to list installed skills.
 
 :::info Claude Compatibility
 goose skills are compatible with Claude Desktop and other [agents that support Agent Skills](https://agentskills.io/home#adoption).

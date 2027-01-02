@@ -29,8 +29,6 @@ pub enum InputResult {
     Compact,
     ToggleFullToolOutput,
     Edit(Option<String>),
-    ListSkills,
-    LoadSkills(Vec<String>),
 }
 
 #[derive(Debug)]
@@ -235,7 +233,6 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
     const CMD_SUMMARIZE_DEPRECATED: &str = "/summarize";
     const CMD_EDIT: &str = "/edit";
     const CMD_EDIT_WITH_SPACE: &str = "/edit ";
-    const CMD_SKILLS: &str = "/skills";
 
     match input {
         "/exit" | "/quit" => Some(InputResult::Exit),
@@ -324,16 +321,6 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
         s if s == CMD_CLEAR => Some(InputResult::Clear),
         s if s == CMD_NEW => Some(InputResult::New),
         s if s == CMD_COMPACT => Some(InputResult::Compact),
-        // Match "/skills" exactly or "/skills " with args - avoids matching e.g. "/skillsextra"
-        s if s == CMD_SKILLS || s.starts_with(&format!("{CMD_SKILLS} ")) => {
-            let args = s.get(CMD_SKILLS.len()..).unwrap_or("").trim();
-            if args.is_empty() {
-                Some(InputResult::ListSkills)
-            } else {
-                let names: Vec<String> = args.split_whitespace().map(String::from).collect();
-                Some(InputResult::LoadSkills(names))
-            }
-        }
         s if s == CMD_SUMMARIZE_DEPRECATED => {
             println!("{}", console::style("⚠️  Note: /summarize has been renamed to /compact and will be removed in a future release.").yellow());
             Some(InputResult::Compact)
@@ -435,7 +422,6 @@ fn help_text() -> String {
 {additional_builtin_help}/status - Show session status: session ID, model, provider, mode, and token usage.
 /edit [text] - Open your prompt editor to compose a message. Optionally pre-fill with text.
                Uses $GOOSE_PROMPT_EDITOR, $VISUAL, or $EDITOR (in that order).
-/skills - List available skills or enable skills by name (usage: /skills [<name>...])
 /? or /help - Display this help message
 /clear - Clears the current chat history
 /new - Start a fresh session in this process, keeping the current provider, model and extensions
@@ -450,8 +436,7 @@ GOOSE_CLI_BELL=true - Ring the terminal bell when goose finishes a turn or needs
 }
 
 fn additional_builtin_help() -> String {
-    const DOCUMENTED_BUILTINS: &[&str] =
-        &["prompts", "prompt", "compact", "clear", "skills", "status"];
+    const DOCUMENTED_BUILTINS: &[&str] = &["prompts", "prompt", "compact", "clear", "status"];
 
     goose::agents::execute_commands::list_commands()
         .iter()
@@ -842,46 +827,8 @@ mod tests {
     }
 
     #[test]
-    fn test_skill_command() {
-        // Test with a single skill name
-        let Some(InputResult::LoadSkills(names)) = handle_slash_command("/skills coding") else {
-            panic!(
-                "Expected LoadSkills, got {:?}",
-                handle_slash_command("/skills coding")
-            );
-        };
-        assert_eq!(names, vec!["coding"]);
-
-        // Test with multiple skill names
-        let Some(InputResult::LoadSkills(names)) = handle_slash_command("/skills coding insight")
-        else {
-            panic!(
-                "Expected LoadSkills, got {:?}",
-                handle_slash_command("/skills coding insight")
-            );
-        };
-        assert_eq!(names, vec!["coding", "insight"]);
-
-        // Test with extra whitespace
-        let Some(InputResult::LoadSkills(names)) = handle_slash_command("/skills  my-skill  ")
-        else {
-            panic!(
-                "Expected LoadSkills, got {:?}",
-                handle_slash_command("/skills  my-skill  ")
-            );
-        };
-        assert_eq!(names, vec!["my-skill"]);
-
-        // Test with no name: ListSkills
-        assert!(matches!(
-            handle_slash_command("/skills"),
-            Some(InputResult::ListSkills)
-        ));
-
-        // Test with only whitespace after /skills: ListSkills
-        assert!(matches!(
-            handle_slash_command("/skills   "),
-            Some(InputResult::ListSkills)
-        ));
+    fn skills_is_not_a_cli_slash_command() {
+        assert!(handle_slash_command("/skills").is_none());
+        assert!(handle_slash_command("/skills coding").is_none());
     }
 }
