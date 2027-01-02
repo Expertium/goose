@@ -1,6 +1,6 @@
 use crate::agents::platform_extensions::native_tools::{
     is_mutating_request, is_read_only_manage_request, legacy_manage_tool_names,
-    permission_storage_key,
+    legacy_send_message_restrictive_names, permission_storage_key,
     MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME as MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE,
 };
 use crate::agents::provider_manager::ProviderManager;
@@ -45,8 +45,8 @@ fn cache_non_readonly_decision(
 /// name only counts for read-only actions: the approval UI has saved it under the
 /// tool name for every action (including a no-argument `send_message` listing), so it
 /// must not authorize enable/disable or a send. Legacy `agent_messages__*` keys are
-/// deliberately not mapped: the alias is ambiguous with an external MCP server named
-/// `agent_messages`.
+/// ambiguous with an external MCP server named `agent_messages`, so they can only
+/// restrict `send_message` (NeverAllow / AskBefore); `AlwaysAllow` on them is ignored.
 fn stored_permission_action(
     permission_manager: &PermissionManager,
     tool_name: &str,
@@ -67,6 +67,12 @@ fn stored_permission_action(
         legacy_manage_tool_names(tool_name, arguments)
             .iter()
             .filter_map(|name| permission_manager.get_user_permission(name)),
+    );
+    levels.extend(
+        legacy_send_message_restrictive_names(tool_name, arguments)
+            .iter()
+            .filter_map(|name| permission_manager.get_user_permission(name))
+            .filter(|level| !matches!(level, PermissionLevel::AlwaysAllow)),
     );
     if levels.contains(&PermissionLevel::NeverAllow) {
         Some(InspectionAction::Deny)
@@ -1011,19 +1017,45 @@ mod tests {
     }
 
     #[test]
-    fn legacy_agent_messages_permissions_are_not_mapped_to_send_message() {
+    fn legacy_agent_messages_permissions_only_restrict_send_message() {
         let send = object!({"to": "Planner", "message": "hello"});
         let list = object!({});
-        let stored = [
-            ("agent_messages__send_message", PermissionLevel::NeverAllow),
-            ("agent_messages__list_chats", PermissionLevel::AlwaysAllow),
-        ];
+        let never_send = [("agent_messages__send_message", PermissionLevel::NeverAllow)];
+        for mode in [GooseMode::Approve, GooseMode::SmartApprove] {
+            assert_eq!(
+                stored_send_action(&never_send, &send, mode),
+                InspectionAction::Deny
+            );
+            assert_eq!(
+                stored_send_action(&never_send, &list, mode),
+                InspectionAction::Deny
+            );
+        }
+        let never_list = [("agent_messages__list_chats", PermissionLevel::NeverAllow)];
         assert_eq!(
-            stored_send_action(&stored, &send, GooseMode::Approve),
-            InspectionAction::RequireApproval(None)
+            stored_send_action(&never_list, &list, GooseMode::Approve),
+            InspectionAction::Deny
         );
         assert_eq!(
-            stored_send_action(&stored, &list, GooseMode::Approve),
+            stored_send_action(&never_list, &send, GooseMode::Approve),
+            InspectionAction::RequireApproval(None)
+        );
+        let always_send = [("agent_messages__send_message", PermissionLevel::AlwaysAllow)];
+        assert_eq!(
+            stored_send_action(&always_send, &send, GooseMode::Approve),
+            InspectionAction::RequireApproval(None)
+        );
+        let always_list = [("agent_messages__list_chats", PermissionLevel::AlwaysAllow)];
+        assert_eq!(
+            stored_send_action(&always_list, &list, GooseMode::Approve),
+            InspectionAction::RequireApproval(None)
+        );
+        let allow_ask_legacy = [
+            ("send_message:send", PermissionLevel::AlwaysAllow),
+            ("agent_messages__send_message", PermissionLevel::AskBefore),
+        ];
+        assert_eq!(
+            stored_send_action(&allow_ask_legacy, &send, GooseMode::Approve),
             InspectionAction::RequireApproval(None)
         );
     }

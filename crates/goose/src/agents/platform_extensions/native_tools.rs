@@ -100,6 +100,24 @@ pub(crate) fn legacy_manage_tool_names(
     }
 }
 
+/// Legacy `agent_messages` permission keys for `send_message`. An external MCP server
+/// may own the `agent_messages__*` namespace, so these keys must only ever RESTRICT
+/// the native tool (NeverAllow / AskBefore); `AlwaysAllow` on them is never treated as
+/// authorization. `list_chats` only applies to the no-argument listing mode.
+pub(crate) fn legacy_send_message_restrictive_names(
+    tool_name: &str,
+    arguments: Option<&JsonObject>,
+) -> &'static [&'static str] {
+    if tool_name != agent_messages::SEND_MESSAGE_TOOL_NAME {
+        return &[];
+    }
+    if is_send_message_listing(arguments) {
+        &["agent_messages__send_message", "agent_messages__list_chats"]
+    } else {
+        &["agent_messages__send_message"]
+    }
+}
+
 pub(crate) fn changes_extension_selection(tool_name: &str, arguments: Option<&JsonObject>) -> bool {
     matches!(
         requested_manage_action(tool_name, arguments),
