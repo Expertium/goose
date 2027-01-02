@@ -32,7 +32,7 @@ pub struct Attachment {
     pub session_names: Option<mpsc::UnboundedSender<SessionNameUpdate>>,
     /// Bounded per-connection queue of live session events: publishing never blocks and a
     /// connection that stops draining keeps the latest run state (busy/idle) only.
-    pub(crate) live_events: Option<LiveEventSender>,
+    pub live_events: Option<LiveEventSender>,
 }
 
 /// Everything goose keeps for a live session besides its record: which connections have it
@@ -115,8 +115,7 @@ impl SessionRuntime {
         }
     }
 
-    /// Waits until everything queued for `connection` on this session reached its live
-    /// forwarder, so a direct run-state update sent afterwards cannot overtake it.
+    /// Waits until everything queued for `connection` reached its live forwarder.
     pub(crate) async fn drain_connection_events(&self, session_id: &str, connection: u64) {
         let sender = {
             let attachments = self.attachments.lock().expect("session runtime poisoned");
@@ -209,7 +208,6 @@ impl SessionRuntime {
         self.send_to_attachments(session_id, Some(connection), event);
     }
 
-    /// Remembers a run's busy publish; its idle is announced to those connections too.
     fn record_announced_run(&self, session_id: &str, event: &SessionLiveEvent) {
         if let SessionLiveEvent::ActiveRun(Some(run_id)) = event {
             self.announced_runs
@@ -288,8 +286,7 @@ impl SessionRuntime {
 
     /// Finishes the run and announces idle inside the run-transition lock: `notify_requester`
     /// tells the streaming connection directly and every other attached connection gets a
-    /// live `ActiveRun(None)`, so a newer run's busy cannot overtake this idle. A run that was
-    /// never announced as busy is announced as idle to nobody.
+    /// live `ActiveRun(None)`. A run that was never announced busy is announced idle to nobody.
     pub(crate) fn finish_run_announcing_idle(
         &self,
         session_id: &str,

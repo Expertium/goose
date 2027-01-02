@@ -237,65 +237,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_a_prompt_future_tells_the_other_connections_it_is_idle() {
+    async fn other_connections_see_busy_then_idle_for_dropped_and_cleared_prompts() {
         let root = tempfile::tempdir().unwrap();
         let server = server(root.path().to_path_buf(), false);
 
         let running = server.create_connection().await.unwrap();
         let watcher = server.create_connection().await.unwrap();
+        let mut watcher_events = watcher.test_attach_live_events("session-1").await;
+
         running
             .test_start_active_run("session-1", "run-1".to_string())
             .await
             .unwrap();
-        let mut watcher_events = watcher.test_attach_live_events("session-1").await;
-
-        let announced =
-            running.test_announce_busy_to_others_if_delivered("session-1", "run-1", Ok(()));
-        assert!(announced.is_ok());
+        let busy = watcher_events.try_recv().unwrap();
+        assert!(matches!(busy, SessionLiveEvent::ActiveRun(Some(ref id)) if id == "run-1"));
 
         running.test_drop_active_run_guard("session-1", "run-1");
         tokio::task::yield_now().await;
-
-        let busy = watcher_events.try_recv().unwrap();
-        assert!(matches!(busy, SessionLiveEvent::ActiveRun(Some(ref id)) if id == "run-1"));
         let idle = watcher_events.try_recv().unwrap();
         assert!(
             matches!(idle, SessionLiveEvent::ActiveRun(None)),
             "a dropped prompt is idle"
         );
         assert!(watcher_events.try_recv().is_err());
-    }
 
-    #[tokio::test]
-    async fn a_failed_busy_announcement_is_not_published_to_the_other_connections() {
-        let root = tempfile::tempdir().unwrap();
-        let server = server(root.path().to_path_buf(), false);
-
-        let running = server.create_connection().await.unwrap();
-        let watcher = server.create_connection().await.unwrap();
         running
-            .test_start_active_run("session-1", "run-1".to_string())
+            .test_start_active_run("session-1", "run-2".to_string())
             .await
             .unwrap();
-        let mut watcher_events = watcher.test_attach_live_events("session-1").await;
+        let busy = watcher_events.try_recv().unwrap();
+        assert!(matches!(busy, SessionLiveEvent::ActiveRun(Some(ref id)) if id == "run-2"));
 
-        let failed = running.test_announce_busy_to_others_if_delivered(
-            "session-1",
-            "run-1",
-            Err(agent_client_protocol::Error::invalid_params()),
-        );
-        assert!(failed.is_err());
+        // on_prompt clears the run when its direct busy send to the requester fails
+        let cleared = server
+            .services()
+            .await
+            .unwrap()
+            .runtime
+            .finish_run_announcing_idle("session-1", "run-2", running.test_connection_id(), || {});
+        assert!(cleared);
+        let idle = watcher_events.try_recv().unwrap();
         assert!(
-            watcher_events.try_recv().is_err(),
-            "not busy when the requester was not told"
+            matches!(idle, SessionLiveEvent::ActiveRun(None)),
+            "the others are told idle"
         );
-
-        running.test_drop_active_run_guard("session-1", "run-1");
-        tokio::task::yield_now().await;
-        assert!(
-            watcher_events.try_recv().is_err(),
-            "no idle for a never-busy run"
-        );
+        assert!(watcher_events.try_recv().is_err());
     }
 
     #[tokio::test]

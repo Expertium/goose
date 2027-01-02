@@ -262,8 +262,7 @@ struct ActiveRunDropGuard {
 impl Drop for ActiveRunDropGuard {
     fn drop(&mut self) {
         self.cancel_token.cancel();
-        // Also tell the connections that have the session open that it is idle,
-        // so a dropped prompt never leaves them showing a run that no longer exists.
+        // Tell the connections that have the session open that it is idle.
         self.services
             .runtime
             .finish_run(&self.session_id, &self.run_id, true);
@@ -981,8 +980,6 @@ impl AcpConnection {
         });
     }
 
-    /// Attaches this connection to the session with a live event channel the test can
-    /// read, like a second client that has the session open.
     #[cfg(all(test, feature = "scheduler"))]
     pub(crate) async fn test_attach_live_events(
         &self,
@@ -1006,13 +1003,8 @@ impl AcpConnection {
     }
 
     #[cfg(all(test, feature = "scheduler"))]
-    pub(crate) fn test_announce_busy_to_others_if_delivered(
-        &self,
-        session_id: &str,
-        run_id: &str,
-        delivered: Result<(), agent_client_protocol::Error>,
-    ) -> Result<(), agent_client_protocol::Error> {
-        self.announce_busy_to_others_if_delivered(session_id, run_id, delivered)
+    pub(crate) fn test_connection_id(&self) -> u64 {
+        self.connection_id
     }
 
     #[cfg(all(test, feature = "scheduler"))]
@@ -2045,9 +2037,8 @@ impl AcpConnection {
     }
 
     /// Ends the run and tells every connection that has the session open that it is idle:
-    /// the prompting connection directly, the others through a live session event. Both
-    /// announcements happen before the run-transition lock is released, so a newer run's
-    /// busy announcement can never overtake this idle one.
+    /// the prompting connection directly, the others through a live session event, both
+    /// before the run-transition lock is released so a newer run's busy cannot overtake it.
     async fn clear_active_run(
         &self,
         cx: &ConnectionTo<Client>,
@@ -2117,18 +2108,13 @@ impl AcpConnection {
         ))
     }
 
-    /// A turn prompted over ACP streams to its requesting connection directly. Everything
-    /// the turn does is also published as a live session event so the other connections
-    /// that have the session open (the desktop UI, a second window) see it as it happens.
+    /// Publish a turn's live event to every other connection that has the session open.
     fn publish_live_event_to_other_connections(&self, session_id: &str, event: SessionLiveEvent) {
         self.services
             .publish_live_event_except(session_id, self.connection_id, event);
     }
 
-    /// Tells the prompting connection and then every other connection that has the session
-    /// open that a run is busy. The other connections are only told once the prompting
-    /// connection has been told, so a failed direct send never leaves them believing a run
-    /// is active.
+    /// Tells the prompting connection its run is busy; the others were told at registration.
     async fn announce_busy_run(
         &self,
         cx: &ConnectionTo<Client>,
@@ -2141,25 +2127,7 @@ impl AcpConnection {
             .runtime
             .drain_connection_events(session_id.0.as_ref(), self.connection_id)
             .await;
-        let delivered = Self::send_active_run_update(cx, session_id, Some(run_id));
-        self.announce_busy_to_others_if_delivered(session_id.0.as_ref(), run_id, delivered)
-    }
-
-    /// The other connections hear that a run is busy only after the prompting connection
-    /// was told directly, so a direct send that failed never leaves them waiting on a run
-    /// that they think is active.
-    fn announce_busy_to_others_if_delivered(
-        &self,
-        session_id: &str,
-        run_id: &str,
-        delivered: Result<(), agent_client_protocol::Error>,
-    ) -> Result<(), agent_client_protocol::Error> {
-        delivered?;
-        self.publish_live_event_to_other_connections(
-            session_id,
-            SessionLiveEvent::ActiveRun(Some(run_id.to_string())),
-        );
-        Ok(())
+        Self::send_active_run_update(cx, session_id, Some(run_id))
     }
 
     fn send_queued_steer_update(

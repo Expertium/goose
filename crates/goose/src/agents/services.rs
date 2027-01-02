@@ -743,9 +743,17 @@ impl StateMachineServices {
     ) -> std::result::Result<(), super::active_run::StartRunError> {
         let evicted = {
             let _lifetime = self.runtime.lock_lifetime(session_id).await;
-            self.runtime
+            let announced = run_id.clone();
+            let runtime = &self.runtime;
+            runtime
                 .runs
-                .start_prompt_run(session_id, run_id, cancel_token)?;
+                .start_prompt_run_then(session_id, run_id, cancel_token, || {
+                    runtime.publish_except(
+                        session_id,
+                        connection,
+                        SessionLiveEvent::ActiveRun(Some(announced)),
+                    )
+                })?;
             self.extension_manager
                 .attach_client(session_id, attachment.client.clone());
             self.runtime.attach(session_id, connection, attachment);
@@ -776,8 +784,7 @@ impl StateMachineServices {
         self.runtime.publish(session_id, event);
     }
 
-    /// Live updates for the connections that have the session open while `connection`
-    /// receives the same turn directly.
+    /// Live updates for the other connections that have the session open.
     pub(crate) fn publish_live_event_except(
         &self,
         session_id: &str,
@@ -2084,26 +2091,47 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_run_that_was_never_announced_busy_is_not_announced_idle() {
+        async fn a_steer_right_after_the_run_starts_reaches_the_others_after_busy() {
+            use crate::conversation::message::Message;
+
             let temp_dir = TempDir::new().unwrap();
             let services = test_services(&temp_dir, 100);
-            let (requester, _requester_rx) = live_attachment("requester");
-            let (watcher, mut watcher_rx) = live_attachment("watcher");
-            services
-                .start_prompt_run("s", 1, requester, "run-1".into(), CancellationToken::new())
+            let session = services
+                .session_manager
+                .create_session(
+                    temp_dir.path().to_path_buf(),
+                    "steer".into(),
+                    SessionType::User,
+                    GooseMode::default(),
+                )
                 .await
                 .unwrap();
-            services.attach_session("s", 2, watcher).await;
+            let (watcher, mut watcher_rx) = live_attachment("watcher");
+            services.attach_session(&session.id, 2, watcher).await;
+            let (requester, _requester_rx) = live_attachment("requester");
+            services
+                .start_prompt_run(
+                    &session.id,
+                    1,
+                    requester,
+                    "run-1".into(),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
 
-            let mut requester_notified = false;
             assert!(services
-                .runtime
-                .finish_run_announcing_idle("s", "run-1", 1, || requester_notified = true));
-
-            assert!(
-                !requester_notified,
-                "the requester was never told the run was busy"
-            );
+                .steer_if_active(&session.id, Message::user().with_text("steer"))
+                .await
+                .unwrap());
+            assert!(matches!(
+                watcher_rx.try_recv(),
+                Ok(SessionLiveEvent::ActiveRun(Some(ref id))) if id == "run-1"
+            ));
+            assert!(matches!(
+                watcher_rx.try_recv(),
+                Ok(SessionLiveEvent::Message(_))
+            ));
             assert!(watcher_rx.try_recv().is_err());
         }
 

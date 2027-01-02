@@ -40,6 +40,7 @@ pub use execute_commands::{context_management_unsupported_message, COMPACT_TRIGG
 pub use extension::{ExtensionConfig, ExtensionError};
 pub use extension_manager::{ExtensionLoadResult, ExtensionManager};
 pub(crate) use large_response_handler::max_tool_response_size;
+pub use live_events::LiveEventSender;
 pub use oi_kit_agent::events::AgentEvent;
 pub use oi_kit_agent::mcp::Container;
 pub use oi_kit_agent::mcp::{

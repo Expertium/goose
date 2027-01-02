@@ -5,7 +5,6 @@ use tokio::sync::{oneshot, Notify};
 
 use super::SessionLiveEvent;
 
-/// Outcome of reading from a [`LiveEventReceiver`] without waiting.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TryRecvError {
     Empty,
@@ -86,7 +85,7 @@ impl LiveEventQueue {
 }
 
 /// Sending half of one connection's live-event queue; clones feed the same queue.
-pub(crate) struct LiveEventSender {
+pub struct LiveEventSender {
     queue: Arc<LiveEventQueue>,
 }
 
@@ -100,8 +99,7 @@ impl Clone for LiveEventSender {
 }
 
 impl LiveEventSender {
-    /// Queues the event without waiting. Ordinary events are dropped when the queue is
-    /// full; run-state transitions are always kept.
+    /// Queues the event without waiting; ordinary events are dropped when the queue is full.
     pub(crate) fn send(&self, event: SessionLiveEvent) {
         self.queue.push(event);
     }
@@ -125,7 +123,6 @@ impl Drop for LiveEventSender {
     }
 }
 
-/// Receiving half of one connection's live-event queue.
 pub(crate) struct LiveEventReceiver {
     queue: Arc<LiveEventQueue>,
 }
@@ -153,8 +150,7 @@ impl LiveEventReceiver {
         loop {
             let notified = queue.notify.notified();
             tokio::pin!(notified);
-            // Register interest before looking at the queue so a send that lands between
-            // the check and the await is not missed.
+            // Register interest before checking the queue so a send in between is not missed.
             notified.as_mut().enable();
             match self.try_recv() {
                 Ok(event) => return Some(event),
@@ -173,7 +169,6 @@ impl Drop for LiveEventReceiver {
     }
 }
 
-/// Creates a bounded live-event queue for one connection.
 pub(crate) fn live_events_channel(capacity: usize) -> (LiveEventSender, LiveEventReceiver) {
     let queue = Arc::new(LiveEventQueue {
         capacity: capacity.max(1),

@@ -203,9 +203,18 @@ impl AcpConnection {
     ) -> Result<BoxFuture<'static, String>, String> {
         let cancel_token = CancellationToken::new();
         let run_id = format!("run_{}", Uuid::new_v4());
+        let announced = run_id.clone();
+        let connection = self.connection_id;
+        let services = &self.services;
         if self
             .runs()
-            .start_live_delegation(&session_id, run_id.clone(), cancel_token.clone())
+            .start_live_delegation_then(&session_id, run_id.clone(), cancel_token.clone(), || {
+                services.publish_live_event_except(
+                    &session_id,
+                    connection,
+                    SessionLiveEvent::ActiveRun(Some(announced)),
+                )
+            })
             .is_err()
         {
             return Err("Goose is already working on a task.".into());
@@ -238,8 +247,7 @@ impl AcpConnection {
             .runtime
             .drain_connection_events(&session_id, self.connection_id)
             .await;
-        let announced = Self::send_active_run_update(&cx, &acp_session_id, Some(&run_id));
-        let _ = self.announce_busy_to_others_if_delivered(&session_id, &run_id, announced);
+        let _ = Self::send_active_run_update(&cx, &acp_session_id, Some(&run_id));
 
         let session_config = SessionConfig {
             id: session_id.clone(),

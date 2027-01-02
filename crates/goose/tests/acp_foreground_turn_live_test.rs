@@ -119,18 +119,12 @@ fn assert_one_live_turn(updates: &[SessionNotification], before: usize, label: &
     assert_eq!(count_run(false), 1, "{label}: busy must be announced once");
     assert_eq!(count_run(true), 1, "{label}: idle must be announced once");
 
-    let turn_chunks: Vec<_> = updates[..idle_index]
+    let replies = updates[..idle_index]
         .iter()
         .filter_map(|notification| chunk_text(&notification.update))
-        .collect();
-    assert_eq!(
-        turn_chunks
-            .iter()
-            .filter(|chunk| chunk.as_str() == "2")
-            .count(),
-        1,
-        "{label}: streamed reply must arrive exactly once, got {turn_chunks:?}"
-    );
+        .filter(|chunk| chunk == "2")
+        .count();
+    assert_eq!(replies, 1, "{label}: reply must be streamed once");
     assert!(
         updates[idle_index + 1..]
             .iter()
