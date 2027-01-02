@@ -234,8 +234,9 @@ async fn accepts_a_valid_call() {
     );
     assert_eq!(messages[1].role, Role::Assistant);
     assert_eq!(messages[1].as_concat_text(), r#"{"answer":"42"}"#);
+    let owned: Vec<Message> = messages.iter().map(|message| (*message).clone()).collect();
     assert_eq!(
-        FinalOutputTool::successful_output(&messages).as_deref(),
+        FinalOutputTool::successful_output(&owned).as_deref(),
         Some(r#"{"answer":"42"}"#)
     );
 }
