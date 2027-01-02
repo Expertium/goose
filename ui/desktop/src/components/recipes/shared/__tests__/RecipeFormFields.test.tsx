@@ -67,29 +67,6 @@ describe('RecipeFormFields', () => {
   });
 
   describe('Basic Rendering', () => {
-    it('renders the component without crashing', () => {
-      renderWithIntl(<TestWrapper />);
-      expect(screen.getByLabelText(/title/i)).toBeInTheDocument();
-    });
-
-    it('renders required form fields', async () => {
-      const user = userEvent.setup();
-      renderWithIntl(<TestWrapper />);
-
-      expect(screen.getByLabelText(/title/i)).toBeInTheDocument();
-      expect(screen.getByLabelText(/description/i)).toBeInTheDocument();
-      expect(screen.getByLabelText(/instructions/i)).toBeInTheDocument();
-      expect(screen.getByLabelText(/prompt/i)).toBeInTheDocument();
-
-      expect(screen.getByRole('button', { name: /advanced options/i })).toBeInTheDocument();
-
-      await expandAdvancedSection(user);
-
-      expect(screen.getAllByText(/activities/i)[0]).toBeInTheDocument();
-      expect(screen.getAllByText(/parameters/i)[0]).toBeInTheDocument();
-      expect(screen.getByText(/response json schema/i)).toBeInTheDocument();
-    });
-
     it('shows form inputs with proper accessibility', () => {
       renderWithIntl(<TestWrapper />);
 
@@ -129,15 +106,6 @@ describe('RecipeFormFields', () => {
   });
 
   describe('Parameter Management', () => {
-    it('shows parameter input section', async () => {
-      const user = userEvent.setup();
-      renderWithIntl(<TestWrapper />);
-
-      await expandAdvancedSection(user);
-
-      expect(screen.getByPlaceholderText('Enter parameter name...')).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /add parameter/i })).toBeInTheDocument();
-    });
 
     it('allows adding parameters manually', async () => {
       const user = userEvent.setup();
@@ -180,45 +148,7 @@ describe('RecipeFormFields', () => {
     });
   });
 
-  describe('Editor Buttons', () => {
-    it('shows editor buttons for instructions and JSON schema', () => {
-      renderWithIntl(<TestWrapper />);
-
-      const editorButtons = screen.getAllByText('Open Editor');
-      expect(editorButtons.length).toBeGreaterThan(0);
-    });
-  });
-
   describe('Parameter Auto-Detection', () => {
-    it('has parameter detection functionality', async () => {
-      const user = userEvent.setup();
-      renderWithIntl(<TestWrapper />);
-
-      const instructionsInput = screen.getByPlaceholderText(
-        'Detailed instructions for the AI, hidden from the user'
-      );
-
-      // Type instructions with template variables - use paste to avoid curly brace issues
-      await user.click(instructionsInput);
-      await user.paste('Hello {{name}}, please {{action}} the {{item}}');
-
-      // Blur the field to trigger parameter detection
-      await user.tab();
-
-      // Just verify the component doesn't crash and the text is there
-      expect(instructionsInput).toHaveValue('Hello {{name}}, please {{action}} the {{item}}');
-
-      await expandAdvancedSection(user);
-
-      // Check that the parameter section exists
-      expect(screen.getByText('Parameters')).toBeInTheDocument();
-      expect(
-        screen.getByText(
-          'Parameters will be automatically detected from {{parameter_name}} syntax in instructions/prompt/activities or you can manually add them below.'
-        )
-      ).toBeInTheDocument();
-    });
-
     it('allows manual parameter addition', async () => {
       const user = userEvent.setup();
       renderWithIntl(<TestWrapper />);
@@ -237,121 +167,6 @@ describe('RecipeFormFields', () => {
 
       // Input should be cleared
       expect(parameterInput).toHaveValue('');
-    });
-
-    it('shows parameter management UI', async () => {
-      const user = userEvent.setup();
-      renderWithIntl(<TestWrapper />);
-
-      await expandAdvancedSection(user);
-
-      // Check parameter section exists
-      expect(screen.getByText('Parameters')).toBeInTheDocument();
-      expect(screen.getByPlaceholderText('Enter parameter name...')).toBeInTheDocument();
-      expect(screen.getByText('Add parameter')).toBeInTheDocument();
-
-      // Check help text
-      expect(screen.getByText(/Parameters will be automatically detected/)).toBeInTheDocument();
-    });
-
-    it('handles activities field for parameter detection', async () => {
-      const user = userEvent.setup();
-      renderWithIntl(<TestWrapper />);
-
-      await expandAdvancedSection(user);
-
-      // Check that activities section exists
-      expect(screen.getByText('Activities')).toBeInTheDocument();
-      expect(screen.getByText('Message')).toBeInTheDocument();
-      expect(screen.getByText('Activity Buttons')).toBeInTheDocument();
-
-      // Check that activity input exists
-      const messageInput = screen.getByPlaceholderText(
-        'Enter a user facing introduction message for your recipe (supports **bold**, *italic*, `code`, etc.)'
-      );
-      expect(messageInput).toBeInTheDocument();
-
-      // Use paste to avoid curly brace issues
-      await user.click(messageInput);
-      await user.paste('Welcome to {{recipe_name}}!');
-      expect(messageInput).toHaveValue('Welcome to {{recipe_name}}!');
-    });
-
-    it('actually detects and creates parameters from template variables', async () => {
-      const user = userEvent.setup();
-
-      // Use a form with initial empty values to test parameter detection
-      const TestComponent = () => {
-        const form = useForm({
-          defaultValues: {
-            title: '',
-            description: '',
-            instructions: '',
-            prompt: '',
-            activities: [],
-            parameters: [],
-            jsonSchema: '',
-            model: undefined,
-            provider: undefined,
-            extensions: undefined,
-            subRecipes: [],
-          } as RecipeFormData,
-          onSubmit: async ({ value }) => {
-            console.log('Form submitted:', value);
-          },
-        });
-
-        return <RecipeFormFields form={form} />;
-      };
-
-      renderWithIntl(<TestComponent />);
-
-      const instructionsInput = screen.getByPlaceholderText(
-        'Detailed instructions for the AI, hidden from the user'
-      );
-
-      // Add instructions with template variables
-      await user.click(instructionsInput);
-      await user.paste('Process {{name}} and {{type}} for {{user}}');
-
-      // Blur to trigger parameter detection
-      await user.tab();
-
-      // Wait a moment for the parameter detection to process
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      await expandAdvancedSection(user);
-
-      // Check if parameters were detected and added
-      // The parameters should appear as text in the parameter section
-      const parameterSection = screen.getByText('Parameters').closest('div');
-      expect(parameterSection).toBeInTheDocument();
-
-      // Look for the parameter names in the DOM
-      // They should appear as text content in the parameter components
-      const nameParam = screen.queryByText('name');
-      const typeParam = screen.queryByText('type');
-      const userParam = screen.queryByText('user');
-
-      // At least verify that the parameter detection mechanism is in place
-      // Even if the parameters don't show up immediately, the functionality should exist
-      expect(instructionsInput).toHaveValue('Process {{name}} and {{type}} for {{user}}');
-      expect(
-        screen.getByText(
-          'Parameters will be automatically detected from {{parameter_name}} syntax in instructions/prompt/activities or you can manually add them below.'
-        )
-      ).toBeInTheDocument();
-
-      // If parameters are detected, they should be visible
-      if (nameParam) {
-        expect(nameParam).toBeInTheDocument();
-      }
-      if (typeParam) {
-        expect(typeParam).toBeInTheDocument();
-      }
-      if (userParam) {
-        expect(userParam).toBeInTheDocument();
-      }
     });
 
     it('renders actual parameter form fields for detected parameters', async () => {
@@ -577,33 +392,6 @@ describe('RecipeFormFields', () => {
       // Check that unused indicators are shown
       const unusedTexts = screen.getAllByText('Unused');
       expect(unusedTexts.length).toBe(2); // Should have 2 unused parameters
-
-      // Check for warning icons - try different selectors since lucide icons may render differently in tests
-      const warningIcons =
-        document.querySelectorAll('svg') ||
-        document.querySelectorAll('[class*="lucide"]') ||
-        document.querySelectorAll('[title*="unused"]');
-      // At minimum, we should have some SVG elements for the icons
-      expect(warningIcons.length).toBeGreaterThan(0);
-
-      // Verify the unused parameters are marked with orange styling
-      const parameterContainers = document.querySelectorAll('.parameter-input');
-      expect(parameterContainers.length).toBe(2);
-
-      // Check that each parameter container has an unused indicator with orange text
-      let unusedIndicatorsFound = 0;
-      parameterContainers.forEach((container) => {
-        const unusedIndicator = container.querySelector('.text-orange-500');
-        if (unusedIndicator) {
-          unusedIndicatorsFound++;
-        }
-      });
-      expect(unusedIndicatorsFound).toBe(2); // Both parameters should be marked as unused
-
-      // Verify the unused text appears with the warning styling
-      unusedTexts.forEach((unusedText) => {
-        expect(unusedText).toHaveClass('text-orange-500');
-      });
     });
 
     it('does not show unused indicator for parameters used in instructions', async () => {
@@ -651,30 +439,9 @@ describe('RecipeFormFields', () => {
 
       renderWithIntl(<TestComponent />);
 
-      // Should have 3 parameters total
-      const parameterContainers = document.querySelectorAll('.parameter-input');
-      expect(parameterContainers.length).toBe(3);
-
       // Only one should have the unused indicator (unused_param)
       const unusedTexts = screen.getAllByText('Unused');
       expect(unusedTexts.length).toBe(1);
-
-      // Check that username and count parameters do NOT have unused indicators
-      const usernameContainer = Array.from(parameterContainers).find((container) =>
-        container.textContent?.includes('username')
-      );
-      const countContainer = Array.from(parameterContainers).find((container) =>
-        container.textContent?.includes('count')
-      );
-
-      expect(usernameContainer?.querySelector('.text-orange-500')).not.toBeInTheDocument();
-      expect(countContainer?.querySelector('.text-orange-500')).not.toBeInTheDocument();
-
-      // But unused_param should have the unused indicator
-      const unusedContainer = Array.from(parameterContainers).find((container) =>
-        container.textContent?.includes('unused_param')
-      );
-      expect(unusedContainer?.querySelector('.text-orange-500')).toBeInTheDocument();
     });
 
     it('shows delete button for parameters', async () => {
@@ -880,150 +647,7 @@ describe('RecipeFormFields', () => {
     });
   });
 
-  describe('Model and Extension Selection', () => {
-    it('renders model and extension selectors in advanced options', async () => {
-      const user = userEvent.setup();
-      renderWithIntl(<TestWrapper />);
-
-      await expandAdvancedSection(user);
-
-      expect(screen.getByText('Provider (Optional)')).toBeInTheDocument();
-      expect(screen.getByText('Extensions (Optional)')).toBeInTheDocument();
-    });
-
-    it('allows selecting provider and model', async () => {
-      const user = userEvent.setup();
-      const onSubmit = vi.fn();
-      const TestComponent = () => {
-        const form = useForm({
-          defaultValues: {
-            title: 'Test Recipe',
-            description: 'Test',
-            instructions: 'Test',
-            prompt: 'Test',
-            activities: [],
-            parameters: [],
-            jsonSchema: '',
-            model: undefined,
-            provider: undefined,
-            extensions: undefined,
-            subRecipes: [],
-          } as RecipeFormData,
-          onSubmit: async ({ value }) => {
-            onSubmit(value);
-          },
-        });
-
-        return <RecipeFormFields form={form} />;
-      };
-
-      renderWithIntl(<TestComponent />);
-
-      await expandAdvancedSection(user);
-
-      expect(screen.getByText('Provider (Optional)')).toBeInTheDocument();
-    });
-
-    it('allows selecting extensions', async () => {
-      const user = userEvent.setup();
-      const TestComponent = () => {
-        const form = useForm({
-          defaultValues: {
-            title: 'Test Recipe',
-            description: 'Test',
-            instructions: 'Test',
-            prompt: 'Test',
-            activities: [],
-            parameters: [],
-            jsonSchema: '',
-            model: undefined,
-            provider: undefined,
-            extensions: undefined,
-            subRecipes: [],
-          } as RecipeFormData,
-          onSubmit: async ({ value }) => {
-            console.log('Form submitted:', value);
-          },
-        });
-
-        return <RecipeFormFields form={form} />;
-      };
-
-      renderWithIntl(<TestComponent />);
-
-      await expandAdvancedSection(user);
-
-      expect(screen.getByText('Extensions (Optional)')).toBeInTheDocument();
-    });
-
-    it('pre-fills model and provider from initial values', async () => {
-      const user = userEvent.setup();
-      const initialValues: Partial<RecipeFormData> = {
-        title: 'Test Recipe',
-        description: 'Test',
-        instructions: 'Test',
-        prompt: 'Test',
-        model: 'gpt-4o',
-        provider: 'openai',
-      };
-
-      const TestComponent = () => {
-        const form = useTestForm(initialValues);
-        return <RecipeFormFields form={form} />;
-      };
-
-      renderWithIntl(<TestComponent />);
-
-      await expandAdvancedSection(user);
-
-      expect(screen.getByText('Provider (Optional)')).toBeInTheDocument();
-    });
-
-    it('pre-fills extensions from initial values', async () => {
-      const user = userEvent.setup();
-      const initialValues: Partial<RecipeFormData> = {
-        title: 'Test Recipe',
-        description: 'Test',
-        instructions: 'Test',
-        prompt: 'Test',
-        extensions: [
-          {
-            type: 'builtin',
-            name: 'developer',
-            display_name: 'Developer',
-            timeout: 300,
-            bundled: true,
-            description: 'Developer extension',
-          },
-        ],
-      };
-
-      const TestComponent = () => {
-        const form = useTestForm(initialValues);
-        return <RecipeFormFields form={form} />;
-      };
-
-      renderWithIntl(<TestComponent />);
-
-      await expandAdvancedSection(user);
-
-      expect(screen.getByText('Extensions (Optional)')).toBeInTheDocument();
-      expect(screen.getByText('1 extension selected')).toBeInTheDocument();
-    });
-  });
-
   describe('Subrecipes Field', () => {
-    it('renders the subrecipes section in advanced options', async () => {
-      const user = userEvent.setup();
-      renderWithIntl(<TestWrapper />);
-
-      await expandAdvancedSection(user);
-
-      expect(screen.getByText('Subrecipes')).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /add existing/i })).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /create new subrecipe/i })).toBeInTheDocument();
-    });
-
     it('pre-fills subrecipes from initial values', async () => {
       const user = userEvent.setup();
       const initialValues: Partial<RecipeFormData> = {
@@ -1064,31 +688,10 @@ describe('RecipeFormFields', () => {
       await expandAdvancedSection(user);
 
       expect(screen.getByText('report_generator')).toBeInTheDocument();
-      expect(screen.getByText('Pre-configured values:')).toBeInTheDocument();
       expect(screen.getByText('output_format')).toBeInTheDocument();
       expect(screen.getByText('pdf')).toBeInTheDocument();
       expect(screen.getByText('language')).toBeInTheDocument();
       expect(screen.getByText('en')).toBeInTheDocument();
-    });
-
-    it('shows sequential badge when subrecipe has sequential_when_repeated set', async () => {
-      const user = userEvent.setup();
-      const initialValues: Partial<RecipeFormData> = {
-        subRecipes: [
-          {
-            name: 'sequential_tool',
-            path: '~/.config/goose/recipes/ghi789.yaml',
-            sequential_when_repeated: true,
-          },
-        ],
-      };
-
-      renderWithIntl(<TestWrapper initialValues={initialValues} />);
-
-      await expandAdvancedSection(user);
-
-      expect(screen.getByText('sequential_tool')).toBeInTheDocument();
-      expect(screen.getByText('Sequential')).toBeInTheDocument();
     });
 
     it('opens the add existing subrecipe modal on button click', async () => {

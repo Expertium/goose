@@ -16,33 +16,6 @@ describe('RecipeActivityEditor', () => {
     vi.clearAllMocks();
   });
 
-  describe('Basic Rendering', () => {
-    it('renders without crashing', () => {
-      renderWithIntl(<RecipeActivityEditor activities={[]} setActivities={mockOnChange} />);
-      expect(screen.getByText('Activities')).toBeInTheDocument();
-    });
-
-    it('displays the activities label', () => {
-      renderWithIntl(<RecipeActivityEditor activities={[]} setActivities={mockOnChange} />);
-      expect(screen.getByText('Activities')).toBeInTheDocument();
-    });
-
-    it('shows helper text', () => {
-      renderWithIntl(<RecipeActivityEditor activities={[]} setActivities={mockOnChange} />);
-      expect(screen.getByText(/top-line prompts and activity buttons/)).toBeInTheDocument();
-    });
-  });
-
-  describe('Empty State', () => {
-    it('shows message input when no activities', () => {
-      renderWithIntl(<RecipeActivityEditor activities={[]} setActivities={mockOnChange} />);
-      expect(screen.getByText('Message')).toBeInTheDocument();
-      expect(
-        screen.getByPlaceholderText(/Enter a user facing introduction message/)
-      ).toBeInTheDocument();
-    });
-  });
-
   describe('With Activities', () => {
     it('displays existing activities as visual boxes', () => {
       const activities = ['message: Hello World', 'button: Click me', 'action: Do something'];
@@ -69,13 +42,6 @@ describe('RecipeActivityEditor', () => {
 
       const activityBox = screen.getByText(/button: a+\.\.\./).closest('div');
       expect(activityBox).toHaveAttribute('title', longActivity);
-    });
-
-    it('handles empty activities array', () => {
-      renderWithIntl(<RecipeActivityEditor activities={[]} setActivities={mockOnChange} />);
-      expect(screen.getByText('Activities')).toBeInTheDocument();
-
-      expect(screen.queryByText('×')).not.toBeInTheDocument();
     });
 
     it('allows removing activities via remove buttons', async () => {

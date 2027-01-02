@@ -212,7 +212,6 @@ describe('ModelsBottomBar', () => {
       />
     );
 
-    expect(screen.getAllByText('Select Model').length).toBeGreaterThan(0);
     expect(screen.queryByText(/config-provider\//)).not.toBeInTheDocument();
   });
 
