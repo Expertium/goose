@@ -1272,4 +1272,67 @@ mod tests {
         assert_eq!(summary.chars().count(), 160);
         assert!(summary.ends_with("..."));
     }
+
+    fn has_tool(tools: &[Tool], name: &str) -> bool {
+        tools.iter().any(|tool| tool.name.as_ref() == name)
+    }
+
+    #[test]
+    fn set_thinking_effort_is_main_session_only() {
+        let main = tools_for_session_type(SessionType::User);
+        assert!(has_tool(&main, SET_THINKING_EFFORT_TOOL_NAME));
+        assert!(has_tool(&main, MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME));
+
+        let subagent = tools_for_session_type(SessionType::SubAgent);
+        assert!(subagent.is_empty());
+        assert!(!has_tool(&subagent, SET_THINKING_EFFORT_TOOL_NAME));
+        assert!(!has_tool(&subagent, MANAGE_EXTENSIONS_AND_SKILLS_TOOL_NAME));
+    }
+
+    #[test]
+    fn send_message_name_is_reserved_without_dispatch() {
+        assert!(is_native_tool_name(RESERVED_SEND_MESSAGE_TOOL_NAME));
+        assert!(!is_dispatchable_native_tool_name(
+            RESERVED_SEND_MESSAGE_TOOL_NAME
+        ));
+        assert!(is_dispatchable_native_tool_name(
+            SET_THINKING_EFFORT_TOOL_NAME
+        ));
+        assert!(crate::agents::platform_extensions::is_native_tool_name(
+            "send_message"
+        ));
+        assert!(!crate::agents::platform_extensions::is_native_tool_name(
+            "agent_messages__send_message"
+        ));
+    }
+
+    #[test]
+    fn thinking_effort_validation_checks_support_and_max_mapping() {
+        use oi_kit_providers::thinking::{ThinkingEffortCapability, ThinkingEffortOption};
+
+        let model = oi_kit_providers::model::ModelConfig::new("test-model");
+        assert!(validate_requested_effort_support(
+            "p",
+            &model,
+            &ThinkingEffortSupport::Unsupported,
+            "medium"
+        )
+        .unwrap_err()
+        .contains("not supported by this provider"));
+        let capability = ThinkingEffortCapability {
+            option_id: "effort".into(),
+            values: vec![ThinkingEffortOption {
+                value: "xhigh".into(),
+                label: "xhigh".into(),
+            }],
+            current: None,
+        };
+        assert!(validate_requested_effort_support(
+            "p",
+            &model,
+            &ThinkingEffortSupport::Options(capability),
+            "max"
+        )
+        .is_ok());
+    }
 }
